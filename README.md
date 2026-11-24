@@ -197,6 +197,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-claude-signup-ops`](skills/weicoz-claude-signup-ops/) | 1.0.0 | Claude 网页注册：BitBrowser 指纹窗口、出口与分流核验、cf_clearance 复用、Proton/邮箱与 hCaptcha 人工接管 |
 | [`weicoz-3a-game-manifest`](skills/weicoz-3a-game-manifest/) | 1.0.0 | 从 3a.lol 提取 Steam 入库清单并归档，附画质帧率预测 |
 | [`weicoz-wsy-ops`](skills/weicoz-wsy-ops/) | 1.0.0 | 经 wsy CLI 排查与升级已部署的 WSY PHP 项目：读文件日志、只读查库，变更走计划并经宿主弹窗批准后执行、可回滚 |
+| [`weicoz-apple-id-tr-signup`](skills/weicoz-apple-id-tr-signup/) | 1.0.0 | 注册土耳其区 Apple ID：ego-browser 开页选国家填表，手机号/图形验证码/邮箱码/短信码人工接管，凭据落盘，含土区账单地址与土耳其电话生成 |
 
 #### 视频与视觉
 
