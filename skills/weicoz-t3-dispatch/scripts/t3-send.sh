@@ -22,12 +22,9 @@ for a in "$@"; do
   esac
 done
 [ "$msg" = - ] && msg="$(cat)"
+t3_lock
+trap t3_revoke_tokens EXIT
 export T3_MCP_TOKEN="$(T3_MCP_ACCESS=full-access "$here/t3-mcp.py" login)"
-revoke() {
-  unset T3_MCP_TOKEN
-  t3_call_quiet auth session list | grep -B4 'client: t3-dispatch' | grep -E '^[0-9a-f-]{36}$' | while read -r id; do t3_call_quiet auth session revoke "$id" >/dev/null 2>&1 || true; done
-}
-trap revoke EXIT
 if [ "$interrupt" = 1 ]; then
   body=$(python3 -c 'import json,sys; print(json.dumps({"threadId":sys.argv[1],"reason":sys.argv[2][:2000]}))' "$tid" "$msg")
   "$here/t3-mcp.py" call t3_thread_interrupt "$body" >/dev/null || { echo "ERROR 中断失败" >&2; exit 1; }

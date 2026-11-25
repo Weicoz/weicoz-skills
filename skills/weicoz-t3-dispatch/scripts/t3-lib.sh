@@ -55,3 +55,29 @@ t3_call_quiet() {
   [ "$rc" -eq 0 ] && printf '%s\n' "$raw" | t3_strip_noise
   return "$rc"
 }
+
+# 令牌临界区。各脚本「签 MCP 令牌 → 用 → 吊销」时，吊销会清掉所有 client 为 t3-dispatch 的令牌，
+# 两个脚本并行就会互相吊销对方正在用的令牌。所以用目录锁把这一段串行化：
+#   t3_lock; export T3_MCP_TOKEN=...; ...; t3_revoke_tokens（内部解锁）
+# 等锁超过 90 秒视为上一个持有者已崩溃，强行接管。
+t3_lock() {
+  local d="${TMPDIR:-/tmp}/t3-dispatch.lock" i=0
+  while ! mkdir "$d" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -gt 90 ]; then rm -rf "$d"; i=0; fi
+    sleep 1
+  done
+  T3_LOCK_DIR="$d"
+}
+t3_unlock() {
+  [ -n "${T3_LOCK_DIR:-}" ] && rmdir "$T3_LOCK_DIR" 2>/dev/null
+  T3_LOCK_DIR=""
+}
+# 吊销本机签出的 t3-dispatch 令牌（只在进程环境里出现过），并释放临界区。
+t3_revoke_tokens() {
+  unset T3_MCP_TOKEN
+  t3_call_quiet auth session list | grep -B4 'client: t3-dispatch' | grep -E '^[0-9a-f-]{36}$' | while read -r id; do
+    t3_call_quiet auth session revoke "$id" >/dev/null 2>&1 || true
+  done
+  t3_unlock
+}

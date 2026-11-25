@@ -75,10 +75,12 @@ scripts/t3-models.sh             # provider 实例 id 与可用模型串
    export T3_MODEL='<模型串>'
    scripts/t3-start.sh <worktree> "<任务名>" task.md      # stdout 倒数第二行是 threadId，末行是下一步命令
    ```
-   - 脚本顺序：取当前分支拼分支守卫（见「分支守卫」）→ 项目未登记时 `t3 project add`（名称默认取 worktree 目录名，`--project-title` 可改），已登记则跳过 → `thread start --json` → 解析 threadId → `t3-effort.sh` 设 `reasoning_effort`。
+   - 脚本顺序：取当前分支拼分支守卫（见「分支守卫」）→ 项目未登记时 `t3 project add`（名称默认取 worktree 目录名，`--project-title` 可改），已登记则翻完所有分页按根路径找项目 id → `t3-resolve.py` 按模型查推理选项 → `thread start --option <选项id>=<值> --json`（首轮就按该等级跑）→ 解析 threadId。
    - DSH 默认值（2026-11 实测；provider 实例名以 `scripts/t3-models.sh` 为准）：`T3_PROVIDER=acpRegistry_dsh`，`T3_MODEL='["magpie","auto/deepseek-v4.1-flash"]'`。
-   - 用户偏好：DSH 派单一律 `max`（`T3_EFFORT` 或 `--effort` 可改）。各模型可选值见 MCP `orchestrator_capabilities`（选项名 `reasoning_effort`）；不设时多数模型默认 `high`，`magpie` 路由组默认为空。脚本内部签 5 分钟 full-access 令牌、校验后即吊销，属于本 skill 的既定步骤。
-   - 手工起会话：`t3 --log-level none thread start --provider <id> --model '<模型串>' --title "<任务名>" --json <worktree> - < task.md`，再 `scripts/t3-effort.sh <threadId> <provider id> '<模型串>' max`（输出 `reasoning_effort=max` 才算设好）。
+   - 用户偏好：DSH 派单一律 `max`（`T3_EFFORT` 或 `--effort` 可改）。推理选项的 id 与取值随 provider 不同：DSH、Codex 是 `reasoning_effort`（`high`、`max`），Antigravity 是 `thought_level`（`low`、`medium`、`high`、`xhigh`）。脚本按模型从 MCP `orchestrator_capabilities` 查；写 `max` 而模型没有 `max` 时取最高一档（Antigravity 即 `xhigh`），等级不支持时在起会话前报错并列出可选值。不设时多数模型默认 `high`，`magpie` 路由组默认为空。
+   - 多个 `t3-start.sh` 可以并行跑（如同一任务同时派 DSH 与 AGY）。签令牌、查项目的一段由 `t3-lib.sh` 的目录锁串行化，令牌用完即吊销。
+   - 中途改等级，或旧版 t3（`thread start` 没有 `--option`）：`scripts/t3-effort.sh <threadId> <provider id> '<模型串>' <等级>`，设置后读回校验；内部签 5 分钟 full-access 令牌、校验后即吊销。旧版起的会话首轮按默认等级跑，要首轮就用高等级时先发一句「只回复 OK」起会话，设好再发正式任务。
+   - 手工起会话：`t3 --log-level none thread start --provider <id> --model '<模型串>' --option reasoning_effort=max --title "<任务名>" --json <项目 id> - < task.md`（选项 id 按上一条换）。
    - 提示词必须写明：已在独立 worktree、可写范围、完成判据、提交但不合并不推送、交付说明格式。
    - 脚本成功后 stdout 给出可直接照抄的 `t3-wait.sh` 命令，接着按第 4 步挂监测。
 4. **巡检（固定流程）**：起会话后**立刻**把等待挂到宿主后台作业（例如 Bash 工具的 `run_in_background`），完成后再读正文并验收。监测是派单的一部分，任务发出后马上挂上。
@@ -153,6 +155,8 @@ scripts/t3-models.sh             # provider 实例 id 与可用模型串
 - DSH 会话的写根只有它的工作目录，写不了家目录（`~/.zsh_secrets`、`~/.config`）和别的 worktree。需要改家目录凭据或跨 worktree 的步骤，由主会话做，或让用户开 full-access 会话；派单时写明。
 - 同一 worktree 里每个文件只有一个写入线程：按目录划分写权限，`git add` 只加具体文件；补充需求等线程空闲再发，或并到同一线程。
 - 需要用户的步骤（扫码、登录等，清单见 `weicoz-cocos-run` “需要用户或真机的步骤”）：线程把页面停在可操作处并写清要做什么，用户回话后再续派。
+- `t3_project_list` 分页返回，每页 20 个，`nextCursor` 是下一页游标。只看第一页会把已登记的项目判成「查不到」；查项目一律用 `scripts/t3-resolve.py project <根路径>`。
+- 各脚本吊销令牌时会清掉所有 `t3-dispatch` 令牌。自己在脚本外签了令牌（`t3-mcp.py login`）又并行跑脚本，令牌会被吊销；要么放进 `t3_lock` … `t3_revoke_tokens` 之间，要么等脚本跑完再签。
 - zsh 下 `for p in "a b"` 配 `set -- $p` 不拆词。监测循环用显式变量或数组，并检查 `t3-wait.sh` 退出码：3 是参数错误，不是完成。
 - `Database migration history diverges` 警告走 stdout，先过滤再解析；退出码为 1 时按真实错误处理。
 
@@ -167,7 +171,7 @@ scripts/t3-models.sh             # provider 实例 id 与可用模型串
 | 换 worktree、分支或写入范围 | 新开 | 线程工作目录与沙箱写根固定，换不了 |
 | 新任务与旧线程无共同对象 | 新开 | 旧上下文只增加噪声与费用 |
 | 旧线程上下文已很长，或已验收收尾 | 新开 | 长上下文放大每轮成本，已收尾的线程留作记录 |
-| 需要换模型或推理强度 | 新开 | 线程内改不了；`reasoning_effort` 起会话后设置 |
+| 需要换模型 | 新开 | 线程内换不了模型；只改推理等级可用 `t3-effort.sh`，下一轮生效 |
 | 要与旧线程并行 | 新开 | 一个线程同一时刻只处理一轮 |
 
 - 缓存有效期以供应商为准，DSH 路由的时效未确认；拿不准时看线程上次活动时间，近一小时内按有效估算。
