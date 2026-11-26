@@ -1,11 +1,11 @@
 ---
 name: weicoz-mail-guard
-version: 1.4.4
-description: 安全隐私优先的多邮箱管理与事件驱动大模型智能通知系统（mail-guard）。当用户要求“查收邮件”“查验证码”“找登录链接”“看看有没有新邮件”“邮箱摘要”“邮箱待办”“mail-guard”“check email”“fetch 2FA/OTP/magic link”“查QQ/Outlook/Gmail邮箱”或管理后台监听、调整汇总排班、测试邮件推送、重新授权微软邮箱时使用。支持只读无损拉取（PEEK）、零外部资源加载防追踪、本地规则粗筛与大模型提取。遇到验证码与登录链接时必须原样输出纯文本并绝对禁止 Agent 预取点击。
-whenToUse: 当用户要求“检查邮箱”“查收邮件”“查验证码”“看看有没有新邮件”“邮箱摘要”“找登录链接”“mail-guard”“check email”“2FA/OTP”或管理邮件守护监听与排班时使用。
+version: 1.5.0
+description: 安全隐私优先的多邮箱管理与事件驱动大模型智能通知系统（mail-guard）。当用户要求“查收邮件”“查验证码”“找登录链接”“看看有没有新邮件”“邮箱摘要”“邮箱待办”“mail-guard”“check email”“fetch 2FA/OTP/magic link”“查QQ/Outlook/Gmail邮箱”“找几个月前的那封邮件”“我忘了这个平台叫什么”或管理后台监听、调整汇总排班、测试邮件推送、重新授权微软邮箱时使用。支持只读无损拉取（PEEK）、零外部资源加载防追踪、本地规则粗筛与大模型提取，并提供全库发件人聚合深检脚本定位历史邮件。遇到验证码与登录链接时必须原样输出纯文本并绝对禁止 Agent 预取点击。
+whenToUse: 当用户要求“检查邮箱”“查收邮件”“查验证码”“看看有没有新邮件”“邮箱摘要”“找登录链接”“mail-guard”“check email”“2FA/OTP”、查找记不清发件人的历史邮件，或管理邮件守护监听与排班时使用。
 ---
 
-# 多邮箱管理与智能告警（weicoz-mail-guard）v1.4.4
+# 多邮箱管理与智能告警（weicoz-mail-guard）v1.5.0
 
 基于本地统一 CLI 工具 `mail-guard`，为多邮箱管理提供物理级防追踪、只读无损拉取（`BODY.PEEK[]`）与事件驱动的智能通知。
 
@@ -52,12 +52,15 @@ whenToUse: 当用户要求“检查邮箱”“查收邮件”“查验证码”
 - **本地配置文件目录**：`~/.config/mail-guard/`
   - 邮箱账户配置：`~/.config/mail-guard/accounts.json`（严格隔离，禁止提交）
   - 模型与通知环境变量：`~/.config/mail-guard/mail-guard.env`（LLM Provider、Harness、排班 SCHEDULE）
-  - 本地极速 SQLite 缓存：`~/.config/mail-guard/cache/mails.db`（WAL 模式，亚秒级读取）
+  - 本地极速 SQLite 缓存：`~/.config/mail-guard/cache/mails.db`（WAL 模式，亚秒级读取；**仅保留每账号最近 30 封**，见 `mail-guard/scripts/cache_manager.py:161`，不要用它找历史邮件）
   - 微软 OAuth2 令牌缓存：`~/.config/mail-guard/ms_tokens.json`
   - 历史简报归档：`~/.config/mail-guard/summaries/`（最新报告查看：`cat $(ls -t ~/.config/mail-guard/summaries/*.md | head -1)`）
   - 后台守护日志：`~/.config/mail-guard/mailguard.log`
   - 定时汇总日志：`~/.config/mail-guard/summary.log`
 - **统一通知路由配置**：`~/.config/harness-notify/config.json`（路由 key: `"mailguard"`）
+- **本 skill 自带深检脚本**：`scripts/gmail_deep.py`（全库发件人聚合 / 正文读取，用于找回历史邮件）
+  - 仓库内：`skills/weicoz-mail-guard/scripts/gmail_deep.py`；经 skill 库符号链接调用：`~/.agents/skill-tiers/library/weicoz-mail-guard/scripts/gmail_deep.py`（两者等价）
+  - 用法见 §5 全库检索
 - **系统自启守护托管**：
   - macOS: `~/Library/LaunchAgents/com.weicoz.mailguard.plist`
   - Linux: `~/.config/systemd/user/mailguard.service`
@@ -121,6 +124,10 @@ mail-guard query --account outlook --limit 1 --live
 ```
 
 **输出纪律**：`brief` 之后不得再叠加同类查询；确需多轮检索时每轮只加一个过滤条件。主代理收到子代理原文后再整理，同一任务不得重复委派。
+
+> [!WARNING]
+> **要找回「几个月前那封邮件」时，`query --keyword` 帮不上忙，直接跳到 §5 全库检索。**
+> `query --keyword` 只在最新 `limit*5` 封信头窗口内过滤，旧邮件一律搜不到、且静默返回空，极易被误判成「这封邮件不存在」。
 
 ### 2. 每日跨邮箱智能摘要与待办提炼
 
@@ -201,6 +208,50 @@ mail-guard test
 mail-guard config
 ```
 
+### 5. 全库检索：找旧邮件 / 忘了发件人 / 忘了平台名
+
+> [!IMPORTANT]
+> **`mail-guard query --keyword` 不是全库检索。** 实现在 `mail-guard/scripts/query_mail.py:315-316`：只取「最新 `limit*5` 封」的 UID 作为扫描窗口，再在 `:340` 只抓其中最新 `limit` 封做本地关键词匹配（`:356`）。
+> 后果：几个月前的邮件**永远命中不到**，命令还**正常退出、返回空结果**——看起来就像「没有这封邮件」。这是本 skill 最容易误判的坑。
+> 同理，`cache/mails.db` 每账号只保留最新 30 封、`summaries/` 只有简报，**都不是历史检索数据源**，不要在里面翻旧邮件。
+
+**触发场景**：用户说「几个月前那封邮件」「我忘了这个平台/服务叫什么」「正文里提到过 X」「当时邮件里有内容提到 Y」。
+
+**唯一可靠路径**：直连 IMAP 做全库扫描。本 skill 自带 `scripts/gmail_deep.py`（单连接、批量 fetch、断点续跑、全程 `BODY.PEEK` 只读，不回显凭据）：
+
+```bash
+S=~/.agents/skill-tiers/library/weicoz-mail-guard/scripts/gmail_deep.py
+
+# 0) 确认账号与「全部邮件」文件夹（Gmail 本地化，见下方坑 1）
+python3 $S folders gmail1
+
+# 1) 聚合全库发件域名，按封数升序 —— 稀有发件人就是注册/欢迎/产品邮件的藏身处
+python3 $S domains gmail1
+
+# 2) 只对候选发件人抓正文，人工扫读关键词（中文内容必须走这一步）
+python3 $S body gmail1 'from:ploy.ai' --chars 3000
+
+# 3) 命中后再精确扩展该发件人的全部邮件
+python3 $S list gmail1 'from:ploy.ai'
+python3 $S body gmail1 'uid:97802,97849'
+```
+
+**为什么是「聚合发件域名」而不是直接关键词搜**（两个反直觉点，实测踩过）：
+
+1. **`from:` 只匹配地址与显示名，不匹配正文**。凭记忆猜平台名（lovable / durable / wegic / base44 / bolt / wix / hostinger / framer / 10web / b12 / mixo / dorik …）逐个 `from:` 探测**全部 0 命中**是常态，不代表邮件不存在。
+2. **目标邮件正文很可能是中文**，而 Gmail 的 `X-GM-RAW` **不接受非 ASCII 关键词**（`CHARSET UTF-8` 也照样 `BAD Could not parse command`）。用英文词（如 `coffee`）全库搜到 48 封，全是营销简报——真正的目标邮件正文写的是「办公室挂耳咖啡」。**中文内容只能靠读候选正文，不能靠英文全文检索。**
+
+**实证效率**：5,603 封 → 209 个发件域名（其中 126 个 ≤4 封）→ 锁定 7 封目标邮件，全程约 3 分钟。若按「猜平台名逐个 `from:` 探测」的路子，40 个候选全部落空。
+
+**Gmail IMAP 直连的 4 个硬坑**（`gmail_deep.py` 已内置规避，手写脚本时必踩）：
+
+| # | 现象（原始报错） | 原因 | 正确做法 |
+|---|---|---|---|
+| 1 | `EXAMINE command error: BAD [b'Could not parse command']`，且 `LOGOUT` 前看不到任何邮件 | 硬编码 `[Gmail]/All Mail`，但中文账号的「全部邮件」是本地化名 `[Gmail]/&YkBnCZCuTvY-` | 遍历 `LIST`，取带 `\All` 属性的那行（`gmail_deep.py folders` 可直接打印） |
+| 2 | `EXAMINE command error: BAD [b'Could not parse command']`，本地化名已找对 | 文件夹名含空格，`select()` 未加引号，被当成两个参数 | `mail.select(f'"{folder}"', readonly=True)`，**必须连同引号一起传** |
+| 3 | `UID command error: BAD [b'Could not parse command']` | 中文/非 ASCII 关键词走 `X-GM-RAW`，加 `CHARSET UTF-8` 也没用 | 只用 ASCII 查询；中文命中靠本地正文过滤 |
+| 4 | `ssl.SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1082)` | Gmail 对短时间多次重连限流（`query --live` 同样中招） | 单连接 + 批量 fetch（100/批）；等待约 150 秒自愈，见排障 SOP 第 4 条 |
+
 ---
 
 ## 异常诊断与自愈排障 SOP
@@ -219,3 +270,9 @@ mail-guard config
    - 确保代理出站节点放通 IMAP SSL `993` 端口（机房/住宅拦截 993 端口会导致 `WRONG_VERSION_NUMBER` 报错）；
    - 在代理客户端（如 Bettbox / Clash）中切换为全端口支持节点（如中转节点）；
    - 如需更改代理端口，编辑 `~/.config/mail-guard/accounts.json` 中的 `"proxy"` 字段后执行 `mail-guard daemon restart`。
+4. **IMAP 限流：`SSL: UNEXPECTED_EOF_WHILE_READING`（Gmail 高发，`--live` 与自写脚本都会中招）**：
+   - **先判性质**：`curl -x socks5h://127.0.0.1:7897 -sI https://google.com` 能返回 `HTTP/2 204`（或任意响应）即证明**代理正常**，问题在 Gmail 服务端限流，不是网络/代理故障，别去改 `accounts.json`。
+   - **典型诱因**：短时间内反复「连上→搜一封→断开」。`brief --live`、`query --live`、循环逐封 `FETCH` 都算。
+   - **处置**：停止重试，等待约 **150 秒**后单次重连；重连后**一个连接跑完全部批量操作**（`UID FETCH` 用逗号拼接，100 封/批），不要每封开关连接。
+   - **取数建议**：历史检索一律走 §5 全库检索 里的 `gmail_deep.py`，它内置单连接批量 + 重连退避。
+   - 报错原文留档：`ssl.SSLEOFError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1082)`。
