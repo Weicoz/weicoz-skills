@@ -9,14 +9,14 @@
 | **突发流量稳定性** | WireGuard 批处理稳定，高码率串流抗突发强 | macOS 上 `2.6.4` 偶发高突发写满队列假死（`#2440`） | macOS 客户端串流主用 Tailscale，EasyTier 作多机全互联与兜底 |
 | **移动端双开冲突** | 原生 App 独占系统 VPN；代理内核可内嵌节点 | 移动端单独开启也会与代理软件争抢 VPN 位 | 手机与代理同开需走内嵌出站方案 |
 
-## 2. 配置 Tailscale 固定 IPv4
+## 2. 配置 Tailscale 固定 / 自定义 IPv4
 
-Tailscale 支持为每台已注册机器绑定永久静态内网 IP：
+Tailscale 支持为每台已注册机器绑定永久静态内网 IP，也支持通过 ACL 规划不同设备分组的子段：
 
-1. 登录 [Tailscale Admin Console](https://login.tailscale.com/admin/machines)。
-2. 找到目标机器，点击右侧 `...` 操作菜单，选择 **Edit machine IPv4**。
-3. 在 Tailscale 使用的 RFC 6598 CGNAT 地址空间内填入所需固定 IPv4，避开文档规定的保留子段（例如 MagicDNS 服务所使用的保留段），保存生效。
-4. 只要不从控制台删除设备或清空节点密钥重新注册，该 IPv4 长期不变；同时可启用 MagicDNS 配合固定域名访问。
+1. **单机自定义**：登录 [Tailscale Admin Console](https://login.tailscale.com/admin/machines)，点击目标机器右侧 `...` 菜单 → **Edit machine IPv4**；只要不从控制台删除设备或清空节点密钥重新注册，该 IPv4 长期不变，同时可启用 MagicDNS 配合固定域名访问。
+2. **分组 IP 池（`nodeAttrs[].ipPool`）**：可在 Tailnet 策略文件中为管理员或特定标签组指定专属子网池，统一新设备分配范围。
+3. **网段限制（重要）**：上述两种自定义均在 Free（Personal）方案可用，但目标 IP **必须**位于 RFC 6598 CGNAT 地址空间（`/10`）内，且必须避开文档规定的官方保留子段（如 MagicDNS Quad100 与内置服务保留段）；**不支持**直接设为企业内网（如 RFC 1918 常见私有网段）等段外 IP。若需访问段外私有网段，请使用 **Subnet Router（子网路由器）** 转发。
+4. **移动端内嵌节点做法**：Mihomo / Stash / Loon 原生 `tailscale` 节点不支持在客户端配置中写死本机 IP；应先在节点上配置固定 `hostname` 完成首次网页或 Auth Key 授权入网，再去控制台对该设备执行 **Edit machine IPv4** 永久固定。
 
 ## 3. 自建 DERP 排障核对
 
@@ -56,6 +56,7 @@ rules:
 
 | 客户端 | 单 VPN 接入 Tailscale 方式 | 说明 |
 | :--- | :--- | :--- |
-| **Stash**（≥ 3.4.0） | 原生 `type: tailscale` 节点 | 直接写入配置或图形面板配置 `auth-key` / 交互登录与 `udp: true` |
+| **Stash**（≥ 3.4.0） | 原生 `type: tailscale` 节点 | 直接写入配置或图形面板配置 `auth-key` / 交互登录与 `hostname`、`udp: true` |
+| **Loon**（≥ 3.5.4 build 1016） | 原生 `tailscale` 节点 | 配置 `Tailscale = tailscale, hostname=<MOBILE_NODE_NAME>, accept-routes=true, magic-dns=true, udp=true`；留空 `auth-key` 时首次使用需允许 Loon 系统通知，点击通知完成网页授权 |
 | **Surge** | 原生 Tailscale 策略节点 | 通过策略组和规则将 Tailnet 网段转发至内嵌节点 |
-| **Loon / Shadowrocket 等** | 原生无 `type: tailscale` 时，改用 **`type: wireguard`** | 经服务端（如自建 WireGuard 门户）接入同一私网网段，`allowed-ips` 放行内网网段并保留 `udp: true`、`mtu: 1380` |
+| **Shadowrocket 等（无原生支持时）** | 改用 **`type: wireguard`** | 经服务端（如自建 WireGuard 门户）接入同一私网网段，`allowed-ips` 放行内网网段并保留 `udp: true`、`mtu: 1380` |

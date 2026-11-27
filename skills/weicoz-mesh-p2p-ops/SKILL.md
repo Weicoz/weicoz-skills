@@ -1,6 +1,6 @@
 ---
 name: weicoz-mesh-p2p-ops
-version: 1.0.0
+version: 1.0.1
 description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay 中继或打洞失败）、macOS 广播风暴与 utun 假死诊断、代理 TUN/Fake-IP 冲突排查、Moonlight/Sunshine 串流网络链路验收，以及 Tailscale 固定 IP 与移动端单 VPN 共存配置。涉及虚拟局域网传输层排障或串流链路核验时使用；代理订阅维护转 weicoz-claude-citadel-routing，显卡与画质帧时间调校转 weicoz-gaming-optimization。
 ---
 

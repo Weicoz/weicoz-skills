@@ -66,7 +66,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
 | [`weicoz-gaming-optimization`](skills/weicoz-gaming-optimization/) | 1.0.0 | NVIDIA驱动、DLSS模型与逐游戏建议；可恢复A/B及串流验收；公开来源与本地现场附件分离 |
-| [`weicoz-mesh-p2p-ops`](skills/weicoz-mesh-p2p-ops/) | 1.0.0 | P2P 组网排障（EasyTier/Tailscale/DERP）、广播风暴与代理 TUN 冲突诊断、串流链路验收及移动端单 VPN 共存方案 |
+| [`weicoz-mesh-p2p-ops`](skills/weicoz-mesh-p2p-ops/) | 1.0.1 | P2P 组网排障（EasyTier/Tailscale/DERP）、广播风暴与代理 TUN 冲突诊断、串流链路验收及移动端单 VPN 共存方案 |
 
 #### 小游戏开发（Cocos Creator 3.8 + 微信小游戏）
 
