@@ -1,8 +1,8 @@
 ---
 name: weicoz-claude-citadel-routing
-version: 1.0.0
+version: 1.1.0
 description: >
-  维护 Claude Citadel 主方案与 subscription-configs 备用方案的分流规则。
+  维护 Claude Citadel 个人唯一主分流配置与通用模板规则（subscription-configs 备用方案已归档）。
   用户报告网站打不开、命中 Fake-IP、代理出口返回 403、要把域名加入
   “不走 fake-IP”或直连、发布订阅、更新 Bettbox/M6，或要求验证浏览器
   是否真的打开时使用。覆盖域名诊断、主备源修改、Gist 发布、客户端热加载
@@ -14,10 +14,11 @@ description: >
 ## 目标
 
 把一个域名从“解析到 Fake-IP 并被代理错误带走”修到“真实解析、按预期
-直连或代理、浏览器实际渲染”。同时保持主方案与备用方案一致。
+直连或代理、浏览器实际渲染”。
 
-个人主方案是 Claude Citadel 的私有 `profile.yaml`；`subscription-configs`
-是备用方案。个人出口、内网、凭据和主备关系只留在私有配置。公域网站的通用
+个人分流以 Claude Citadel 的私有 `profile.yaml` 为唯一活跃主来源；
+原 `subscription-configs` 备用方案已于 2026-11-27 归档，不再作为日常联动修改目标。
+个人出口、内网、凭据与历史归档关系只留在私有配置；公域网站的通用
 规则可以进入公共模板或规则。
 
 ## 先分清四个状态
@@ -91,12 +92,11 @@ custom_rules:
 
 修改范围：
 
-1. Claude Citadel 私有 profile 是主来源。用 `network.fake_ip_filter_extra`
+1. Claude Citadel 私有 `profile.yaml` 是唯一活跃主来源。用 `network.fake_ip_filter_extra`
    保存个人域名过滤，用 `custom_rules.direct.rules` 保存直连规则。
 2. 公域网站的通用规则可以同步到公共模板；个人出口、内网和私密关系不得进入
    公共仓库。
-3. `subscription-configs` 必须同步修改所有在用桌面 YAML 和对应规则文件。
-   归档配置只在用户明确要求时修改。
+3. 已归档的 `subscription-configs` 不做日常联动修改，仅在用户明确要求追溯或恢复备用方案时调整。
 4. 页面静态资源域名单独验证。资源域若通过代理正常返回 200，就保持代理，
    不要把 `search*`、`static*` 等后端域名顺手加直连。
 
@@ -106,26 +106,16 @@ custom_rules:
 
 ```bash
 citadel_repo="${CITADEL_REPO:-$HOME/File/git/claude-citadel}"
-subscription_repo="${SUBSCRIPTION_REPO:-$HOME/File/git/subscription-configs}"
 
 cd "$citadel_repo"
 python3 -m unittest discover -s tests -v
 python3 build.py --profile "$HOME/.config/claude-citadel/profile.yaml"
-
-cd "$subscription_repo"
-python3 -m unittest discover -s tests -v
-python3 scripts/gist_sync.py status
 ```
 
 发布主 Gist 后，用 revision-pinned raw URL 回读每个改动文件并比较哈希。
 稳定 raw URL 可能继续返回旧内容。
 
-发布备用 Gist：
-
-```bash
-python3 scripts/gist_sync.py publish
-python3 scripts/gist_sync.py status
-```
+历史备用仓 `subscription-configs` 已归档，日常无需再执行其 Gist 同步；仅当用户明确要求恢复或导出历史备用配置时单独处理。
 
 更新 Bettbox 前先备份 profile 和 runtime，并快照 `GET /proxies` 的 selector
 状态。热加载使用 `PUT /configs?force=true`；随后清 Fake-IP/DNS 缓存并恢复
@@ -157,7 +147,7 @@ python3 scripts/gist_sync.py status
 
 - 根因：Fake-IP、路由、出口拒绝或浏览器缓存。
 - 主来源：私有 profile 的字段和规则。
-- 备用来源：修改的配置与规则。
+- 归档状态：`subscription-configs` 已归档（未作日常联动修改）。
 - 发布：Gist revision 与回读结果。
 - 运行态：Bettbox 热加载与 selector。
 - 实网：DNS、curl 和浏览器页面证据。
