@@ -1,8 +1,13 @@
 ---
 name: weicoz-remote-dispatch
-version: 1.7.0
-description: 把 Codex、DSH 或 AGY（Antigravity CLI）编码代理会话、测试和构建命令经 SSH 派到另一台机器，或在本机以独立 worktree 另起一个 harness 会话执行，本机只负责派单、看进度和取回提交。只在用户主动要求或明确授权把任务放到别的机器或另一个 harness 上跑时使用，例如“派到另一台机器／远端／mac mini／服务器上跑”“让别的机器跑测试”“用双机／多机跑”“本机派单给其他 harness”“remote dispatch”“rdispatch run”“rd run”，或要求添加、检查目标机器。用户没有要求也没有授权时不要使用：派代理、跑测试默认都在当前会话执行；本机负载高时可以建议派到远端，但要等用户同意。每个新任务首次派单前必须展示确认卡并得到用户明确同意；同一任务的续跑、打回修复免确认，但换主机（含自动改派本机）、提高模型或强度、扩大范围、触及真机或共享环境、连续两轮审查不通过时必须重新确认。
+version: 1.8.0
+status: deprecated
+disable-model-invocation: true
+description: "[已弃用] 已归档停用，跨机/多代理派单已统一改用 Orca（orca-cli / orchestration）。原用途：把 Codex、DSH 或 AGY 编码代理会话、测试和构建命令经 SSH 派到另一台机器或本机独立 worktree 执行。"
 ---
+
+> [!WARNING]
+> **已弃用（2026-11-27 归档）**：`rdispatch`（`remote-dispatch`）已卸载且项目已归档，本 Skill 不再维护或启用。所有本机与跨机器派单、多代理协作请改用 Orca（`orchestration` 与 `orca-cli`；先跑 `orca status --json` 并按 `orca skills get <名>` 读版本匹配指南）。
 
 # Remote Dispatch
 

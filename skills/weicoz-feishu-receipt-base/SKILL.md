@@ -1,6 +1,6 @@
 ---
 name: weicoz-feishu-receipt-base
-version: 1.1.0
+version: 1.1.1
 description: 用 lark-cli 将银行短信、PDF 流水、转账截图及客户付款消息整理为飞书多维表收款、返点和待收记录；可结合 wx-cli 核对项目与分账证据。按需处理开发绩效核算。默认预览，用户确认后写入。
 ---
 
@@ -42,7 +42,7 @@ python3 "$SKILL_DIR/scripts/lark_snapshot.py"
 python3 "$SKILL_DIR/scripts/wx_preflight.py" check --chat '<会话>' --since YYYY-MM-DD --until YYYY-MM-DD
 ```
 
-后续 wx 查询使用预检返回的真实 `wrapper`，不用旧文档的固定脚本路径。分别报告读取服务、文字、图片状态。先核 daemon，服务未确认运行时不让查询自动拉起后台进程；按现有 Herdr 管理方式恢复读取服务。预检只解密一个时间窗样本；同类密钥错误首次出现即停止该批图片，不逐张重复失败，不自动取钥、重签名、重启微信或扩大权限。
+后续 wx 查询使用预检返回的真实 `wrapper`，不用旧文档的固定脚本路径。分别报告读取服务、文字、图片状态。先核 daemon，服务未确认运行时不让查询自动拉起后台进程；优先按 Orca 终端管理方式恢复读取服务（仍由 Herdr 托管时按 Herdr 恢复）。预检只解密一个时间窗样本；同类密钥错误首次出现即停止该批图片，不逐张重复失败，不自动取钥、重签名、重启微信或扩大权限。
 
 `images=no_sample` 代表没有验证样本，不能报图片可读；`text=ok` 也不证明图片可读。预检通过后，用 `attachments` 的不透明 ID 取图并实际查看，结合同一消息的会话、发送者、时间和相邻文字判断。文件传输时间、银行录入/发送时间与实际到账时间分别保留，不能相互冒充。
 

@@ -1,6 +1,6 @@
 ---
 name: weicoz-ask-dev
-version: 1.2.0
+version: 1.3.0
 description: 这套开发 skill 的导航：先读当前仓库状态判断所处节点，再说明这一步该用哪个 skill、为什么、下一步去哪。覆盖 Matt 主流程与 weicoz 外挂（实现、审查、验证、体检）、Web 与小游戏两条分支、委派与 worktree。用于用户问“现在该干什么”“下一步用哪个 skill”“这种情况用什么”“这套 skill 怎么用”，或接手一个不熟的项目时。
 ---
 
@@ -127,9 +127,8 @@ Matt 的主流程照用，只在实现、审查、验证三处换成 weicoz 的�
 | 小改动 | 当前会话自己做 |
 | 范围明确、改多个文件 | `implementer` 子代理，加 worktree 隔离 |
 | 把一张票或整份规格交给外部编码代理 | `weicoz-agent-implement` / `weicoz-agent-implement-spec` |
-| 放到别的机器跑（需用户授权） | `weicoz-remote-dispatch` |
-| 经 T3 派给 DSH、Kimi 等 harness | `weicoz-t3-dispatch` |
-| 建、切、删 worktree | `weicoz-worktrunk`（`wt`），不直接用 `git worktree` |
+| 本机或跨机派给其他编码代理并收结果（受监管多代理 / 单向交接） | Orca（`orchestration` / `orca-cli`） |
+| 建、切、删 worktree | `weicoz-worktrunk`（`wt`），不直接用 `git worktree`；Orca 托管工作树由 `orca-cli` 管理 |
 
 委派出去的结果要回读验收：执行者自己说的“通过”不算，要看结论行和证据。
 

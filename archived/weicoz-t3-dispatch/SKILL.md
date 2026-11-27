@@ -1,8 +1,13 @@
 ---
 name: weicoz-t3-dispatch
-version: 1.3.3
-description: 经本机 T3 Code（`t3` CLI）把编码任务派给其他 harness（DSH、Kimi Code、Antigravity 等），在独立 worktree 里执行，并巡检、续派、验收。用户说“用 T3 派”“通过 t3 code 分发任务”“让 DSH/Kimi 在 T3 里做”时使用。跨机器派单见本文“跨机器派单”一节（也可用 weicoz-remote-dispatch）；当前会话自己的子代理不需要本技能。
+version: 1.4.0
+status: deprecated
+disable-model-invocation: true
+description: "[已弃用] 已归档停用，本机与跨机多代理派单已统一改用 Orca（orca-cli / orchestration）。原用途：经本机 T3 Code（t3 CLI）把编码任务派给其他 harness。"
 ---
+
+> [!WARNING]
+> **已弃用（2026-11-27 归档）**：T3 Code 已在全机卸载，本 Skill 不再维护或启用。所有本机与跨机器多代理派单请改用 Orca（`orchestration` 与 `orca-cli`；先跑 `orca status --json` 并按 `orca skills get <名>` 读版本匹配指南）。
 
 # T3 Code 任务分发
 

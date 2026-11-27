@@ -1,7 +1,7 @@
 ---
 name: weicoz-session-hub
-version: 1.0.1
-description: 用一个总控会话协调多个独立的编码代理会话：总控派任务、补充指令、收汇报并验收，每个子会话用户也能直接对话。默认用 Herdr pane 跑 Claude Code、Codex、Kimi 等代理（DSH 等不能用 agent start 启动的代理先按普通命令启动），总控读 pane 输出验收，任何宿主都可当总控；Herdr 不可用、用户点名要会话消息，或子会话是云端／Remote Control 会话时，改用 Claude Code 的 ListAgents／SendMessage。用户说“多会话工作台”“开几个会话并行干、由一个会话汇总”“总控／主控会话”“给另一个会话发消息”“让那个会话做完告诉我”“用 Herdr pane 跑几个代理”“汇总几个会话的进度”时使用。单次委派一个子任务用宿主子代理或派单技能；多 worktree 开发与集成用 weicoz-multi-worktree-dev-v3；派到别的机器后台无人值守跑、经分支取回结果的用 weicoz-remote-dispatch；这三种情况不用本技能。
+version: 2.0.0
+description: 用一个总控会话协调多个独立的编码代理会话：总控派任务、补充指令、收汇报并验收，每个子会话用户也能直接对话。默认优先用 Orca（orchestration / orca-cli）编排受监管 worker 或独立 worktree／terminal（跨机用 --on <server>）；仅在 Orca 不可用、目标机未接入 Orca 或用户点名 Herdr 时，回退 Herdr pane（DSH 等不能用 agent start 启动的代理先按普通命令启动）；Herdr 也不可用、用户点名要会话消息，或子会话是云端／Remote Control 会话时，改用 Claude Code 的 ListAgents／SendMessage。用户说“多会话工作台”“开几个会话并行干、由一个会话汇总”“总控／主控会话”“给另一个会话发消息”“让那个会话做完告诉我”“用 Orca/Herdr 跑几个代理”“汇总几个会话的进度”时使用。单次委派一个子任务用宿主子代理或单票派单技能；多 worktree 开发与集成用 weicoz-multi-worktree-dev-v3；这两种情况不用本技能。
 ---
 
 # 会话总控台
@@ -14,25 +14,34 @@ description: 用一个总控会话协调多个独立的编码代理会话：总�
 
 | 路线 | 总控宿主 | 子会话 | 汇报方式 |
 |---|---|---|---|
-| 一（默认）. Herdr pane | 任何能执行 `herdr` 命令的宿主 | `herdr agent` 类型清单里的代理走代理命令；其他代理（如 DSH）先按普通命令启动 | 总控读 pane 输出，并回读产物；Claude 子会话可加 SendMessage 回报（见“混用”） |
-| 二. 会话消息 | 仅 Claude Code（需有 `ListAgents`、`SendMessage` 工具） | 本机 Claude Code 会话、后台任务、云端会话、Remote Control 会话 | 本机会话用 `SendMessage` 回复总控；云端会话不能回发（`ListAgents` 工具说明原文），结果另取 |
+| 一（默认）. Orca | 任何能执行 `orca` 命令的宿主 | `orca orchestration worker-start` 起的受监管 worker（或 `orca-cli` 独立会话，跨机 `--on <server>`） | Orca 原生邮箱唤醒（`worker_done` / `question` / `escalation`），并读 `worker-read` 与产物 |
+| 二（备选，仅 Orca 不可用或用户点名时）. Herdr pane | 任何能执行 `herdr` 命令的宿主 | `herdr agent` 类型清单里的代理走代理命令；其他代理（如 DSH）先按普通命令启动 | 总控读 pane 输出，并回读产物；Claude 子会话可加 SendMessage 回报（见“混用”） |
+| 三. 会话消息 | 仅 Claude Code（需有 `ListAgents`、`SendMessage` 工具） | 本机 Claude Code 会话、后台任务、云端会话、Remote Control 会话 | 本机会话用 `SendMessage` 回复总控；云端会话不能回发（`ListAgents` 工具说明原文），结果另取 |
 
-默认走路线一。只有以下情况改走路线二：Herdr 不可用（未安装，或总控不在 Herdr pane 内且用户不改在 Herdr 里开总控）；用户点名要用会话消息；子会话是云端、Remote Control 或用户已在别处开好的 Claude Code 会话。路线二只在 Claude Code 里可用，没有 `ListAgents` 工具时不能走。
-两条路线可以混用。工具是否存在以当前运行环境为准。总控不在 Herdr 内（`HERDR_ENV` 不等于 `1`）时，不得从外部操控用户的 Herdr 会话：请用户在 Herdr pane 里开总控会话，或经用户同意改走路线二，并说明原因。
+默认走路线一（Orca）。只有以下情况降级到路线二（Herdr pane）：Orca 未运行且无法连接（`orca status --json` 不可用）、目标机未接入 Orca，或用户明确点名 Herdr。只有以下情况改走路线三：Orca 与 Herdr 均不可用（或总控不在 Herdr pane 内且用户不改在 Herdr 里开总控）；用户点名要用会话消息；子会话是云端、Remote Control 或用户已在别处开好的 Claude Code 会话。路线三只在 Claude Code 里可用，没有 `ListAgents` 工具时不能走。
+各路线可以按实际可用能力混用。工具是否存在以当前运行环境为准。总控不在 Herdr 内（`HERDR_ENV` 不等于 `1`）时，不得从外部操控用户的 Herdr 会话：改走路线一 Orca，请用户在 Herdr pane 里开总控会话，或经用户同意改走路线三，并说明原因。
 
 ## 开工前
 
 1. **列出工作线**：每条线写清目标、输入、产出、范围、完成判据。判据必须能验证（文件、提交、测试命令、页面），不能只写“做完”。
-   一条工作线也可以是一个 `weicoz-remote-dispatch` 远端任务：按该技能派出，总控用 `rdispatch status` 监看、`rdispatch fetch` 后审查验收；远端任务的派发仍须用户要求或授权。
+   一条工作线也可以是跨机器任务：优先经已配对的 Orca server（`orca orchestration worker-start --on <server>`）派出，由 Orca 唤醒验收；未接入 Orca 时再经 Herdr 跨机器执行，远端任务的派发仍须用户要求或授权。
 2. **定唯一写入者**：同一文件、同一分支、同一外部状态（数据库、部署、对外消息）只能由一个会话写。并行改代码时，每条线用独立分支或 worktree。
-3. **准入检查**：每次新开会话或派重活前，运行本技能目录下的 `scripts/hub-gate`。它检查四项，任一不达标即不放行：每核负载（1 分钟负载 ÷ 核数）超过 1.5、空闲内存低于 10%、可用磁盘低于 10 GB、已用交换超过 15 GB。阈值与 `weicoz-remote-dispatch` 的 `rdispatch` 默认值一致，可用 `SESSION_HUB_*` 环境变量覆盖。
+3. **准入检查**：每次新开会话或派重活前，运行本技能目录下的 `scripts/hub-gate`。它检查四项，任一不达标即不放行：每核负载（1 分钟负载 ÷ 核数）超过 1.5、空闲内存低于 10%、可用磁盘低于 10 GB、已用交换超过 15 GB。阈值按默认资源准入标准设定，可用 `SESSION_HUB_*` 环境变量覆盖。
    - 退出码 0 放行；3 不放行，默认不新开会话，把脚本输出的算法和结论原样告诉用户，用户明确要求强制时才开；2 表示有指标无法采集，由用户决定。
    - 偏高时附上占用最高的进程。没有会话数上限，只看这四项。
-   - Windows 没有负载均值，脚本改用 CPU 采样利用率（上限 85%，与 `rdispatch` 的 `max_cpu_pct` 一致，`SESSION_HUB_MAX_CPU_PCT` 可覆盖），交换取页面文件已用量。Windows 上用 `python scripts\hub-gate` 运行（无法直接执行无扩展名脚本）。
+   - Windows 没有负载均值，脚本改用 CPU 采样利用率（上限 85%，`SESSION_HUB_MAX_CPU_PCT` 可覆盖），交换取页面文件已用量。Windows 上用 `python scripts\hub-gate` 运行（无法直接执行无扩展名脚本）。
    - 脚本无法运行时，按同样四项人工检查并写出算法。
 4. **授权不扩大**：子会话只继承本次已授权的范围。提交、推送、部署、付费、对外发送照旧要用户授权，派单时写明。
 
-## 路线一（默认）：Herdr pane
+## 路线一（默认）：Orca（orchestration / orca-cli）
+
+先运行 `orca status --json` 确认 `runtime.reachable` 为 `true`，再运行 `orca skills get orchestration` 读取版本匹配指南（单向交接或直接终端控制读 `orca skills get orca-cli`；跨机加读 `--reference references/placement-and-remote.md`）。
+
+1. **派发工作线**：每条需回收结果的工作线用 `orca orchestration worker-start --environment local`（跨机用 `--on <server>`）启动，并行写同一仓库时加 `--worktree new-child --name <工作线>` 或 `--worktree new-top-level --repo id:<repoId> --name <工作线>`；启动后**直接结束本轮**等待 Orca 原生唤醒，不得轮询或运行 watch 脚本。
+2. **读进度与纠偏**：随时用 `orca orchestration worker-read --dispatch <dispatch_id>` 读取最近输出，用 `orca orchestration send --to dispatch:<dispatch_id>` 续派或纠偏。
+3. **验收与收尾**：收到 `worker_done` 后回读仓库 diff 与完成判据实跑结果；验收通过且不再续对话时用 `orca orchestration worker-release --dispatch <dispatch_id>` 释放（留给用户继续对话时加 `--keep-open` 或调用 `worker-keep-open`）。
+
+## 路线二（备选，Orca 不可用或用户点名时）：Herdr pane
 
 先确认 `test "${HERDR_ENV:-}" = 1`（Windows PowerShell：`$env:HERDR_ENV -eq "1"`），再读 `herdr --skill` 和 `herdr agent`、`herdr pane` 的帮助。命令语法以已安装版本为准。不得为探查语法而省略参数运行会修改布局的命令，也不得运行裸 `herdr`。
 
@@ -50,7 +59,7 @@ description: 用一个总控会话协调多个独立的编码代理会话：总�
 - **何时写**：`agent start` 或 `pane run` 成功后立即 `herdr pane rename <pane_id> "<标签>"`；派单、收到汇报、验收、打回时更新状态字段。
 - **恢复**：总控换会话或上下文被压缩后，先 `herdr pane list`（不带 `--workspace`，可列出全部工作区），筛出以 `hub|<总控 pane ID>|` 开头的标签，即为全部在途工作线。用本技能的 `scripts/hub-ls [前缀]` 列出（Windows：`python scripts\hub-ls`），每行给出 pane ID、代理状态、工作线、登记状态和会话名。
   总控换了 pane 时，筛 `hub|` 前缀，把列表给用户确认后再接管，并把标签里的总控 ID 改成新的。
-- **范围**：完成判据和派单原文不放进标签，写在派单说明文件里，恢复时按工作线名找回。远端 `rdispatch` 任务由 `rdispatch status` 登记，云端会话写进分支或 PR，都不用 pane 标签。
+- **范围**：完成判据和派单原文不放进标签，写在派单说明文件里，恢复时按工作线名找回。路线一 Orca 任务由 Orca Run/Dispatch 登记，云端会话写进分支或 PR，都不用 Herdr pane 标签。
 - **Herdr 重启后**（2026-10-15 在 Mac mini 上停止并重启一个独立会话实测）：标签、布局和 pane ID 都恢复，但 pane 里的进程全部结束，只剩新 shell。所以恢复时，标签为“已派单”或“待验收”的线，必须用 `hub-ls` 的代理状态或 `herdr pane process-info --pane <pane_id>` 核对代理是否还在运行；不在的改为“受阻”，在原 pane 里用代理自己的续跑命令接回原会话（例如 Codex 的 resume、Claude Code 的 `--resume`），已写入文件和提交的成果不受影响。
 
 ### 已识别代理（`herdr agent` 类型清单里有的，如 claude、codex、kimi）
@@ -78,7 +87,7 @@ description: 用一个总控会话协调多个独立的编码代理会话：总�
 
 1. 按上文开 pane、`herdr agent start <名字> --kind claude --pane <pane_id>`。
 2. 调 `ListAgents` 找新会话。**两边名字不同**：Herdr 名是你起的（如 `hub-probe`），`ListAgents` 名由会话自己生成（如 `ai-content-ops-9b`）。按“刚启动”认出后，让子会话第一条回报带上 `$HERDR_PANE_ID`，核对映射。
-3. 派单走 `SendMessage`，可加 `notify_when_idle: true`；汇报要求见模板中的路线二本机会话。
+3. 派单走 `SendMessage`，可加 `notify_when_idle: true`；汇报要求见模板中的路线三本机会话。
 4. 监看走 Herdr：`herdr agent get` 看状态，`blocked` 时读出界面交给用户。
 5. 子会话和总控的权限模式不同时，消息会先被扣给对方用户审批；这时改用 `herdr agent prompt` 派单。
 
@@ -88,9 +97,9 @@ description: 用一个总控会话协调多个独立的编码代理会话：总�
 
 - **用户接管**：用户可以随时进 pane 直接输入。总控再派单前，先读一遍最新输出，避免与用户的指令冲突。
 - **显式指定目标**：部分命令省略目标时会落到 UI 焦点所在的 pane，那可能是用户的 pane。必须显式传 pane ID、代理名或 `--current`。
-- **跨机器**：只在用户要求或授权用别的机器时使用，与 `weicoz-remote-dispatch` 的规则一致；先查那台机器的负载。用 `herdr --machine <标签>` 时，发现与后续每条命令都必须带同一个前缀；远端 pane ID 在远端重新查，不能沿用本机 ID。不得与 `--session`、`--remote` 同时使用。
+- **跨机器**：只在用户要求或授权用别的机器时使用：优先走路线一 Orca（按 `orchestration` 的 `references/placement-and-remote.md` 选机并用 `--on <server>`）；未接入 Orca 再用 `herdr --machine <标签>`，先查那台机器负载，发现与后续每条命令都必须带同一个前缀，远端 pane ID 在远端重新查，不得与 `--session`、`--remote` 同时使用。
 
-## 路线二：Claude Code 会话消息
+## 路线三：Claude Code 会话消息
 
 1. **开子会话**：请用户在别的终端、桌面端或云端开 Claude Code 会话，或开后台任务。
 2. **列出**：调用 `ListAgents`。地址用表里打印的名字原样填写；只有重名或报错要求区分时，才附上 `[ref]`。
@@ -111,15 +120,16 @@ description: 用一个总控会话协调多个独立的编码代理会话：总�
 
 ```text
 【工作线】<名称> 派单：<一句话目标>
-总控：<路线一写总控 pane；路线二写“回复本消息的 from”>
+总控：<路线一写 Orca Run/Dispatch；路线二写总控 pane；路线三写“回复本消息的 from”>
 输入：<文件、票据、链接、前置结论>
 范围：只改 <路径/分支>；不得改 <路径>；不得提交、推送、部署（除非这里写明已授权）
 完成判据：<可验证的检查，如命令与预期输出、文件路径、页面>
 产出：<交付物位置>
 汇报：完成、失败或受阻时，报告「状态、改动文件、验证命令与结果、未完成项」。
-  路线一：输出在本 pane 末尾，以 "[汇报]" 开头。
-  路线二本机会话：用 SendMessage 回复，to 填本消息的 from 属性。
-  路线二云端会话：把汇报写进 <分支或 PR>，不要尝试回发。
+  路线一：按 Orca worker_done / orchestration reply 上报。
+  路线二：输出在本 pane 末尾，以 "[汇报]" 开头。
+  路线三本机会话：用 SendMessage 回复，to 填本消息的 from 属性。
+  路线三云端会话：把汇报写进 <分支或 PR>，不要尝试回发。
 ```
 
 第一行即预览，必须能单独看懂。汇报状态只用四种：已完成且已验证、已完成未验证、失败（附关键报错）、受阻（附需要谁做什么）。

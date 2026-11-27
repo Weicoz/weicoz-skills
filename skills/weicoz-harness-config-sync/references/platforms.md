@@ -12,7 +12,7 @@
 
 ## Windows / WSL
 
-- 区分原生 Windows 与 WSL 的用户目录。Herdr pane 的实际 Shell 决定主要 CLI 安装位置；已有 WSL 可以承载 zsh/OMZ。未请求 WSL 时不自动创建发行版或迁移目标工作。
+- 区分原生 Windows 与 WSL 的用户目录。Orca 终端或 Herdr pane 的实际 Shell 决定主要 CLI 安装位置；已有 WSL 可以承载 zsh/OMZ。未请求 WSL 时不自动创建发行版或迁移目标工作。
 - 原生 Windows 使用满足 engines 的 Node。现有 Node 太旧时可用户级安装新版本，保留系统版本。让当前安装进程与后续 Shell 解析到新 CLI，同时保留目标已有 PowerShell profile。
 - 配置路径优先用 `C:/...`，避免 JSON/TOML 反斜杠转义错乱。目录入口用 junction；无文件软链权限时同卷硬链接保持共用 AGENTS。禁止静默复制出独立 AGENTS 正文。
 - POSIX Hook 使用 `commandWindows` 调用目标已有 Bash 或经验证的原生实现。保留原 `command`，并检查 app-server 实际选择了 Windows 命令。Mac GUI Hook 在目标明确停用；Windows Python 与 Node 命令分别检查。

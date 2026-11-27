@@ -1,7 +1,7 @@
 ---
 name: weicoz-worktrunk
 description: 本机新建、切换、列出、删除 git worktree 时优先用 worktrunk（wt）替代 git worktree，并按 .worktreeinclude 用写时复制复用构建缓存，减少重复构建、依赖重复和磁盘占用；发现项目仍用原生 git worktree 时主动建议迁移并给出完整切换流程。适用于 Claude Code、Codex、DSH、Kimi Code、Grok、Antigravity 等所有 harness。用户提到 worktree、并行分支、子代理隔离、wt、worktrunk 时用。
-version: 1.1.0
+version: 1.1.1
 compatibility: 需要 wt CLI（https://worktrunk.dev）；缺失时回退 git worktree
 ---
 
@@ -12,7 +12,7 @@ compatibility: 需要 wt CLI（https://worktrunk.dev）；缺失时回退 git wo
 ## 适用范围
 
 - 适用：本机仓库的 worktree 新建、切换、列出、删除、清理。
-- 不适用：远端派单（weicoz-remote-dispatch）目标机上的任务目录。那里由派单工具自管 bare 仓库与热槽位，不改用 wt。
+- 不适用：由 Orca 托管创建或远端执行机自管的 worktree 目录（交由 `orca-cli` / `orchestration` 管理，不改用 `wt`）。
 
 ## 先检查
 
