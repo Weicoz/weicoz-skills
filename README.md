@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **78 个 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **90 个在用 Skill**，另归档 **2 个已弃用 Skill**。
 
 ---
 
@@ -66,6 +66,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
 | [`weicoz-gaming-optimization`](skills/weicoz-gaming-optimization/) | 1.0.0 | NVIDIA驱动、DLSS模型与逐游戏建议；可恢复A/B及串流验收；公开来源与本地现场附件分离 |
+| [`weicoz-mesh-p2p-ops`](skills/weicoz-mesh-p2p-ops/) | 1.0.0 | P2P 组网排障（EasyTier/Tailscale/DERP）、广播风暴与代理 TUN 冲突诊断、串流链路验收及移动端单 VPN 共存方案 |
 
 #### 小游戏开发（Cocos Creator 3.8 + 微信小游戏）
 
@@ -84,7 +85,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
 | [`weicoz-feishu-task-tracker`](skills/weicoz-feishu-task-tracker/) | 2.1.0 | 读飞书任务清单、盘点逾期临期、写评论并 @ 负责人、改状态与进度、同步关注人；含只读盘点与评论写入两个脚本 |
-| [`weicoz-feishu-receipt-base`](skills/weicoz-feishu-receipt-base/) | 1.1.0 | 银行与微信证据收款入账、金额和字段校验、渠道返点对账与开发绩效核算 |
+| [`weicoz-feishu-receipt-base`](skills/weicoz-feishu-receipt-base/) | 1.1.1 | 银行与微信证据收款入账、金额和字段校验、渠道返点对账与开发绩效核算 |
 | [`weicoz-feishu-salary-base`](skills/weicoz-feishu-salary-base/) | 1.0.0 | 飞书工资多维表读写、按月生成草稿、导入个税表回填社保与个税 |
 | [`weicoz-mail-guard`](skills/weicoz-mail-guard/) | 1.4.4 | 多邮箱只读拉取、单次调用 brief 简报、默认直跑可选子代理、验证码与登录链接提取、时间与来源邮箱强制标注 |
 | [`weicoz-monthly-reconciliation-xlsx`](skills/weicoz-monthly-reconciliation-xlsx/) | 1.0.0 | 按固定 Excel 模板生成月度对账单，不改列、先预览后生成 |
@@ -152,21 +153,19 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
-| [`weicoz-session-hub`](skills/weicoz-session-hub/) | 1.0.0 | 总控会话协调多个代理会话，派任务、收汇报、验收 |
+| [`weicoz-session-hub`](skills/weicoz-session-hub/) | 2.0.0 | 总控会话协调多个代理会话：默认优先 Orca，不可用时回退 Herdr pane 或 Claude Code 会话消息，派任务、收汇报、验收 |
 | [`weicoz-session-recall`](skills/weicoz-session-recall/) | 1.0.0 | 跨 harness 检索历史会话，回答“我以前做过什么” |
-| [`weicoz-remote-dispatch`](skills/weicoz-remote-dispatch/) | 1.0.1 | 把代理会话、测试与构建经 SSH 派到另一台机器执行 |
-| [`weicoz-t3-dispatch`](skills/weicoz-t3-dispatch/) | 1.3.0 | 经 T3 Code CLI 把任务派给本机其他 harness：起会话、等状态、取回复、一步问话；含经 MCP 跨机器派单 |
 | [`weicoz-claude-account-ops`](skills/weicoz-claude-account-ops/) | 1.0.0 | Claude Code 多账号切换运维：固定顺序、三项前置检查、槽位凭据修复 |
-| [`weicoz-agent-implement`](skills/weicoz-agent-implement/) | 1.6.0 | 把单张票据委派给编码代理实现（默认经 T3 派单），派单方监控与验收 |
-| [`weicoz-agent-implement-spec`](skills/weicoz-agent-implement-spec/) | 1.5.0 | 按依赖图编排整份规格，每票一个 T3 会话（默认）并统一合并验收 |
+| [`weicoz-agent-implement`](skills/weicoz-agent-implement/) | 2.0.0 | 把单张票据委派给编码代理实现（默认经 Orca 派单，备选本机 Codex CLI），派单方监控与验收 |
+| [`weicoz-agent-implement-spec`](skills/weicoz-agent-implement-spec/) | 2.0.0 | 按依赖图编排整份规格，每票经 Orca 派单（默认）并统一合并验收 |
 | [`weicoz-multi-worktree-dev-v3`](skills/weicoz-multi-worktree-dev-v3/) | 1.0.0 | 多 worktree 隔离开发与精确集成，按风险分级验证（当前版本） |
-| [`weicoz-worktrunk`](skills/weicoz-worktrunk/) | 1.1.0 | 优先用 worktrunk（wt）替代 git worktree，写时复制复用构建缓存；发现旧用法主动建议迁移并给出切换流程 |
+| [`weicoz-worktrunk`](skills/weicoz-worktrunk/) | 1.1.1 | 优先用 worktrunk（wt）替代 git worktree，写时复制复用构建缓存；发现旧用法主动建议迁移并给出切换流程 |
 | [`weicoz-log-driven-ai-development`](skills/weicoz-log-driven-ai-development/) | 1.0.0 | 用日志把关键流程与结果变得可查，便于 AI 排查与验证 |
 | [`weicoz-ai-dev-os`](skills/weicoz-ai-dev-os/) | 1.0.0 | 安装或同步项目级 AI 开发治理、宪法、SDD 与架构护栏 |
 | [`weicoz-codex-context-window-override`](skills/weicoz-codex-context-window-override/) | 1.0.0 | 用 model_catalog_json 修改 Codex 上下文窗口，含备份与回滚 |
 | [`weicoz-code-review`](skills/weicoz-code-review/) | 1.3.1 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查（Claude Code 需先运行 `scripts/install-agents.sh`） |
 | [`weicoz-ask`](skills/weicoz-ask/) | 1.0.0 | 全部自研 skill 的总导航：脚本现读 README 分组与各 SKILL.md，按关键词找该用哪个 weicoz skill；开发流程下一步交给 weicoz-ask-dev |
-| [`weicoz-ask-dev`](skills/weicoz-ask-dev/) | 1.2.0 | 这套开发 skill 的导航：脚本读仓库状态判断当前节点（未建仓、验证未接入、实现中、待合并、待实现、空闲），再说明该用哪个 skill；覆盖 Matt 主流程与 weicoz 外挂、Web 与小游戏分支、委派 |
+| [`weicoz-ask-dev`](skills/weicoz-ask-dev/) | 1.3.0 | 这套开发 skill 的导航：脚本读仓库状态判断当前节点（未建仓、验证未接入、实现中、待合并、待实现、空闲），再说明该用哪个 skill；覆盖 Matt 主流程与 weicoz 外挂、Web 与小游戏分支、委派 |
 | [`weicoz-verify`](skills/weicoz-verify/) | 1.3.1 | 通用验证约定：唯一结论行、快检与全检两档、修复上限、评分配置防改、证据留存、接入方式（含先观察后强制的硬门禁）、四级验证状态、证据与防自评；按项目类型选适配器（Cocos、Web、自建）；Web 适配器 web-verify.mjs |
 | [`weicoz-govern`](skills/weicoz-govern/) | 1.2.1 | 长期项目定期体检：AGENTS.md 体积、零断言端到端流程与缺功能地图、文档死链与疑似过期、孤儿测试与假测试、worktree 清理候选；规则严进常删，删除前必须列清单确认（retro 的补充） |
 | [`weicoz-implement-verified`](skills/weicoz-implement-verified/) | 1.2.1 | 照 Matt implement / implement-spec 原文执行，前置测试频率纪律，收尾必跑全检，审查用 weicoz-code-review，收尾跑项目验证命令交证据 |
@@ -189,7 +188,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-mac-procmon`](skills/weicoz-mac-procmon/) | 1.0.0 | 查本机 CPU / 内存 / 磁盘异常，做进程归因与告警排查 |
 | [`weicoz-pinky-phone`](skills/weicoz-pinky-phone/) | 1.0.0 | 用 Pinky 操作真机：MCP 客户端、预检、审批与接管、读屏兜底、转账边界 |
 | [`weicoz-mac-rescue`](skills/weicoz-mac-rescue/) | 1.0.0 | 卡顿与磁盘满的现场急救：swap 吃盘、僵尸启动项、进程泄漏、系统进程误判 |
-| [`weicoz-harness-config-sync`](skills/weicoz-harness-config-sync/) | 2.0.3 | 同步 Codex / DSH / agy / Kimi Code 与可选 Shell 配置，支持预览、冲突保护、设备覆盖与回滚 |
+| [`weicoz-harness-config-sync`](skills/weicoz-harness-config-sync/) | 2.0.5 | 同步 Codex / DSH / agy / Kimi Code 与可选 Shell 配置，支持预览、冲突保护、设备覆盖与回滚 |
 | [`weicoz-skill-tiers`](skills/weicoz-skill-tiers/) | 1.7.0 | skill 分层：L1 常驻、L2 短描述桩、L3 领域 Hub 收纳且可手动 /name 调用；含 status 健康检查、sources 挂源盘点、stats 使用次数与常用度统计 |
 | [`weicoz-dsh-repos-update-check`](skills/weicoz-dsh-repos-update-check/) | 1.0.0 | 只读检查 DSH 本体与已装插件仓库的更新和实装差异 |
 | [`weicoz-frp-port-dispatch`](skills/weicoz-frp-port-dispatch/) | 1.0.0 | 配置、迁移与排查 FRP 端口转发与开机自启 |
@@ -219,6 +218,15 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
 | [`weicoz-life-design`](skills/weicoz-life-design/) | 1.0.0 | 用设计思维探索人生方向，生成可试错的人生原型 |
+
+### 已归档（已弃用）
+
+已停止维护并移出 `skills/`，不再加载到各 harness；仅作历史留档。
+
+| Skill | 版本 | 替代方案与说明 |
+| --- | --- | --- |
+| [`weicoz-remote-dispatch`](archived/weicoz-remote-dispatch/) | 1.8.0 | [已弃用] 经 SSH 派单已停用，统一改用 Orca（`orchestration` / `orca-cli`） |
+| [`weicoz-t3-dispatch`](archived/weicoz-t3-dispatch/) | 1.4.0 | [已弃用] T3 Code 已卸载停用，统一改用 Orca（`orchestration` / `orca-cli`） |
 
 ---
 

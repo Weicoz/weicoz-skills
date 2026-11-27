@@ -1,0 +1,55 @@
+---
+name: weicoz-mesh-p2p-ops
+version: 1.0.0
+description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay 中继或打洞失败）、macOS 广播风暴与 utun 假死诊断、代理 TUN/Fake-IP 冲突排查、Moonlight/Sunshine 串流网络链路验收，以及 Tailscale 固定 IP 与移动端单 VPN 共存配置。涉及虚拟局域网传输层排障或串流链路核验时使用；代理订阅维护转 weicoz-claude-citadel-routing，显卡与画质帧时间调校转 weicoz-gaming-optimization。
+---
+
+# P2P 组网排障与串流链路运维
+
+按固定顺序建立只读证据并隔离变量，定位传输层瓶颈（物理链路、P2P 打洞、广播风暴、代理 TUN 冲突或守护进程假死）。涉及代理 Gist 与分流规则修改时委派 `weicoz-claude-citadel-routing`；涉及显卡驱动、DLSS 模型、编码画质与帧时间调校时委派 `weicoz-gaming-optimization`。
+
+## 核心护栏
+
+- **带外通道优先**：重启远端节点 EasyTier 前，先验证存在不依赖该实例的备选通路（LAN SSH 或 Tailscale），并确认能正常连通后再动手。
+- **配置备份放目录外**：修改 `config.d/*.toml` 前先备份到 `config.bak_archive/`，禁止把备份文件留在 `config.d/` 内，避免扫描器重复加载冲突。
+- **零凭据泄漏**：严禁在日志、终端回显或总结中输出 `network_secret`、Tailscale `auth-key`、WireGuard `private-key` 或代理鉴权 secret。
+- **不误杀活跃协助进程**：发现局域网发现广播源（如跨屏键鼠协同工具）时，用内核黑洞路由与 ACL 隔离虚拟网卡，不直接终止用户正在使用的工具。
+- **无免密权限时交人执行**：无免密 `sudo` 权限时，只准备脱敏且经过语法预检的脚本与精确单行命令交由用户执行。
+
+## 只读诊断流程（5 步逐层推进）
+
+按从底层到应用层的顺序排查，每步满足完成判据后再进入下一步。可用 `scripts/mesh_probe.py` 一次性采集前几层数据。
+
+1. **物理链路与本机负载基线**
+   - 同网段优先测物理网卡 `ping` 与网关 `ping`；若物理链本身抖动或高丢包，先排查 Wi-Fi 节能、射频干扰或路由器，不误判虚拟网软件。
+   - **完成判据**：取得网关/物理直连 RTT 与丢包率、EasyTier/Tailscale 进程 CPU 增量。
+
+2. **虚拟网路由与 NAT/STUN 状态**
+   - 检查本端 `node`、`peer`、`route` 与 STUN 结果，确认当前链路是 `p2p`（`udp`/`wg`/`tcp`）还是 `relay` 中继。
+   - 对 Tailscale 检查 `tailscale status` 与 `tailscale ping`，核对为 `direct` 还是经 DERP 中继，再以 `tailscale netcheck` 核实 NAT 映射与 DERP 延迟。
+   - **完成判据**：明确当前路由跳数、传输协议、两端 NAT 类型（如 `PortRestricted` vs `Symmetric`）。
+
+3. **广播风暴与内核转发检查**
+   - 若出现数十毫秒至数秒级抖动、高 PPS 发包或虚拟网卡 CPU 飙升，优先检查系统转发标志与 `utun` 速率：`sysctl net.inet.ip.forwarding`、`netstat -I <iface> -b` 2 秒增量、`tcpdump -ni <iface>` 或 `easytier-cli acl stats`。
+   - **macOS 典型反射风暴机制**：`ip.forwarding = 1` + `utun` 缺少子网广播路由 + 局域网工具定期发送子类/受限广播 UDP，导致内核把广播包反复回灌进 `utun` 并耗尽 TTL 放大成全网风暴。
+   - **完成判据**：确认是否存在突发/持续广播包回流，或确认广播 ACL 与内核黑洞路由是否已命中拦截。
+
+4. **代理 TUN 与 Fake-IP 冲突核查**
+   - 若 STUN 返回代理出口公网 IP、自建 DERP 延迟丢失或无法打洞：检查目标 STUN/DERP 域名 `dig +short <domain> A` 是否返回 `198.18.0.0/15`（Fake-IP）。
+   - 检查代理核心运行态 `tun.endpoint-independent-nat` 是否为 `true`，以及 `route-exclude-address` 是否只排除了对端主机公网 IP 而未排除 STUN 服务器 IP（若分走不同出口会引发 STUN 端口与打洞端口不一致导致互连失败）。
+   - **完成判据**：STUN/DERP 解析返回真实公网 IP，且客户端 STUN 与中继控制信令出口口径一致。
+
+5. **串流端口与实流对比验收**
+   - 从控制端验证 Sunshine 端口（TCP/HTTPS 与控制端口）及 `/serverinfo` HTTP 200，再按需在 Moonlight 客户端打开统计浮层验证直连表现与两端进程 CPU。
+   - **完成判据**：`peer`/`ping` 稳定 `0.0%` 丢包且无周期性长尾卡顿、Sunshine HTTP/UDP 端口监听及可达性确认。
+
+## 按需深入参考
+
+仅在遇到对应场景时读取相应参考文档，避免无谓消耗上下文：
+
+| 场景 | 文档 | 涵盖内容 |
+| :--- | :--- | :--- |
+| EasyTier 广播风暴、ACL 不生效、`utun` 假死与 Windows 配置坑 | [references/easytier-runbook.md](references/easytier-runbook.md) | macOS 黑洞路由、EasyTier 2.6.4 `[acl.acl_v1]`（`protocol = 5`）、macOS 高突发假死特征、Windows `bind_device = false` 与 `cmd.exe` 传输避坑、脱敏配置模板 |
+| Tailscale 固定 IP、自建 DERP、选型对比与手机单 VPN 共存 | [references/tailscale-and-mobile.md](references/tailscale-and-mobile.md) | EasyTier vs Tailscale 选型口径、固定 IPv4 设置、DERP 检查、Android Mihomo/iOS Stash 原生 `type: tailscale` 单 VPN 方案 |
+| Sunshine/Moonlight 串流端口、端到端探活与双通道 A/B 验收 | [references/streaming-network-check.md](references/streaming-network-check.md) | 端口矩阵、服务端监听核对、客户端 `/serverinfo` 验收、双通道实流对照规程 |
+| 一键只读采集多通道链路状态 | [scripts/mesh_probe.py](scripts/mesh_probe.py) | 自动并测 LAN / EasyTier / Tailscale RTT、`peer` 与 Sunshine 端口可达性 |
