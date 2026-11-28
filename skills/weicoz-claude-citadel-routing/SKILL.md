@@ -1,6 +1,6 @@
 ---
 name: weicoz-claude-citadel-routing
-version: 1.1.0
+version: 1.1.1
 description: >
   维护 Claude Citadel 个人唯一主分流配置与通用模板规则（subscription-configs 备用方案已归档）。
   用户报告网站打不开、命中 Fake-IP、代理出口返回 403、要把域名加入
@@ -99,6 +99,7 @@ custom_rules:
 3. 已归档的 `subscription-configs` 不做日常联动修改，仅在用户明确要求追溯或恢复备用方案时调整。
 4. 页面静态资源域名单独验证。资源域若通过代理正常返回 200，就保持代理，
    不要把 `search*`、`static*` 等后端域名顺手加直连。
+5. **非浏览器 / WebRTC 桌面应用**：除 `fake_ip_filter_extra` 与 `DIRECT` 外，按需补充国内 `nameserver_policy_extra`、`*.local` 与 `+.lan`（防止 mDNS 局域网发现被 Fake-IP 劫持）、硬编码 STUN 的 `IP-CIDR,...,no-resolve` 与 `tun_exclude_address`，以及全部相关桌面/后台进程的 `PROCESS-NAME` 直连规则；`diy_groups` 可用 `clients` 白名单隔离移动端内嵌 `tailscale` 等端侧专属节点。
 
 ## 3. 测试、发布、激活
 
@@ -118,8 +119,11 @@ python3 build.py --profile "$HOME/.config/claude-citadel/profile.yaml"
 历史备用仓 `subscription-configs` 已归档，日常无需再执行其 Gist 同步；仅当用户明确要求恢复或导出历史备用配置时单独处理。
 
 更新 Bettbox 前先备份 profile 和 runtime，并快照 `GET /proxies` 的 selector
-状态。热加载使用 `PUT /configs?force=true`；随后清 Fake-IP/DNS 缓存并恢复
-被重置的 selector。API secret 只能从本机配置读取，不得回显或写入日志。
+状态。热加载使用 `PUT /configs?force=true`；随后清 Fake-IP/DNS 缓存、调用
+`DELETE /connections/<id>` 关闭已落入旧出口的存量长连接，并恢复被重置的 selector。
+API secret 只能从本机配置读取，不得回显或写入日志。
+
+Windows 端 Bettbox 存在两类存储形态：带 `config.json`（含 `patchClashConfig.secret`）与本地 TCP API 的主机按上述方式热加载；仅使用 `shared_preferences.json`（`flutter.config` 字符串）与控制 socket 而无 TCP 管理端口的主机，写入更新后须在交互桌面会话重启客户端。PowerShell 5.1 读写含 emoji 的 JSON 必须显式加 `-Encoding UTF8`。
 
 订阅自动更新会覆盖本地 profile。只改本地文件而不更新远端来源，下一次更新
 就会复发。
@@ -157,6 +161,7 @@ python3 build.py --profile "$HOME/.config/claude-citadel/profile.yaml"
 
 - 只看 DNS 就停：真实 IP 仍可能走错误出口。
 - 只看 `curl` 就停：浏览器可能仍缓存旧 TLS 连接。
+- 只清 DNS 缓存不关存量连接（`DELETE /connections/<id>`）：WebRTC 与桌面客户端仍会沿旧代理出口复用会话。
 - 把上游 403 当网站故障：先看出口返回正文中的 `address forbidden`。
 - 把 HTTP 204 当热加载成功：必须回读 profile、runtime 和 live DNS。
 - 把 selector 重置当正常：热加载后逐项比较快照并恢复。

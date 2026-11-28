@@ -39,7 +39,9 @@ proxies:
   - name: "Tailscale-Mesh"
     type: tailscale
     hostname: "<MOBILE_NODE_NAME>"
-    # 可选；留空时首次启动可在核心日志获取一次性授权登录链接
+    state-dir: "./tailscale"
+    # 建议为每台手机在控制台签发独立的一次性、非临时（non-ephemeral）、短有效期（如 7 天）auth-key；
+    # 设备上线并固定 IP 后从配置移除
     auth-key: "${TAILSCALE_AUTH_KEY}"
     accept-routes: true
     udp: true
@@ -49,6 +51,7 @@ rules:
   - IP-CIDR,<TAILNET_CGNAT_CIDR>,Tailscale-Mesh,no-resolve
 ```
 
+- **Auth Key 无头入网说明**：Mihomo / 部分代理壳不会像 Loon/Stash 那样弹系统交互登录通知，建议设置 `state-dir: "./tailscale"` 并为每台移动端在控制台单独签发**一次性、非临时（non-ephemeral）、短有效期（如 7 天）`auth-key`** 完成首次入网；确认设备出现在 Tailnet 且完成固定 IPv4 后，应及时从订阅配置中移除已消费的 `auth-key`。
 - 验证：保存前使用内置或本机同核心 `mihomo -t -f <config.yaml>` 确认配置测试通过。
 - 注意事项：部分简化壳 App 的表单 UI 不支持渲染非标出站字段，需用“原始 YAML 导入/覆盖脚本”接入；此外蜂窝网络高码率串流下的实际帧抖动须实流验收，不凭本地校验替代。
 
@@ -60,3 +63,5 @@ rules:
 | **Loon**（≥ 3.5.4 build 1016） | 原生 `tailscale` 节点 | 配置 `Tailscale = tailscale, hostname=<MOBILE_NODE_NAME>, accept-routes=true, magic-dns=true, udp=true`；留空 `auth-key` 时首次使用需允许 Loon 系统通知，点击通知完成网页授权 |
 | **Surge** | 原生 Tailscale 策略节点 | 通过策略组和规则将 Tailnet 网段转发至内嵌节点 |
 | **Shadowrocket 等（无原生支持时）** | 改用 **`type: wireguard`** | 经服务端（如自建 WireGuard 门户）接入同一私网网段，`allowed-ips` 放行内网网段并保留 `udp: true`、`mtu: 1380` |
+
+- **多端统一订阅构建隔离**：在同一份订阅模板面向桌面与多款移动客户端构建时，应在自定义策略组使用客户端白名单（`clients` 过滤）仅向目标移动端下发内嵌 `tailscale` 节点，避免桌面端引入冗余节点或向不支持原生 `tailscale` 语法的 INI 客户端输出无效行。

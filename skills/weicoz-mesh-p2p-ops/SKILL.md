@@ -1,7 +1,7 @@
 ---
 name: weicoz-mesh-p2p-ops
-version: 1.0.1
-description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay 中继或打洞失败）、macOS 广播风暴与 utun 假死诊断、代理 TUN/Fake-IP 冲突排查、Moonlight/Sunshine 串流网络链路验收，以及 Tailscale 固定 IP 与移动端单 VPN 共存配置。涉及虚拟局域网传输层排障或串流链路核验时使用；代理订阅维护转 weicoz-claude-citadel-routing，显卡与画质帧时间调校转 weicoz-gaming-optimization。
+version: 1.0.2
+description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay 中继或打洞失败）、macOS 广播风暴与 utun 假死诊断、代理 TUN/Fake-IP 冲突与 WebRTC 云串流排障、Moonlight/Sunshine 串流网络链路验收，以及 Tailscale 固定 IP 与移动端单 VPN 共存配置。涉及虚拟局域网传输层排障或串流链路核验时使用；代理订阅维护转 weicoz-claude-citadel-routing，显卡与画质帧时间调校转 weicoz-gaming-optimization。
 ---
 
 # P2P 组网排障与串流链路运维
@@ -37,7 +37,8 @@ description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay �
 4. **代理 TUN 与 Fake-IP 冲突核查**
    - 若 STUN 返回代理出口公网 IP、自建 DERP 延迟丢失或无法打洞：检查目标 STUN/DERP 域名 `dig +short <domain> A` 是否返回 `198.18.0.0/15`（Fake-IP）。
    - 检查代理核心运行态 `tun.endpoint-independent-nat` 是否为 `true`，以及 `route-exclude-address` 是否只排除了对端主机公网 IP 而未排除 STUN 服务器 IP（若分走不同出口会引发 STUN 端口与打洞端口不一致导致互连失败）。
-   - **完成判据**：STUN/DERP 解析返回真实公网 IP，且客户端 STUN 与中继控制信令出口口径一致。
+   - 若为 WebRTC 云串流/远程桌面（同局域网亦连不上）：逐一核对信令域直连+`fake-ip-filter`+国内 `nameserver-policy`、`*.local`/`+.lan` 防 mDNS 劫持、硬编码 STUN 的 `DIRECT` 与 `route-exclude-address`、主/后台进程 `PROCESS-NAME` 直连，并在重载后 `DELETE /connections/<id>` 断开存量被劫持长连接（详见 `references/streaming-network-check.md` 第 4 节）。
+   - **完成判据**：STUN/DERP 与信令域名解析返回真实公网 IP，且客户端 STUN 与中继控制信令出口口径一致、无残留旧连接。
 
 5. **串流端口与实流对比验收**
    - 从控制端验证 Sunshine 端口（TCP/HTTPS 与控制端口）及 `/serverinfo` HTTP 200，再按需在 Moonlight 客户端打开统计浮层验证直连表现与两端进程 CPU。
@@ -51,5 +52,5 @@ description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay �
 | :--- | :--- | :--- |
 | EasyTier 广播风暴、ACL 不生效、`utun` 假死与 Windows 配置坑 | [references/easytier-runbook.md](references/easytier-runbook.md) | macOS 黑洞路由、EasyTier 2.6.4 `[acl.acl_v1]`（`protocol = 5`）、macOS 高突发假死特征、Windows `bind_device = false` 与 `cmd.exe` 传输避坑、脱敏配置模板 |
 | Tailscale 固定 IP、自建 DERP、选型对比与手机单 VPN 共存 | [references/tailscale-and-mobile.md](references/tailscale-and-mobile.md) | EasyTier vs Tailscale 选型口径、固定 IPv4 设置、DERP 检查、Android Mihomo/iOS Stash 原生 `type: tailscale` 单 VPN 方案 |
-| Sunshine/Moonlight 串流端口、端到端探活与双通道 A/B 验收 | [references/streaming-network-check.md](references/streaming-network-check.md) | 端口矩阵、服务端监听核对、客户端 `/serverinfo` 验收、双通道实流对照规程 |
+| Sunshine/Moonlight 串流端口、WebRTC 云串流排查与验收 | [references/streaming-network-check.md](references/streaming-network-check.md) | 端口矩阵、服务端监听核对、客户端 `/serverinfo` 验收、双通道实流对照规程，及 WebRTC 云串流 5 层代理隔离与 Windows 防火墙要点 |
 | 一键只读采集多通道链路状态 | [scripts/mesh_probe.py](scripts/mesh_probe.py) | 自动并测 LAN / EasyTier / Tailscale RTT、`peer` 与 Sunshine 端口可达性 |
