@@ -1,0 +1,141 @@
+/* md2pdf 固定排版：A4，中文用 Heiti SC（headless Chrome 能嵌入，不出现豆腐块） */
+@page {
+  size: A4;
+  margin: 18mm 16mm 16mm;
+}
+
+body {
+  font-family: "Heiti SC", "Songti SC", serif;
+  font-size: 11pt;
+  line-height: 1.75;
+  color: #111;
+  margin: 0;
+}
+
+h1 {
+  font-size: 19pt;
+  font-weight: 600;
+  text-align: center;
+  margin: 0 0 6px;
+  line-height: 1.4;
+}
+
+h2 {
+  font-size: 14pt;
+  font-weight: 600;
+  margin: 22px 0 8px;
+  padding-left: 8px;
+  border-left: 4px solid #333;
+  page-break-after: avoid;
+}
+
+h3 {
+  font-size: 12pt;
+  font-weight: 600;
+  margin: 16px 0 6px;
+  page-break-after: avoid;
+}
+
+h4 {
+  font-size: 11pt;
+  font-weight: 600;
+  margin: 12px 0 4px;
+  page-break-after: avoid;
+}
+
+p {
+  margin: 6px 0;
+  text-align: justify;
+}
+
+ul, ol {
+  margin: 6px 0;
+  padding-left: 22px;
+}
+
+li {
+  margin: 3px 0;
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 8px 0 10px;
+  font-size: 9.5pt;
+  line-height: 1.5;
+}
+
+thead {
+  display: table-header-group;
+}
+
+tr {
+  page-break-inside: avoid;
+}
+
+th {
+  background: #f0f0f0;
+  border: 1px solid #bbb;
+  padding: 5px 8px;
+  text-align: left;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+th.narrow {
+  white-space: nowrap;
+}
+
+td {
+  border: 1px solid #bbb;
+  padding: 5px 8px;
+  vertical-align: top;
+}
+
+pre {
+  background: #f6f6f6;
+  border: 1px solid #ddd;
+  border-radius: 2px;
+  padding: 10px 12px;
+  margin: 8px 0;
+  font-family: "Menlo", "Songti SC", monospace;
+  font-size: 9pt;
+  line-height: 1.5;
+  white-space: pre;
+  overflow: hidden;
+  page-break-inside: avoid;
+}
+
+code {
+  font-family: "Menlo", "Songti SC", monospace;
+  font-size: 9.5pt;
+  background: #f2f2f2;
+  padding: 0 3px;
+}
+
+a {
+  color: #111;
+  text-decoration: underline;
+}
+
+hr {
+  border: 0;
+  border-top: 1px solid #ccc;
+  margin: 16px 0;
+}
+
+blockquote {
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-left: 3px solid #bbb;
+  background: #fafafa;
+  color: #333;
+}
+
+img {
+  max-width: 100%;
+}
+
+strong {
+  font-weight: 600;
+}

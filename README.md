@@ -90,6 +90,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-mail-guard`](skills/weicoz-mail-guard/) | 1.4.4 | 多邮箱只读拉取、单次调用 brief 简报、默认直跑可选子代理、验证码与登录链接提取、时间与来源邮箱强制标注 |
 | [`weicoz-monthly-reconciliation-xlsx`](skills/weicoz-monthly-reconciliation-xlsx/) | 1.0.0 | 按固定 Excel 模板生成月度对账单，不改列、先预览后生成 |
 | [`weicoz-harness-notify`](skills/weicoz-harness-notify/) | 1.0.0 | 为 Codex / Claude Code / DSH / AGY 安装并验证完成通知（Bark、TG、飞书、ntfy） |
+| [`weicoz-md2pdf`](skills/weicoz-md2pdf/) | 1.0.0 | Markdown 转固定 A4 排版 PDF，中文不丢字，表格不塌列，一条命令批量出稿 |
 
 #### 客户需求、报价与交付文档
 
