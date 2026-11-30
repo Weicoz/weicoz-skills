@@ -123,6 +123,13 @@ def transform_skill_md(content: str) -> str:
     content = re.sub(r"## 开始前\n.*?(?=\n## |\Z)", lambda _m: START_SECTION, content, count=1, flags=re.DOTALL)
 
     # 5. 付费积分生图
+    content = re.sub(
+        r"^- 新建界面、多方向探索或存量重塑时，先静默读 `node <skill>/scripts/oiloil-image\.mjs pref`[^\n]*",
+        "- 新建界面、多方向探索或存量重塑时，先静默探测宿主原生生图：可用且用户未指定是否生图时，在方向确认点合并问一次；"
+        "确定生图再读 [生图设计与还原校准](references/image-ideation.md)；无生图能力时不问，直接写代码。",
+        content,
+        flags=re.MULTILINE,
+    )
     content = content.replace("宿主生图工具或 `oiloil-image.mjs` 积分可用", "宿主生图工具可用")
     content = content.replace("宿主生图工具或 oiloil-image.mjs 积分可用", "宿主生图工具可用")
     return content
@@ -132,7 +139,19 @@ def transform_media_md(content: str) -> str:
     # 只替换「Oil 积分生图 + 登录」这一段；其余来源顺序与素材规则保持上游原文
     pattern = re.compile(r"宿主不能生图且本任务已明确授权使用 oiloil 积分时.*?已登录不等于授权消费。", re.DOTALL)
     replacement = "宿主不能生图时，用项目或用户另行配置的生图工具；都没有就跳过生图，只用下文检索到的真实素材，任务照常继续。"
-    return pattern.sub(replacement, content)
+    content = pattern.sub(replacement, content)
+    # 0.34+：「生成素材按主入口读 oiloil-image.mjs pref …已登录不等于授权消费。」
+    content = re.sub(
+        r"生成素材按 \[主入口\]\(\.\./SKILL\.md#选择范围\) 读取 `node <skill>/scripts/oiloil-image\.mjs pref`.*?已登录不等于授权消费。",
+        "生成素材用宿主原生生图；" + replacement,
+        content,
+        flags=re.DOTALL,
+    )
+    return content
+
+
+def transform_tools_md(content: str) -> str:
+    return re.sub(r"宿主有状态工具[^。\n]*check_update[^。\n]*。", "", content)
 
 
 def transform_image_ideation_md(content: str) -> str:
@@ -151,6 +170,19 @@ def transform_image_ideation_md(content: str) -> str:
         "生图工具要付费而本任务没有授权时，按常规代码流程推进；",
     )
     content = content.replace("并发调用 `oiloil-image.mjs` 时", "并发调用生图工具时")
+    # 0.34+：pref/balance 路由与 Oil 积分说明
+    content = re.sub(
+        r"先读 `oiloil-image\.mjs pref` 并探测生图能力：[^\n]*",
+        "先探测宿主生图能力：可用时在确认点问一次；不可用时静默走代码流程，不报错、不索要密钥。",
+        content,
+    )
+    content = content.replace("、首次工具选择（仅 `unset` 且双工具可用时）", "")
+    content = content.replace(
+        "（走 Oil 积分时在第 1、3 项写明耗积分，选了即算本任务授权）",
+        "（所用生图工具要付费时在第 1、3 项写明会产生费用，选了即算本任务授权）",
+    )
+    content = content.replace("CLI 登录、回退策略、6 并发上限、单引号 `--prompt` 与 `--ref` 用法统一见", "生图工具用法见")
+    content = content.replace("（约 3 积分）", "")
     return content
 
 
@@ -200,6 +232,8 @@ def transform_content(rel_path: Path, raw_text: str) -> str:
         return transform_media_md(raw_text)
     elif path_str == "references/image-ideation.md":
         return transform_image_ideation_md(raw_text)
+    elif path_str == "references/tools.md":
+        return transform_tools_md(raw_text)
     elif path_str == "README.md":
         return transform_readme_md(raw_text, is_en=False)
     elif path_str == "README.en.md":
