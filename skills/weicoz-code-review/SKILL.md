@@ -1,6 +1,6 @@
 ---
 name: weicoz-code-review
-version: 1.5.0
+version: 1.5.1
 description: 省 token 的本地代码审查：审查某个比较点、提交区间或未提交改动，按规范与需求两条线找问题，再批量打置信分过滤误报。Claude Code 中整体 fork 给 Sonnet 执行，主对话只收最终报告；大改动或高风险改动才加派审查，打分用 Haiku。用于“审查/review 我的改动”“审一下这个分支/这几个提交”“weicoz-code-review”。不用于发布 GitHub PR 评论、安全专项审计（用 /security-review）、高风险最终把关（用 @gatekeeper）。
 argument-hint: "[比较点|A..B] [--repo <路径>] [--incremental] [--deep] [--cheap] [--full] [--spec <路径>]"
 context: fork
@@ -112,7 +112,7 @@ background: false
 界面改动：联系图待独立复看（weicoz-verify 第 6 节） ← 仅在改动含页面、组件、样式文件时出现
 ```
 
-无发现时只输出一行：`未发现问题（范围：…，档位：…）`。只输出模板内容，不追加过程说明。
+无发现时只输出一行：`未发现问题（范围：…，档位：…）`；改动含页面、组件、样式文件时，再追加上面的“界面改动”提示行。只输出模板内容，不追加过程说明。
 
 ## 5. 记录
 
