@@ -108,7 +108,7 @@ Matt 的主流程照用，只在实现、审查、验证三处换成 weicoz 的�
 | 情况 | 用什么 | 注意 |
 | --- | --- | --- |
 | 接手已有项目 | 跑 `where.mjs` 看节点；小游戏先读 `weicoz-game-flow` | 缺“## 验证约定”先补；不熟的 skill 找 `weicoz-hub-*` |
-| 前端界面设计、改版 | `weicoz-ui-studio`（或 `oil-ui-pro`） | 只管设计与体验；无界面变化的业务实现走主线 |
+| 前端界面设计、改版 | `weicoz-ui-pro`（`oil-ui-pro` 的免登录同步版） | 只管设计与体验；无界面变化的业务实现走主线 |
 | 小游戏试玩后要改（调手感、加内容、回到上一版、换方向） | `weicoz-game-flow` 阶段 1 的“改动检查点”“止损”；改数值和“太简单”看 `weicoz-game-design` 第 3 节 | 改动前对照简报 Keep / Avoid；接受一次提交一次 `iteration <N>`；同一概念第 3 次换方向必须请制作人做去留决定 |
 | 发版上线 | 独立站：`standalone-site-launch`；小游戏：`weicoz-game-flow` 阶段 4 | 小游戏提审、发布由用户在 MP 后台操作；生产变更先取得授权 |
 | 多会话总控 | `weicoz-session-hub` | 总控派任务、收汇报、验收；单次委派不用它 |

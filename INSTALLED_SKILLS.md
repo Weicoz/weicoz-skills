@@ -83,7 +83,6 @@
 | `wx-cli` | ⭐⭐⭐⭐ (4) | [Weicoz/wx-cli-again](https://github.com/Weicoz/wx-cli-again) | 读取本机 macOS 微信聊天记录；用户要查微信消息时用 | L2 (独立/常用) |
 | `agit` | ⭐⭐⭐⭐ (4) | [agentgit/agit](https://github.com/agentgit/agit) | Use AgentGit when the user requests AgentGit operations or the current session has an explicit AgentGit identity. Save, resume, inspect, or publish session history. Unrelated tasks do not need AgentGit checks. | L1 (独立/常用) |
 | `codex` | ⭐⭐⭐⭐ (4) | [NousResearch/hermes-agent:codex](https://github.com/NousResearch/hermes-agent/tree/main/skills/autonomous-ai-agents/codex) | Delegate coding to OpenAI Codex CLI (features, PRs). | L1 (独立/常用) |
-| `weicoz-ui-studio` | ⭐⭐⭐⭐ (4) | [weicoz-skills:weicoz-ui-studio](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-ui-studio) | 完整继承 Free 设计流程、多风格同屏对比、素材检索与真实截图取证，增强交互与评审 | L1 (独立/常用) |
 | `writing-for-agents` | ⭐⭐⭐⭐ (4) | [mattpocock/skills:writing-for-agents](https://github.com/mattpocock/skills/tree/main/skills/productivity/writing-for-agents) | Writing documents for agents. Use when creating or editing skills, or modifying AGENTS.md or CLAUDE.md. | L1 (独立/常用) |
 
 ---

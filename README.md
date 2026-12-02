@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **91 个在用 Skill**，另归档 **2 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **90 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -146,7 +146,6 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-goosedesigns`](skills/weicoz-goosedesigns/) | 1.0.0 | 做页面前先检索本地视觉参考库，保证设计多样性 |
 | [`weicoz-page-design-harness`](skills/weicoz-page-design-harness/) | 1.0.0 | 按产品、用户、约束与验收标准设计与审查页面 |
 | [`weicoz-page-layout-ascii-guide`](skills/weicoz-page-layout-ascii-guide/) | 1.0.0 | 内容已知但不知如何排版时，产出 ASCII 页面骨架 |
-| [`weicoz-ui-studio`](skills/weicoz-ui-studio/) | 1.2.1 | 完整继承 Free 设计流程、对比页、素材检索与取证，再加交互、19 套组件、工作区及评审增强 |
 | [`weicoz-ui-pro`](skills/weicoz-ui-pro/) | 0.29.1 | 面向 AI Agent 的专业级界面设计方法（免登录自研版）：单方向深化、记忆点打磨、多风格同屏对比与 10 分制评审，支持上游同步 |
 | [`weicoz-tree-swimlane-diagram`](skills/weicoz-tree-swimlane-diagram/) | 1.0.0 | 树状泳道流程图：竖向泳道 + 角色标题 + 判断分支，交付前验遮挡 |
 
@@ -167,7 +166,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-code-review`](skills/weicoz-code-review/) | 1.3.1 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查（Claude Code 需先运行 `scripts/install-agents.sh`） |
 | [`weicoz-ask`](skills/weicoz-ask/) | 1.0.0 | 全部自研 skill 的总导航：脚本现读 README 分组与各 SKILL.md，按关键词找该用哪个 weicoz skill；开发流程下一步交给 weicoz-ask-dev |
 | [`weicoz-ask-dev`](skills/weicoz-ask-dev/) | 1.3.0 | 这套开发 skill 的导航：脚本读仓库状态判断当前节点（未建仓、验证未接入、实现中、待合并、待实现、空闲），再说明该用哪个 skill；覆盖 Matt 主流程与 weicoz 外挂、Web 与小游戏分支、委派 |
-| [`weicoz-verify`](skills/weicoz-verify/) | 1.3.1 | 通用验证约定：唯一结论行、快检与全检两档、修复上限、评分配置防改、证据留存、接入方式（含先观察后强制的硬门禁）、四级验证状态、证据与防自评；按项目类型选适配器（Cocos、Web、自建）；Web 适配器 web-verify.mjs |
+| [`weicoz-verify`](skills/weicoz-verify/) | 1.5.0 | 通用验证约定：唯一结论行、快检与全检两档、修复上限、评分配置防改、证据留存、接入方式（含先观察后强制的硬门禁）、四级验证状态、证据与防自评；按项目类型选适配器（Cocos、Web、自建）；Web 适配器 web-verify.mjs |
 | [`weicoz-govern`](skills/weicoz-govern/) | 1.2.1 | 长期项目定期体检：AGENTS.md 体积、零断言端到端流程与缺功能地图、文档死链与疑似过期、孤儿测试与假测试、worktree 清理候选；规则严进常删，删除前必须列清单确认（retro 的补充） |
 | [`weicoz-implement-verified`](skills/weicoz-implement-verified/) | 1.2.1 | 照 Matt implement / implement-spec 原文执行，前置测试频率纪律，收尾必跑全检，审查用 weicoz-code-review，收尾跑项目验证命令交证据 |
 
@@ -228,6 +227,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | --- | --- | --- |
 | [`weicoz-remote-dispatch`](archived/weicoz-remote-dispatch/) | 1.8.0 | [已弃用] 经 SSH 派单已停用，统一改用 Orca（`orchestration` / `orca-cli`） |
 | [`weicoz-t3-dispatch`](archived/weicoz-t3-dispatch/) | 1.4.0 | [已弃用] T3 Code 已卸载停用，统一改用 Orca（`orchestration` / `orca-cli`） |
+| [`weicoz-ui-studio`](archived/weicoz-ui-studio/) | 1.2.1 | [已弃用] 界面设计与评审统一改用 `weicoz-ui-pro`（`oil-ui-pro` 的免登录同步版） |
 
 ---
 

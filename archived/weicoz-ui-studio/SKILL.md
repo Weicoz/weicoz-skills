@@ -2,7 +2,9 @@
 name: weicoz-ui-studio
 version: 1.2.1
 license: MIT
-description: 基于完整开源设计流程，设计与改进网站、App、后台及组件；提供多方向对比、真实素材检索、截图取证、交互与动效打磨、独立评审和任务验收。不用于无界面变化的业务实现。
+status: deprecated
+disable-model-invocation: true
+description: "[已弃用] 已归档停用，界面设计与评审统一改用 weicoz-ui-pro（oil-ui-pro 的免登录同步版）。原用途：基于完整开源设计流程，设计与改进网站、App、后台及组件；提供多方向对比、真实素材检索、截图取证、交互与动效打磨、独立评审和任务验收。不用于无界面变化的业务实现。"
 ---
 
 # 界面工作室
