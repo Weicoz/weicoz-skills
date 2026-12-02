@@ -1,6 +1,6 @@
 ---
 name: weicoz-implement-verified
-version: 1.3.0
+version: 1.4.0
 description: 带验证闭环的实现：照 Matt 的 implement（或 implement-spec）原文执行，动手前锁定测试频率纪律，审查统一用 weicoz-code-review，收尾按 weicoz-verify 跑项目验证命令并交付证据。不修改 Matt 原 skill。用于按票据或规格实现功能、“实现并验证”、weicoz-game-flow 阶段 3 的实现步骤。
 ---
 
@@ -57,7 +57,8 @@ description: 带验证闭环的实现：照 Matt 的 implement（或 implement-s
 2. 结论为“不通过”：按 `weicoz-verify` 第 4 节修复。
 3. 结论为“未验证”：写清缺什么、需要谁做什么，不得写成通过。
 4. 验收命令（快检、全检）一律带 `--base <基础分支>`，项目命令没有该参数时加在运行器调用上。
-5. 按 `weicoz-verify` 第 5 节标验证状态，按第 10 节格式汇报。
+5. 有界面改动：全检通过后、合并与上传前，按 `weicoz-verify` 第 6 节做页面复看（必要时加设计评审）。复看发现阻塞或高级缺陷，按第 4 节修复后重跑全检，再复看。
+6. 按 `weicoz-verify` 第 5 节标验证状态，按第 10 节格式汇报。
 
 由子代理执行时，主会话验收必须自己重跑同一条命令，看结论行；子代理自述不算通过。
 
@@ -73,6 +74,7 @@ description: 带验证闭环的实现：照 Matt 的 implement（或 implement-s
 新写或改写端到端流程：按 weicoz-verify 的 references/e2e-authoring.md 执行，含“证明能抓错”一步。
 每轮写完跑快检：<命令>；回报结论行原文。
 同一项连续两次修不好就停下报告。
+有界面改动：回报全检打印的联系图路径，不自评画面。
 摘要只回：改动文件、命令与结论行原文、未完成项与风险。
 ```
 
@@ -85,6 +87,7 @@ description: 带验证闭环的实现：照 Matt 的 implement（或 implement-s
 - 触及高风险目录的票，集成审查时加独立审查者（按 `weicoz-code-review`）。
 - 审查：`weicoz-code-review <基础分支> --repo <集成分支所在 worktree 绝对路径>`，指向集成分支。
 - code-review 的修复合入后，重跑全检。
+- 有界面改动：集成分支全检后，按第 3 步第 5 条做页面复看。
 
 ## 何时不用
 
