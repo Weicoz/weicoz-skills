@@ -217,6 +217,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
+| [`weicoz-laike-chat-data`](skills/weicoz-laike-chat-data/) | 1.0.0 | 经来客AI控制端只读 MCP 查询售后客户群聊天、图片原图、AI 回复建议与知识库；地址与令牌走环境变量 |
 | [`weicoz-life-design`](skills/weicoz-life-design/) | 1.0.0 | 用设计思维探索人生方向，生成可试错的人生原型 |
 
 ### 已归档（已弃用）
