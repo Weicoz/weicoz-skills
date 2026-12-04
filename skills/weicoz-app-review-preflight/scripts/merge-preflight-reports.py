@@ -72,8 +72,10 @@ def parse_greenlight_file(path: Path, file_index: int) -> tuple[list[dict[str, A
         id_tag = f"{id_tag}{file_index}"
 
     out: list[dict[str, Any]] = []
+    skipped_non_dict = 0
     for idx, item in enumerate(raw_items, start=1):
         if not isinstance(item, dict):
+            skipped_non_dict += 1
             continue
         sev = map_greenlight_severity(str(item.get("severity", "warn")))
         guideline = str(item.get("guideline") or item.get("rule") or item.get("id") or "App Store / Android 规范")
@@ -113,6 +115,12 @@ def parse_greenlight_file(path: Path, file_index: int) -> tuple[list[dict[str, A
                 "remediation": str(item.get("fix") or item.get("remediation") or "核对源码/成品包对应项并按对应平台条款修复。"),
                 "manual_check_if_unconfirmed": None,
             }
+        )
+
+    if skipped_non_dict:
+        print(
+            f"警告：{path.name} 中有 {skipped_non_dict} 条非 JSON 对象条目已跳过，请检查原始 greenlight 输出格式。",
+            file=sys.stderr,
         )
 
     track_record = {
@@ -430,6 +438,10 @@ def main() -> int:
                 raise ValueError(f"{t1_path.name} 根节点必须是 JSON 对象")
             if isinstance(t1.get("run_meta"), dict):
                 base_meta.update(t1["run_meta"])
+            for list_field in ("tracks", "findings", "suppressed_fp_log"):
+                val = t1.get(list_field)
+                if val is not None and not isinstance(val, list):
+                    raise ValueError(f"{t1_path.name} 字段 {list_field} 必须是 JSON 数组")
             raw_tracks.extend(t1.get("tracks") or [])
             all_findings.extend(t1.get("findings") or [])
             suppressed_fp.extend(t1.get("suppressed_fp_log") or [])

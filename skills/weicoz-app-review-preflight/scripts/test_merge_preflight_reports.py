@@ -245,6 +245,43 @@ class MergePreflightReportsTests(unittest.TestCase):
             self.assertNotIn("Traceback", res_missing.stderr)
             self.assertIn("错误：", res_missing.stderr)
 
+    def test_track1_malformed_findings_type_and_greenlight_non_dict_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_t1 = root / "bad_t1.json"
+            bad_t1.write_text(json.dumps({"findings": {"not": "a list"}}), encoding="utf-8")
+            res_t1 = subprocess.run(
+                [sys.executable, str(SCRIPT), "--track1", str(bad_t1), "--out-dir", str(root / "o_t1")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_t1.returncode, 2)
+            self.assertNotIn("Traceback", res_t1.stderr)
+            self.assertIn("必须是 JSON 数组", res_t1.stderr)
+
+            noisy_gl = root / "noisy_gl.json"
+            noisy_gl.write_text(
+                json.dumps(
+                    {
+                        "findings": [
+                            "unexpected_string_entry",
+                            {"severity": "HIGH", "title": "Real Hit", "detail": "d", "file": "a.js", "line": 2},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_gl = subprocess.run(
+                [sys.executable, str(SCRIPT), "--greenlight", str(noisy_gl), "--out-dir", str(root / "o_gl")],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("警告：", res_gl.stderr)
+            self.assertIn("非 JSON 对象", res_gl.stderr)
+            rep = json.loads((root / "o_gl" / "preflight-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["summary"]["likely_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

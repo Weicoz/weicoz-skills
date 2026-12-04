@@ -6,7 +6,7 @@
 
 App Store 与应用宝审核普遍采用「遇首个阻断项即停审（Fail-Fast）」机制，且常只给模糊驳回文案，极易导致开发者陷入 4–6 轮「挤牙膏式」返工。本 Skill 将社区口碑验证的多套正交开源工具串成一条 **全量收集（Fail-Collect）+ Skeptic 反证** 预审流水线：
 
-1. **内置 uni-app 静态审计**（`scripts/uniapp-static-audit.py`）：零第三方依赖，解析 `manifest.json`、`androidPrivacy.json`，检查 `PrivacyInfo.xcprivacy` 并扫描业务源码（含 `pages.json` 文本红线）。
+1. **内置 uni-app 静态审计**（`scripts/uniapp-static-audit.py`）：零第三方依赖，解析 `manifest.json`、`androidPrivacy.json`（含 `disagreeMode` 与禁注释校验），支持 uni-app 条件编译（`#ifdef/#ifndef APP-ANDROID / APP-IOS`）精准排查双端对立红线（iOS `plus.runtime.quit`、`itms-services://`、检查更新、兑换码、未装微信隐藏、`UIBackgroundModes`、`ITSAppUsesNonExemptEncryption`、1024×1024 图标 Alpha 通道 `ITMS-90717`；应用宝 `App.vue` 剪贴板/传感器/自启动权限、HTTPS 与隐私政策正文 6 要素核查），并检查 `PrivacyInfo.xcprivacy` 与业务源码占位符。
 2. **双端成品包离线硬检**：`RevylAI/greenlight`（`.ipa` / `.apk`）+ `MobSF`（Docker REST API），解决 uni-app 云打包无本地 Xcode/Gradle 工程的盲区。
 3. **App Store 最新条款 + 中国区规则**：`rorkai/App-Store-Connect-CLI`（`asc`）+ `truongduy2611/app-store-preflight-skills`（含 `2026-10-16` 新规与 `references/rules/metadata/china_storefront.md` 中国深度合成 DST 海外 AI 禁提规则）+ `devsemih/appstore-review-skill`（双端产物补查与申诉模板）；中国区 ICP 备案见 `references/checklist-appstore-cn.md`。
 4. **应用宝动态隐私防线**：优先解析 DCloud「uni隐私合规检测」/ 腾讯优测（UTest）报告回溯源码；本地有 Root 安卓机或模拟器时，支持隔离安装 `zhengjim/camille`（锁定 `frida==16.0.0` + `opencv-python`，运行时加 `-npp` 防 macOS GUI 异常）。

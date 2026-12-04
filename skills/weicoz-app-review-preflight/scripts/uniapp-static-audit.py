@@ -8,16 +8,18 @@ uni-app / uni-app x 双端（App Store + 应用宝）确定性静态上架预审
 - 对 androidPrivacy.json 执行严格 JSON 校验（DCloud 官方明确禁止添加注释，否则原生弹窗失效）。
 - 严格对齐 DCloud 官方 schema（buttonAccept / buttonRefuse、sdkConfigs.payment.weixin、__platform__、modules）。
 - 区分 uni-app x 隐私协议机制（agreePrivacyAuthorization / uni.getPrivacySetting）与 --build-mode offline。
-- 剥离 HTML 与 JS/TS/UTS 多行块注释；启发式告警默认 skeptic_verified=false 待阶段 3 反证。
+- 识别 uni-app 条件编译（#ifdef/#ifndef APP-ANDROID / APP-IOS 等）以精准检出双端对立红线，剥离注释；启发式告警默认 skeptic_verified=false 待阶段 3 反证。
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import html as html_lib
 import json
 import os
 import re
+import struct
 import sys
 import urllib.error
 import urllib.request
@@ -49,6 +51,10 @@ HIGH_RISK_ANDROID_PERMS = {
     "android.permission.ACCESS_BACKGROUND_LOCATION": "后台持续定位权限，应用宝与工信部重点抽查项，非导航/轨迹类严禁勾选",
     "android.permission.REQUEST_INSTALL_PACKAGES": "应用内安装未知应用权限，易触发应用宝违规热更新审查",
     "android.permission.WRITE_EXTERNAL_STORAGE": "老旧宽泛存储权限，Android 10+ 应改用分区存储或照片选择器",
+    "android.permission.RECEIVE_BOOT_COMPLETED": "开机自启动权限，应用宝高频排查项，非核心强需求须移除，保留须在隐私政策明示【自启动/关联启动】",
+    "android.permission.READ_CONTACTS": "通讯录高危敏感权限，非社交/通讯录核心业务严禁申请",
+    "android.permission.SYSTEM_ALERT_WINDOW": "悬浮窗权限，应用宝重点核查项，非强需求应移除",
+    "android.permission.PACKAGE_USAGE_STATS": "应用使用情况统计高危权限，常规业务严禁申请",
 }
 
 VAGUE_IOS_DESC_PATTERNS = [
@@ -65,9 +71,12 @@ PLACEHOLDER_PATTERNS = [
 
 SENSITIVE_UNI_API_MAP: list[tuple[re.Pattern[str], str, str]] = [
     (re.compile(r"\buni\.(?:chooseImage|chooseMedia|chooseVideo)\s*\("), "NSPhotoLibraryUsageDescription", "相册/媒体选取"),
-    (re.compile(r"\buni\.saveImageToPhotosAlbum\s*\("), "NSPhotoLibraryAddUsageDescription", "保存图片到相册"),
+    (re.compile(r"\buni\.(?:saveImageToPhotosAlbum|saveVideoToPhotosAlbum)\s*\("), "NSPhotoLibraryAddUsageDescription", "保存媒体到相册"),
     (re.compile(r"\buni\.scanCode\s*\("), "NSCameraUsageDescription", "扫码/相机"),
-    (re.compile(r"\buni\.getLocation\s*\("), "NSLocationWhenInUseUsageDescription", "获取地理位置"),
+    (re.compile(r"\buni\.(?:getLocation|chooseLocation)\s*\("), "NSLocationWhenInUseUsageDescription", "获取地理位置"),
+    (re.compile(r"\buni\.getRecorderManager\s*\("), "NSMicrophoneUsageDescription", "录音/麦克风"),
+    (re.compile(r"\buni\.openBluetoothAdapter\s*\("), "NSBluetoothAlwaysUsageDescription", "蓝牙设备访问"),
+    (re.compile(r"\b(?:uni\.addPhoneContact|plus\.contacts\.\w+)\s*\("), "NSContactsUsageDescription", "通讯录读写"),
     (re.compile(r"\b(?:uni\.authorize|plus\.android\.requestPermissions)\s*\("), "", "主动权限申请"),
 ]
 
@@ -80,10 +89,48 @@ STRONG_LOGIN_CLUE_RE = re.compile(
     r"(?:\buni\.login\s*\(|\bplus\.oauth\b|pages/login|['\"][^'\"]*login\.vue['\"]|\bsignIn\s*\(|\bloginBy[A-Z])",
     re.I,
 )
+APP_EXIST_CHECK_RE = re.compile(r"(?:\bisApplicationExist\b|\bcheckApplicationExist\b|\bcanOpenURL\b)")
+APP_QUIT_RE = re.compile(r"\bplus\.runtime\.quit\s*\(")
+ITMS_SERVICES_RE = re.compile(r"itms-services://", re.I)
+IOS_INAPP_UPDATE_RE = re.compile(
+    r"\bplus\.runtime\.install\s*\(|(?:检查更新|发现新版本|下载最新版本|版本更新).{0,24}(?:downloadFile|openURL|\.apk|\.wgt)",
+    re.I,
+)
+IOS_REDEEM_CODE_RE = re.compile(r"(?:兑换码|激活码|卡密|redeemCode|activationCode)", re.I)
+CLIPBOARD_READ_RE = re.compile(r"\buni\.getClipboardData\s*\(")
+SENSOR_API_RE = re.compile(r"\buni\.(?:onAccelerometerChange|startAccelerometer|onGyroscopeChange|startGyroscope)\s*\(")
 UNIAPP_X_PRIVACY_RE = re.compile(r"(?:agreePrivacyAuthorization|\buni\.getPrivacySetting\s*\()")
 PRIVACY_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+")
+ANCHOR_TAG_RE = re.compile(r'<a\b[^>]*href\s*=\s*["\']([^"\']+)["\'][^>]*>(.*?)</a>', re.I | re.S)
 LOCAL_HREF_RE = re.compile(r'href\s*=\s*["\']([^"\']+)["\']', re.I)
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+COND_DIRECTIVE_RE = re.compile(
+    r"^(?://|/\*|<!--)\s*#(ifdef|ifndef|endif)\b(?:\s+([A-Za-z0-9_|\-\s]+?))?\s*(?:\*/|-->)?$"
+)
+IOS_PLATFORM_TAGS = {"APP-IOS", "APP-PLUS", "APP", "APP-VUE", "APP-NVUE", "APP-PLUS-NVUE"}
+ANDROID_PLATFORM_TAGS = {"APP-ANDROID", "APP-PLUS", "APP", "APP-VUE", "APP-NVUE", "APP-PLUS-NVUE"}
+KNOWN_PLATFORM_PREFIXES = ("APP", "MP", "H5", "WEB", "QUICKAPP", "HARMONY")
+SENSITIVE_IOS_BG_MODES = {
+    "location",
+    "audio",
+    "voip",
+    "fetch",
+    "processing",
+    "bluetooth-central",
+    "bluetooth-peripheral",
+}
+PRIVACY_POLICY_REQUIRED_CHECKS: list[tuple[str, re.Pattern[str]]] = [
+    ("DCloud / uni-app 底座说明", re.compile(r"dcloud|uni-?app|5\+\s*app|wap2app|数字天堂", re.I)),
+    ("第三方 SDK 清单", re.compile(r"第三方\s*sdk|sdk\s*目录|sdk\s*清单|接入的第三方|第三方共享", re.I)),
+    (
+        "联系方式 / 投诉举报渠道",
+        re.compile(r"联系我们|联系方式|投诉|举报|个人信息保护负责人|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    ),
+    ("发布 / 生效 / 更新日期", re.compile(r"(?:生效|更新|发布)日期|(?:生效|更新)时间")),
+    ("账号注销与处理时限", re.compile(r"注销|删除账号|15\s*个?工作日")),
+    ("未成年人 / 儿童隐私条款", re.compile(r"未成年人|儿童|14\s*周岁|十四周岁")),
+]
 
 
 def strip_jsonc(raw: str) -> str:
@@ -399,20 +446,117 @@ def find_line(project_dir: Path, path: Path, keyword: str, is_json_key: bool = F
     return f"{rel}:{fallback_line}" if fallback_line else rel
 
 
-def check_url_alive(url: str, timeout: float = 8.0) -> tuple[bool, str]:
+def compute_line_platforms(raw_lines: list[str]) -> list[tuple[bool, bool]]:
+    """逐行跟踪 uni-app 条件编译（#ifdef / #ifndef / #endif），返回每行 (applies_ios, applies_android)。"""
+    stack: list[tuple[bool, bool]] = [(True, True)]
+    scopes: list[tuple[bool, bool]] = []
+    for line in raw_lines:
+        m = COND_DIRECTIVE_RE.match(line.strip())
+        if m:
+            kind = m.group(1).lower()
+            expr = (m.group(2) or "").strip()
+            if kind == "endif":
+                if len(stack) > 1:
+                    stack.pop()
+            else:
+                tags = {t.strip().upper() for t in expr.split("||") if t.strip()}
+                parent_ios, parent_and = stack[-1]
+                has_known_plat = any(t.startswith(KNOWN_PLATFORM_PREFIXES) for t in tags)
+                if not tags or not has_known_plat:
+                    stack.append((parent_ios, parent_and))
+                elif kind == "ifdef":
+                    tag_ios = bool(tags & IOS_PLATFORM_TAGS)
+                    tag_and = bool(tags & ANDROID_PLATFORM_TAGS)
+                    stack.append((parent_ios and tag_ios, parent_and and tag_and))
+                else:
+                    tag_ios = not bool(tags & IOS_PLATFORM_TAGS)
+                    tag_and = not bool(tags & ANDROID_PLATFORM_TAGS)
+                    stack.append((parent_ios and tag_ios, parent_and and tag_and))
+            scopes.append(stack[-1])
+        else:
+            scopes.append(stack[-1])
+    return scopes
+
+
+def inspect_png_header(path: Path) -> tuple[int | None, int | None, bool, str | None]:
+    """纯标准库检查 PNG 尺寸与是否含 Alpha/透明通道（覆盖 ColorType 4/6 与 tRNS 块）。"""
+    try:
+        with path.open("rb") as fh:
+            if fh.read(8) != b"\x89PNG\r\n\x1a\n":
+                return None, None, False, "不是标准 PNG 文件"
+            ihdr_hdr = fh.read(8)
+            if len(ihdr_hdr) < 8:
+                return None, None, False, "PNG IHDR 块不完整"
+            ihdr_len, ihdr_type = struct.unpack(">I4s", ihdr_hdr)
+            if ihdr_type != b"IHDR" or ihdr_len < 13 or ihdr_len > 1024:
+                return None, None, False, "PNG 缺少合法 IHDR 头"
+            ihdr_body = fh.read(ihdr_len)
+            if len(ihdr_body) < 13:
+                return None, None, False, "PNG IHDR 内容被截断"
+            fh.read(4)
+            width, height, _bit_depth, color_type = struct.unpack(">IIBB", ihdr_body[:10])
+            has_alpha = color_type in (4, 6)
+            if not has_alpha:
+                for _ in range(64):
+                    hdr = fh.read(8)
+                    if len(hdr) < 8:
+                        break
+                    chunk_len, chunk_type = struct.unpack(">I4s", hdr)
+                    if chunk_type == b"tRNS":
+                        has_alpha = True
+                        break
+                    if chunk_type in (b"IDAT", b"IEND"):
+                        break
+                    fh.seek(chunk_len + 4, os.SEEK_CUR)
+            return width, height, has_alpha, None
+    except OSError as exc:
+        return None, None, False, f"读取失败: {exc}"
+
+
+def extract_visible_text(raw_html: str) -> str:
+    cleaned = SCRIPT_BLOCK_RE.sub(" ", raw_html)
+    cleaned = STYLE_BLOCK_RE.sub(" ", cleaned)
+    cleaned = HTML_COMMENT_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html_lib.unescape(cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def audit_privacy_policy_text(plain_text: str) -> list[str]:
+    return [label for label, pat in PRIVACY_POLICY_REQUIRED_CHECKS if not pat.search(plain_text)]
+
+
+def fetch_url_check(url: str, timeout: float = 8.0) -> tuple[bool, str, str]:
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "weicoz-app-review-preflight/1.2"},
+        headers={"User-Agent": "weicoz-app-review-preflight/1.3"},
         method="GET",
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             code = getattr(resp, "status", 200)
-            return (200 <= code < 400), f"HTTP {code}"
+            raw_bytes = resp.read(262144)
+            charset = resp.headers.get_content_charset() if getattr(resp, "headers", None) else None
+            body = ""
+            if raw_bytes:
+                for enc in ([charset] if charset else []) + ["utf-8", "gb18030"]:
+                    try:
+                        body = raw_bytes.decode(enc)
+                        break
+                    except (LookupError, UnicodeDecodeError):
+                        continue
+                else:
+                    body = raw_bytes.decode("utf-8", errors="ignore")
+            return (200 <= code < 400), f"HTTP {code}", body
     except urllib.error.HTTPError as exc:
-        return False, f"HTTP {exc.code}"
+        return False, f"HTTP {exc.code}", ""
     except Exception as exc:  # noqa: BLE001
-        return False, f"请求异常: {exc}"
+        return False, f"请求异常: {exc}", ""
+
+
+def check_url_alive(url: str, timeout: float = 8.0) -> tuple[bool, str]:
+    ok, detail, _ = fetch_url_check(url, timeout=timeout)
+    return ok, detail
 
 
 def iter_source_files(root: Path, include_uni_modules: bool = False) -> list[Path]:
@@ -592,7 +736,7 @@ def audit_project(
         ios_cfg = manifest["app-ios"]
 
     has_modules_section = isinstance(app_plus.get("modules"), dict) and len(modules) > 0
-    extracted_urls: list[tuple[str, str]] = []
+    extracted_urls: list[tuple[str, str, bool]] = []
 
     # --- 1. 应用宝 / Android 专项检查 ---
     if "yingyongbao" in platforms:
@@ -668,6 +812,7 @@ def audit_project(
                         )
 
                     msg_text = str(ap_data.get("message", ""))
+                    anchor_hits = ANCHOR_TAG_RE.findall(msg_text)
                     urls = PRIVACY_URL_RE.findall(msg_text)
                     local_hrefs = [h for h in LOCAL_HREF_RE.findall(msg_text) if not h.startswith(("http://", "https://"))]
                     if not urls and not local_hrefs:
@@ -687,8 +832,20 @@ def audit_project(
                         )
                     else:
                         msg_loc = find_line(project_dir, privacy_path, "message", is_json_key=True)
-                        for u in urls:
-                            extracted_urls.append((u.rstrip(").,;\"'"), msg_loc))
+                        tagged_urls: dict[str, bool] = {}
+                        for href, label_html in anchor_hits:
+                            clean_u = href.strip().rstrip(").,;\"'")
+                            if clean_u.startswith(("http://", "https://")):
+                                label_txt = extract_visible_text(label_html)
+                                is_priv = ("隐私" in label_txt) or ("privacy" in clean_u.lower()) or ("yinsi" in clean_u.lower())
+                                tagged_urls[clean_u] = tagged_urls.get(clean_u, False) or is_priv
+                        for raw_u in urls:
+                            clean_u = raw_u.rstrip(").,;\"'")
+                            if clean_u not in tagged_urls:
+                                is_priv = ("privacy" in clean_u.lower()) or ("yinsi" in clean_u.lower())
+                                tagged_urls[clean_u] = is_priv
+                        for clean_u, is_priv in tagged_urls.items():
+                            extracted_urls.append((clean_u, msg_loc, is_priv))
                         if local_hrefs and not urls:
                             add_finding(
                                 "UNI-YYB",
@@ -710,6 +867,36 @@ def audit_project(
                     second_cfg = ap_data.get("second") if isinstance(ap_data.get("second"), dict) else {}
                     second_refuse = str(second_cfg.get("buttonRefuse", "")).strip()
                     disagree_mode = ap_data.get("disagreeMode") if isinstance(ap_data.get("disagreeMode"), dict) else {}
+                    if disagree_mode.get("support") is True and disagree_mode.get("loadNativePlugins") is True:
+                        add_finding(
+                            "UNI-YYB",
+                            "yingyongbao",
+                            "工信部164号文 / DCloud disagreeMode 规范 - 仅浏览模式禁止加载原生插件",
+                            "confirmed",
+                            "blocker",
+                            "androidPrivacy.json 在 disagreeMode 下开启了 loadNativePlugins=true",
+                            find_line(project_dir, privacy_path, "loadNativePlugins", is_json_key=True),
+                            "用户拒绝隐私政策进入基本功能/仅浏览模式后，loadNativePlugins=true 仍会初始化原生插件并触发同意前设备信息采集，应用宝机审必拒。",
+                            '"loadNativePlugins": true',
+                            f'将 disagreeMode.loadNativePlugins 设为 false，确保仅浏览模式下零原生插件采集后{rebuild_phrase}。',
+                            skeptic_verified=True,
+                            native_manifest_bound=True,
+                        )
+                    if disagree_mode.get("showAlways") is True:
+                        add_finding(
+                            "UNI-YYB",
+                            "yingyongbao",
+                            "应用宝隐私弹窗规范 - 避免拒绝后每次启动重复弹窗骚扰",
+                            "confirmed",
+                            "watch",
+                            "androidPrivacy.json 开启了 disagreeMode.showAlways=true",
+                            find_line(project_dir, privacy_path, "showAlways", is_json_key=True),
+                            "showAlways=true 会导致用户在选择仅浏览模式后每次冷启动仍强制弹出隐私框，易触发应用宝频繁弹窗提醒。",
+                            '"showAlways": true',
+                            "确认业务确实需要每次提示；否则将 showAlways 设为 false，仅在用户主动触发需授权功能时再引导同意。",
+                            skeptic_verified=True,
+                            native_manifest_bound=True,
+                        )
                     if not btn_accept:
                         add_finding(
                             "UNI-YYB",
@@ -856,6 +1043,7 @@ def audit_project(
             )
 
     # --- 2. App Store / iOS 专项检查 ---
+    ios_needs_app_exist_check: list[str] = []
     if "app_store" in platforms:
         if "UIWebview" in modules:
             add_finding(
@@ -869,6 +1057,114 @@ def audit_project(
                 "app-plus.modules 中勾选了 UIWebview，苹果 App Store 上传即退包（ITMS-90809）。",
                 '"UIWebview": ...',
                 f"移除 UIWebview 模块，全面使用 WKWebView 后{rebuild_phrase}。",
+                skeptic_verified=True,
+                native_manifest_bound=True,
+            )
+
+        # iOS 1024x1024 App Store 图标 Alpha 透明通道检查（ITMS-90717）
+        dist_icons = distribute.get("icons") if isinstance(distribute.get("icons"), dict) else {}
+        ios_icons = dist_icons.get("ios") if isinstance(dist_icons.get("ios"), dict) else {}
+        if not ios_icons and isinstance(ios_cfg.get("icons"), dict):
+            ios_icons = ios_cfg["icons"]
+        appstore_icon_rel = ios_icons.get("appstore") if isinstance(ios_icons, dict) else None
+        if isinstance(appstore_icon_rel, str) and appstore_icon_rel.strip():
+            icon_cand = src_root / appstore_icon_rel.strip()
+            if not icon_cand.exists():
+                icon_cand = project_dir / appstore_icon_rel.strip()
+            if icon_cand.is_file():
+                w, h, has_alpha, png_err = inspect_png_header(icon_cand)
+                icon_loc = str(icon_cand.relative_to(project_dir))
+                if png_err:
+                    add_finding(
+                        "UNI-IOS",
+                        "app_store",
+                        "Apple ITMS-90717 - App Store 1024x1024 图标格式校验",
+                        "confirmed",
+                        "likely",
+                        f"iOS App Store 图标解析异常：{png_err}",
+                        icon_loc,
+                        f"manifest.json 指定的 icons.ios.appstore（{appstore_icon_rel}）无法按标准 PNG 解析（{png_err}）。",
+                        appstore_icon_rel,
+                        "替换为标准不透明 1024x1024 直角 PNG 图标后重新打包。",
+                        skeptic_verified=True,
+                        native_manifest_bound=True,
+                    )
+                else:
+                    if has_alpha:
+                        add_finding(
+                            "UNI-IOS",
+                            "app_store",
+                            "Apple ITMS-90717 - App Store 图标严禁包含 Alpha 透明通道",
+                            "confirmed",
+                            "blocker",
+                            "iOS 1024x1024 App Store 图标包含 Alpha 透明通道",
+                            icon_loc,
+                            f"{icon_loc}（{w}x{h}）为带 Alpha/透明通道的 PNG。即便肉眼不透明，上传 App Store Connect 也会触发 ITMS-90717 退包。",
+                            f"{icon_loc} ({w}x{h}, hasAlpha=true)",
+                            "使用 macOS 预览导出取消勾选 Alpha（或 ImageMagick -alpha remove -alpha off）转为纯 RGB PNG 后重新打包。",
+                            skeptic_verified=True,
+                            native_manifest_bound=True,
+                        )
+                    if (w, h) != (1024, 1024):
+                        add_finding(
+                            "UNI-IOS",
+                            "app_store",
+                            "Apple ITMS-90717 - App Store 图标尺寸必须为 1024x1024",
+                            "confirmed",
+                            "likely",
+                            f"iOS App Store 图标尺寸非 1024x1024（当前 {w}x{h}）",
+                            icon_loc,
+                            f"{icon_loc} 当前分辨率为 {w}x{h}，App Store 要求大图标严格为 1024x1024 像素直角 PNG。",
+                            f"{w}x{h}",
+                            "替换为 1024x1024 像素、无圆角且无 Alpha 通道的 PNG 图标。",
+                            skeptic_verified=True,
+                            native_manifest_bound=True,
+                        )
+
+        # iOS 后台运行模式检查（Apple Guideline 2.5.4）
+        raw_bg = ios_cfg.get("UIBackgroundModes")
+        bg_modes: list[str] = []
+        if isinstance(raw_bg, str) and raw_bg.strip():
+            bg_modes = [m.strip().lower() for m in raw_bg.split(",") if m.strip()]
+        elif isinstance(raw_bg, list):
+            bg_modes = [str(m).strip().lower() for m in raw_bg if str(m).strip()]
+        risky_bg = [m for m in bg_modes if m in SENSITIVE_IOS_BG_MODES]
+        if risky_bg:
+            add_finding(
+                "UNI-IOS",
+                "app_store",
+                "Apple Guideline 2.5.4 - 后台运行模式（UIBackgroundModes）必要性核查",
+                "confirmed",
+                "watch",
+                f"manifest.json 声明了 iOS 后台运行能力：{', '.join(risky_bg)}",
+                find_line(project_dir, manifest_path, "UIBackgroundModes", is_json_key=True),
+                f"ios.UIBackgroundModes 包含 {risky_bg}。若 App 无导航、持续轨迹或后台音频等核心持续后台场景，极易被按 Guideline 2.5.4 拒审。",
+                json.dumps(raw_bg, ensure_ascii=False),
+                "移除未使用的后台能力；若业务确需使用，必须在 App Store Reviewer Notes 解释持续后台必要性并附操作演示视频。",
+                skeptic_verified=False,
+                native_manifest_bound=True,
+            )
+
+        # iOS 出口加密合规声明检查（ITSAppUsesNonExemptEncryption）
+        ios_caps = ios_cfg.get("capabilities") if isinstance(ios_cfg.get("capabilities"), dict) else {}
+        ios_plists = ios_caps.get("plists") if isinstance(ios_caps.get("plists"), dict) else {}
+        plistcmds_text = json.dumps(ios_cfg.get("plistcmds") or [], ensure_ascii=False)
+        has_export_compliance = (
+            "ITSAppUsesNonExemptEncryption" in ios_plists
+            or "ITSAppUsesNonExemptEncryption" in plistcmds_text
+        )
+        if manifest and not is_uniapp_x and not has_export_compliance:
+            add_finding(
+                "UNI-IOS",
+                "app_store",
+                "App Store Connect 出口加密合规 - ITSAppUsesNonExemptEncryption",
+                "confirmed",
+                "watch",
+                "manifest.json 未显式声明 ITSAppUsesNonExemptEncryption",
+                str(manifest_path.relative_to(project_dir)) if manifest_path.exists() else "manifest.json",
+                "未在 ios.capabilities.plists 或 plistcmds 声明 ITSAppUsesNonExemptEncryption 时，每次上传均会在 App Store Connect 触发「缺少出口合规信息」人工确认阻断。",
+                None,
+                '若仅使用常规 HTTPS/系统自带加密，建议在 ios.capabilities.plists 中补充 "ITSAppUsesNonExemptEncryption": false。',
                 skeptic_verified=True,
                 native_manifest_bound=True,
             )
@@ -916,6 +1212,8 @@ def audit_project(
             for k in ("weixin", "qq", "sina", "google", "facebook")
             if k in oauth_cfg and platform_includes_ios(oauth_cfg.get(k))
         ]
+        if oauth_enabled and third_party_oauth:
+            ios_needs_app_exist_check = [k for k in third_party_oauth if k in {"weixin", "qq"}]
         if oauth_enabled and third_party_oauth and "apple" not in oauth_cfg:
             add_finding(
                 "UNI-IOS",
@@ -1007,14 +1305,22 @@ def audit_project(
                 skeptic_verified=False,
             )
 
-    # --- 3. 源码扫描（剥离 HTML 注释与 JS/TS/UTS 多行块注释）---
+    # --- 3. 源码扫描（支持条件编译作用域识别，剥离 HTML 注释与 JS/TS/UTS/CSS 块注释）---
     source_files = iter_source_files(src_root, include_uni_modules=include_uni_modules)
     placeholder_hits = 0
     placeholder_overflow = 0
+    itms_hits = 0
     has_login_clue = bool(sdk_configs.get("oauth")) if isinstance(sdk_configs.get("oauth"), dict) else False
     has_account_delete = False
+    has_app_exist_check = False
     has_uniapp_x_privacy_api = False
     unexplained_perm_sites: list[str] = []
+    ios_quit_sites: list[str] = []
+    ios_update_sites: list[str] = []
+    ios_redeem_sites: list[str] = []
+    clipboard_app_entry_sites: list[str] = []
+    clipboard_other_sites: list[str] = []
+    sensor_sites: list[str] = []
     missing_ios_keys: dict[str, tuple[str, str]] = {}
     declared_ios_keys = set(ios_cfg.get("privacyDescription", {}).keys()) if isinstance(ios_cfg.get("privacyDescription"), dict) else set()
 
@@ -1025,6 +1331,7 @@ def audit_project(
             raw_content = fpath.read_text(encoding="utf-8-sig", errors="ignore")
         except OSError:
             continue
+        line_scopes = compute_line_platforms(raw_content.splitlines())
         content = raw_content
         ext = fpath.suffix.lower()
         if ext in {".vue", ".nvue", ".uvue"}:
@@ -1033,6 +1340,7 @@ def audit_project(
         elif ext in {".js", ".ts", ".uts"}:
             content = strip_c_block_comments_preserve_lines(content)
         rel = str(fpath.relative_to(project_dir))
+        is_app_entry = fpath.name.lower() in {"app.vue", "app.uvue", "app.nvue"}
 
         non_comment_lines: list[tuple[int, str]] = []
         for lineno, line in enumerate(content.splitlines(), start=1):
@@ -1053,13 +1361,20 @@ def audit_project(
 
         for lineno, line in non_comment_lines:
             stripped = line.strip()
+            applies_ios, applies_android = (
+                line_scopes[lineno - 1] if lineno - 1 < len(line_scopes) else (True, True)
+            )
+            loc = f"{rel}:{lineno}"
+            if applies_ios and APP_EXIST_CHECK_RE.search(line):
+                has_app_exist_check = True
+
             for api_pat, req_ios_key, api_label in SENSITIVE_UNI_API_MAP:
                 if api_pat.search(line):
-                    loc = f"{rel}:{lineno}"
-                    if not file_has_perm_explain and len(unexplained_perm_sites) < 15:
+                    if applies_android and not file_has_perm_explain and len(unexplained_perm_sites) < 15:
                         unexplained_perm_sites.append(loc)
                     if (
                         "app_store" in platforms
+                        and applies_ios
                         and req_ios_key
                         and manifest
                         and not is_uniapp_x
@@ -1069,26 +1384,60 @@ def audit_project(
                     ):
                         missing_ios_keys[req_ios_key] = (loc, api_label)
 
-            for pat, desc in PLACEHOLDER_PATTERNS:
-                if pat.search(line):
-                    if placeholder_hits < 15:
-                        placeholder_hits += 1
-                        add_finding(
-                            "UNI-CODE",
-                            "both",
-                            "Apple Guideline 2.1 & 应用宝功能完整性 - 禁止测试文案/占位符/本地调试地址",
-                            "confirmed",
-                            "likely",
-                            desc,
-                            f"{rel}:{lineno}",
-                            f"在业务源码 {rel}:{lineno} 检测到疑似未清理的开发占位或本地调试地址。",
-                            stripped[:140],
-                            "核实是否为展示文案或线上请求地址；若属残留占位/测试地址，清理或替换为正式线上文案与 HTTPS 域名。",
-                            skeptic_verified=False,
-                        )
-                    else:
-                        placeholder_overflow += 1
-                    break
+            if "app_store" in platforms and applies_ios:
+                if APP_QUIT_RE.search(line) and len(ios_quit_sites) < 10:
+                    ios_quit_sites.append(loc)
+                if ITMS_SERVICES_RE.search(line) and itms_hits < 5:
+                    itms_hits += 1
+                    add_finding(
+                        "UNI-IOS",
+                        "app_store",
+                        "Apple Guideline 2.5.2 - 禁止包含 itms-services:// 外部安装链接",
+                        "confirmed",
+                        "blocker",
+                        "源码包含 itms-services:// 外部企业分发安装链接",
+                        loc,
+                        f"在 {loc} 检测到 itms-services:// 链接。App Store 严禁引导用户通过企业证书或外部链接安装更新，机审/人工审必拒。",
+                        stripped[:140],
+                        "彻底移除 iOS 端的 itms-services:// 链接；版本更新仅走 App Store 官方渠道。",
+                        skeptic_verified=False,
+                    )
+                if IOS_INAPP_UPDATE_RE.search(line) and len(ios_update_sites) < 10:
+                    ios_update_sites.append(loc)
+                if IOS_REDEEM_CODE_RE.search(line) and len(ios_redeem_sites) < 10:
+                    ios_redeem_sites.append(loc)
+
+            if "yingyongbao" in platforms and applies_android:
+                if CLIPBOARD_READ_RE.search(line):
+                    if is_app_entry:
+                        if len(clipboard_app_entry_sites) < 10:
+                            clipboard_app_entry_sites.append(loc)
+                    elif len(clipboard_other_sites) < 10:
+                        clipboard_other_sites.append(loc)
+                if SENSOR_API_RE.search(line) and len(sensor_sites) < 10:
+                    sensor_sites.append(loc)
+
+            if applies_ios or applies_android:
+                for pat, desc in PLACEHOLDER_PATTERNS:
+                    if pat.search(line):
+                        if placeholder_hits < 15:
+                            placeholder_hits += 1
+                            add_finding(
+                                "UNI-CODE",
+                                "both",
+                                "Apple Guideline 2.1 & 应用宝功能完整性 - 禁止测试文案/占位符/本地调试地址",
+                                "confirmed",
+                                "likely",
+                                desc,
+                                loc,
+                                f"在业务源码 {loc} 检测到疑似未清理的开发占位或本地调试地址。",
+                                stripped[:140],
+                                "核实是否为展示文案或线上请求地址；若属残留占位/测试地址，清理或替换为正式线上文案与 HTTPS 域名。",
+                                skeptic_verified=False,
+                            )
+                        else:
+                            placeholder_overflow += 1
+                        break
 
     if is_uniapp_x and "yingyongbao" in platforms:
         if not has_uniapp_x_privacy_api:
@@ -1161,20 +1510,139 @@ def audit_project(
             "likely",
             f"{len(unexplained_perm_sites)} 处敏感权限 API 调用所在文件未检测到「权限同步告知」逻辑",
             unexplained_perm_sites[0],
-            f"在 {', '.join(unexplained_perm_sites[:3])} 等处检测到相机/相册/定位等敏感 API 调用，所在文件未见同步告知用途提示封装，应用宝高频以此驳回。",
+            f"在 {', '.join(unexplained_perm_sites[:3])} 等处检测到相机/相册/定位/麦克风/蓝牙/通讯录等敏感 API 调用，所在文件未见同步告知用途提示封装，应用宝高频以此驳回。",
             ", ".join(unexplained_perm_sites[:5]),
-            "核查是否已通过统一全局权限封装弹窗告知用途；若未封装，为敏感权限调用统一补上同步告知浮层并处理用户拒绝后的降级。",
+            "核查是否已通过统一全局权限封装弹窗告知用途；若未封装，为敏感权限调用统一补上同步告知浮层并处理用户拒绝后的降级与防重复弹窗冷却。",
             skeptic_verified=False,
         )
 
-    # --- 4. 隐私外链连通性核验 ---
+    if "app_store" in platforms and ios_needs_app_exist_check and not has_app_exist_check:
+        add_finding(
+            "UNI-IOS",
+            "app_store",
+            "Apple Guideline 4.2.3 - 苹果审核机常未装微信/QQ，未安装时须动态隐藏三方登录按钮",
+            "confirmed",
+            "likely",
+            f"iOS 端配置了 {', '.join(ios_needs_app_exist_check)} 登录但全仓未检出客户端安装检测（isApplicationExist）",
+            find_line(project_dir, manifest_path, "oauth", is_json_key=True),
+            f"manifest.json 在 iOS 端启用了 {ios_needs_app_exist_check} 登录，但源码未检索到 plus.runtime.isApplicationExist 等客户端检测逻辑。苹果审核机通常未装微信/QQ，点击无反应或引导下载易触 §4.2.3 被拒。",
+            f"oauth: {ios_needs_app_exist_check}",
+            "在登录页用 plus.runtime.isApplicationExist({ action: 'weixin://' })（或 mqq://）判断，未安装对应客户端时隐藏该登录按钮。",
+            skeptic_verified=False,
+        )
+
+    if ios_quit_sites:
+        add_finding(
+            "UNI-IOS",
+            "app_store",
+            "Apple HIG / Guideline 2.1 - iOS 严禁主动退出应用（plus.runtime.quit）",
+            "confirmed",
+            "likely",
+            f"iOS 可达代码中存在 {len(ios_quit_sites)} 处未做条件编译隔离的 plus.runtime.quit() 调用",
+            ios_quit_sites[0],
+            f"在 {', '.join(ios_quit_sites[:3])} 等处检测到 plus.runtime.quit() 且不在 #ifdef APP-ANDROID 块内。苹果严禁 App 主动强退（易被判崩溃/违规），双端复用安卓退出逻辑必踩坑。",
+            ", ".join(ios_quit_sites[:5]),
+            "将 plus.runtime.quit() 包裹在 // #ifdef APP-ANDROID ... // #endif 内（或核实外层已有运行时 platform === 'android' 分支），iOS 端改为清缓存跳首页/登录页。",
+            skeptic_verified=False,
+        )
+
+    if ios_update_sites:
+        add_finding(
+            "UNI-IOS",
+            "app_store",
+            "Apple Guideline 2.5.2 / 2.4.5 - iOS 禁止应用内热更新安装或检查更新弹窗",
+            "confirmed",
+            "likely",
+            f"iOS 可达代码中检测到 {len(ios_update_sites)} 处 plus.runtime.install / 检查更新逻辑",
+            ios_update_sites[0],
+            f"在 {', '.join(ios_update_sites[:3])} 等处检测到未按 #ifdef APP-ANDROID 隔离的热更新安装或应用内更新提示。iOS 端露出检查更新弹窗、下载安装包或用 wgt 更改核心功能易触 §2.5.2 拒审。",
+            ", ".join(ios_update_sites[:5]),
+            "将应用内检查更新与 APK/wgt 下载安装逻辑限定在 #ifdef APP-ANDROID 内；若确需轻量提示更新，仅引导跳转 App Store 且不得用 wgt 改动审核功能。",
+            skeptic_verified=False,
+        )
+
+    if ios_redeem_sites:
+        add_finding(
+            "UNI-IOS",
+            "app_store",
+            "Apple Guideline 3.1.1 / 2.5.19 - iOS 严禁通过兑换码/激活码绕过 Apple IAP",
+            "confirmed",
+            "watch",
+            f"iOS 可达代码中检测到 {len(ios_redeem_sites)} 处兑换码/激活码/卡密线索",
+            ios_redeem_sites[0],
+            f"在 {', '.join(ios_redeem_sites[:3])} 等处检测到兑换码/激活码文案或标识。若用于兑换外部购买的 VIP/会员/虚拟币，iOS 端违反 §3.1.1 必拒（且严禁用云端审核开关隐藏，防触 §2.5.19）。",
+            ", ".join(ios_redeem_sites[:5]),
+            "经 Skeptic 核实用途：若涉及数字商品/会员，iOS 端须永久移除该入口并改走 Apple IAP；若纯实物优惠券，在 Reviewer Notes 写明。",
+            skeptic_verified=False,
+        )
+
+    if clipboard_app_entry_sites:
+        add_finding(
+            "UNI-YYB",
+            "yingyongbao",
+            "工信部164号文 / 应用宝隐私规范 - 禁止冷启动/切前台静默读取剪贴板",
+            "confirmed",
+            "likely",
+            "App.vue 入口检测到 uni.getClipboardData()，存在静默/同意前读取剪贴板高危风险",
+            clipboard_app_entry_sites[0],
+            f"在 {', '.join(clipboard_app_entry_sites[:3])} 检测到 uni.getClipboardData()。应用宝对 App 启动/切前台自动读剪贴板（如口令/邀请码归因）高频秒拒。",
+            ", ".join(clipboard_app_entry_sites[:5]),
+            "移除 App.vue 生命周期内的自动读剪贴板逻辑，改为用户主动点击「粘贴」按钮后再调用，并在《隐私政策》披露剪贴板使用场景。",
+            skeptic_verified=False,
+        )
+
+    if clipboard_other_sites:
+        add_finding(
+            "UNI-YYB",
+            "yingyongbao",
+            "应用宝隐私规范 - 剪贴板读取须由明确用户交互触发并写入隐私政策",
+            "confirmed",
+            "watch",
+            f"业务源码检测到 {len(clipboard_other_sites)} 处 uni.getClipboardData() 调用",
+            clipboard_other_sites[0],
+            f"在 {', '.join(clipboard_other_sites[:3])} 等处调用了剪贴板读取，须核实均由用户明确点击触发（非页面 onShow 自动执行）且已在隐私政策披露。",
+            ", ".join(clipboard_other_sites[:5]),
+            "逐处复核触发时机，确保无页面加载/切前台静默读取，并在《隐私政策》写明剪贴板使用目的。",
+            skeptic_verified=False,
+        )
+
+    if sensor_sites:
+        add_finding(
+            "UNI-YYB",
+            "yingyongbao",
+            "应用宝隐私规范 - 传感器（加速度计/陀螺仪）按需采集与隐私披露",
+            "confirmed",
+            "watch",
+            f"业务源码检测到 {len(sensor_sites)} 处加速度计/陀螺仪传感器 API 调用",
+            sensor_sites[0],
+            f"在 {', '.join(sensor_sites[:3])} 等处调用了传感器监听接口。应用宝严查无明显场景高频收集传感器数据及未在隐私政策披露行为。",
+            ", ".join(sensor_sites[:5]),
+            "确认仅在明确交互场景按需监听并及时停止，同步在《隐私政策》列明传感器收集目的；并排查三方广告/统计 SDK 摇一摇采集配置。",
+            skeptic_verified=False,
+        )
+
+    # --- 4. 隐私外链 HTTPS、连通性与正文 6 要素核验 ---
     seen_urls: set[str] = set()
-    for url, loc in extracted_urls:
+    for url, loc, is_privacy in extracted_urls:
         if url in seen_urls:
             continue
         seen_urls.add(url)
+        if url.lower().startswith("http://"):
+            add_finding(
+                "UNI-URL",
+                "both",
+                "Apple ATS & 应用宝安全合规 - 隐私协议链接应使用 HTTPS",
+                "confirmed",
+                "likely",
+                f"隐私/协议链接使用明文 HTTP：{url}",
+                loc,
+                f"链接 {url} 使用未加密的 http://，iOS ATS 易拦截无法打开且不符合国内应用商店安全传输要求。",
+                url,
+                "为协议页面启用有效 HTTPS 证书并将配置中的链接替换为 https://。",
+                skeptic_verified=True,
+            )
         if check_urls:
-            ok, detail = check_url_alive(url)
+            ok, detail, body = fetch_url_check(url)
             if not ok:
                 add_finding(
                     "UNI-URL",
@@ -1189,20 +1657,54 @@ def audit_project(
                     "修复协议页面托管与 HTTPS 证书，确保国内外网络环境下均可稳定返回 HTTP 200。",
                     skeptic_verified=True,
                 )
+            elif "yingyongbao" in platforms:
+                plain = extract_visible_text(body)
+                if is_privacy or "隐私" in plain[:600]:
+                    if len(plain) < 200:
+                        add_finding(
+                            "UNI-URL",
+                            "yingyongbao",
+                            "应用宝隐私规范 - 隐私政策正文要素核验（疑似前端 SPA 动态渲染）",
+                            "unconfirmed",
+                            "watch",
+                            f"隐私政策页静态抓取正文不足 200 字，无法自动核查正文 6 要素：{url}",
+                            loc,
+                            f"请求 {url} 返回 HTTP 200，但去 HTML 标签后正文仅 {len(plain)} 字，疑似前端 SPA 动态渲染或跳转页。",
+                            url,
+                            "用浏览器（或轨道 6 真机点击）人工核对《隐私政策》正文 8 项必查要素（主体四一致、联系方式/投诉、生效日期、DCloud 声明、三方 SDK 目录、注销、未成年人、自启动/剪贴板说明）。",
+                            skeptic_verified=True,
+                            manual_check=f"在浏览器打开 {url} 对照 references/checklist-yingyongbao.md 逐项核对正文 8 要素。",
+                        )
+                    else:
+                        missing_elems = audit_privacy_policy_text(plain)
+                        if missing_elems:
+                            add_finding(
+                                "UNI-URL",
+                                "yingyongbao",
+                                "工信部337号文 / 应用宝隐私规范 - 《隐私政策》正文必备要素核查",
+                                "confirmed",
+                                "likely",
+                                f"隐私政策正文疑似缺少 {len(missing_elems)} 项应用宝必查要素：{', '.join(missing_elems)}",
+                                loc,
+                                f"抓取 {url} 可见正文（{len(plain)} 字）未检索到以下关键要素：{', '.join(missing_elems)}。应用宝高频在 URL 可打开时仍因正文缺 DCloud 声明/三方 SDK 目录/联系方式/生效日期/注销/未成年人条款驳回。",
+                                f"{url} | 缺失: {', '.join(missing_elems)}",
+                                "核实缺失项是否放在二级链接或图片中；若确有缺漏，按 references/checklist-yingyongbao.md 补齐《隐私政策》正文并更新生效日期。",
+                                skeptic_verified=False,
+                            )
         else:
             add_finding(
                 "UNI-URL",
                 "both",
-                "隐私/协议链接连通性核验",
+                "隐私/协议链接连通性与正文要素核验",
                 "unconfirmed",
                 "watch",
-                f"尚未实测协议链接连通性：{url}",
+                f"尚未实测协议链接连通性与正文要素：{url}",
                 loc,
-                "本次运行未开启 --check-urls，未执行真实 HTTP 探测。",
+                "本次运行未开启 --check-urls，未执行真实 HTTP 探测与隐私政策正文 6 要素核查。",
                 url,
-                "加 --check-urls 重跑脚本，或手工在浏览器确认返回 HTTP 200 且正文含 DCloud 与全部三方 SDK 声明。",
+                "加 --check-urls 重跑脚本，或手工在浏览器确认返回 HTTP 200 且正文含主体、联系方式、生效日期、DCloud 与全部三方 SDK 声明。",
                 skeptic_verified=True,
-                manual_check=f"curl -I '{url}' 核验返回 200 并人工核对协议正文。",
+                manual_check=f"curl -I '{url}' 核验返回 200 并人工核对协议正文 8 要素。",
             )
 
     # --- 5. 显式保留静态无法判定的 unconfirmed 项 ---
