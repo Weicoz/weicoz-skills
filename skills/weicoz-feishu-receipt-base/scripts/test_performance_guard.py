@@ -49,7 +49,7 @@ class PerformanceChecks(unittest.TestCase):
 
     def test_negative_received_is_rejected(self):
         data = self.happy()
-        data["assignment"][-1].update(received=-200, performance="-666.00")
+        data["assignment"][-1].update(received=-200, performance="-4.00")
         with self.assertRaisesRegex(CheckError, "重复扣减"):
             check(data, "2026-10")
 

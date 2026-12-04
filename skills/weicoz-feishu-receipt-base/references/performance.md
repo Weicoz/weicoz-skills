@@ -44,8 +44,8 @@ lark-cli base +field-list --as user --base-token <BASE_TOKEN> --table-id <ASSIGN
 
 历史公式把 `Σ待返渠道款 + Σ待转莞云` 全额扣进公司级行。那是**累计余额**，不是当月新增应付，会跨月重复扣：
 
-- 9 月：到账 [redacted] −（[redacted] + [redacted]）= [redacted]，恰好对得上。
-- 10 月：到账 [redacted] −（3,000 + [redacted]）= **−[redacted]**。
+- 某些历史月份到账与累计欠款恰好相抵，看起来正常。
+- 当月到账较小、累计待返/待转较大时，公司级行会被重复扣成负数。
 
 只要当月到账小于累计欠款，公司级行必然为负。处理顺序：
 
