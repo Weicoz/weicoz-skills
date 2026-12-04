@@ -1,9 +1,10 @@
 ---
 name: weicoz-app-review-preflight
-version: 1.0.0
+version: 1.1.0
 description: >
   面向 App Store（iOS）与腾讯应用宝（安卓，重点适配 uni-app 云打包/离线打包）的多仓联合 AI 上架预审全流程。
   自动探测并按需拉取安装缺失的开源预审仓库与工具（greenlight、asc、truongduy2611/app-store-preflight-skills、devsemih/appstore-review-skill、MobSF、Midscene、mobile-mcp、可选 camille），
+  真机实测与排障优先委派 `weicoz-pinky-phone`（无 Pinky 时回退 `mobile-mcp`），
   明确告知用户需准备的环境与提审材料，一次跑完全量静态配置、成品 IPA/APK 二进制、动态隐私合规与纯视觉全角落 UI 巡检，经 Skeptic 反证去重后，为每条风险输出具体原因、平台条款号、硬证据与修复动作，彻底杜绝平台“挤牙膏式”多轮驳回。
   适用于：App Store / 应用宝提交前自检、连续被拒原因全量排查、uni-app 双端上架合规检查、AI 自动巡检 App 界面角落、起草拒审申诉与审核备注。
 ---
@@ -31,8 +32,8 @@ description: >
 |---|---|---|---|
 | **macOS + Homebrew + Git + Python 3.10+ + Node.js 20+** | 运行 `greenlight`、`asc`、静态脚本、`Midscene`、`mobile-mcp` | 全轨道基础 | 必需 |
 | **Docker Desktop（或 OrbStack / Colima）** | 一键运行 `MobSF` 静态扫描 `.apk` 与 `.ipa` | 轨道 3（包体安全/权限） | 强烈推荐 |
-| **Android `adb` + 真机（开 USB 调试）或模拟器** | `Midscene` / `mobile-mcp` 安卓全角落巡检与 `logcat` 日志 | 轨道 6（Android UI 巡检） | UI 巡检必需 |
-| **Xcode + iOS Simulator**（真机终验需 USB 信任） | iOS 全角落视觉巡检、iPad 适配检查与崩溃日志 | 轨道 6（iOS UI 巡检） | iOS UI 巡检必需 |
+| **真机操控通道（二选一）**：已接通 **Pinky**（委派 `weicoz-pinky-phone`）或 **Android `adb` / iOS USB + `mobile-mcp`** | 真机打开 App、点击遍历、冷启动隐私弹窗复核、截图排障与实时日志 | 轨道 6（真机巡检） | 真机巡检必需 |
+| **Xcode + iOS Simulator**（含 iPhone 与 iPad Air 机型） | iOS 全角落视觉巡检与 iPad 兼容布局检查（避开真机 WDA 签名折腾） | 轨道 6（iOS 模拟器巡检） | iOS UI 巡检必需 |
 | **视觉模型 API Key**（如 OpenAI / Gemini / Qwen-VL） | 驱动 `Midscene.js` 纯视觉断言（环境变量配置，不写进仓库） | 轨道 6（纯视觉断言） | UI 巡检必需 |
 | **已 Root 安卓测试机或模拟器**（仅本地抓隐私调用栈时需要） | 运行 `camille`（锁 `frida==16.0.0`）复现同意隐私前 SDK 偷采 | 轨道 5 备选（无则用官方检测报告） | 可选 |
 
@@ -153,9 +154,10 @@ docker run -d --name weicoz-mobsf -p 127.0.0.1:8000:8000 opensecurity/mobile-sec
 
 ### 轨道 6：双端全角落 AI 视觉 + 交互巡检（有真机/模拟器时必跑）
 
-**执行策略（省坑最优路线）**：
-- **Android 全角落遍历**：优先 **`Midscene.js` (`@midscene/android`) + ADB**（纯视觉无视 uni-app WebView/nvue 边界，自动出带红框标注的 HTML 回放报告），辅以 **`mobile-mcp`** 清缓存重装与抓 `logcat` 崩溃栈。
-- **iOS 全角落遍历**：先在 **Xcode iOS Simulator（至少 iPhone + iPad Air 两种尺寸）** 上用 **`mobile-mcp` + `Midscene.js`** 跑完黄金路径与全 Tab 探索（避开真机 WDA 证书签名折腾），真机仅用 **`mobile-mcp`** 做支付/微信登录/系统权限弹窗终验与崩溃日志采集。
+**执行策略（真机优先委派 `weicoz-pinky-phone`）**：
+- **真机实测与交互巡检（Android / iPhone）**：若本机已挂载并连通 **`weicoz-pinky-phone`**（`preflight-env.sh --check` 显示 Pinky 就绪），**真机操作直接委派 `weicoz-pinky-phone`**（按其流程 `doctor` → `connect` → `phone_launch` → `phone_observe`/点按/截屏 → 结束后 `phone_release`），无需额外配置 `mobile-mcp`。遇到登录验证码、2FA、系统权限/支付确认页时，严格按 `weicoz-pinky-phone` 规则执行 `phone_handoff` 交用户接管。
+- **无 Pinky 环境（纯开源回退）**：改用 **`mobile-next/mobile-mcp`** 操控双端真机/模拟器、清缓存重装与抓取 `logcat` / iOS 崩溃日志。
+- **全角落纯视觉批量巡检（双端 + iPad 适配）**：配合 **`Midscene.js`（`@midscene/android` / `@midscene/ios`）** 对 uni-app WebView/nvue 混合页做纯视觉 `aiAssert` 并导出带红框标注的 HTML 回放报告；iOS 批量遍历优先在 **Xcode Simulator（iPhone + iPad Air）** 跑完以避开真机 WDA 签名折腾，真机仅做支付/第三方登录/系统弹窗终验。
 - **单步必检视觉与行为断言（审核员黄金路径 + BFS 角落探索）**：
   1. 卸载重装冷启动：是否先弹隐私弹窗？「同意」与「拒绝」按钮是否同等显著？点击「拒绝」是否优雅退出/降级而非闪退？
   2. 隐私政策 / 用户协议外链点击：能否正常打开、正文是否包含 DCloud 框架声明与完整三方 SDK 清单？

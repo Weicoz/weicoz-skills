@@ -10,7 +10,7 @@ App Store 与应用宝审核普遍采用「遇首个阻断项即停审（Fail-Fa
 2. **双端成品包离线硬检**：`RevylAI/greenlight`（`.ipa` / `.apk`）+ `MobSF`（Docker REST API），解决 uni-app 云打包无本地 Xcode/Gradle 工程的盲区。
 3. **App Store 最新条款 + 中国区规则**：`rorkai/App-Store-Connect-CLI`（`asc`）+ `truongduy2611/app-store-preflight-skills`（含 `2026-10-16` 新规与 `china_storefront.md`）+ `devsemih/appstore-review-skill`（ITMS `.ipa` 检查与申诉模板）。
 4. **应用宝动态隐私防线**：优先解析 DCloud「uni隐私合规检测」/ 腾讯优测（UTest）报告回溯源码；本地有 Root 安卓机或模拟器时，支持隔离安装 `zhengjim/camille`（锁定 `frida==16.0.0` 规避 Frida 17 崩溃）。
-5. **纯视觉全角落 UI 巡检**：`web-infra-dev/midscene`（纯视觉 VLM，无视 uni-app WebView/nvue 边界）+ `mobile-next/mobile-mcp`（Mac 最稳双端真机/模拟器操控与崩溃日志抓取）。
+5. **纯视觉全角落 UI 巡检**：`web-infra-dev/midscene`（纯视觉 VLM，无视 uni-app WebView/nvue 边界）+ 真机优先委派 `weicoz-pinky-phone`（无 Pinky 时回退 `mobile-next/mobile-mcp`）。
 
 ## 快速使用
 

@@ -113,7 +113,27 @@ check_all() {
   if [[ -x "$TOOLS_DIR/mobile-mcp-runner/node_modules/.bin/mobile-mcp" ]]; then
     status_line "mobile-next/mobile-mcp (Track 6)" "OK" "$TOOLS_DIR/mobile-mcp-runner"
   else
-    status_line "mobile-next/mobile-mcp (Track 6)" "MISSING" "可用 --install ui 安装"
+    status_line "mobile-next/mobile-mcp (Track 6)" "MISSING" "无 Pinky 时可用 --install ui 安装"
+  fi
+
+  local skill_parent
+  skill_parent="$(cd "$(dirname "$0")/../.." && pwd -P)"
+  local pinky_script=""
+  for cand in \
+    "${HOME}/.agents/skills/weicoz-pinky-phone/scripts/pinky_call.py" \
+    "${SKILL_TIERS_HOME:-$HOME/.agents/skill-tiers}/library/weicoz-pinky-phone/scripts/pinky_call.py" \
+    "${skill_parent}/weicoz-pinky-phone/scripts/pinky_call.py"; do
+    if [[ -f "$cand" ]]; then
+      pinky_script="$cand"
+      break
+    fi
+  done
+  if [[ -n "$pinky_script" && -d "/Applications/Pinky.app" ]]; then
+    status_line "weicoz-pinky-phone 真机通道 (Track 6)" "OK" "已就绪（真机实测优先委派）"
+  elif [[ -n "$pinky_script" ]]; then
+    status_line "weicoz-pinky-phone 真机通道 (Track 6)" "OPT" "Skill 已找到，未检测到 /Applications/Pinky.app"
+  else
+    status_line "weicoz-pinky-phone 真机通道 (Track 6)" "OPT" "未安装（真机可回退 mobile-mcp）"
   fi
 
   printf '\n=== 关键环境变量 ===\n'

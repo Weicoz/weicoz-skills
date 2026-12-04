@@ -14,8 +14,9 @@
 | 轨道 4 | [`truongduy2611/app-store-preflight-skills`](https://github.com/truongduy2611/app-store-preflight-skills) | MIT | 同步至 **Apple 2026-10-16 指南**，按 10 类 App 拆分，**内置 `china_storefront.md` 中国区商店规则** | `git clone` 至 `$APP_REVIEW_TOOLS_DIR/app-store-preflight-skills` | 纯 Markdown 规则，Xcode 目录检查由 AI 映射到 uni-app 结构 |
 | 轨道 5 主 | DCloud「uni隐私合规检测」 / 腾讯优测（UTest） | 官方服务 | 直接对齐工信部 164/337 号文与应用宝机审口径，精准抓云打包 APK 同意前偷采堆栈 | 用户于官网/开放平台上传 `.apk` 导出报告交给本 Skill 解析 | 闭源云测；作为发布前权威门禁，与开源工具互补 |
 | 轨道 5 备 | [`zhengjim/camille`](https://github.com/zhengjim/camille) | 无协议（仅本地自测） | 黑盒动态 Hook 云打包 APK，定位「未同意前哪个 SDK 偷采 IMEI/OAID/MAC/应用列表」 | `git clone` 至 `$APP_REVIEW_TOOLS_DIR/camille` + 独立 venv **严格锁定 `frida==16.0.0 frida-tools==12.0.0`** | **Frida 17+ 必崩（Issue `#55`）**；需 Root 真机/模拟器与同版本 `frida-server`；漏检 Native JNI |
-| 轨道 6 主 | [`web-infra-dev/midscene`](https://github.com/web-infra-dev/midscene) | MIT | 字节 Web Infra 出品，纯视觉 VLM 驱动，**天然通吃 uni-app WebView/nvue/H5 混合页**，原生 `aiAssert` 与 HTML 截图报告 | `npm` / `npx` 安装 `@midscene/android`、`@midscene/ios` | Android 走 ADB 极稳；iOS 真机 WDA 签名折腾，**优先在 Xcode iOS Simulator 跑全量**；控制截图步数与 VLM 模型成本 |
-| 轨道 6 辅 | [`mobile-next/mobile-mcp`](https://github.com/mobile-next/mobile-mcp) | Apache-2.0 | Mac 最省心双端真机/模拟器 MCP，负责卸载重装、交互探索、真机终验与 `logcat`/iOS 崩溃日志 | `npx @mobilenext/mobile-mcp@latest install` | **Issue `#140`**：高分辨率真机截图连续回传易超上下文，须控制单轮截图数量或缩放 |
+| 轨道 6 真机首选 | 本仓技能 **`weicoz-pinky-phone`**（Pinky + Magpie MCP） | 同本仓 | 操控已接通的真实 Android / iPhone：打开 App、冷启动弹窗核对、点按遍历、截图排障与人工接管（不复制其脚本，直接委派） | 本机挂载 `weicoz-pinky-phone` 并配好 `PINKY_EASYTIER_ADB`（可选） | 仅适用于已安装 Pinky 环境；无 Pinky 时无缝回退 `mobile-mcp` |
+| 轨道 6 视觉主力 | [`web-infra-dev/midscene`](https://github.com/web-infra-dev/midscene) | MIT | 字节 Web Infra 出品，纯视觉 VLM 驱动，**天然通吃 uni-app WebView/nvue/H5 混合页**，原生 `aiAssert` 与 HTML 截图报告 | `npm` / `npx` 安装 `@midscene/android`、`@midscene/ios` | Android 走 ADB 极稳；iOS 真机 WDA 签名折腾，**优先在 Xcode iOS Simulator 跑全量**；控制截图步数与 VLM 模型成本 |
+| 轨道 6 开源回退 | [`mobile-next/mobile-mcp`](https://github.com/mobile-next/mobile-mcp) | Apache-2.0 | 无 Pinky 时的跨端真机/模拟器 MCP，负责卸载重装、交互探索、真机终验与 `logcat`/iOS 崩溃日志 | `npx @mobilenext/mobile-mcp@latest install` | **Issue `#140`**：高分辨率真机截图连续回传易超上下文，须控制单轮截图数量或缩放 |
 
 ---
 

@@ -1,6 +1,6 @@
 ---
 name: weicoz-pinky-phone
-version: 1.0.0
+version: 1.1.0
 description: >
   用 Pinky 操作真实手机（Android / iPhone）：打开 App、点按、输入、读屏、截图排障、
   转账前填单；经 Magpie MCP hub 调用 pinky__* 工具。适用于“用 Pinky 操作手机”
@@ -101,5 +101,4 @@ USB → 同网 Wi-Fi → EasyTier。内网 IP 从手机 `wlan0` 实时读取；�
 
 - `MAGPIE_HUB_URL`：默认 `http://127.0.0.1:3425/mcp/magpie/hub/codex`。
 - `PINKY_ADB`：默认 `/Applications/Pinky.app/Contents/Helpers/adb`。
-- `PINKY_EASYTIER_ADB`：EasyTier 回退地址，默认 `10.144.144.10:5555`。
-  这是 EasyTier 虚拟地址，不随物理网段变化；内网地址不配置。
+- `PINKY_EASYTIER_ADB`：可选的 EasyTier 回退地址（格式 `<虚拟IP:端口>`），留空则跳过 EasyTier 回退；真实值请配置在本机 `~/.zsh_secrets` 等环境变量中，不写进仓库；内网 Wi-Fi 地址由 `wlan0` 实时发现，不写死。

@@ -169,7 +169,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-verify`](skills/weicoz-verify/) | 1.5.1 | 通用验证约定：唯一结论行、快检与全检两档、修复上限、评分配置防改、证据留存、接入方式（含先观察后强制的硬门禁）、四级验证状态、证据与防自评；按项目类型选适配器（Cocos、Web、自建）；Web 适配器 web-verify.mjs |
 | [`weicoz-govern`](skills/weicoz-govern/) | 1.2.1 | 长期项目定期体检：AGENTS.md 体积、零断言端到端流程与缺功能地图、文档死链与疑似过期、孤儿测试与假测试、worktree 清理候选；规则严进常删，删除前必须列清单确认（retro 的补充） |
 | [`weicoz-implement-verified`](skills/weicoz-implement-verified/) | 1.4.0 | 照 Matt implement / implement-spec 原文执行，前置测试频率纪律，收尾必跑全检，审查用 weicoz-code-review，收尾跑项目验证命令交证据 |
-| [`weicoz-app-review-preflight`](skills/weicoz-app-review-preflight/) | 1.0.0 | App Store（iOS）与应用宝（安卓，重点适配 uni-app）多仓联合 AI 上架预审：自动探测并按需拉取安装缺失工具、6 轨全量扫描（配置/IPA/APK/ASC/隐私/纯视觉 UI）、Skeptic 反证与强制原因证据输出 |
+| [`weicoz-app-review-preflight`](skills/weicoz-app-review-preflight/) | 1.1.0 | App Store（iOS）与应用宝（安卓，重点适配 uni-app）多仓联合 AI 上架预审：自动探测并按需拉取安装缺失工具、6 轨全量扫描（配置/IPA/APK/ASC/隐私/纯视觉 UI，真机优先委派 `weicoz-pinky-phone`）、Skeptic 反证与强制原因证据输出 |
 
 #### 浏览器与信息获取
 
@@ -187,7 +187,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-free-token-checkin`](skills/weicoz-free-token-checkin/) | 1.0.1 | 每日签到 AI 免费额度：运行 Magpie 签到、回读每日额度与余额，区分自动发放、网页签到、客户端签到；不代登录 |
 | [`weicoz-magpie-sync`](skills/weicoz-magpie-sync/) | 1.0.0 | 同步本地与远端 Magpie 配置，使用同一 WebDAV 账号的独立目录备份，密钥只存本机密钥库 |
 | [`weicoz-mac-procmon`](skills/weicoz-mac-procmon/) | 1.0.0 | 查本机 CPU / 内存 / 磁盘异常，做进程归因与告警排查 |
-| [`weicoz-pinky-phone`](skills/weicoz-pinky-phone/) | 1.0.0 | 用 Pinky 操作真机：MCP 客户端、预检、审批与接管、读屏兜底、转账边界 |
+| [`weicoz-pinky-phone`](skills/weicoz-pinky-phone/) | 1.1.0 | 用 Pinky 操作真机：MCP 客户端、预检、审批与接管、读屏兜底、转账边界（EasyTier 地址改走环境变量，零硬编码） |
 | [`weicoz-abc-enterprise-transfer`](skills/weicoz-abc-enterprise-transfer/) | 1.0.0 | 农行企业掌银单笔转账填单到最终确认页；不代点最终确定，不代输密码、验证码和 Key宝 |
 | [`weicoz-mac-rescue`](skills/weicoz-mac-rescue/) | 1.0.0 | 卡顿与磁盘满的现场急救：swap 吃盘、僵尸启动项、进程泄漏、系统进程误判 |
 | [`weicoz-harness-config-sync`](skills/weicoz-harness-config-sync/) | 2.0.5 | 同步 Codex / DSH / agy / Kimi Code 与可选 Shell 配置，支持预览、冲突保护、设备覆盖与回滚 |

@@ -13,7 +13,6 @@ import urllib.request
 
 DEFAULT_URL = "http://127.0.0.1:3425/mcp/magpie/hub/codex"
 DEFAULT_ADB = "/Applications/Pinky.app/Contents/Helpers/adb"
-DEFAULT_ET_ADB = "10.144.144.10:5555"
 APPROVAL_RE = re.compile(r"approval_id:\s*(\S+)")
 
 
@@ -194,9 +193,9 @@ def pick_channel(adb):
         keep_only(adb, usb[0])
         return usb[0], "USB"
 
-    fallback = os.environ.get("PINKY_EASYTIER_ADB", DEFAULT_ET_ADB)
+    fallback = os.environ.get("PINKY_EASYTIER_ADB", "").strip()
     base = next((device for device in devices if ":" in device), None)
-    if base is None and connect_adb(adb, fallback):
+    if base is None and fallback and connect_adb(adb, fallback):
         base = fallback
 
     if base:
@@ -211,12 +210,17 @@ def pick_channel(adb):
                     return wifi, "WiFi"
                 adb_run(adb, "disconnect", wifi, timeout=10)
 
-        if base != fallback and connect_adb(adb, fallback):
+        if fallback and base != fallback and connect_adb(adb, fallback):
             base = fallback
         if base in adb_devices(adb):
             keep_only(adb, base)
-            return base, "EasyTier" if base == fallback else "adb"
+            return base, "EasyTier" if (fallback and base == fallback) else "adb"
 
+    if not fallback:
+        raise RuntimeError(
+            "没有可用 adb 通道：USB 与已连 Wi-Fi 不可达，且未配置 PINKY_EASYTIER_ADB"
+            "（如需 EasyTier 回退，请设置 export PINKY_EASYTIER_ADB=\"<虚拟IP:端口>\"）"
+        )
     raise RuntimeError("没有可用 adb 通道：USB、内网 Wi-Fi 和 EasyTier 都不可达")
 
 
@@ -271,6 +275,7 @@ def selftest():
     assert sse_data('event: message\ndata: {"a": 1}\n') == '{"a": 1}'
     assert render({"content": [{"type": "text", "text": "hi"}]}) == "hi"
     assert render({"content": [{"type": "image"}]}) == "[image]"
+    assert not hasattr(sys.modules[__name__], "DEFAULT_ET_ADB")
     print("selftest ok")
     return 0
 
