@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **91 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **93 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -187,6 +187,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-magpie-sync`](skills/weicoz-magpie-sync/) | 1.0.0 | 同步本地与远端 Magpie 配置，使用同一 WebDAV 账号的独立目录备份，密钥只存本机密钥库 |
 | [`weicoz-mac-procmon`](skills/weicoz-mac-procmon/) | 1.0.0 | 查本机 CPU / 内存 / 磁盘异常，做进程归因与告警排查 |
 | [`weicoz-pinky-phone`](skills/weicoz-pinky-phone/) | 1.0.0 | 用 Pinky 操作真机：MCP 客户端、预检、审批与接管、读屏兜底、转账边界 |
+| [`weicoz-abc-enterprise-transfer`](skills/weicoz-abc-enterprise-transfer/) | 1.0.0 | 农行企业掌银单笔转账填单到最终确认页；不代点最终确定，不代输密码、验证码和 Key宝 |
 | [`weicoz-mac-rescue`](skills/weicoz-mac-rescue/) | 1.0.0 | 卡顿与磁盘满的现场急救：swap 吃盘、僵尸启动项、进程泄漏、系统进程误判 |
 | [`weicoz-harness-config-sync`](skills/weicoz-harness-config-sync/) | 2.0.5 | 同步 Codex / DSH / agy / Kimi Code 与可选 Shell 配置，支持预览、冲突保护、设备覆盖与回滚 |
 | [`weicoz-skill-tiers`](skills/weicoz-skill-tiers/) | 1.7.0 | skill 分层：L1 常驻、L2 短描述桩、L3 领域 Hub 收纳且可手动 /name 调用；含 status 健康检查、sources 挂源盘点、stats 使用次数与常用度统计 |
