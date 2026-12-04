@@ -89,24 +89,30 @@ STRONG_LOGIN_CLUE_RE = re.compile(
     r"(?:\buni\.login\s*\(|\bplus\.oauth\b|pages/login|['\"][^'\"]*login\.vue['\"]|\bsignIn\s*\(|\bloginBy[A-Z])",
     re.I,
 )
-APP_EXIST_CHECK_RE = re.compile(r"(?:\bisApplicationExist\b|\bcheckApplicationExist\b|\bcanOpenURL\b)")
+APP_EXIST_CHECK_RE = re.compile(
+    r"(?:\bisApplicationExist\b|\bcheckApplicationExist\b|\bcanOpenURL\b|\bisAppExist\b|\bnativeClient\b)"
+)
 APP_QUIT_RE = re.compile(r"\bplus\.runtime\.quit\s*\(")
 ITMS_SERVICES_RE = re.compile(r"itms-services://", re.I)
+IOS_WGT_INSTALL_RE = re.compile(r"\bplus\.runtime\.install\s*\(")
 IOS_INAPP_UPDATE_RE = re.compile(
-    r"\bplus\.runtime\.install\s*\(|(?:检查更新|发现新版本|下载最新版本|版本更新).{0,24}(?:downloadFile|openURL|\.apk|\.wgt)",
+    r"(?:检查更新|发现新版本|下载最新版本|版本更新).{0,24}(?:downloadFile|openURL|\.apk|\.wgt)",
     re.I,
 )
 IOS_REDEEM_CODE_RE = re.compile(r"(?:兑换码|激活码|卡密|redeemCode|activationCode)", re.I)
 CLIPBOARD_READ_RE = re.compile(r"\buni\.getClipboardData\s*\(")
 SENSOR_API_RE = re.compile(r"\buni\.(?:onAccelerometerChange|startAccelerometer|onGyroscopeChange|startGyroscope)\s*\(")
 UNIAPP_X_PRIVACY_RE = re.compile(r"(?:agreePrivacyAuthorization|\buni\.getPrivacySetting\s*\()")
-PRIVACY_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+")
+PRIVACY_URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.I)
 ANCHOR_TAG_RE = re.compile(r'<a\b[^>]*href\s*=\s*["\']([^"\']+)["\'][^>]*>(.*?)</a>', re.I | re.S)
 LOCAL_HREF_RE = re.compile(r'href\s*=\s*["\']([^"\']+)["\']', re.I)
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 
-COND_DIRECTIVE_RE = re.compile(
-    r"^(?://|/\*|<!--)\s*#(ifdef|ifndef|endif)\b(?:\s+([A-Za-z0-9_|\-\s]+?))?\s*(?:\*/|-->)?$"
+COND_LINE_PREFIX_RE = re.compile(r"^(?://|/\*|<!--)\s*#(ifdef|ifndef|endif)\b(.*)$")
+VALID_COND_EXPR_RE = re.compile(r"^[A-Za-z0-9_\-]+(?:\s*\|\|\s*[A-Za-z0-9_\-]+)*$")
+INLINE_HTML_COND_RE = re.compile(r"<!--\s*#(ifdef|ifndef|endif)\b(.*?)-->")
+SINGLE_LINE_HTML_WRAP_RE = re.compile(
+    r"^\s*(?:<(?!!--)[^>]+>\s*)*<!--\s*#(ifdef|ifndef)\b(.*?)-->(?:(?!<!--\s*#(?:ifdef|ifndef|endif)\b).)*<!--\s*#endif\s*-->(?:\s*</[^>]+>)*\s*$"
 )
 IOS_PLATFORM_TAGS = {"APP-IOS", "APP-PLUS", "APP", "APP-VUE", "APP-NVUE", "APP-PLUS-NVUE"}
 ANDROID_PLATFORM_TAGS = {"APP-ANDROID", "APP-PLUS", "APP", "APP-VUE", "APP-NVUE", "APP-PLUS-NVUE"}
@@ -122,15 +128,36 @@ SENSITIVE_IOS_BG_MODES = {
 }
 PRIVACY_POLICY_REQUIRED_CHECKS: list[tuple[str, re.Pattern[str]]] = [
     ("DCloud / uni-app 底座说明", re.compile(r"dcloud|uni-?app|5\+\s*app|wap2app|数字天堂", re.I)),
-    ("第三方 SDK 清单", re.compile(r"第三方\s*sdk|sdk\s*目录|sdk\s*清单|接入的第三方|第三方共享", re.I)),
+    ("第三方 SDK 清单", re.compile(r"第三方\s*sdk|sdk\s*(?:目录|清单|列表|说明)|接入的第三方|第三方共享|合作方", re.I)),
     (
         "联系方式 / 投诉举报渠道",
         re.compile(r"联系我们|联系方式|投诉|举报|个人信息保护负责人|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
     ),
-    ("发布 / 生效 / 更新日期", re.compile(r"(?:生效|更新|发布)日期|(?:生效|更新)时间")),
+    ("发布 / 生效 / 更新日期", re.compile(r"(?:生效|更新|发布)日期|(?:生效|更新)时间|(?:更新|生效|发布)于|版本日期")),
     ("账号注销与处理时限", re.compile(r"注销|删除账号|15\s*个?工作日")),
     ("未成年人 / 儿童隐私条款", re.compile(r"未成年人|儿童|14\s*周岁|十四周岁")),
+    (
+        "申请权限及用途清单",
+        re.compile(r"权限清单|权限列表|系统权限|申请.{0,6}权限|权限说明|调用.{0,6}权限|权限及用途|\bpermissions?\b", re.I),
+    ),
 ]
+ANDROID_PERM_NAME_RE = re.compile(r"android\.permission\.([A-Z0-9_]+)")
+ANDROID_PERM_POLICY_KEYWORDS: dict[str, tuple[str, re.Pattern[str]]] = {
+    "CAMERA": ("相机", re.compile(r"相机|摄像头|拍照|\bcamera\b", re.I)),
+    "ACCESS_FINE_LOCATION": ("定位/位置", re.compile(r"位置|定位|地理|\bgps\b|\blocation\b", re.I)),
+    "ACCESS_COARSE_LOCATION": ("定位/位置", re.compile(r"位置|定位|地理|\bgps\b|\blocation\b", re.I)),
+    "ACCESS_BACKGROUND_LOCATION": ("后台定位", re.compile(r"后台.{0,4}(?:位置|定位)|持续定位|background.{0,8}location", re.I)),
+    "READ_PHONE_STATE": ("设备信息/电话状态", re.compile(r"设备信息|设备标识|设备识别|电话状态|\bimei\b|\boaid\b|android\s*id|read_phone_state", re.I)),
+    "WRITE_EXTERNAL_STORAGE": ("存储/相册", re.compile(r"存储|相册|照片|读写.{0,4}文件|外部存储|\bstorage\b", re.I)),
+    "READ_EXTERNAL_STORAGE": ("存储/相册", re.compile(r"存储|相册|照片|读取.{0,4}文件|外部存储|\bstorage\b", re.I)),
+    "READ_MEDIA_IMAGES": ("相册/图片", re.compile(r"相册|照片|图片|媒体文件|read_media_images", re.I)),
+    "READ_MEDIA_VIDEO": ("相册/视频", re.compile(r"相册|视频|媒体文件|read_media_video", re.I)),
+    "RECORD_AUDIO": ("麦克风/录音", re.compile(r"麦克风|录音|语音|\bmicrophone\b|record_audio", re.I)),
+    "READ_CONTACTS": ("通讯录", re.compile(r"通讯录|联系人|\bcontacts\b", re.I)),
+    "QUERY_ALL_PACKAGES": ("应用安装列表", re.compile(r"应用列表|已安装应用|软件安装列表|query_all_packages", re.I)),
+    "RECEIVE_BOOT_COMPLETED": ("自启动/关联启动", re.compile(r"自启动|关联启动|开机启动", re.I)),
+    "SYSTEM_ALERT_WINDOW": ("悬浮窗", re.compile(r"悬浮窗|浮窗|system_alert_window", re.I)),
+}
 
 
 def strip_jsonc(raw: str) -> str:
@@ -446,33 +473,169 @@ def find_line(project_dir: Path, path: Path, keyword: str, is_json_key: bool = F
     return f"{rel}:{fallback_line}" if fallback_line else rel
 
 
-def compute_line_platforms(raw_lines: list[str]) -> list[tuple[bool, bool]]:
+def _eval_cond_scope(kind: str, raw_expr: str, parent_ios: bool, parent_and: bool) -> tuple[bool, bool]:
+    """解析 #ifdef/#ifndef 表达式；遇无法识别表达式继承父作用域以保证嵌套栈平衡。"""
+    expr = re.sub(r"(?:\*/|-->)\s*$", "", raw_expr).strip()
+    if not expr or not VALID_COND_EXPR_RE.match(expr):
+        return (parent_ios, parent_and)
+    tags = {t.strip().upper() for t in expr.split("||") if t.strip()}
+    if not tags or not any(t.startswith(KNOWN_PLATFORM_PREFIXES) for t in tags):
+        return (parent_ios, parent_and)
+    if kind == "ifdef":
+        tag_ios = bool(tags & IOS_PLATFORM_TAGS)
+        tag_and = bool(tags & ANDROID_PLATFORM_TAGS)
+    else:
+        tag_ios = not bool(tags & IOS_PLATFORM_TAGS)
+        tag_and = not bool(tags & ANDROID_PLATFORM_TAGS)
+    return (parent_ios and tag_ios, parent_and and tag_and)
+
+
+def _find_multiline_comment_lines(raw_text: str, ext: str) -> set[int]:
+    """返回严格位于多行 /* ... */ 或 <!-- ... --> 块注释内的 1-based 行号集合（单行注释除外）。"""
+    masked: set[int] = set()
+
+    def mark_c_multiline(segment: str, base_line: int) -> None:
+        i = 0
+        n = len(segment)
+        quote: str | None = None
+        escape = False
+        prev_char: str | None = None
+        prev_word = ""
+        cur_line = base_line
+        while i < n:
+            ch = segment[i]
+            if quote is not None:
+                if ch == "\n":
+                    cur_line += 1
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == quote:
+                    quote = None
+                    prev_char = ch
+                    prev_word = ""
+                elif ch == "\n" and quote in ("'", '"'):
+                    quote = None
+                    prev_char = None
+                    prev_word = ""
+                i += 1
+                continue
+            if ch == "/" and i + 1 < n and segment[i + 1] == "/":
+                while i < n and segment[i] != "\n":
+                    i += 1
+                continue
+            if ch == "/" and i + 1 < n and segment[i + 1] == "*":
+                close_idx = segment.find("*/", i + 2)
+                if close_idx == -1:
+                    break
+                block = segment[i : close_idx + 2]
+                nl_cnt = block.count("\n")
+                if nl_cnt > 0:
+                    for ln in range(cur_line, cur_line + nl_cnt + 1):
+                        masked.add(ln)
+                    cur_line += nl_cnt
+                i = close_idx + 2
+                continue
+            if ch == "/":
+                can_start_regex = (
+                    prev_char is None
+                    or prev_char in REGEX_PRECEDING_CHARS
+                    or prev_word in REGEX_PRECEDING_WORDS
+                )
+                if can_start_regex:
+                    regex_end = _try_consume_regex_literal(segment, i)
+                    if regex_end is not None:
+                        prev_char = "/"
+                        prev_word = ""
+                        i = regex_end
+                        continue
+            if ch in ("'", '"', "`"):
+                quote = ch
+                i += 1
+                continue
+            if ch.isalnum() or ch in ("_", "$"):
+                start = i
+                while i < n and (segment[i].isalnum() or segment[i] in ("_", "$")):
+                    i += 1
+                word = segment[start:i]
+                prev_word = word
+                prev_char = word[-1]
+                continue
+            if ch == "\n":
+                cur_line += 1
+            elif not ch.isspace():
+                prev_char = ch
+                prev_word = ""
+            i += 1
+
+    if ext in {".vue", ".nvue", ".uvue"}:
+        for m in HTML_COMMENT_RE.finditer(raw_text):
+            if "\n" in m.group(0):
+                start_ln = raw_text.count("\n", 0, m.start()) + 1
+                end_ln = start_ln + m.group(0).count("\n")
+                for ln in range(start_ln, end_ln + 1):
+                    masked.add(ln)
+        for m in SCRIPT_BLOCK_RE.finditer(raw_text):
+            base_ln = raw_text.count("\n", 0, m.start(2)) + 1
+            mark_c_multiline(m.group(2), base_ln)
+        for m in STYLE_BLOCK_RE.finditer(raw_text):
+            base_ln = raw_text.count("\n", 0, m.start(2)) + 1
+            mark_c_multiline(m.group(2), base_ln)
+    elif ext in {".js", ".ts", ".uts"}:
+        mark_c_multiline(raw_text, 1)
+    return masked
+
+
+def compute_line_platforms(
+    raw_lines: list[str],
+    masked_lines: set[int] | None = None,
+    allow_inline_html: bool = True,
+) -> list[tuple[bool, bool]]:
     """逐行跟踪 uni-app 条件编译（#ifdef / #ifndef / #endif），返回每行 (applies_ios, applies_android)。"""
     stack: list[tuple[bool, bool]] = [(True, True)]
     scopes: list[tuple[bool, bool]] = []
-    for line in raw_lines:
-        m = COND_DIRECTIVE_RE.match(line.strip())
+    skip_set = masked_lines or set()
+    for idx, line in enumerate(raw_lines, start=1):
+        if idx in skip_set:
+            scopes.append(stack[-1])
+            continue
+        stripped = line.strip()
+        if allow_inline_html:
+            single_wrap = SINGLE_LINE_HTML_WRAP_RE.match(stripped)
+            if single_wrap:
+                kind = single_wrap.group(1).lower()
+                parent_ios, parent_and = stack[-1]
+                scopes.append(_eval_cond_scope(kind, single_wrap.group(2), parent_ios, parent_and))
+                continue
+        m = COND_LINE_PREFIX_RE.match(stripped)
         if m:
             kind = m.group(1).lower()
-            expr = (m.group(2) or "").strip()
+            raw_expr = m.group(2) or ""
+            if stripped.startswith("<!--") and "-->" in raw_expr:
+                raw_expr = raw_expr.split("-->", 1)[0]
+            elif stripped.startswith("/*") and "*/" in raw_expr:
+                raw_expr = raw_expr.split("*/", 1)[0]
             if kind == "endif":
                 if len(stack) > 1:
                     stack.pop()
             else:
-                tags = {t.strip().upper() for t in expr.split("||") if t.strip()}
                 parent_ios, parent_and = stack[-1]
-                has_known_plat = any(t.startswith(KNOWN_PLATFORM_PREFIXES) for t in tags)
-                if not tags or not has_known_plat:
-                    stack.append((parent_ios, parent_and))
-                elif kind == "ifdef":
-                    tag_ios = bool(tags & IOS_PLATFORM_TAGS)
-                    tag_and = bool(tags & ANDROID_PLATFORM_TAGS)
-                    stack.append((parent_ios and tag_ios, parent_and and tag_and))
-                else:
-                    tag_ios = not bool(tags & IOS_PLATFORM_TAGS)
-                    tag_and = not bool(tags & ANDROID_PLATFORM_TAGS)
-                    stack.append((parent_ios and tag_ios, parent_and and tag_and))
+                stack.append(_eval_cond_scope(kind, raw_expr, parent_ios, parent_and))
             scopes.append(stack[-1])
+            continue
+        inline_hits = list(INLINE_HTML_COND_RE.finditer(line)) if allow_inline_html else []
+        if inline_hits:
+            line_scope = stack[-1]
+            for hit in inline_hits:
+                kind = hit.group(1).lower()
+                if kind == "endif":
+                    if len(stack) > 1:
+                        stack.pop()
+                else:
+                    parent_ios, parent_and = stack[-1]
+                    stack.append(_eval_cond_scope(kind, hit.group(2) or "", parent_ios, parent_and))
+            scopes.append(line_scope)
         else:
             scopes.append(stack[-1])
     return scopes
@@ -497,7 +660,7 @@ def inspect_png_header(path: Path) -> tuple[int | None, int | None, bool, str | 
             width, height, _bit_depth, color_type = struct.unpack(">IIBB", ihdr_body[:10])
             has_alpha = color_type in (4, 6)
             if not has_alpha:
-                for _ in range(64):
+                for _ in range(1024):
                     hdr = fh.read(8)
                     if len(hdr) < 8:
                         break
@@ -524,6 +687,23 @@ def extract_visible_text(raw_html: str) -> str:
 
 def audit_privacy_policy_text(plain_text: str) -> list[str]:
     return [label for label, pat in PRIVACY_POLICY_REQUIRED_CHECKS if not pat.search(plain_text)]
+
+
+def audit_privacy_policy_permissions(plain_text: str, declared_perms: set[str]) -> list[str]:
+    """比对 manifest.json 声明的敏感 Android 权限是否在隐私政策正文中说明。"""
+    missing: list[str] = []
+    seen_labels: set[str] = set()
+    for perm_name in sorted(declared_perms):
+        spec = ANDROID_PERM_POLICY_KEYWORDS.get(perm_name)
+        if not spec:
+            continue
+        label, pat = spec
+        if label in seen_labels:
+            continue
+        if not pat.search(plain_text):
+            seen_labels.add(label)
+            missing.append(f"{label}（{perm_name}）")
+    return missing
 
 
 def fetch_url_check(url: str, timeout: float = 8.0) -> tuple[bool, str, str]:
@@ -736,7 +916,8 @@ def audit_project(
         ios_cfg = manifest["app-ios"]
 
     has_modules_section = isinstance(app_plus.get("modules"), dict) and len(modules) > 0
-    extracted_urls: list[tuple[str, str, bool]] = []
+    extracted_urls: list[tuple[str, str, bool | None]] = []
+    declared_android_perm_names: set[str] = set()
 
     # --- 1. 应用宝 / Android 专项检查 ---
     if "yingyongbao" in platforms:
@@ -814,7 +995,9 @@ def audit_project(
                     msg_text = str(ap_data.get("message", ""))
                     anchor_hits = ANCHOR_TAG_RE.findall(msg_text)
                     urls = PRIVACY_URL_RE.findall(msg_text)
-                    local_hrefs = [h for h in LOCAL_HREF_RE.findall(msg_text) if not h.startswith(("http://", "https://"))]
+                    local_hrefs = [
+                        h for h in LOCAL_HREF_RE.findall(msg_text) if not h.strip().lower().startswith(("http://", "https://"))
+                    ]
                     if not urls and not local_hrefs:
                         add_finding(
                             "UNI-YYB",
@@ -832,18 +1015,28 @@ def audit_project(
                         )
                     else:
                         msg_loc = find_line(project_dir, privacy_path, "message", is_json_key=True)
-                        tagged_urls: dict[str, bool] = {}
+                        tagged_urls: dict[str, bool | None] = {}
                         for href, label_html in anchor_hits:
-                            clean_u = href.strip().rstrip(").,;\"'")
-                            if clean_u.startswith(("http://", "https://")):
+                            clean_u = href.strip().rstrip(").,;\"'。》）")
+                            if clean_u.lower().startswith(("http://", "https://")):
                                 label_txt = extract_visible_text(label_html)
-                                is_priv = ("隐私" in label_txt) or ("privacy" in clean_u.lower()) or ("yinsi" in clean_u.lower())
-                                tagged_urls[clean_u] = tagged_urls.get(clean_u, False) or is_priv
+                                low_u = clean_u.lower()
+                                is_priv = ("隐私" in label_txt) or ("privacy" in low_u) or ("yinsi" in low_u)
+                                if clean_u in tagged_urls:
+                                    if is_priv:
+                                        tagged_urls[clean_u] = True
+                                else:
+                                    tagged_urls[clean_u] = True if is_priv else False
                         for raw_u in urls:
                             clean_u = raw_u.rstrip(").,;\"'")
                             if clean_u not in tagged_urls:
-                                is_priv = ("privacy" in clean_u.lower()) or ("yinsi" in clean_u.lower())
-                                tagged_urls[clean_u] = is_priv
+                                low_u = clean_u.lower()
+                                if ("privacy" in low_u) or ("yinsi" in low_u):
+                                    tagged_urls[clean_u] = True
+                                elif any(tok in low_u for tok in ("terms", "agreement", "service", "user-protocol")):
+                                    tagged_urls[clean_u] = False
+                                else:
+                                    tagged_urls[clean_u] = None
                         for clean_u, is_priv in tagged_urls.items():
                             extracted_urls.append((clean_u, msg_loc, is_priv))
                         if local_hrefs and not urls:
@@ -867,18 +1060,35 @@ def audit_project(
                     second_cfg = ap_data.get("second") if isinstance(ap_data.get("second"), dict) else {}
                     second_refuse = str(second_cfg.get("buttonRefuse", "")).strip()
                     disagree_mode = ap_data.get("disagreeMode") if isinstance(ap_data.get("disagreeMode"), dict) else {}
-                    if disagree_mode.get("support") is True and disagree_mode.get("loadNativePlugins") is True:
+                    if disagree_mode.get("support") is True and disagree_mode.get("loadNativePlugins", True) is not False:
+                        explicit_lnp = "loadNativePlugins" in disagree_mode
+                        lnp_val = disagree_mode.get("loadNativePlugins")
+                        lnp_loc = (
+                            find_line(project_dir, privacy_path, "loadNativePlugins", is_json_key=True)
+                            if explicit_lnp
+                            else find_line(project_dir, privacy_path, "disagreeMode", is_json_key=True)
+                        )
+                        lnp_snippet = (
+                            f'"loadNativePlugins": {json.dumps(lnp_val, ensure_ascii=False)}'
+                            if explicit_lnp
+                            else '"loadNativePlugins": (省略，DCloud 默认 true)'
+                        )
+                        lnp_reason = (
+                            "用户拒绝隐私政策进入基本功能/仅浏览模式后，loadNativePlugins 未显式设为 false，仍会初始化原生插件并触发同意前设备信息采集，应用宝机审必拒。"
+                            if explicit_lnp
+                            else "DCloud 官方将 disagreeMode.loadNativePlugins 默认值设为 true。当前开启了 support=true 却省略 loadNativePlugins，用户拒绝隐私进入仅浏览模式时仍会加载原生插件触发同意前偷采，应用宝机审必拒。"
+                        )
                         add_finding(
                             "UNI-YYB",
                             "yingyongbao",
                             "工信部164号文 / DCloud disagreeMode 规范 - 仅浏览模式禁止加载原生插件",
                             "confirmed",
                             "blocker",
-                            "androidPrivacy.json 在 disagreeMode 下开启了 loadNativePlugins=true",
-                            find_line(project_dir, privacy_path, "loadNativePlugins", is_json_key=True),
-                            "用户拒绝隐私政策进入基本功能/仅浏览模式后，loadNativePlugins=true 仍会初始化原生插件并触发同意前设备信息采集，应用宝机审必拒。",
-                            '"loadNativePlugins": true',
-                            f'将 disagreeMode.loadNativePlugins 设为 false，确保仅浏览模式下零原生插件采集后{rebuild_phrase}。',
+                            "androidPrivacy.json 的 disagreeMode 未显式关闭 loadNativePlugins（默认 true）",
+                            lnp_loc,
+                            lnp_reason,
+                            lnp_snippet,
+                            f'在 disagreeMode 中显式配置 "loadNativePlugins": false，确保仅浏览模式下零原生插件采集后{rebuild_phrase}。',
                             skeptic_verified=True,
                             native_manifest_bound=True,
                         )
@@ -967,11 +1177,13 @@ def audit_project(
                     native_manifest_bound=True,
                 )
 
-        # Android 权限最小化扫描
+        # Android 权限最小化扫描（同步收集已声明权限名供隐私政策正文交叉比对）
         perms = android_cfg.get("permissions")
         if isinstance(perms, list):
             for perm_entry in perms:
                 entry_str = str(perm_entry)
+                for pname in ANDROID_PERM_NAME_RE.findall(entry_str):
+                    declared_android_perm_names.add(pname)
                 for perm_key, desc in HIGH_RISK_ANDROID_PERMS.items():
                     if perm_key in entry_str:
                         add_finding(
@@ -1073,7 +1285,10 @@ def audit_project(
                 icon_cand = project_dir / appstore_icon_rel.strip()
             if icon_cand.is_file():
                 w, h, has_alpha, png_err = inspect_png_header(icon_cand)
-                icon_loc = str(icon_cand.relative_to(project_dir))
+                try:
+                    icon_loc = str(icon_cand.relative_to(project_dir))
+                except ValueError:
+                    icon_loc = str(icon_cand)
                 if png_err:
                     add_finding(
                         "UNI-IOS",
@@ -1145,26 +1360,39 @@ def audit_project(
                 native_manifest_bound=True,
             )
 
-        # iOS 出口加密合规声明检查（ITSAppUsesNonExemptEncryption）
+        # iOS 出口加密合规声明检查（ITSAppUsesNonExemptEncryption，同时核查 nativeResources/ios/Info.plist 与 uni-app x）
         ios_caps = ios_cfg.get("capabilities") if isinstance(ios_cfg.get("capabilities"), dict) else {}
         ios_plists = ios_caps.get("plists") if isinstance(ios_caps.get("plists"), dict) else {}
         plistcmds_text = json.dumps(ios_cfg.get("plistcmds") or [], ensure_ascii=False)
+        native_plist_has_export = False
+        for plist_cand in (
+            project_dir / "nativeResources" / "ios" / "Info.plist",
+            src_root / "nativeResources" / "ios" / "Info.plist",
+        ):
+            if plist_cand.is_file():
+                try:
+                    if "ITSAppUsesNonExemptEncryption" in plist_cand.read_text(encoding="utf-8-sig", errors="ignore"):
+                        native_plist_has_export = True
+                        break
+                except OSError:
+                    pass
         has_export_compliance = (
             "ITSAppUsesNonExemptEncryption" in ios_plists
             or "ITSAppUsesNonExemptEncryption" in plistcmds_text
+            or native_plist_has_export
         )
-        if manifest and not is_uniapp_x and not has_export_compliance:
+        if manifest and not has_export_compliance:
             add_finding(
                 "UNI-IOS",
                 "app_store",
                 "App Store Connect 出口加密合规 - ITSAppUsesNonExemptEncryption",
                 "confirmed",
                 "watch",
-                "manifest.json 未显式声明 ITSAppUsesNonExemptEncryption",
+                "manifest.json 与 nativeResources/ios/Info.plist 均未显式声明 ITSAppUsesNonExemptEncryption",
                 str(manifest_path.relative_to(project_dir)) if manifest_path.exists() else "manifest.json",
-                "未在 ios.capabilities.plists 或 plistcmds 声明 ITSAppUsesNonExemptEncryption 时，每次上传均会在 App Store Connect 触发「缺少出口合规信息」人工确认阻断。",
+                "未在 ios.capabilities.plists、plistcmds 或 nativeResources/ios/Info.plist 声明 ITSAppUsesNonExemptEncryption 时，每次上传均会在 App Store Connect 触发「缺少出口合规信息」人工确认阻断。",
                 None,
-                '若仅使用常规 HTTPS/系统自带加密，建议在 ios.capabilities.plists 中补充 "ITSAppUsesNonExemptEncryption": false。',
+                '若仅使用常规 HTTPS/系统自带加密，建议在 ios.capabilities.plists（或 nativeResources/ios/Info.plist）中补充 "ITSAppUsesNonExemptEncryption": false。',
                 skeptic_verified=True,
                 native_manifest_bound=True,
             )
@@ -1316,6 +1544,7 @@ def audit_project(
     has_uniapp_x_privacy_api = False
     unexplained_perm_sites: list[str] = []
     ios_quit_sites: list[str] = []
+    ios_wgt_install_sites: list[str] = []
     ios_update_sites: list[str] = []
     ios_redeem_sites: list[str] = []
     clipboard_app_entry_sites: list[str] = []
@@ -1331,9 +1560,14 @@ def audit_project(
             raw_content = fpath.read_text(encoding="utf-8-sig", errors="ignore")
         except OSError:
             continue
-        line_scopes = compute_line_platforms(raw_content.splitlines())
-        content = raw_content
         ext = fpath.suffix.lower()
+        masked_lines = _find_multiline_comment_lines(raw_content, ext)
+        line_scopes = compute_line_platforms(
+            raw_content.splitlines(),
+            masked_lines=masked_lines,
+            allow_inline_html=(ext in {".vue", ".nvue", ".uvue"}),
+        )
+        content = raw_content
         if ext in {".vue", ".nvue", ".uvue"}:
             content = strip_html_comments_preserve_lines(content)
             content = strip_vue_script_and_style_block_comments(content)
@@ -1402,6 +1636,8 @@ def audit_project(
                         "彻底移除 iOS 端的 itms-services:// 链接；版本更新仅走 App Store 官方渠道。",
                         skeptic_verified=False,
                     )
+                if IOS_WGT_INSTALL_RE.search(line) and len(ios_wgt_install_sites) < 10:
+                    ios_wgt_install_sites.append(loc)
                 if IOS_INAPP_UPDATE_RE.search(line) and len(ios_update_sites) < 10:
                     ios_update_sites.append(loc)
                 if IOS_REDEEM_CODE_RE.search(line) and len(ios_redeem_sites) < 10:
@@ -1550,14 +1786,29 @@ def audit_project(
         add_finding(
             "UNI-IOS",
             "app_store",
-            "Apple Guideline 2.5.2 / 2.4.5 - iOS 禁止应用内热更新安装或检查更新弹窗",
+            "Apple Guideline 2.5.2 / 2.4.5 - iOS 禁止应用内整包下载与检查更新弹窗",
             "confirmed",
             "likely",
-            f"iOS 可达代码中检测到 {len(ios_update_sites)} 处 plus.runtime.install / 检查更新逻辑",
+            f"iOS 可达代码中检测到 {len(ios_update_sites)} 处应用内下载更新逻辑",
             ios_update_sites[0],
-            f"在 {', '.join(ios_update_sites[:3])} 等处检测到未按 #ifdef APP-ANDROID 隔离的热更新安装或应用内更新提示。iOS 端露出检查更新弹窗、下载安装包或用 wgt 更改核心功能易触 §2.5.2 拒审。",
+            f"在 {', '.join(ios_update_sites[:3])} 等处检测到未按 #ifdef APP-ANDROID 隔离的应用内更新下载逻辑。iOS 端由 App Store 负责整包更新，弹出外部下载更新入口易触 §2.5.2 拒审。",
             ", ".join(ios_update_sites[:5]),
-            "将应用内检查更新与 APK/wgt 下载安装逻辑限定在 #ifdef APP-ANDROID 内；若确需轻量提示更新，仅引导跳转 App Store 且不得用 wgt 改动审核功能。",
+            "将应用内检查更新与 APK/外部安装包下载逻辑限定在 #ifdef APP-ANDROID 内；iOS 端默认隐藏该入口（仅确需引导更新时可跳转官方 App Store 详情页 itms-apps://）。",
+            skeptic_verified=False,
+        )
+
+    if ios_wgt_install_sites:
+        add_finding(
+            "UNI-IOS",
+            "app_store",
+            "Apple Guideline 2.5.2 / 2.5.19 - iOS 端 plus.runtime.install（wgt 热更新）合规复核",
+            "confirmed",
+            "watch",
+            f"iOS 可达代码中检测到 {len(ios_wgt_install_sites)} 处 plus.runtime.install() 调用",
+            ios_wgt_install_sites[0],
+            f"在 {', '.join(ios_wgt_install_sites[:3])} 等处检测到 plus.runtime.install()。DCloud 轻量 wgt 资源热更新在不改变核心/审核功能时普遍可过审，但严禁安装 APK/外部安装包或用 wgt 动态更改已审核心功能（§2.5.2 / §2.5.19）。",
+            ", ".join(ios_wgt_install_sites[:5]),
+            "经 Skeptic 复核参数：若用于 APK 整包安装须加 #ifdef APP-ANDROID 隔离；若用于 iOS 轻量 wgt 修复，确保不修改审核核心功能且审核期无隐藏开关。",
             skeptic_verified=False,
         )
 
@@ -1621,7 +1872,7 @@ def audit_project(
             skeptic_verified=False,
         )
 
-    # --- 4. 隐私外链 HTTPS、连通性与正文 6 要素核验 ---
+    # --- 4. 隐私外链 HTTPS、连通性与正文自动核验（自动核验 7 项 + manifest 权限交叉比对 / 人工补核完整 9 项）---
     seen_urls: set[str] = set()
     for url, loc, is_privacy in extracted_urls:
         if url in seen_urls:
@@ -1644,22 +1895,58 @@ def audit_project(
         if check_urls:
             ok, detail, body = fetch_url_check(url)
             if not ok:
-                add_finding(
-                    "UNI-URL",
-                    "both",
-                    "Apple Guideline 2.1 / 5.1.1 & 应用宝隐私规范 - 隐私协议外链必须公网可访问",
-                    "confirmed",
-                    "blocker",
-                    f"隐私/协议链接访问失败（{detail}）",
-                    loc,
-                    f"实测请求 {url} 返回 {detail}，审核员点击隐私政策打不开会直接驳回。",
-                    url,
-                    "修复协议页面托管与 HTTPS 证书，确保国内外网络环境下均可稳定返回 HTTP 200。",
-                    skeptic_verified=True,
-                )
+                if detail in {"HTTP 401", "HTTP 403", "HTTP 429"}:
+                    add_finding(
+                        "UNI-URL",
+                        "both",
+                        "Apple Guideline 2.1 / 5.1.1 & 应用宝隐私规范 - 隐私协议外链返回拦截状态码（需浏览器复核是否 WAF 反爬）",
+                        "confirmed",
+                        "likely",
+                        f"隐私/协议链接返回 {detail}（疑似鉴权/WAF 拦截，待人工复核）",
+                        loc,
+                        f"脚本探测 {url} 返回 {detail}。可能是 CDN/WAF 拦截非浏览器 UA，也可能是真实鉴权限制（审核员在无登录态浏览器打不开仍会被拒）。",
+                        url,
+                        "在真实浏览器（无痕模式）打开该链接核验是否返回正常页面；若确有鉴权或地区拦截，立即放行公网访问。",
+                        skeptic_verified=False,
+                    )
+                elif detail.startswith("HTTP "):
+                    add_finding(
+                        "UNI-URL",
+                        "both",
+                        "Apple Guideline 2.1 / 5.1.1 & 应用宝隐私规范 - 隐私协议外链必须公网可访问",
+                        "confirmed",
+                        "blocker",
+                        f"隐私/协议链接访问失败（{detail}）",
+                        loc,
+                        f"实测请求 {url} 返回 {detail}，审核员点击隐私政策打不开会直接驳回。",
+                        url,
+                        "修复协议页面托管与 HTTPS 证书，确保国内外网络环境下均可稳定返回 HTTP 200。",
+                        skeptic_verified=True,
+                    )
+                else:
+                    add_finding(
+                        "UNI-URL",
+                        "both",
+                        "Apple Guideline 2.1 / 5.1.1 & 应用宝隐私规范 - 隐私协议外链探测遇工具/网络异常",
+                        "unconfirmed",
+                        "watch",
+                        f"隐私/协议链接探测异常（{detail}）",
+                        loc,
+                        f"探测 {url} 时发生网络/工具异常（{detail}），无法据此判定线上页面不可用，已降级为未确认项。",
+                        url,
+                        "在联网环境或浏览器手工核验该 URL 可稳定返回 HTTP 200 并检查协议正文。",
+                        skeptic_verified=True,
+                        manual_check=f"在浏览器打开或执行 curl -I '{url}' 核验返回 HTTP 200。",
+                    )
             elif "yingyongbao" in platforms:
                 plain = extract_visible_text(body)
-                if is_privacy or "隐私" in plain[:600]:
+                head = plain[:120]
+                should_audit_privacy = (is_privacy is True) or (
+                    is_privacy is None
+                    and any(w in head for w in ("隐私政策", "隐私协议", "隐私保护"))
+                    and not any(w in head for w in ("用户协议", "服务协议", "使用条款"))
+                )
+                if should_audit_privacy:
                     if len(plain) < 200:
                         add_finding(
                             "UNI-URL",
@@ -1667,13 +1954,13 @@ def audit_project(
                             "应用宝隐私规范 - 隐私政策正文要素核验（疑似前端 SPA 动态渲染）",
                             "unconfirmed",
                             "watch",
-                            f"隐私政策页静态抓取正文不足 200 字，无法自动核查正文 6 要素：{url}",
+                            f"隐私政策页静态抓取正文不足 200 字，无法自动核查正文 7 项（完整 9 项须人工补核）：{url}",
                             loc,
                             f"请求 {url} 返回 HTTP 200，但去 HTML 标签后正文仅 {len(plain)} 字，疑似前端 SPA 动态渲染或跳转页。",
                             url,
-                            "用浏览器（或轨道 6 真机点击）人工核对《隐私政策》正文 8 项必查要素（主体四一致、联系方式/投诉、生效日期、DCloud 声明、三方 SDK 目录、注销、未成年人、自启动/剪贴板说明）。",
+                            "用浏览器（或轨道 6 真机点击）人工核对《隐私政策》正文完整 9 项必查要素（含系统权限清单与设置页双清单入口）。",
                             skeptic_verified=True,
-                            manual_check=f"在浏览器打开 {url} 对照 references/checklist-yingyongbao.md 逐项核对正文 8 要素。",
+                            manual_check=f"在浏览器打开 {url} 对照 references/checklist-yingyongbao.md 逐项核对正文 9 要素。",
                         )
                     else:
                         missing_elems = audit_privacy_policy_text(plain)
@@ -1681,14 +1968,29 @@ def audit_project(
                             add_finding(
                                 "UNI-URL",
                                 "yingyongbao",
-                                "工信部337号文 / 应用宝隐私规范 - 《隐私政策》正文必备要素核查",
+                                "工信部337号文 / 应用宝隐私规范 - 《隐私政策》正文必备要素核查（自动核验 7 项 / 人工补核 9 项）",
                                 "confirmed",
                                 "likely",
                                 f"隐私政策正文疑似缺少 {len(missing_elems)} 项应用宝必查要素：{', '.join(missing_elems)}",
                                 loc,
-                                f"抓取 {url} 可见正文（{len(plain)} 字）未检索到以下关键要素：{', '.join(missing_elems)}。应用宝高频在 URL 可打开时仍因正文缺 DCloud 声明/三方 SDK 目录/联系方式/生效日期/注销/未成年人条款驳回。",
+                                f"抓取 {url} 可见正文（{len(plain)} 字）未检索到以下关键要素：{', '.join(missing_elems)}。应用宝高频在 URL 可打开时仍因正文缺权限清单/DCloud 声明/三方 SDK 目录/联系方式/生效日期/注销/未成年人条款驳回。",
                                 f"{url} | 缺失: {', '.join(missing_elems)}",
-                                "核实缺失项是否放在二级链接或图片中；若确有缺漏，按 references/checklist-yingyongbao.md 补齐《隐私政策》正文并更新生效日期。",
+                                "核实缺失项是否放在二级链接或图片中；若确有缺漏，按 references/checklist-yingyongbao.md 补齐《隐私政策》正文 9 要素（含设置页双清单）并更新生效日期。",
+                                skeptic_verified=False,
+                            )
+                        undisclosed_perms = audit_privacy_policy_permissions(plain, declared_android_perm_names)
+                        if undisclosed_perms:
+                            add_finding(
+                                "UNI-URL",
+                                "yingyongbao",
+                                "工信部164/337号文 / 应用宝隐私规范 - 已声明系统权限须在《隐私政策》逐项说明",
+                                "confirmed",
+                                "likely",
+                                f"隐私政策正文未说明 manifest.json 已声明的 {len(undisclosed_perms)} 项 Android 权限：{', '.join(undisclosed_perms)}",
+                                loc,
+                                f"manifest.json 声明了 {len(undisclosed_perms)} 项敏感权限，但抓取 {url} 正文未检测到对应用途说明：{', '.join(undisclosed_perms)}。应用宝与工信部高频以「申请的 XX 权限未在隐私政策中说明」驳回。",
+                                f"{url} | 未说明权限: {', '.join(undisclosed_perms)}",
+                                "在《隐私政策》「系统权限及用途清单」逐项补写对应权限的业务场景与调用时机，或从 manifest.json 移除业务未使用的权限。",
                                 skeptic_verified=False,
                             )
         else:
@@ -1700,11 +2002,11 @@ def audit_project(
                 "watch",
                 f"尚未实测协议链接连通性与正文要素：{url}",
                 loc,
-                "本次运行未开启 --check-urls，未执行真实 HTTP 探测与隐私政策正文 6 要素核查。",
+                "本次运行未开启 --check-urls，未执行真实 HTTP 探测与隐私政策正文自动核验（自动 7 项 + 权限交叉比对 / 人工补核 9 项）。",
                 url,
-                "加 --check-urls 重跑脚本，或手工在浏览器确认返回 HTTP 200 且正文含主体、联系方式、生效日期、DCloud 与全部三方 SDK 声明。",
+                "加 --check-urls 重跑脚本，或手工在浏览器确认返回 HTTP 200 且正文满足 references/checklist-yingyongbao.md 全部 9 要素。",
                 skeptic_verified=True,
-                manual_check=f"curl -I '{url}' 核验返回 200 并人工核对协议正文 8 要素。",
+                manual_check=f"curl -I '{url}' 核验返回 200 并人工核对协议正文 9 要素（含系统权限清单与双清单）。",
             )
 
     # --- 5. 显式保留静态无法判定的 unconfirmed 项 ---

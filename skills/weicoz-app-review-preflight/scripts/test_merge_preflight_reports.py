@@ -282,6 +282,37 @@ class MergePreflightReportsTests(unittest.TestCase):
             rep = json.loads((root / "o_gl" / "preflight-report.json").read_text(encoding="utf-8"))
             self.assertEqual(rep["summary"]["likely_count"], 1)
 
+            # P2-11: track1 数组内含非 dict 元素必须退出码 2 且无 Traceback、不写半成品
+            bad_elem_t1 = root / "bad_elem_t1.json"
+            bad_elem_t1.write_text(json.dumps({"findings": [1, "x"], "suppressed_fp_log": [1]}), encoding="utf-8")
+            out_bad_elem = root / "o_bad_elem"
+            res_elem = subprocess.run(
+                [sys.executable, str(SCRIPT), "--track1", str(bad_elem_t1), "--out-dir", str(out_bad_elem)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_elem.returncode, 2)
+            self.assertNotIn("Traceback", res_elem.stderr)
+            self.assertIn("必须是 JSON 对象", res_elem.stderr)
+            self.assertFalse((out_bad_elem / "preflight-report.json").exists())
+
+            # P2-12: greenlight 根节点为字符串或缺少 findings 键时，必须告警且将轨道 2 标为未验证
+            for name, payload in (("str_gl.json", '"not-an-object"'), ("empty_obj_gl.json", '{"meta": 1}')):
+                gl_p = root / name
+                gl_p.write_text(payload, encoding="utf-8")
+                out_p = root / f"o_{name}"
+                res_p = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--greenlight", str(gl_p), "--out-dir", str(out_p)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("警告：", res_p.stderr)
+                rep_p = json.loads((out_p / "preflight-report.json").read_text(encoding="utf-8"))
+                t2 = [t for t in rep_p["tracks"] if t["track_id"] == "track2_binary_preflight"][0]
+                self.assertEqual(t2["verify_status"], "未验证")
+                self.assertEqual(rep_p["summary"]["verdict"], "NEEDS_REVIEW")
+
 
 if __name__ == "__main__":
     unittest.main()

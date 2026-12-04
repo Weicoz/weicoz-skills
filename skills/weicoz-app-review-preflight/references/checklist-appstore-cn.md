@@ -4,10 +4,10 @@
 
 ## 1. 二进制、编译基线与隐私清单（ITMS 机审秒拒区）
 - **Xcode / iOS SDK 最低编译要求（2026-04-28 起强制）**：所有新提交与版本更新必须使用 **Xcode 26+ 与 iOS 26 SDK** 构建（Deployment Target 可继续兼容旧版 iOS）；uni-app 云打包项目须确认 HBuilderX 已升级至适配 Xcode 26 SDK 的正式版后重打云包。
-- **`ITMS-91061` / `ITMS-91056` / `ITMS-91064`**：检查 `.ipa` 内 App 本体及所有嵌入三方 SDK / 原生插件 / UTS 插件是否包含合法的 `PrivacyInfo.xcprivacy`；uni-app 缺失时须在 `nativeResources/ios/PrivacyInfo.xcprivacy` 补齐 Required Reason API 声明并升级 HBuilderX 重打云包。
+- **`ITMS-91053` / `ITMS-91061` / `ITMS-91056` / `ITMS-91064`**：检查 `.ipa` 内 App 本体及所有嵌入三方 SDK / 原生插件 / UTS 插件是否包含合法的 `PrivacyInfo.xcprivacy` 与 Required Reason API 声明（`ITMS-91053` 为高频缺声明退包码）；uni-app 缺失时须在 `nativeResources/ios/PrivacyInfo.xcprivacy` 补齐声明并升级 HBuilderX 重打云包。
 - **`ITMS-90717` App Store 图标透明通道红线**：`1024×1024` App Store 图标必须为**直角且不含 Alpha 透明通道**的 PNG（即使视觉上全不透明，保存为 RGBA/ColorType 6 仍会被 `ITMS-90717` 退包；可用 `sips -g hasAlpha` 或轨道 1 自动校验）。
-- **出口加密合规（`ITSAppUsesNonExemptEncryption`）**：仅使用常规 HTTPS/系统自带加密时，应在 `Info.plist`（或 `manifest.json -> app-plus.distribute.ios.capabilities.plists`）显式声明 `ITSAppUsesNonExemptEncryption: false`，避免每次上传卡在「缺少出口合规信息」。
-- **`§2.5.1` / `§2.5.2` / `§2.4.5`**：禁止私有 API、旧版 `UIWebView`（`ITMS-90809`）、热更新动态下发可执行原生代码、以及 **iOS 端应用内「检查更新/发现新版本」弹窗与外部安装链接（尤其 `itms-services://`）**；uni-app 检查更新入口必须加 `#ifdef APP-ANDROID` 隔离。
+- **出口加密合规（`ITSAppUsesNonExemptEncryption`）**：仅使用常规 HTTPS/系统自带加密时，应在 `Info.plist`（含 `nativeResources/ios/Info.plist` 或 `manifest.json -> app-plus.distribute.ios.capabilities.plists`）显式声明 `ITSAppUsesNonExemptEncryption: false`，避免每次上传卡在「缺少出口合规信息」。
+- **`§2.5.1` / `§2.5.2` / `§2.4.5`**：禁止私有 API、旧版 `UIWebView`（`ITMS-90809`）、外部安装链接（尤其 `itms-services://`）以及通过热更新动态下发可执行原生代码或改变审核核心功能；iOS 端应通过 `#ifdef APP-ANDROID` 隔离 APK 下载与「检查更新」弹窗（仅确需引导更新时可跳转官方 App Store 详情页 `itms-apps://`；轻量 `wgt` 资源更新须确认不改审核功能）。
 - **`§2.5.4` 后台模式滥用（`UIBackgroundModes`）**：未具备导航、持续轨迹记录或后台音频播放等核心场景时，严禁在 `manifest.json -> ios.UIBackgroundModes` 勾选 `location`、`audio`、`voip`、`fetch`；确需使用时须在 Reviewer Notes 说明场景并附操作演示视频。
 - **`§2.5.19`（2026-10-16 独立成条）**：禁止利用服务端 Feature Flag、地理/时间开关在审核期隐藏真实功能（“审核模式/马甲开关”可触发封号）。
 
@@ -20,23 +20,25 @@
 - **`§2.4.1` iPad 兼容**：审核员常使用 **iPad Air** 实测，即使只面向手机端，在 iPad 兼容模式下也不得出现页面截断、弹窗按钮点不到或布局溢出。
 - **`§4.2` / `§4.2.3` 最低功能要求与未安装三方客户端处理（uni-app 高发）**：
   - 避免“纯 WebView 套壳 H5”体验，须具备原生导航、离线容错提示与贴合 iOS 交互规范的组件体验；
-  - **未安装微信/QQ 必须动态隐藏按钮（`§4.2.3`）**：苹果审核机通常未装微信/QQ，点击微信登录无响应或强导下载必拒；须用 `plus.runtime.isApplicationExist({ action: 'weixin://' })` 在未安装时隐藏对应登录入口。
+  - **未安装微信/QQ 必须动态隐藏按钮（`§4.2.3`）**：苹果审核机通常未装微信/QQ，点击微信登录无响应或强导下载必拒；须用 `plus.runtime.isApplicationExist({ action: 'weixin://' })`、`uni.getProvider` 的 `isAppExist` 或 `plus.oauth` 的 `nativeClient` 在未安装时隐藏对应登录入口。
 - **`§4.3` 重复应用**：本地静态工具无法自动判定，须人工确认与同账号/存量模板包在 UI、代码结构与核心价值上的差异度（报告中标 `unconfirmed`）；遇误杀在 Resolution Center 结合原生特色功能与演示视频申诉。
 
-## 3. 支付、内购、抽奖与第三方登录（`§3.1.1` / `§3.1.2` / `§3.2.2` / `§4.8`）
+## 3. 支付、内购、抽奖与第三方登录（`§3.1.1` / `§3.1.2` / `§4.8` / `§5.3`）
 - **`§3.1.1` / `§3.1.1(a)` / `§3.1.2`（2026-10-16 合并外链购买规则）**：
-  - 数字内容、会员、VIP、积分、解锁功能在 iOS 端**必须走 Apple IAP**；
+  - 数字内容、会员、VIP、积分、**虚拟打赏/付费内容打赏**、解锁功能在 iOS 端**必须走 Apple IAP**；
   - uni-app 双端共用前端代码时，iOS 端严禁暴露微信支付/支付宝/网页充值跳转、引导文字（如“去安卓或网页充值”）以及**外部购买的兑换码/激活码/卡密入口**（实体商品或线下服务除外；严禁用云端审核开关隐藏，防触 `§2.5.19`）；
-  - **后端 IAP 收据校验 `21007` 自动回退沙箱（高频实操坑）**：苹果审核员强制在沙箱环境测购买，后端先验生产端点，若返回 `21007` 必须自动切 `sandbox.itunes.apple.com/verifyReceipt` 重验（或使用 App Store Server API 兼容沙箱），否则审核员购买报错直接吃 `§2.1`；
+  - **后端 IAP 收据校验 `21007` 自动回退沙箱（高频实操坑）**：苹果审核员强制在沙箱环境测购买，使用旧版 `verifyReceipt` 时后端先验生产端点，若返回 `21007` 必须自动切 `sandbox.itunes.apple.com/verifyReceipt` 重验（推荐使用新版 App Store Server API 兼容沙箱），否则审核员购买报错直接吃 `§2.1`；
   - 非消耗型与订阅类 IAP 必须提供清晰可用的 **恢复购买（Restore Purchases）** 按钮；订阅页必须明示价格、计费周期、自动续费取消方式，并直链《隐私政策》与《使用条款/EULA》。
-- **`§3.1.1` / `§3.2.2` 抽奖、盲盒与促销免责声明**：含抽奖/盲盒功能须明示各项中奖概率；凡含抽奖或奖品涉及 Apple 设备/促销活动时，必须在规则显著位置写明官方免责声明：**「Apple is not a sponsor of, nor is involved in any way with this promotional activity.（Apple 不是本活动的赞助商，也未以任何形式参与其中。）」**。
-- **`§4.8` 登录服务（Login Services）**：接入微信、QQ、微博等第三方/社交登录且不属于自有账号体系/企业内部等 4.8 豁免情形时，iOS 端**必须同等显著提供满足 4.8 隐私条件的等效登录选项**（通常采用 Sign in with Apple）；**Apple 登录后严禁强制绑定手机号**（手机号须改为选填或在下单/提现等强合规场景按需触发，防触 `§5.1.1(v)`）。
+- **`§3.1.1`（概率披露）& `§5.3.1` / `§5.3.2`（抽奖/促销免责声明）**：含付费抽奖/盲盒（Loot Box）须明示各项中奖概率（`§3.1.1`）；凡含抽奖/竞赛/促销活动时，官方规则须在 App 内清晰呈现并写明免责声明（`§5.3.2`）：**「Apple is not a sponsor of, nor is involved in any way with this promotional activity.（Apple 不是本活动的赞助商，也未以任何形式参与其中。）」**。
+- **`§4.8` 登录服务（Login Services）**：接入微信、QQ、微博等第三方/社交登录且不属于自有账号体系/企业内部等 4.8 豁免情形时，iOS 端**必须同等显著提供满足 4.8 隐私条件的等效登录选项**（通常采用 Sign in with Apple）；**Apple 登录后不得在冷启动/浏览阶段强制绑定手机号**（`§5.1.1(v)`；中国区发帖、评论、直播等信息发布类功能受《网络安全法》第 24 条实名要求约束，可改为浏览不绑定、在触发发布动作时按需实名绑定手机号，并在 Reviewer Notes 写明法规依据）。
 
 ## 4. 隐私、权限与账号注销（`§5.1.1` / `§5.1.2`）
 - **`§5.1.1(v)` 非强制登录与账号注销**：
   - 非强账号型功能必须允许游客态浏览基础内容；
   - 支持注册账号的 App **必须在应用内提供直接可操作的注销/删除账号入口**（不得只引导发邮件或找客服）。
-- **`§5.1.1` / `§5.1.1(iv)` 权限文案场景化与拒绝降级**：`manifest.json -> app-plus.distribute.ios.privacyDescription` 不得勾选未用权限，所有权限说明必须具体写清业务场景（例如「用于修改个人资料时拍摄并上传头像」，禁写「需要使用相机」）；严禁在系统权限框前套用带「拒绝/以后再说」按钮的自定义拦截弹窗，也不得因用户拒绝非核心权限而锁死无关功能或退出应用。
+- **`§5.1.1(i)` 隐私政策双端可达**：《隐私政策》HTTPS 链接必须在 **App Store Connect 元数据字段** 与 **App 内部设置/登录页** 均可直接打开访问（HTTP 200）。
+- **`§5.1.1` / `§5.1.1(iv)` 权限文案场景化、语言一致与拒绝降级**：`manifest.json -> app-plus.distribute.ios.privacyDescription` 不得勾选未用权限，所有权限说明必须具体写清业务场景（例如「用于修改个人资料时拍摄并上传头像」，禁写「需要使用相机」），且**中国区 App 应使用简体中文与主语言保持一致，避免残留纯英文默认模板**；严禁在系统权限框前套用带「拒绝/以后再说」按钮的自定义拦截弹窗，也不得因用户拒绝非核心权限而锁死无关功能或退出应用。
+- **`§5.1.1(ix)` 强监管行业组织主体提交**：金融、银行、借贷、医疗健康、政务等强监管类目 App **必须以公司/组织开发者账号提交**，不得以个人开发者账号上架。
 - **`§5.1.2` 追踪与第三方 AI 数据传输**：开启 IDFA 或跨站追踪必须接入 ATT 弹窗；涉及向第三方 AI 模型传输用户数据时须在传输前明示并征得同意。
 - **隐私营养标签一致性**：App Store Connect 填写的收集项必须与 `.ipa` 实际嵌入 SDK（个推、友盟、高德、微信等）及《隐私政策》一致。
 
@@ -46,4 +48,5 @@
 
 ## 6. 中国大陆 App Store 专属合规
 - **App ICP 备案（硬红线）**：在中国大陆区上架必须完成工信部 App ICP 备案，且在 App Store Connect 后台准确填报备案号，备案主体、包名、签名信息一致。
-- **行业前置许可**：游戏须备版号；生成式 AI、医疗、金融、新闻等须核对对应国内资质。
+- **CallKit / VoIP 中国区限制**：按工信部监管要求，中国大陆区上架的 App **禁止启用 CallKit 系统通话界面集成**（集成音视频/IM 插件如声网、融云、腾讯 TRTC 时须确认关闭中国区 CallKit 功能）。
+- **行业前置许可**：游戏须备版号；生成式 AI（含中国深度合成 DST 备案，禁提未许可海外 AI 服务）、医疗、金融、新闻等须核对对应国内资质。

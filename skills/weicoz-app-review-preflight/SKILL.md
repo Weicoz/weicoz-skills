@@ -1,6 +1,6 @@
 ---
 name: weicoz-app-review-preflight
-version: 1.3.0
+version: 1.3.1
 description: >
   App Store（iOS）与腾讯应用宝（安卓，重点适配 uni-app）多仓联合 AI 上架预审与拒审排查流程。
   触发场景：提交 App Store 或应用宝前全量自检、连续被拒原因排查、uni-app 双端合规与包体扫描、AI 自动巡检 App 界面角落、起草拒审申诉与审核备注。
@@ -43,7 +43,7 @@ description: >
 2. **包体与线上资料（强烈建议备齐）**：
    - 最新云打包或离线打包产出的 **`.ipa`** 与 **`.apk`**；
    - **前几轮被拒原文、邮件或后台截图**（建回归用例与起草申诉）；
-   - **公网 HTTPS 可访问的《隐私政策》与《用户协议》URL**（正文须含主体四一致、联系方式/投诉渠道、生效日期、DCloud 与三方 SDK 清单、注销与未成年人条款）；
+   - **公网 HTTPS 可访问的《隐私政策》与《用户协议》URL**（正文须含主体四一致、联系方式/投诉渠道、生效日期、DCloud 与三方 SDK 清单、系统权限及用途清单、双清单入口、注销与未成年人条款）；
    - **免人工验证码（或固定万能验证码）且已配置完整演示权限的审核测试账号与密码**；
    - **后端审核环境确认**：API/CDN 是否放行**海外 IP 与 IPv6**（防 Apple 海外审核节点白屏吃 `2.1`），以及若含 Apple IAP，服务端收据校验是否支持 **`21007` 自动回退沙箱**；
    - **App Store Connect（可选）**：`asc` 已认证登录态或导出元数据；
@@ -167,7 +167,7 @@ asc validate --app "<APP_ID>" --ipa "<app.ipa>" --check-urls --output json > "$O
   - 确认已配置 `MIDSCENE_MODEL_API_KEY` + `MIDSCENE_MODEL_FAMILY` + `MIDSCENE_MODEL_NAME`；
   - Android 走 ADB（`"$TOOLS_DIR/midscene-runner/node_modules/.bin/midscene" <flow.yaml>` 或 `@midscene/android` 脚本）；
   - iOS 优先跑 **Xcode Simulator（iPhone + iPad Air）**——注意 **iOS Simulator 同样须提前启动 WebDriverAgent 监听 `http://localhost:8100/status`**（仅免真机开发者签名与 `iproxy`），确认连通后再执行 `@midscene/ios` 巡检脚本并导出带红框截图的 HTML 报告。
-- **必检视觉与交互清单**：冷启动隐私弹窗顺序与拒绝降级（Android 仅浏览/退出；iOS 禁主动退出）、协议外链可打开与正文 8 要素、登录/一键登录复选框**默认未勾选**、游客态与 Apple 登录（4.8，且 **Apple 登录后禁强绑手机号**）、未装微信时微信登录按钮已隐藏（4.2.3）、敏感权限同步告知（Android）与拒权不崩溃/不反复骚扰（iOS 禁带取消按钮的前置拦截弹窗）、4 步内可达账号注销与个性化推荐开关、「设置-关于」展示 ICP 备案号并可跳转 `beian.miit.gov.cn`、iOS 无「检查更新」与兑换码绕过 IAP、IAP 与恢复购买及订阅页协议链接、抽奖页中奖概率与 `Apple is not a sponsor` 声明、全 Tab/二级页白屏/死链/占位符/刘海遮挡与 **iPad 布局错位**（2.4.1）。
+- **必检视觉与交互清单**：冷启动隐私弹窗顺序、摘要说明与拒绝降级（Android 仅浏览/退出；iOS 禁主动退出）、协议外链可打开与正文 9 要素（含权限清单与设置页双清单入口）、登录/一键登录复选框**默认未勾选**、游客态与 Apple 登录（4.8，且浏览态禁强绑手机号；中国区发帖/评论类可在发布时按需实名绑定并在备注说明法规依据）、未装微信时微信登录按钮已隐藏（4.2.3）、敏感权限同步告知（Android）与拒权不崩溃/不反复骚扰（iOS 禁带取消按钮的前置拦截弹窗）、4 步内可达账号注销与个性化推荐开关、「设置-关于」展示 ICP 备案号并可跳转 `beian.miit.gov.cn`、iOS 无外部下载/检查更新弹窗与兑换码绕过 IAP、IAP 与恢复购买及订阅页协议链接、抽奖页中奖概率（3.1.1）与 `Apple is not a sponsor` 声明（5.3.2）、全 Tab/二级页白屏/死链/占位符/刘海遮挡与 **iPad 布局错位**（2.4.1）。
 
 ---
 
@@ -191,7 +191,7 @@ asc validate --app "<APP_ID>" --ipa "<app.ipa>" --check-urls --output json > "$O
 
 按 `references/report-schema.md` 交付：
 1. `preflight-report.json` 与 `preflight-report.md`（按 `blocker` → `likely` → `watch` → `unconfirmed` 分组，附 Skeptic 过滤记录）；
-2. 按需附 **App Store Reviewer Notes 草稿**、**应用宝审核留言草稿**、以及（若用户提供了历史驳回记录）**历史拒审逐条回复草稿**（App Store 遇 2.1/2.5.4/4.2/4.3 误判或隐蔽路径时建议附操作演示视频与分步截图；应用宝合规驳回重提须提醒同时递增 `versionCode` 与 `versionName`）；
+2. 按需附 **App Store Reviewer Notes 草稿**、**应用宝审核留言草稿**、以及（若用户提供了历史驳回记录）**历史拒审逐条回复草稿**（App Store 遇 2.1/2.5.4/4.2/4.3 误判或隐蔽路径时建议附操作演示视频与分步截图；应用宝合规驳回重提建议同步递增 `versionCode` 与 `versionName`）；
 3. 若本轮启动了 `weicoz-mobsf` Docker 容器，收尾时主动询问用户是保留常驻容器还是执行 `docker stop weicoz-mobsf`。
 
 ## 完成判据

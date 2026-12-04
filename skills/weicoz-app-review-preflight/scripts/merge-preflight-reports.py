@@ -59,12 +59,26 @@ def parse_greenlight_file(path: Path, file_index: int) -> tuple[list[dict[str, A
         summary = data.get("summary")
         if isinstance(summary, dict):
             incomplete = bool(summary.get("incomplete"))
+        found_list = False
         for key in ("findings", "results", "issues"):
             if isinstance(data.get(key), list):
                 raw_items = data[key]
+                found_list = True
                 break
+        if not found_list:
+            incomplete = True
+            print(
+                f"警告：{path.name} 未包含 findings/results/issues 数组字段，已标记轨道 2 为未验证。",
+                file=sys.stderr,
+            )
     elif isinstance(data, list):
         raw_items = data
+    else:
+        incomplete = True
+        print(
+            f"警告：{path.name} 根节点不是 JSON 对象或数组（类型 {type(data).__name__}），已标记轨道 2 为未验证。",
+            file=sys.stderr,
+        )
 
     default_platform = "yingyongbao" if is_android else "app_store"
     id_tag = "apk" if is_android else "ipa"
@@ -440,8 +454,12 @@ def main() -> int:
                 base_meta.update(t1["run_meta"])
             for list_field in ("tracks", "findings", "suppressed_fp_log"):
                 val = t1.get(list_field)
-                if val is not None and not isinstance(val, list):
-                    raise ValueError(f"{t1_path.name} 字段 {list_field} 必须是 JSON 数组")
+                if val is not None:
+                    if not isinstance(val, list):
+                        raise ValueError(f"{t1_path.name} 字段 {list_field} 必须是 JSON 数组")
+                    for idx, elem in enumerate(val, start=1):
+                        if not isinstance(elem, dict):
+                            raise ValueError(f"{t1_path.name} 字段 {list_field} 第 {idx} 条元素必须是 JSON 对象")
             raw_tracks.extend(t1.get("tracks") or [])
             all_findings.extend(t1.get("findings") or [])
             suppressed_fp.extend(t1.get("suppressed_fp_log") or [])
@@ -459,8 +477,16 @@ def main() -> int:
                 for idx, item in enumerate(extra, start=1):
                     all_findings.append(validate_extra_finding(item, ep.name, idx))
             elif isinstance(extra, dict):
+                for list_field in ("findings", "tracks", "suppressed_fp_log"):
+                    val = extra.get(list_field)
+                    if val is not None and not isinstance(val, list):
+                        raise ValueError(f"{ep.name} 字段 {list_field} 必须是 JSON 数组")
                 for idx, item in enumerate(extra.get("findings") or [], start=1):
                     all_findings.append(validate_extra_finding(item, ep.name, idx))
+                for list_field in ("tracks", "suppressed_fp_log"):
+                    for idx, elem in enumerate(extra.get(list_field) or [], start=1):
+                        if not isinstance(elem, dict):
+                            raise ValueError(f"{ep.name} 字段 {list_field} 第 {idx} 条元素必须是 JSON 对象")
                 raw_tracks.extend(extra.get("tracks") or [])
                 suppressed_fp.extend(extra.get("suppressed_fp_log") or [])
             else:
