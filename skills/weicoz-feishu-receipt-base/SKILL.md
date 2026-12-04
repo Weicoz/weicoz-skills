@@ -111,7 +111,7 @@ python3 "$SKILL_DIR/scripts/receipt_guard.py" PRIVATE_PLAN.json
 python3 "$SKILL_DIR/scripts/receipt_guard.py" PRIVATE_PLAN.json --after PRIVATE_AFTER_SNAPSHOT.json
 ```
 
-回报创建/更新的表、记录 ID、金额和明确待补项。每次写入或调整完成后，最终回报必须附实际变更表的飞书直达链接：从 `lark-cli base +base-get --base-token ...` 返回的 `data.base.url` 取值，再加 `?table=<实际 table_id>`；不得手打 token，也不得只写表名。涉及多表时附主变更表链接并写明表名。回读不符标未验证；未知金额、未读图片与认证阻塞分别报告。只清理本次临时请求文件，保留原件、备份和回执。
+回报创建/更新的表、记录 ID、金额和明确待补项。每次写入或调整完成后，最终回报必须附实际变更表的飞书直达链接：从 `lark-cli base +base-get --base-token ...` 返回的 `data.base.url` 取值，再加 `?table=<实际 table_id>`；不得手打 token，也不得只写表名。如果宿主或工具把 Base URL 中的 token 脱敏，改用 `lark-cli base +record-share-link-create` 为本次变更记录生成链接并附上，不能省略链接。涉及多表时附主变更表链接并写明表名。回读不符标未验证；未知金额、未读图片与认证阻塞分别报告。只清理本次临时请求文件，保留原件、备份和回执。
 
 ## 按需：绩效核算
 

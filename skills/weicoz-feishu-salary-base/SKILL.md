@@ -396,6 +396,7 @@ lark-cli base +record-list --as user --base-token <BASE_TOKEN> --table-id <TABLE
 
 - 报写入条数
 - 报复核结果
+- 附本次写入记录的飞书链接：优先 Base URL + `?table=<TABLE_ID>`；Base URL 被宿主脱敏时用 `+record-share-link-create` 为本次记录生成链接。
 
 如果已经发送：
 
