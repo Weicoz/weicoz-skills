@@ -1,6 +1,6 @@
 ---
 name: weicoz-pinky-phone
-version: 1.1.0
+version: 1.2.0
 description: >
   用 Pinky 操作真实手机（Android / iPhone）：打开 App、点按、输入、读屏、截图排障、
   转账前填单；经 Magpie MCP hub 调用 pinky__* 工具。适用于“用 Pinky 操作手机”
@@ -14,9 +14,11 @@ whenToUse: 用户要求用 Pinky 或手机自动化操作 App，或需要读手�
 入口脚本 `scripts/pinky_call.py`，只用 Python 标准库。不要手写 curl 和 session 头。
 
 ```bash
-python3 scripts/pinky_call.py doctor
-python3 scripts/pinky_call.py pick
+python3 scripts/pinky_call.py doctor              # Android 预检（hub + adb）
+python3 scripts/pinky_call.py doctor --ios        # iPhone 预检（只检 hub，iOS 设备状态由 connect --ios 返回判定）
+python3 scripts/pinky_call.py pick                # Android 通道选路
 python3 scripts/pinky_call.py connect "打开农行并准备转账"
+python3 scripts/pinky_call.py connect --ios "巡检 iOS 应用首页"
 python3 scripts/pinky_call.py call phone_connect '{"task":"打开农行并准备转账"}'
 python3 scripts/pinky_call.py call phone_launch '{"app":"com.android.corpormbank"}'
 python3 scripts/pinky_call.py call phone_observe '{}'
@@ -27,12 +29,10 @@ python3 scripts/pinky_call.py call phone_release '{}'
 
 ## 通道选择
 
-新建任务优先用 `connect`：它先选路，再调用 `phone_connect`。顺序是
-USB → 同网 Wi-Fi → EasyTier。内网 IP 从手机 `wlan0` 实时读取；只有 Mac 到该地址的
-路由不是 `utun`、且 `ro.serialno` 匹配时才使用。不要写死内网 IP。
+- **Android**：新建任务优先用 `connect`（先选路再调 `phone_connect`，顺序 USB → 同网 Wi-Fi → 可选 EasyTier）。内网 IP 从手机 `wlan0` 实时读取；只有 Mac 到该地址的路由不是 `utun`、且 `ro.serialno` 匹配时才使用。不要写死内网 IP。
+- **iPhone**：使用 `doctor --ios`（只校验 hub 就绪，不要求先建 lease）与 `connect --ios "<任务>"`；同时连有多台手机时必须加 `--device <id 或名称>`，跳过 Android `adb` 选路，经 Pinky CoreDevice/helper 直连（在线、信任或 Developer Mode 状态由 `connect --ios` 返回判定）。
 
-每次新建任务调用一次，进程处理完即退出，不常驻。已有任务继续用 `call`，
-不要在中途切换通道，避免 lease 断开。`pick` 只做选路并打印结果，便于诊断。
+每次新建任务调用一次，进程处理完即退出，不常驻。已有任务继续用 `call`，不要在中途切换通道，避免 lease 断开。`pick` 只做 Android 选路并打印结果，便于诊断。
 
 ## 标准循环
 

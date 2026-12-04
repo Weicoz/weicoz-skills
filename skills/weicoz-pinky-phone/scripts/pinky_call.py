@@ -202,6 +202,9 @@ def pick_channel(adb):
         base_serial = serial(adb, base)
         wifi = wifi_endpoint(adb, base)
         if wifi:
+            if wifi == base:
+                keep_only(adb, base)
+                return base, "WiFi"
             host = wifi.rsplit(":", 1)[0]
             if is_local_route(host) and connect_adb(adb, wifi):
                 wifi_serial = serial(adb, wifi)
@@ -209,6 +212,9 @@ def pick_channel(adb):
                     keep_only(adb, wifi)
                     return wifi, "WiFi"
                 adb_run(adb, "disconnect", wifi, timeout=10)
+            # 若尝试连新 wifi 期间触发了 restart_adb 导致原 base 断连，优先恢复原通道
+            if base not in adb_devices(adb):
+                connect_adb(adb, base)
 
         if fallback and base != fallback and connect_adb(adb, fallback):
             base = fallback
@@ -218,13 +224,14 @@ def pick_channel(adb):
 
     if not fallback:
         raise RuntimeError(
-            "没有可用 adb 通道：USB 与已连 Wi-Fi 不可达，且未配置 PINKY_EASYTIER_ADB"
-            "（如需 EasyTier 回退，请设置 export PINKY_EASYTIER_ADB=\"<虚拟IP:端口>\"）"
+            "没有可用 Android adb 通道：USB 与已连 Wi-Fi 不可达，且未配置 PINKY_EASYTIER_ADB"
+            "（如需 EasyTier 回退，请设置 export PINKY_EASYTIER_ADB=\"<虚拟IP:端口>\"；"
+            "若操作 iPhone 请使用 --ios 或 --device）"
         )
-    raise RuntimeError("没有可用 adb 通道：USB、内网 Wi-Fi 和 EasyTier 都不可达")
+    raise RuntimeError("没有可用 Android adb 通道：USB、内网 Wi-Fi 和 EasyTier 都不可达（若操作 iPhone 请使用 --ios）")
 
 
-def doctor(client, adb):
+def doctor(client, adb, ios=False):
     failed = False
     names = [tool.get("name") for tool in client.tools()]
     if "pinky__phone_connect" in names:
@@ -233,14 +240,21 @@ def doctor(client, adb):
         print(f"hub: {client.url} — 没有 pinky 工具")
         print("修复：Magpie → Library → MCP，为 codex 打开 pinky。")
         failed = True
+    if ios:
+        if not failed:
+            print(
+                "iOS 模式：hub 已就绪（设备在线、信任电脑与 Developer Mode 由 connect --ios 返回状态判定；"
+                "多台手机同时连接时请加 --device <id 或名称>）。"
+            )
+        return 1 if failed else 0
     try:
         devices = adb_devices(adb)
     except Exception as error:
         print(f"adb: {adb} — 失败：{error}")
         return 1
     if not devices:
-        print(f"adb: {adb} — 没有在线设备")
-        print("修复：手机打开无线调试并授权本机；或先用 Pinky 添加手机。")
+        print(f"adb: {adb} — 没有在线 Android 设备")
+        print("修复：Android 打开无线调试并授权本机；若操作 iPhone 请改用 doctor --ios / connect --ios。")
         return 1
     print(f"adb: {len(devices)} 台在线 — {', '.join(devices)}")
     device = devices[0]
@@ -276,6 +290,54 @@ def selftest():
     assert render({"content": [{"type": "text", "text": "hi"}]}) == "hi"
     assert render({"content": [{"type": "image"}]}) == "[image]"
     assert not hasattr(sys.modules[__name__], "DEFAULT_ET_ADB")
+
+    # 验证未配 PINKY_EASYTIER_ADB 且 wifi 探测失败导致原 base 断连时，能自动回连恢复原 base
+    orig = {
+        "adb_devices": adb_devices,
+        "serial": serial,
+        "wifi_endpoint": wifi_endpoint,
+        "is_local_route": is_local_route,
+        "connect_adb": connect_adb,
+        "keep_only": keep_only,
+        "env": os.environ.pop("PINKY_EASYTIER_ADB", None),
+    }
+    state = {"online": ["127.0.0.1:15555"], "restored": False}
+    try:
+        globals()["adb_devices"] = lambda _adb: list(state["online"])
+        globals()["serial"] = lambda _adb, _dev: "SER123"
+        globals()["wifi_endpoint"] = lambda _adb, _dev: "127.0.0.1:25555"
+        globals()["is_local_route"] = lambda _host: True
+
+        def fake_connect(_adb, ep):
+            if ep == "127.0.0.1:25555":
+                state["online"] = []  # 模拟 restart_adb 清空连接
+                return False
+            if ep == "127.0.0.1:15555":
+                state["online"] = [ep]
+                state["restored"] = True
+                return True
+            return False
+
+        globals()["connect_adb"] = fake_connect
+        globals()["keep_only"] = lambda _adb, _ep: None
+        ep, mode = pick_channel("adb")
+        assert ep == "127.0.0.1:15555" and mode == "adb" and state["restored"]
+    finally:
+        for key in ("adb_devices", "serial", "wifi_endpoint", "is_local_route", "connect_adb", "keep_only"):
+            globals()[key] = orig[key]
+        if orig["env"] is not None:
+            os.environ["PINKY_EASYTIER_ADB"] = orig["env"]
+
+    # 验证 doctor --ios 在无 lease 时不调用 phone_device 且 hub 正常返回 0
+    class FakeClient:
+        url = "http://127.0.0.1:3425/mcp/magpie/hub/codex"
+        def tools(self):
+            return [{"name": "pinky__phone_connect"}, {"name": "pinky__phone_device"}]
+        def call(self, name, arguments):
+            raise AssertionError(f"doctor --ios 不应调用 {name}")
+
+    assert doctor(FakeClient(), "adb", ios=True) == 0
+
     print("selftest ok")
     return 0
 
@@ -284,14 +346,17 @@ def main():
     parser = argparse.ArgumentParser(description="Pinky MCP client over Magpie hub")
     parser.add_argument("--url", default=os.environ.get("MAGPIE_HUB_URL", DEFAULT_URL))
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("doctor", help="检查 hub、adb、前台 App 与金融类包名")
+    doc = commands.add_parser("doctor", help="检查 hub、adb/iOS、前台 App 与金融类包名")
+    doc.add_argument("--ios", action="store_true", help="iPhone 模式：跳过 Android adb，检查 Pinky hub 与 iOS 设备")
     commands.add_parser("list", help="列出 pinky 工具")
     commands.add_parser(
-        "pick", help="选择并切换最优 adb 通道（USB > 同网 Wi-Fi > EasyTier）"
+        "pick", help="选择并切换最优 Android adb 通道（USB > 同网 Wi-Fi > EasyTier）"
     )
     commands.add_parser("selftest", help="离线自检")
-    connect = commands.add_parser("connect", help="选路后创建 Pinky 任务")
+    connect = commands.add_parser("connect", help="创建 Pinky 任务（Android 自动选路；iPhone 加 --ios 或 --device）")
     connect.add_argument("task")
+    connect.add_argument("--ios", action="store_true", help="iPhone 真机：跳过 Android adb 选路，直连 Pinky")
+    connect.add_argument("--device", default="", help="显式指定 Pinky 设备标识（指定后跳过 Android adb 选路）")
     connect.add_argument("--read-only", action="store_true")
     connect.add_argument(
         "--wait-approval",
@@ -329,7 +394,7 @@ def main():
     client = Client(args.url)
     if args.command == "doctor":
         client.initialize()
-        return doctor(client, os.environ.get("PINKY_ADB", DEFAULT_ADB))
+        return doctor(client, os.environ.get("PINKY_ADB", DEFAULT_ADB), ios=args.ios)
     client.initialize()
     if args.command == "list":
         for tool in client.tools():
@@ -338,13 +403,18 @@ def main():
                 print(f"{tool['name']} :: {first[:140]}")
         return 0
     if args.command == "connect":
-        try:
-            endpoint, reason = pick_channel(os.environ.get("PINKY_ADB", DEFAULT_ADB))
-        except Exception as error:
-            print(f"错误：{error}", file=sys.stderr)
-            return 1
-        print(f"通道: {reason} {endpoint}", file=sys.stderr)
+        if not args.ios and not args.device:
+            try:
+                endpoint, reason = pick_channel(os.environ.get("PINKY_ADB", DEFAULT_ADB))
+            except Exception as error:
+                print(f"错误：{error}", file=sys.stderr)
+                return 1
+            print(f"通道: {reason} {endpoint}", file=sys.stderr)
+        else:
+            print("通道: Pinky 直连（跳过 Android adb 选路）", file=sys.stderr)
         arguments = {"task": args.task}
+        if args.device:
+            arguments["device"] = args.device
         if args.read_only:
             arguments["read_only"] = True
         return run_call(
