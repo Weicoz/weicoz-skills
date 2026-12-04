@@ -267,7 +267,9 @@ async function main() {
     }
     for (const vp of cfg.viewports) {
       const label = `${flowName}@${vp.name}`;
-      const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+      // 窄屏视口按真实手机模拟（触屏、移动端），否则依赖 pointer: coarse 的手机布局截不到。
+      const mobile = vp.mobile ?? vp.width < 768;
+      const ctx = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, ...(mobile ? { isMobile: true, hasTouch: true } : {}) });
       const page = await ctx.newPage();
       const origin = new URL(cfg.baseUrl).origin;
       const problems = [];
