@@ -103,7 +103,7 @@ def check(snapshot, month):
             raise CheckError("公司级行实收不一致，同一口径算出多个值")
         if not close(company_total, project_total):
             raise CheckError("公司级实收与项目合计不一致：口径疑似重复扣减，先修口径")
-        if not close(company_total, linked):
+        if company_total > linked + CENT:
             raise CheckError("公司级实收超过当月有关联项目的到账")
 
     totals, active_rows = defaultdict(Decimal), 0
