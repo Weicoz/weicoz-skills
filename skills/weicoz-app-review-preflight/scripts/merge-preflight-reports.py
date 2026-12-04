@@ -21,6 +21,7 @@ from typing import Any
 
 
 SEVERITY_ORDER = {"blocker": 0, "likely": 1, "watch": 2}
+VALID_STATUSES = {"confirmed", "unconfirmed"}
 REQUIRED_FINDING_FIELDS = ("finding_id", "platform", "status", "severity", "title")
 
 CANONICAL_TRACKS: list[tuple[str, list[str]]] = [
@@ -134,7 +135,20 @@ def validate_extra_finding(item: Any, source_name: str, idx: int) -> dict[str, A
     missing = [k for k in REQUIRED_FINDING_FIELDS if not item.get(k)]
     if missing:
         raise ValueError(f"{source_name} 第 {idx} 条 finding 缺少必填字段: {', '.join(missing)}")
-    return dict(item)
+    status = str(item["status"]).strip()
+    if status not in VALID_STATUSES:
+        raise ValueError(
+            f"{source_name} 第 {idx} 条 finding 的 status 非法（{item['status']!r}），仅允许 confirmed 或 unconfirmed"
+        )
+    severity = str(item["severity"]).strip()
+    if severity not in SEVERITY_ORDER:
+        raise ValueError(
+            f"{source_name} 第 {idx} 条 finding 的 severity 非法（{item['severity']!r}），仅允许 blocker、likely 或 watch"
+        )
+    cleaned = dict(item)
+    cleaned["status"] = status
+    cleaned["severity"] = severity
+    return cleaned
 
 
 def merge_findings(all_findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -201,7 +215,17 @@ def parse_skeptic_rules(path: Path) -> list[dict[str, Any]]:
                     f"{path.name} 键 {key} 的 verdict 非法（{val['verdict']!r}），仅允许 false_positive 或 confirmed"
                 )
             entry = dict(val)
-            entry.setdefault("finding_id", key)
+            if isinstance(entry.get("match"), dict):
+                match_copy = dict(entry["match"])
+                existing_fid = match_copy.get("finding_id")
+                if existing_fid and str(existing_fid).strip() != str(key).strip():
+                    raise ValueError(
+                        f"{path.name} 键 {key} 与 match.finding_id={existing_fid!r} 冲突"
+                    )
+                match_copy["finding_id"] = key
+                entry["match"] = match_copy
+            else:
+                entry.setdefault("finding_id", key)
             rules.append(entry)
     else:
         raise ValueError(f"{path.name} 必须为 JSON 数组或对象")
@@ -260,7 +284,14 @@ def apply_skeptic(
                 updated["severity"] = matched_rule["severity"]
         kept.append(updated)
     for idx, count in enumerate(rule_hit_counts, start=1):
-        if count > 1:
+        verdict = str(rules[idx - 1].get("verdict", "")).strip().lower()
+        if count == 0:
+            print(f"警告：第 {idx} 条 Skeptic 规则未匹配任何 finding，请检查 finding_id/location 是否拼写有误或已被去重。", file=sys.stderr)
+        elif count > 1:
+            if verdict == "false_positive":
+                raise ValueError(
+                    f"拒绝批量抑制：第 {idx} 条 false_positive Skeptic 规则同时命中了 {count} 条 finding，请补充 finding_id 或 location 精确限定单条。"
+                )
             print(f"警告：第 {idx} 条 Skeptic 规则匹配了 {count} 条 finding，建议补充 finding_id 或 location 精确收窄。", file=sys.stderr)
     return kept, out_fp
 
@@ -391,21 +422,24 @@ def main() -> int:
     suppressed_fp: list[dict[str, Any]] = []
     skeptic_rules: list[dict[str, Any]] = []
 
-    if args.track1:
-        t1 = json.loads(Path(args.track1).expanduser().read_text(encoding="utf-8-sig"))
-        if isinstance(t1.get("run_meta"), dict):
-            base_meta.update(t1["run_meta"])
-        raw_tracks.extend(t1.get("tracks") or [])
-        all_findings.extend(t1.get("findings") or [])
-        suppressed_fp.extend(t1.get("suppressed_fp_log") or [])
-
-    for file_idx, gl_path_str in enumerate(args.greenlight, start=1):
-        gl_path = Path(gl_path_str).expanduser()
-        gl_items, gl_track = parse_greenlight_file(gl_path, file_index=file_idx)
-        all_findings.extend(gl_items)
-        raw_tracks.append(gl_track)
-
     try:
+        if args.track1:
+            t1_path = Path(args.track1).expanduser()
+            t1 = json.loads(t1_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(t1, dict):
+                raise ValueError(f"{t1_path.name} 根节点必须是 JSON 对象")
+            if isinstance(t1.get("run_meta"), dict):
+                base_meta.update(t1["run_meta"])
+            raw_tracks.extend(t1.get("tracks") or [])
+            all_findings.extend(t1.get("findings") or [])
+            suppressed_fp.extend(t1.get("suppressed_fp_log") or [])
+
+        for file_idx, gl_path_str in enumerate(args.greenlight, start=1):
+            gl_path = Path(gl_path_str).expanduser()
+            gl_items, gl_track = parse_greenlight_file(gl_path, file_index=file_idx)
+            all_findings.extend(gl_items)
+            raw_tracks.append(gl_track)
+
         for extra_str in args.extra_findings:
             ep = Path(extra_str).expanduser()
             extra = json.loads(ep.read_text(encoding="utf-8-sig"))
@@ -422,20 +456,28 @@ def main() -> int:
 
         for sk_str in args.skeptic:
             skeptic_rules.extend(parse_skeptic_rules(Path(sk_str).expanduser()))
-    except ValueError as exc:
+
+        merged = merge_findings(all_findings)
+        merged, suppressed_fp = apply_skeptic(merged, skeptic_rules, suppressed_fp)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
 
-    merged = merge_findings(all_findings)
-    merged, suppressed_fp = apply_skeptic(merged, skeptic_rules, suppressed_fp)
     tracks = build_complete_tracks(raw_tracks)
+    has_unverified_or_skipped_track = any(
+        t.get("work_status") == "跳过" or t.get("verify_status") != "已验证" for t in tracks
+    )
 
     confirmed = [f for f in merged if f.get("status") == "confirmed"]
     blockers = sum(1 for f in confirmed if f.get("severity") == "blocker")
     likelies = sum(1 for f in confirmed if f.get("severity") == "likely")
     watches = sum(1 for f in confirmed if f.get("severity") == "watch")
     unconfirmed = sum(1 for f in merged if f.get("status") == "unconfirmed")
-    verdict = "BLOCKED" if blockers > 0 else ("NEEDS_REVIEW" if (likelies > 0 or unconfirmed > 0) else "READY")
+    verdict = (
+        "BLOCKED"
+        if blockers > 0
+        else ("NEEDS_REVIEW" if (likelies > 0 or unconfirmed > 0 or has_unverified_or_skipped_track) else "READY")
+    )
 
     report = {
         "run_meta": base_meta,

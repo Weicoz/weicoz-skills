@@ -1,6 +1,6 @@
 ---
 name: weicoz-pinky-phone
-version: 1.2.0
+version: 1.2.1
 description: >
   用 Pinky 操作真实手机（Android / iPhone）：打开 App、点按、输入、读屏、截图排障、
   转账前填单；经 Magpie MCP hub 调用 pinky__* 工具。适用于“用 Pinky 操作手机”

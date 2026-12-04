@@ -339,6 +339,60 @@ const t = '敬请期待'
             self.assertIn("权限同步告知", titles)
             self.assertIn("未完成提示文案", titles)
 
+    def test_regex_literals_with_slash_star_and_vue_style_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "name": "RegexApp",
+                        "app-plus": {"distribute": {"android": {"abiFilters": ["arm64-v8a"]}, "ios": {"privacyDescription": {}}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "androidPrivacy.json").write_text(
+                json.dumps(
+                    {
+                        "version": "1",
+                        "prompt": "template",
+                        "message": '请阅读<a href="https://example.com/p">隐私政策</a>',
+                        "buttonAccept": "同意",
+                        "buttonRefuse": "不同意",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (root / "pages").mkdir()
+            # 覆盖 Claude 第 3 轮对抗探针：/\/*$/ 与 /[/*]/ 后接 JSDoc */ 不得吞码
+            (root / "pages" / "u.js").write_text(
+                """export const trim = s => s.replace(/\\/*$/, '')
+export const cls = /[/*]/
+export function pick() { uni.chooseImage({ count: 1 }) }
+const t = '敬请期待'
+/** helper */
+export const z = 1
+""",
+                encoding="utf-8",
+            )
+            # .vue 中 <style> 块的 CSS 注释 /* TODO */ 不应误报
+            (root / "pages" / "styled.vue").write_text(
+                """<template><view>Hello</view></template>
+<style scoped>
+/* TODO: dark mode */
+.box { color: red; }
+</style>
+""",
+                encoding="utf-8",
+            )
+            report = MOD.audit_project(root, {"app_store", "yingyongbao"}, check_urls=False)
+            titles = "\n".join(f["title"] for f in report["findings"])
+            self.assertIn("NSPhotoLibraryUsageDescription", titles)
+            self.assertIn("权限同步告知", titles)
+            self.assertIn("未完成提示文案", titles)
+            self.assertNotIn("TODO/FIXME/XXX", titles)
+
     def test_offline_build_mode_downgrades_manifest_native_findings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

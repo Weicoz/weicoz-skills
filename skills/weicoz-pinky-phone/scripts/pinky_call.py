@@ -347,7 +347,7 @@ def main():
     parser.add_argument("--url", default=os.environ.get("MAGPIE_HUB_URL", DEFAULT_URL))
     commands = parser.add_subparsers(dest="command", required=True)
     doc = commands.add_parser("doctor", help="检查 hub、adb/iOS、前台 App 与金融类包名")
-    doc.add_argument("--ios", action="store_true", help="iPhone 模式：跳过 Android adb，检查 Pinky hub 与 iOS 设备")
+    doc.add_argument("--ios", action="store_true", help="iPhone 模式：跳过 Android adb，只检 Pinky hub（设备状态由 connect --ios 返回判定）")
     commands.add_parser("list", help="列出 pinky 工具")
     commands.add_parser(
         "pick", help="选择并切换最优 Android adb 通道（USB > 同网 Wi-Fi > EasyTier）"

@@ -4,7 +4,7 @@ uni-app / uni-app x 双端（App Store + 应用宝）确定性静态上架预审
 
 特点：
 - 仅使用 Python 3 标准库（零第三方依赖），跨平台可运行。
-- 对 manifest.json / pages.json 使用字符串感知的 JSONC 状态机解析（保留字符串内 // 与 ,}）。
+- 对 manifest.json 使用字符串感知的 JSONC 状态机解析（保留字符串内 // 与 ,}）；pages.json 随业务源码做文本扫描。
 - 对 androidPrivacy.json 执行严格 JSON 校验（DCloud 官方明确禁止添加注释，否则原生弹窗失效）。
 - 严格对齐 DCloud 官方 schema（buttonAccept / buttonRefuse、sdkConfigs.payment.weixin、__platform__、modules）。
 - 区分 uni-app x 隐私协议机制（agreePrivacyAuthorization / uni.getPrivacySetting）与 --build-mode offline。
@@ -162,10 +162,27 @@ def strip_jsonc(raw: str) -> str:
 
 
 SCRIPT_BLOCK_RE = re.compile(r"(<script\b[^>]*>)(.*?)(</script>)", re.I | re.S)
+STYLE_BLOCK_RE = re.compile(r"(<style\b[^>]*>)(.*?)(</style>)", re.I | re.S)
+REGEX_PRECEDING_CHARS = set("(,=:[!&|?{};~+-*%<>^")
+REGEX_PRECEDING_WORDS = {
+    "return",
+    "case",
+    "throw",
+    "in",
+    "of",
+    "typeof",
+    "void",
+    "delete",
+    "yield",
+    "await",
+    "new",
+    "else",
+    "do",
+}
 
 
-def strip_c_block_comments_preserve_lines(text: str) -> str:
-    """移除 JS/TS/UTS 中的多行 /* ... */ 注释并保留换行数；识别 // 行注释且未闭合时不吞尾。"""
+def strip_css_block_comments_preserve_lines(text: str) -> str:
+    """移除 CSS 中的 /* ... */ 注释并保留换行数，未闭合时原样保留。"""
     out: list[str] = []
     i = 0
     n = len(text)
@@ -179,21 +196,11 @@ def strip_c_block_comments_preserve_lines(text: str) -> str:
                 escape = False
             elif ch == "\\":
                 escape = True
-            elif ch == quote:
-                quote = None
-            elif ch == "\n" and quote in ("'", '"'):
-                # 单双引号字符串不应跨行，防止异常语法污染后续行
+            elif ch == quote or ch == "\n":
                 quote = None
             i += 1
             continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            # 行注释原样保留到行尾，不进入引号跟踪（避免 don't 误开单引号）
-            start = i
-            while i < n and text[i] != "\n":
-                i += 1
-            out.append(text[start:i])
-            continue
-        if ch in ("'", '"', "`"):
+        if ch in ("'", '"'):
             quote = ch
             out.append(ch)
             i += 1
@@ -201,7 +208,6 @@ def strip_c_block_comments_preserve_lines(text: str) -> str:
         if ch == "/" and i + 1 < n and text[i + 1] == "*":
             close_idx = text.find("*/", i + 2)
             if close_idx == -1:
-                # 未找到闭合 */ 时回退原样保留，绝不静默吞掉文件余下内容
                 out.append(text[i:])
                 break
             out.append("\n" * text[i : close_idx + 2].count("\n"))
@@ -212,10 +218,127 @@ def strip_c_block_comments_preserve_lines(text: str) -> str:
     return "".join(out)
 
 
-def strip_vue_script_block_comments(text: str) -> str:
-    """仅对 .vue/.nvue/.uvue 的 <script> 块剥离多行块注释，避免模板英文撇号触发引号状态。"""
-    return SCRIPT_BLOCK_RE.sub(
+def _try_consume_regex_literal(text: str, start: int) -> int | None:
+    """从 text[start]=='/' 尝试消费一个 JS 正则字面量（含转义与 [...] 字符类）；失败返回 None。"""
+    n = len(text)
+    i = start + 1
+    in_class = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if ch in ("\n", "\r"):
+            return None
+        if escape:
+            escape = False
+            i += 1
+            continue
+        if ch == "\\":
+            escape = True
+            i += 1
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            i += 1
+            continue
+        if ch == "/":
+            i += 1
+            while i < n and text[i].isalpha():
+                i += 1
+            return i
+        i += 1
+    return None
+
+
+def strip_c_block_comments_preserve_lines(text: str) -> str:
+    """移除 JS/TS/UTS 中的多行 /* ... */ 注释并保留换行数；识别 // 行注释与正则字面量，未闭合时不吞尾。"""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    quote: str | None = None
+    escape = False
+    prev_char: str | None = None
+    prev_word = ""
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = None
+                prev_char = ch
+                prev_word = ""
+            elif ch == "\n" and quote in ("'", '"'):
+                quote = None
+                prev_char = None
+                prev_word = ""
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            start = i
+            while i < n and text[i] != "\n":
+                i += 1
+            out.append(text[start:i])
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            close_idx = text.find("*/", i + 2)
+            if close_idx == -1:
+                out.append(text[i:])
+                break
+            out.append("\n" * text[i : close_idx + 2].count("\n"))
+            i = close_idx + 2
+            continue
+        if ch == "/":
+            can_start_regex = (
+                prev_char is None
+                or prev_char in REGEX_PRECEDING_CHARS
+                or prev_word in REGEX_PRECEDING_WORDS
+            )
+            if can_start_regex:
+                regex_end = _try_consume_regex_literal(text, i)
+                if regex_end is not None:
+                    out.append(text[i:regex_end])
+                    prev_char = "/"
+                    prev_word = ""
+                    i = regex_end
+                    continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch.isalnum() or ch in ("_", "$"):
+            start = i
+            while i < n and (text[i].isalnum() or text[i] in ("_", "$")):
+                i += 1
+            word = text[start:i]
+            out.append(word)
+            prev_word = word
+            prev_char = word[-1]
+            continue
+        out.append(ch)
+        if not ch.isspace():
+            prev_char = ch
+            prev_word = ""
+        i += 1
+    return "".join(out)
+
+
+def strip_vue_script_and_style_block_comments(text: str) -> str:
+    """仅对 .vue/.nvue/.uvue 的 <script> 与 <style> 块剥离块注释，避免模板英文撇号触发引号状态。"""
+    text = SCRIPT_BLOCK_RE.sub(
         lambda m: f"{m.group(1)}{strip_c_block_comments_preserve_lines(m.group(2))}{m.group(3)}",
+        text,
+    )
+    return STYLE_BLOCK_RE.sub(
+        lambda m: f"{m.group(1)}{strip_css_block_comments_preserve_lines(m.group(2))}{m.group(3)}",
         text,
     )
 
@@ -906,7 +1029,7 @@ def audit_project(
         ext = fpath.suffix.lower()
         if ext in {".vue", ".nvue", ".uvue"}:
             content = strip_html_comments_preserve_lines(content)
-            content = strip_vue_script_block_comments(content)
+            content = strip_vue_script_and_style_block_comments(content)
         elif ext in {".js", ".ts", ".uts"}:
             content = strip_c_block_comments_preserve_lines(content)
         rel = str(fpath.relative_to(project_dir))

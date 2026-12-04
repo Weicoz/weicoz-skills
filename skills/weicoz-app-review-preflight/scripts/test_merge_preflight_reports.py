@@ -182,6 +182,69 @@ class MergePreflightReportsTests(unittest.TestCase):
             self.assertEqual(merged["summary"]["blocker_count"], 1)
             self.assertEqual(merged["summary"]["suppressed_false_positives"], 0)
 
+    def test_extra_findings_rejects_invalid_status_or_severity_enum(self) -> None:
+        for bad_item in (
+            {"finding_id": "E-1", "platform": "app_store", "status": "confirmed", "severity": "high", "title": "Bad sev"},
+            {"finding_id": "E-2", "platform": "app_store", "status": "Confirmed", "severity": "blocker", "title": "Bad status"},
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ef = root / "extra.json"
+                ef.write_text(json.dumps([bad_item]), encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--extra-findings", str(ef), "--out-dir", str(root / "out")],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("非法", res.stderr)
+
+    def test_no_inputs_not_ready_and_multi_hit_false_positive_refused_and_bad_path_clean_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 无任何轨道输入时，6 轨全跳过不得判 READY
+            subprocess.run(
+                [sys.executable, str(SCRIPT), "--out-dir", str(root / "empty")],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            empty_rep = json.loads((root / "empty" / "preflight-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(empty_rep["summary"]["verdict"], "NEEDS_REVIEW")
+
+            # 一条 false_positive 规则命中多条 finding 必须拒绝批量抑制（退出码 2）
+            gl = root / "gl.json"
+            gl.write_text(
+                json.dumps(
+                    {
+                        "findings": [
+                            {"severity": "CRITICAL", "title": "Dup Title", "detail": "d1", "file": "a.js", "line": 1},
+                            {"severity": "HIGH", "title": "Dup Title", "detail": "d2", "file": "b.js", "line": 2},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            multi_sk = root / "multi_sk.json"
+            multi_sk.write_text(json.dumps([{"title": "Dup Title", "verdict": "false_positive"}]), encoding="utf-8")
+            res_multi = subprocess.run(
+                [sys.executable, str(SCRIPT), "--greenlight", str(gl), "--skeptic", str(multi_sk), "--out-dir", str(root / "o_multi")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_multi.returncode, 2)
+            self.assertIn("拒绝批量抑制", res_multi.stderr)
+
+            # 不存在的输入文件应返回退出码 2 并给出可读错误（不抛 raw traceback）
+            res_missing = subprocess.run(
+                [sys.executable, str(SCRIPT), "--track1", str(root / "nope.json"), "--out-dir", str(root / "o_miss")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_missing.returncode, 2)
+            self.assertNotIn("Traceback", res_missing.stderr)
+            self.assertIn("错误：", res_missing.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 ---
 name: weicoz-app-review-preflight
-version: 1.2.0
+version: 1.2.1
 description: >
   App Store（iOS）与腾讯应用宝（安卓，重点适配 uni-app）多仓联合 AI 上架预审与拒审排查流程。
   触发场景：提交 App Store 或应用宝前全量自检、连续被拒原因排查、uni-app 双端合规与包体扫描、AI 自动巡检 App 界面角落、起草拒审申诉与审核备注。
