@@ -1,0 +1,1 @@
+{"type":"object","properties":{"findings":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"},"severity":{"type":"string","enum":["严重","高","中","低"]},"issue":{"type":"string"},"suggestion":{"type":"string"}},"required":["path","line","severity","issue"]}}},"required":["findings"]}
