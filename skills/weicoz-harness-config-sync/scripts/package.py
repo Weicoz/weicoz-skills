@@ -93,7 +93,7 @@ CONFIG_DIRS = (
     '.codex/model-catalog-overrides', '.codex/plugins/cache',
     '.dsh/.agent-presets', '.dsh/bin',
     '.hindsight/coding-agents', '.skills-manager/hooks', '.quicktui/bin',
-    '.gemini/config/hooks', '.gemini/config/plugins',
+    '.gemini/config/hooks', '.gemini/config/plugins', '.gemini/config/rules',
     '.kimi-code/hooks', '.kimi-code/agents',
 )
 AUTH_FILES = {'.codex/auth.json', '.dsh/.credentials.yaml'}

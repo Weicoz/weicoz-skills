@@ -126,6 +126,9 @@ class PackageSafety(unittest.TestCase):
             (source / '.gemini/config/skills/dangling').symlink_to(source / '.skills-manager/skills/dangling')
             (source / '.gemini/antigravity-cli/skills').mkdir(parents=True)
             (source / '.gemini/antigravity-cli/skills/ego-browser').symlink_to(source / '.local/share/ego/ego-skills')
+            (source / '.gemini/config/rules').mkdir(parents=True)
+            (source / '.gemini/config/rules/agy-runtime.md').write_text('agy rule fixture')
+            (source / '.gemini/config/rules/agy-runtime.md.bak').write_text('backup ignored')
             (source / '.gemini/config/config.json').write_text(
                 json.dumps({'plugins': {'demo': {'enabled': True}},
                             'userSettings': {'remoteControlHostname': 'source-host'}}))
@@ -151,6 +154,8 @@ class PackageSafety(unittest.TestCase):
             self.assertEqual(mcp['mcpServers']['tool']['command'], str(target) + '/.local/bin/tool')
             settings = json.loads((output / 'payload/.gemini/antigravity-cli/settings.json').read_text())
             self.assertEqual(settings['trustedWorkspaces'], [str(target)])
+            self.assertEqual((output / 'payload/.gemini/config/rules/agy-runtime.md').read_text(), 'agy rule fixture')
+            self.assertFalse((output / 'payload/.gemini/config/rules/agy-runtime.md.bak').exists())
 
     def test_boundary_and_private_key_rejection(self):
         for bad in ('../outside', '/absolute', '.ssh/id_rsa', '.codex/memories/owner.md'):
