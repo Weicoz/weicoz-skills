@@ -163,7 +163,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-log-driven-ai-development`](skills/weicoz-log-driven-ai-development/) | 1.0.0 | 用日志把关键流程与结果变得可查，便于 AI 排查与验证 |
 | [`weicoz-ai-dev-os`](skills/weicoz-ai-dev-os/) | 1.0.0 | 安装或同步项目级 AI 开发治理、宪法、SDD 与架构护栏 |
 | [`weicoz-codex-context-window-override`](skills/weicoz-codex-context-window-override/) | 1.0.0 | 用 model_catalog_json 修改 Codex 上下文窗口，含备份与回滚 |
-| [`weicoz-code-review`](skills/weicoz-code-review/) | 1.5.1 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查（Claude Code 需先运行 `scripts/install-agents.sh`） |
+| [`weicoz-code-review`](skills/weicoz-code-review/) | 1.6.0 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查；装有 open-code-review（`ocr`）时大档追加语言规则清单，`WEICOZ_CR_OCR=1` 时加一轮非 Claude 模型跨家审查（Claude Code 需先运行 `scripts/install-agents.sh`） |
 | [`weicoz-ask`](skills/weicoz-ask/) | 1.0.0 | 全部自研 skill 的总导航：脚本现读 README 分组与各 SKILL.md，按关键词找该用哪个 weicoz skill；开发流程下一步交给 weicoz-ask-dev |
 | [`weicoz-ask-dev`](skills/weicoz-ask-dev/) | 1.3.1 | 这套开发 skill 的导航：脚本读仓库状态判断当前节点（未建仓、验证未接入、实现中、待合并、待实现、空闲），再说明该用哪个 skill；覆盖 Matt 主流程与 weicoz 外挂、Web 与小游戏分支、委派 |
 | [`weicoz-verify`](skills/weicoz-verify/) | 1.5.1 | 通用验证约定：唯一结论行、快检与全检两档、修复上限、评分配置防改、证据留存、接入方式（含先观察后强制的硬门禁）、四级验证状态、证据与防自评；按项目类型选适配器（Cocos、Web、自建）；Web 适配器 web-verify.mjs |

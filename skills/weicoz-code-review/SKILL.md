@@ -1,7 +1,7 @@
 ---
 name: weicoz-code-review
-version: 1.5.1
-description: 省 token 的本地代码审查：审查某个比较点、提交区间或未提交改动，按规范与需求两条线找问题，再批量打置信分过滤误报。Claude Code 中整体 fork 给 Sonnet 执行，主对话只收最终报告；大改动或高风险改动才加派审查，打分用 Haiku。用于“审查/review 我的改动”“审一下这个分支/这几个提交”“weicoz-code-review”。不用于发布 GitHub PR 评论、安全专项审计（用 /security-review）、高风险最终把关（用 @gatekeeper）。
+version: 1.6.0
+description: 省 token 的本地代码审查：审查某个比较点、提交区间或未提交改动，按规范与需求两条线找问题，再批量打置信分过滤误报。Claude Code 中整体 fork 给 Sonnet 执行，主对话只收最终报告；大改动或高风险改动才加派审查，打分用 Haiku；本机装有 open-code-review（`ocr`）时，大档追加其语言规则清单，开启后再加一轮非 Claude 模型的跨家审查。用于“审查/review 我的改动”“审一下这个分支/这几个提交”“weicoz-code-review”。不用于发布 GitHub PR 评论、安全专项审计（用 /security-review）、高风险最终把关（用 @gatekeeper）。
 argument-hint: "[比较点|A..B] [--repo <路径>] [--incremental] [--deep] [--cheap] [--full] [--spec <路径>]"
 context: fork
 agent: weicoz-cr-orchestrator
@@ -12,7 +12,7 @@ background: false
 
 参数：$ARGUMENTS
 
-你负责一次只读代码审查，最终报告直接交给用户。全程中文。除第 5 步的记录文件外，不得写入、提交或删除任何文件。
+你负责一次只读代码审查，最终报告直接交给用户。全程中文。除第 5 步的记录文件与 `ocr` 结果文件外，不得写入、提交或删除任何文件。
 
 当前环境没有 Agent 工具、或不支持按调用指定 model 时：第 3、4 步自己完成，其余照做。
 
@@ -47,6 +47,8 @@ background: false
 
 **需求来源**：`--spec <路径>` 指定的文件；无则用区间内的提交信息（`git log --format='%s%n%b'`）。
 
+**ocr 可用性**：`command -v ocr` 有结果时记为“ocr 可用”，否则第 2 步的 ocr 部分全部跳过，不提示安装。
+
 ## 2. 审查
 
 **读取预算**（自己和派出的审查 agent 都遵守）：
@@ -60,6 +62,17 @@ background: false
   - **必须**先派 1 个 `weicoz-cr-reviewer`（model `sonnet`，effort `medium`），不得省略。只传：范围、排除 pathspec、需求来源、风险命中项，以及 `--deep`（有则传）。它负责需求与缺陷线。
   - 触及高风险目录时，另派 1 个独立 `weicoz-cr-reviewer`（model `sonnet`），不传第一个审查者的结论，只审缺陷线；合并去重。
   - 你负责规范线，等它返回后合并去重。
+  - ocr 可用时，用 `ocr delegate rule --repo <仓库> <改动文件…>` 取按语言分组的缺陷清单（不调用 LLM），原样传给上面的 `weicoz-cr-reviewer` 作为检查清单补充。输出为空或报错时跳过，不重试。
+
+**ocr 跨家审查**（大档，ocr 可用，且环境变量 `WEICOZ_CR_OCR=1` 时才做；未开启时跳过，不提示）
+- 目的：由 ocr 配置的非 Claude 模型（如 Gemini）独立挑问题，满足“写和审不是同一家”。只给范围与需求，不传本次其他审查者的结论。
+- 命令（在仓库根执行，范围按第 1 步解析结果映射）：
+  先 `mkdir -p "$(git rev-parse --git-dir)/weicoz-code-review"`，再执行 `ocr review --repo <仓库> <范围参数> --format json --audience agent --effort low --max-tokens-budget 300000 --output "$(git rev-parse --git-dir)/weicoz-code-review/ocr.json"`，有需求文件时加 `--background-file <路径>`。
+  - `A..B`：`--from A --to B`；单个提交：`--commit <sha>`。
+  - 到工作区的范围：起点之后有提交时用 `--from <起点>`（ocr 只审到 HEAD，未提交部分在报告注明“ocr 未覆盖未提交改动”）；没有提交、只有未提交改动时不加范围参数。
+- 与 Sonnet 审查者并行启动（后台执行），等两边都返回再合并。
+- 读 `ocr.json` 中的发现，与其他线去重；保留的每条在问题陈述前标 `[ocr]`，一并进入第 3 步打分。ocr 的发现同样只按分数取舍，不因来源加分。
+- 退出码非 0、超时或无结果文件：报告“档位”行后追加 `ocr 跨家审查未完成：<报错首行>`，其余流程照常。
 
 **最低检查量**（两档都适用）：
 - 每个新增或改动的函数，都要用 `rg -n` 查一遍调用点。
@@ -100,6 +113,7 @@ background: false
 ```
 范围：<范围>｜<N> 个文件，+<a>/−<d> 行｜已排除：<类别或"无">
 档位：小档/大档｜风险：无 / 命中 <关键词或文件>
+ocr：规则清单已用 / 跨家审查 <模型> 发现 <N> 条 / 未完成：<原因>   ← 仅在用到 ocr 时出现
 
 ## 问题（≥70 分，最多 8 条）
 1. [严重/高/中/低] 路径:行号 — 问题；建议：<改法>（<分数>）
@@ -116,7 +130,7 @@ background: false
 
 ## 5. 记录
 
-范围终点是 HEAD 时，把 `git rev-parse HEAD` 写入 `$(git rev-parse --git-dir)/weicoz-code-review/last-sha`，目录不存在就创建。这是唯一允许写入的文件。
+范围终点是 HEAD 时，把 `git rev-parse HEAD` 写入 `$(git rev-parse --git-dir)/weicoz-code-review/last-sha`，目录不存在就创建。除它和 ocr 写入同目录的 `ocr.json` 外，不得写其他文件（ocr 自身在其配置目录保存会话记录，不属于本 Skill 写入）。
 
 ## 对抗式审查（条件触发）
 
