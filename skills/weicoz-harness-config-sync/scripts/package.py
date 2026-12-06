@@ -24,6 +24,10 @@ def unique_mapping(pairs):
     return result
 
 
+class JsExpr(str):
+    """YAML !!js 标量占位，仅用于凭据静态扫描，不执行表达式。"""
+
+
 if yaml is not None:
     class UniqueLoader(yaml.SafeLoader):
         pass
@@ -32,7 +36,13 @@ if yaml is not None:
         loader.flatten_mapping(node)
         return unique_mapping(loader.construct_pairs(node))
 
+    def yaml_js_scalar(loader, node):
+        if not isinstance(node, yaml.ScalarNode):
+            raise yaml.constructor.ConstructorError(None, None, '!!js 仅支持标量表达式', node.start_mark)
+        return JsExpr(loader.construct_scalar(node))
+
     UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, yaml_mapping)
+    UniqueLoader.add_constructor('tag:yaml.org,2002:js', yaml_js_scalar)
 
 def secret_name(name):
     if not isinstance(name, str):
@@ -55,6 +65,9 @@ def embedded_credentials(data, suffix):
     def literal(value):
         if value is None or value == '':
             return False
+        if isinstance(value, JsExpr):
+            return not re.fullmatch(
+                r'\s*process\.env\.[A-Za-z_]\w*(?:\s*(?:\?\?|\|\|)\s*(?:undefined|\'\'|""|null))?\s*', value)
         return not isinstance(value, str) or not re.fullmatch(
             r'(?:Bearer\s+)?(?:\$\{[A-Za-z_]\w*\}|\$[A-Za-z_]\w*|env:[A-Za-z_]\w*)', value)
     seen = set()

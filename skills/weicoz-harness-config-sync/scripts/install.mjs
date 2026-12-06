@@ -114,7 +114,13 @@ function credentials(bytes, rel) {
   const assignment = /(?:^|[\s{,])["']?([\w.-]+)["']?\s*[:=]\s*/gm;
   for (const match of text.matchAll(assignment)) {
     if (!key(match[1])) continue;
-    const raw = text.slice(match.index + match[0].length).match(/^("(?:\\.|[^"\\])*"|'[^']*'|[^,\s#}\]]+)/)?.[1] ?? '';
+    const rest = text.slice(match.index + match[0].length);
+    if (/\.ya?ml$/.test(rel) && /^!!js\s/.test(rest)) {
+      const line = rest.split(/\r?\n/, 1)[0];
+      if (!/^!!js\s+process\.env\.[A-Za-z_]\w*(?:\s*(?:\?\?|\|\|)\s*(?:undefined|''|""|null))?\s*(?:#.*)?$/.test(line)) return true;
+      continue;
+    }
+    const raw = rest.match(/^("(?:\\.|[^"\\])*"|'[^']*'|[^,\s#}\]]+)/)?.[1] ?? '';
     const value = raw.replace(/^["']|["']$/g, '');
     if (key(match[1]) && value && !reference(value)) return true;
   }

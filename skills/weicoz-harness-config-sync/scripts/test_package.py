@@ -157,6 +157,30 @@ class PackageSafety(unittest.TestCase):
             self.assertEqual((output / 'payload/.gemini/config/rules/agy-runtime.md').read_text(), 'agy rule fixture')
             self.assertFalse((output / 'payload/.gemini/config/rules/agy-runtime.md.bak').exists())
 
+    def test_yaml_js_tag_allows_env_expression_and_rejects_literal_secret(self):
+        safe_yaml = (
+            b"- id: dsh-tui\n"
+            b"  config:\n"
+            b"    preset: !!js process.env.DSH_TUI_PRESET ?? undefined\n"
+            b"    WIGOLO_LLM_API_KEY: !!js process.env.NEWAPI_API_KEY || ''\n"
+        )
+        self.assertFalse(package.embedded_credentials(safe_yaml, '.yml'))
+        bad_fallback = b"WIGOLO_LLM_API_KEY: !!js process.env.NEWAPI_API_KEY || 'sk-secret-fallback'\n"
+        self.assertTrue(package.embedded_credentials(bad_fallback, '.yml'))
+        bad_literal = b"API_KEY: !!js \"'sk-literal-secret'\"\n"
+        self.assertTrue(package.embedded_credentials(bad_literal, '.yml'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, target = root / 'source', root / 'target'
+            (source / '.dsh/profiles/desktop').mkdir(parents=True)
+            (source / '.dsh/profiles/desktop/cordis.patch.yml').write_bytes(safe_yaml)
+            target.mkdir()
+            output = root / 'output'
+            package.build(source, str(target), os.sys.platform, output)
+            result = install(output, target)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertIn('WIGOLO_LLM_API_KEY', (target / '.dsh/profiles/desktop/cordis.patch.yml').read_text())
+
     def test_boundary_and_private_key_rejection(self):
         for bad in ('../outside', '/absolute', '.ssh/id_rsa', '.codex/memories/owner.md'):
             with self.assertRaises(ValueError):
