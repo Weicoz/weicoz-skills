@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **94 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **95 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -67,6 +67,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | --- | --- | --- |
 | [`weicoz-gaming-optimization`](skills/weicoz-gaming-optimization/) | 1.0.0 | NVIDIA驱动、DLSS模型与逐游戏建议；可恢复A/B及串流验收；公开来源与本地现场附件分离 |
 | [`weicoz-mesh-p2p-ops`](skills/weicoz-mesh-p2p-ops/) | 1.0.2 | P2P 组网排障（EasyTier/Tailscale/DERP）、广播风暴与 WebRTC 云串流 TUN 冲突诊断、链路验收及移动端单 VPN 共存方案 |
+| [`weicoz-azur-promilia-homestead`](skills/weicoz-azur-promilia-homestead/) | 1.0.0 | 《蓝色星原：旅谣》家园劳作与奇波牧场自动化重配：批扫小屋、匈牙利算法最优配队、牧场去童工满编与闭环核验 |
 
 #### 小游戏开发（Cocos Creator 3.8 + 微信小游戏）
 

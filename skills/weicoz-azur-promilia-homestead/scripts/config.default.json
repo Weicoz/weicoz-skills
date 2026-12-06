@@ -1,0 +1,24 @@
+{
+  "mines_indoor": 2,
+  "mines_outdoor": 1,
+  "lumber_sites": 1,
+  "element_altars": 1,
+  "farm_huts": 1,
+  "ranch_care": 1,
+  "feeding_spots": 1,
+  "incubators": 1,
+  "need_fire": true,
+  "need_handcraft": true,
+  "need_forging": false,
+  "ranch_slots": 18,
+  "keep_existing_ranch_species": true,
+  "max_per_species": 5,
+  "priority_ranch_species": {
+    "加杜": 25,
+    "大黄鸡": 20,
+    "绿龙": 20,
+    "兔耳草木灵": 10
+  },
+  "pos_trait_bonus": 2.5,
+  "neg_trait_penalty": 4.0
+}
