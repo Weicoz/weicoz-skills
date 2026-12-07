@@ -98,3 +98,5 @@ python "$S\homestead.py" verify --out-dir .\run\verify
 3. **安全执行顺序与必做核验**：
    - `apply` 严格按 **1) 牧场撤下 → 2) 劳作撤下 → 3) 劳作派驻 → 4) 牧场补入** 顺序执行，确保刚从劳作退出的高冠成年体可直接补进牧场。
    - 每次 `--execute` 后必须运行 `verify`，确认所有持续产出建筑与 `耕作小屋` 均为 `工作中`、`家园中枢` 无 `未放养` 且 `NUM` 栏与 `plan.json` 的 `expected_num` 一致。
+
+> 职责边界：本 Skill 专注家园劳作与牧场配队重配；使用 `ok-ap` 执行日常收菜、按角色「星赐」缺口选关刷每日委托与自动收菜请委派 `weicoz-azur-promilia-daily`。

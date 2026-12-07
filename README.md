@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **97 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **98 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -68,6 +68,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-gaming-optimization`](skills/weicoz-gaming-optimization/) | 1.0.0 | NVIDIA驱动、DLSS模型与逐游戏建议；可恢复A/B及串流验收；公开来源与本地现场附件分离 |
 | [`weicoz-mesh-p2p-ops`](skills/weicoz-mesh-p2p-ops/) | 1.0.2 | P2P 组网排障（EasyTier/Tailscale/DERP）、广播风暴与 WebRTC 云串流 TUN 冲突诊断、链路验收及移动端单 VPN 共存方案 |
 | [`weicoz-azur-promilia-homestead`](skills/weicoz-azur-promilia-homestead/) | 1.0.0 | 《蓝色星原：旅谣》家园劳作与奇波牧场自动化重配：批扫小屋、匈牙利算法最优配队、牧场去童工满编与闭环核验 |
+| [`weicoz-azur-promilia-daily`](skills/weicoz-azur-promilia-daily/) | 1.0.0 | 《蓝色星原：旅谣》ok-ap MCP 日常编排：提权互动启动、纯 OCR 巡检星赐缺口智能选关（排除基础训练）、游戏内自动战斗防错、升级弹窗与切页超时自愈 |
 | [`weicoz-epic-seven`](skills/weicoz-epic-seven/) | 1.0.0 | 《第七史诗》国际服一站式运维与配装决策：pktmon 兼容代理抓包采数、全中文账号体检、+0~+12 双轨强化止损与 K1–K8 跨界保底、纯 ADB 背包/仓库安全清仓 |
 
 #### 游戏攻略与资料
