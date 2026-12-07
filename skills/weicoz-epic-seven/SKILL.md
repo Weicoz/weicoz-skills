@@ -1,6 +1,6 @@
 ---
 name: weicoz-epic-seven
-version: 1.0.3
+version: 1.0.4
 description: >-
   《第七史诗》（Epic Seven）国际服一站式运维、配装分析、强化止损与安全清包总入口：
   支持 Windows 内置 pktmon 兼容虚拟网卡代理抓包导出最新全量英雄与装备 JSON（零 Npcap）、
@@ -19,9 +19,9 @@ description: >-
 | :--- | :--- | :--- |
 | 实时抓包导最新英雄/装备 JSON | `scripts/e7_cli.py capture` | Windows 内置 `pktmon` 直连 TUN/物理网卡抓 TCP `3333/5222` 经 Fribbels 接口解码，兼容代理且无需装 Npcap |
 | 全中文账号体检、一速上限、闲置极品与重铸清单 | `scripts/e7_cli.py analyze` | 自动加载 Fribbels 简体中文译名表，输出全中文英雄/套装诊断，严格划出 PvE 保护名单 |
-| `+0/+3/+6/+9/+12` 强化止损与 K1–K8 跨界保底 | `scripts/e7_cli.py eval` | 批量扫描未满级装备，或 `--single` 1 秒评估单件刚强化的胚子去留；规则详见 `references/enhance-rules.md` |
-| 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 统计旧等级无高速 `+15`、低分 `+15` 与待强赌速红/紫胚 |
-| 背包 / 装备保管箱（仓库）安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 纯 ADB 调用游戏原生「快速选择」，内置蓝光页签熔断与复选框像素回读校验，默认 `--dry-run`；导航/编队/撤退坐标模板见 `references/adb-ops-templates.md` |
+| `+0/+3/+6/+9/+12` 强化止损与 K1–K8 跨界保底 | `scripts/e7_cli.py eval` | 批量扫描未满级装备（自动计算 `AccountProfile` 动态校准与稀缺套分级保护），或 `--single [--stage early\|mid_late\|endgame]` 1 秒评估单件胚子；规则详见 `references/enhance-rules.md` |
+| 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 按 Lv90 重铸后预期 ES/速度审计 `+15`、兼容 `locked`/`l` 锁字段硬保护、输出 UI 碰撞风险提醒、未知新套装兜底与 `herodata.json` 时效提醒 |
+| 背包 / 装备保管箱（仓库）安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 纯 ADB 调用游戏原生「快速选择」，内置 `1280x720` 分辨率核验、蓝光页签熔断与 Pillow fail-closed 复选框回读校验，默认 `--dry-run`；导航/编队/撤退坐标模板见 `references/adb-ops-templates.md` |
 | 版本更新、卡池、活动、玩法机制与资源规划攻略 | `weicoz-game-guide` + 账号实况交叉分析 | 先经官方主源 + 1–2 个活跃权威攻略站核实机制与日期，再结合玩家实时导出/实屏数据输出个体化决策，结论必须列明证据出处 |
 | 长时间无人值守刷本 / 剧情推进 / 秘密商店连刷 | 转交本机挂机工具（如 AutoEpicSeven） | 涉及长时间状态机循环与定时调度的任务不塞进本 Skill |
 
@@ -50,21 +50,21 @@ python "$CLI" capture --comp-id <ID> --out "<path-to-export.json>"
 # 2) 全中文账号体检（英雄池、光暗5★、一速上限、背包闲置极品、优先重铸清单）
 python "$CLI" analyze --json "<path-to-export.json>"
 
-# 3) +0/+3/+6/+9/+12 强化止损与 K1–K8 跨界保底评估（批量 / 单件即时问诊）
+# 3) +0/+3/+6/+9/+12 强化止损与 K1–K8 跨界保底评估（批量自动动态校准 / 单件支持 --stage early|mid_late|endgame）
 python "$CLI" eval --json "<path-to-export.json>"
-python "$CLI" eval --single "lv=85 rank=红 enh=9 set=毁灭套 gear=衣服 main=固定防 subs=生命%:22,防御%:12,暴击伤害%:14,效果抗性%:8"
+python "$CLI" eval --single "lv=85 rank=红 enh=9 set=毁灭套 gear=衣服 main=固定防 subs=生命%:22,防御%:12,暴击伤害%:14,效果抗性%:8" --stage mid_late
 
-# 4) 背包旧 +15 与好胚结构审计
+# 4) 背包旧 +15（Lv90 重铸预估 + 锁字段保护 + UI 碰撞提醒）与好胚结构审计
 python "$CLI" audit --json "<path-to-export.json>"
 
-# 5) 背包 / 装备保管箱安全清仓（默认 --dry-run 仅预选截屏，采用红队 v2.0 安全值：max-score=24、heroic-spd=4、epic-spd=3、不勾选右三固值、保护异界传说；核对无误后加 --execute）
+# 5) 背包 / 装备保管箱安全清仓（默认 --dry-run 仅预选截屏，采用红队 v2.1 安全值：max-score=24、heroic-spd=3、epic-spd=3、不勾选右三固值、保护异界传说；核对无误后加 --execute）
 python "$CLI" clean-bag --dry-run
 python "$CLI" clean-bag --execute --action extract
 python "$CLI" clean-vault --dry-run
 python "$CLI" clean-vault --execute --action extract
 ```
 
-> 提示：若需使用复选框像素回读与左侧页签蓝光熔断，建议使用安装有 `Pillow` 的 Python 环境（如本机挂机工具自带的虚拟环境）运行。
+> 提示：`clean-bag` / `clean-vault` 执行模式强制依赖 `Pillow`（用于左侧蓝光页签熔断与复选框像素回读），缺失时 fail-closed 报错中止（仅显式 `--dry-run` 可带警告预演），建议使用装有 `Pillow` 的 Python 环境运行。
 
 ## 3. 核心红线（执行必守）
 
@@ -81,7 +81,7 @@ python "$CLI" clean-vault --execute --action extract
 5. **MuMu 必须使用纯 ADB + OCR 逐步核验**：
    - MuMu 模拟器内所有点击、滑动与读屏一律走纯 ADB，严禁跨页盲连点；复用并沉淀经过实测的页面坐标与操作脚本至 `references/adb-ops-templates.md`。
 6. **清理不可逆操作二次防呆**：
-   - `clean-bag` / `clean-vault` 默认 `--dry-run`，不删除任何装备；`clean-bag` 默认套用红队 v2.0 安全值（`--max-score 24`、`--heroic-spd 4`、`--epic-spd 3`、默认不勾选右三件固定主属，仅显式传 `--flat-right` 才勾选，默认保护异界传说装）；
+   - `clean-bag` / `clean-vault` 默认 `--dry-run`，不删除任何装备；两者均强制核验 `1280x720` 分辨率并套用红队 v2.1 安全值（`--max-score 24` 原生刻度、`--heroic-spd 3`、`--epic-spd 3`、默认不勾选右三件固定主属，仅显式传 `--flat-right` 才勾选，默认保护异界传说装）；缺失 `Pillow` 时执行模式 fail-closed 直接中止；
    - `--execute` 未传 `--confirm-xy` 时强制停在游戏二次确认弹窗等待核对；
    - 严禁未经确认在「自动选择」里勾选 `Lv.85` / `Lv.86+` 或取消保护异界传说装；
    - 处理旧等级 `+13~15` 装前，必须先按速度降序锁定高速度旧装与高分旧装。

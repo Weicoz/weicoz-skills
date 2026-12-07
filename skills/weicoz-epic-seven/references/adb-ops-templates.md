@@ -45,5 +45,5 @@
 - 二次确认弹窗「结束」：`(748, 461)`（退回副本难度选择页，门票/体力不扣）
 
 ### 4. 背包与装备保管箱清仓
-- 统一调用 `scripts/e7_cli.py clean-bag` / `clean-vault`（内置蓝光页签熔断与 Pillow 复选框像素回读，详见 `scripts/adb_cleaner.py`）。
-- `clean-bag` 默认套用红队 v2.0 安全参数：`--max-score 24`、`--heroic-spd 4`、`--epic-spd 3`、默认不勾选右三件固定主属（需时可用 `--flat-right` 显式开启，保留 `--no-flat-right` 兼容）、默认勾选保护异界传说装；`clean-vault` 复用游戏内已校准的快速选择面板参数（建议先执行 `clean-bag --dry-run` 同步校验）。
+- 统一调用 `scripts/e7_cli.py clean-bag` / `clean-vault`（内置 `1280x720` 分辨率核验、蓝光页签熔断与 Pillow 复选框像素回读，缺失 Pillow 时执行模式 fail-closed 报错中止，详见 `scripts/adb_cleaner.py`）。
+- `clean-bag` 与 `clean-vault` 均默认套用红队 v2.1 安全参数：`--max-score 24`（游戏原生偶数刻度 `[22,24,26,28,30,32]`，严格保护 25+ 胚）、`--heroic-spd 3`（保护 3 速 Lv85 紫武/头短板）、`--epic-spd 3`、默认不勾选右三件固定主属（需时可用 `--flat-right` 显式开启，保留 `--no-flat-right` 兼容）、默认勾选保护异界传说装；`clean-vault` 每次操作前均显式提示并校准快速选择面板保护参数，不再盲目依赖上次状态。

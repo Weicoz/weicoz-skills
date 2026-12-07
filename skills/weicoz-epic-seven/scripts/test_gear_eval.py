@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
-skills/weicoz-epic-seven/scripts/gear_eval.py 与 e7_cli.py 自动化测试套件。
-覆盖 1,354 件实盘回测红队修订版全部关键规则与全部 CLI 子命令自检。
+skills/weicoz-epic-seven/scripts/gear_eval.py、adb_cleaner.py 与 e7_cli.py 自动化测试套件。
+覆盖红队 v2.1（1,354 件实盘回测 + 三方跨模型对抗审查 6 项修复 + AccountProfile 成长自适应 + 未知新套装兜底）全部规则。
+所有测试用例均使用虚拟构造装备数据，严禁引用任何个人路径或真实账号数据。
 """
 
+import argparse
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -33,6 +37,8 @@ def make_item(
     code: str = "",
     storage: bool = False,
     equipped_id: str = "",
+    locked: bool | None = None,
+    raw_l: bool | int | None = None,
 ) -> dict:
     sub_list = []
     for entry in (subs or []):
@@ -55,11 +61,15 @@ def make_item(
     }
     if code:
         it["code"] = code
+    if locked is not None:
+        it["locked"] = locked
+    if raw_l is not None:
+        it["l"] = raw_l
     return it
 
 
 class TestLevelAndQualityGates(unittest.TestCase):
-    """需求 1：等级/品质严格拦截 + esh1_* Origin 赠装等级修正 + 品质优先于等级。"""
+    """等级/品质严格拦截 + esh1_* Origin 赠装等级修正 + 品质优先于等级 + <=Lv84 未满级全拦截。"""
 
     def test_esh1_origin_gift_level_fix(self):
         cases = [
@@ -104,8 +114,8 @@ class TestLevelAndQualityGates(unittest.TestCase):
                 res = ge.evaluate_piece(it)
                 self.assertTrue(res["verdict"].startswith("❌"), res["verdict"])
 
-    def test_lv84_or_lower_plus0_gate(self):
-        # <=Lv84 +0 无 4 速（即使高分或 3 速速度套）直接止损
+    def test_lv84_or_lower_gate_covers_0_to_14(self):
+        # <=Lv84 +0 无 4 速直接止损
         it_high_gs = make_item(
             level=78,
             rank="Epic",
@@ -126,7 +136,7 @@ class TestLevelAndQualityGates(unittest.TestCase):
             )
             self.assertTrue(ge.evaluate_piece(it_4spd)["verdict"].startswith("🔥"))
 
-        # <=Lv84 +0 鞋子即使 4 速也止损（鞋子不进赌速）
+        # <=Lv84 +0 鞋子即使 4 速也止损
         it_boots = make_item(
             level=78,
             rank="Epic",
@@ -137,8 +147,41 @@ class TestLevelAndQualityGates(unittest.TestCase):
         )
         self.assertTrue(ge.evaluate_piece(it_boots)["verdict"].startswith("❌"))
 
+        # 修 4：<=Lv84 半成品 (+9 / +12) 非高跳赌速直接止损
+        it_lv80_p12 = make_item(
+            level=80,
+            rank="Epic",
+            enhance=12,
+            set_name="HealthSet",
+            gear="Weapon",
+            subs=[("HealthPercent", 15), ("Speed", 6), ("CriticalHitChancePercent", 13), ("EffectResistancePercent", 13)],
+        )
+        self.assertTrue(ge.evaluate_piece(it_lv80_p12)["verdict"].startswith("❌"))
+
+        it_lv78_p9 = make_item(
+            level=78,
+            rank="Epic",
+            enhance=9,
+            set_name="HitSet",
+            gear="Necklace",
+            main_type="CriticalHitDamagePercent",
+            subs=[("AttackPercent", 14), ("EffectResistancePercent", 7), ("Speed", 4), ("EffectivenessPercent", 20)],
+        )
+        self.assertTrue(ge.evaluate_piece(it_lv78_p9)["verdict"].startswith("❌"))
+
+        # <=Lv84 半成品若已进高跳赌速轨 B（如 Lv80 速度套 +9 达 12 速）允许继续赌速
+        it_lv80_high_spd = make_item(
+            level=80,
+            rank="Epic",
+            enhance=9,
+            set_name="SpeedSet",
+            gear="Weapon",
+            subs=[("Speed", 12), ("AttackPercent", 8), ("HealthPercent", 6), ("DefensePercent", 6)],
+        )
+        self.assertTrue(ge.evaluate_piece(it_lv80_high_spd)["verdict"].startswith("🔥"))
+
     def test_quality_precedes_level_lv88_heroic(self):
-        # Lv88 紫装 +0 ES≈26.3：若误走 Lv88 红线(29/27)会误止损，走紫装线(22)应绿灯继续强
+        # Lv88 紫装 +0 0 固值且 3 条同向协同 ES≈26.3 -> 走紫装线(22) 绿灯继续强
         it = make_item(
             level=88,
             rank="Heroic",
@@ -152,7 +195,7 @@ class TestLevelAndQualityGates(unittest.TestCase):
 
 
 class TestBootsNoTrackB(unittest.TestCase):
-    """需求 2：修复非速度主属鞋进赌速 Bug——所有鞋子均不进轨道 B。"""
+    """所有鞋子均不进轨道 B。"""
 
     def test_non_speed_boots_never_enter_track_b(self):
         it = make_item(
@@ -182,8 +225,8 @@ class TestBootsNoTrackB(unittest.TestCase):
         self.assertFalse(res["verdict"].startswith("🔥"), res["verdict"])
 
 
-class TestSynergyAndNewSets(unittest.TestCase):
-    """需求 3：6 套新套装 + 套装×主属强冲突 + 单/双固定值 + 命抗分叉。"""
+class TestSynergyClustersAndSingleFlat(unittest.TestCase):
+    """修 3 + 修 4：协同词条簇补全、单固定值 +0 vs +3~+12 解耦、四不像拦截、85 紫装协同拦截。"""
 
     def test_six_new_sets_in_whitelist_and_parser(self):
         expected = {
@@ -201,7 +244,6 @@ class TestSynergyAndNewSets(unittest.TestCase):
             self.assertEqual(parsed["set"], key)
 
     def test_strong_set_main_conflicts(self):
-        # 激流套 血%/防% 主属无 4 速止损
         for mtype in ("HealthPercent", "DefensePercent"):
             it = make_item(
                 set_name="TorrentSet",
@@ -212,7 +254,6 @@ class TestSynergyAndNewSets(unittest.TestCase):
             res = ge.evaluate_piece(it)
             self.assertTrue(res["verdict"].startswith("❌"), res["verdict"])
 
-        # 攻击/毁灭/穿透/全力套 抗性%/命中% 主属无 4 速止损
         for sname in ("AttackSet", "DestructionSet", "PenetrationSet", "FervorSet"):
             for mtype in ("EffectResistancePercent", "EffectivenessPercent"):
                 it = make_item(
@@ -224,7 +265,6 @@ class TestSynergyAndNewSets(unittest.TestCase):
                 res = ge.evaluate_piece(it)
                 self.assertTrue(res["verdict"].startswith("❌"), f"{sname}+{mtype}: {res['verdict']}")
 
-        # 强冲突但有 4 速赌速（非鞋）允许进轨道 B
         it_4spd = make_item(
             set_name="TorrentSet",
             gear="Ring",
@@ -233,53 +273,204 @@ class TestSynergyAndNewSets(unittest.TestCase):
         )
         self.assertTrue(ge.evaluate_piece(it_4spd)["verdict"].startswith("🔥"))
 
-    def test_flat_substats_rules(self):
-        # 双固定值无赌速直接止损（即使分数达标）
+    def test_rescue_penetration_cd_necklace_plus0(self):
+        # 穿透爆伤链 +0（攻%8/血%8/速3/固防32，估ES=31.3）：新簇 1 + 轨道 B 3 速高分观察双重救回
+        it = make_item(
+            level=85,
+            rank="Epic",
+            enhance=0,
+            set_name="PenetrationSet",
+            gear="Necklace",
+            main_type="CriticalHitDamagePercent",
+            subs=[("AttackPercent", 8), ("HealthPercent", 8), ("Speed", 3), ("Defense", 32)],
+        )
+        self.assertTrue(ge.has_three_cohesive_non_flat(it))
+        res = ge.evaluate_piece(it)
+        self.assertAlmostEqual(res["es"], 31.3, places=1)
+        self.assertFalse(res["verdict"].startswith("❌"), res["verdict"])
+        self.assertTrue(res["verdict"].startswith("🔥"), res["verdict"])
+
+    def test_rescue_penetration_def_ring_plus9_zero_flat_roll(self):
+        # 穿透防%戒 +9（暴10/血18/速4/固攻45 rolls=1）：0 跳固定值 + 过绿线 -> 正常通过
+        it = make_item(
+            level=85,
+            rank="Epic",
+            enhance=9,
+            set_name="PenetrationSet",
+            gear="Ring",
+            main_type="DefensePercent",
+            subs=[
+                ("CriticalHitChancePercent", 10, 2),
+                ("HealthPercent", 18, 3),
+                ("Speed", 4, 1),
+                ("Attack", 45, 1),
+            ],
+        )
+        self.assertTrue(ge.has_three_cohesive_non_flat(it))
+        res = ge.evaluate_piece(it)
+        self.assertGreaterEqual(res["es"], 60.0)
+        self.assertTrue(res["verdict"].startswith("✅"), res["verdict"])
+
+    def test_rescue_speed_eff_atk_hp_boots_plus0(self):
+        # 速度套命中攻血速鞋 +0（命%7/攻%7/血%7/固攻46，估ES=29.2）：新簇 3 救回
+        it = make_item(
+            level=85,
+            rank="Epic",
+            enhance=0,
+            set_name="SpeedSet",
+            gear="Boots",
+            main_type="Speed",
+            subs=[("EffectivenessPercent", 7), ("AttackPercent", 7), ("HealthPercent", 7), ("Attack", 46)],
+        )
+        self.assertTrue(ge.has_three_cohesive_non_flat(it))
+        res = ge.evaluate_piece(it)
+        self.assertAlmostEqual(res["es"], 29.2, places=1)
+        self.assertTrue(res["verdict"].startswith("✅"), res["verdict"])
+
+    def test_no_crit_high_res_bruiser_cluster(self):
+        # 无暴高抗攻肉新簇 4：攻%+血%+防%+抗%
+        it = make_item(
+            level=85,
+            rank="Epic",
+            enhance=0,
+            set_name="CounterSet",
+            gear="Boots",
+            main_type="Speed",
+            subs=[("AttackPercent", 7), ("HealthPercent", 7), ("DefensePercent", 7), ("EffectResistancePercent", 6)],
+        )
+        self.assertTrue(ge.has_plus0_synergy(it))
+        self.assertTrue(ge.evaluate_piece(it)["verdict"].startswith("✅"))
+
+    def test_flat_substats_plus0_strict_28_and_wip_roll_rules(self):
+        # 双固定值无赌速直接止损
         it_dual = make_item(
             enhance=6,
             subs=[("AttackPercent", 22), ("CriticalHitChancePercent", 10), ("Attack", 44), ("Defense", 30)],
         )
         self.assertTrue(ge.evaluate_piece(it_dual)["verdict"].startswith("❌"))
 
-        # 双固定值有 4 速赌速允许保留赌速
+        # 双固定值 + 4 速允许赌速
         it_dual_spd = make_item(
             enhance=0,
             subs=[("Speed", 4), ("AttackPercent", 6), ("Attack", 33), ("Defense", 24)],
         )
         self.assertTrue(ge.evaluate_piece(it_dual_spd)["verdict"].startswith("🔥"))
 
-        # 单固定值 85 红：其余 3 条同向协同 + 达 ES 绿线 -> 绿灯
-        it_single_ok = make_item(
+        # 单固定值 85 红 +0：即使在稀缺套/速度鞋(绿线25)，估ES=26.5 < 28.0 也必须拦截
+        it_single_p0_low = make_item(
+            enhance=0,
+            set_name="ImmunitySet",
+            gear="Boots",
+            main_type="Speed",
+            subs=[("AttackPercent", 6), ("HealthPercent", 6), ("EffectivenessPercent", 6), ("Attack", 44)],
+        )
+        res_p0_low = ge.evaluate_piece(it_single_p0_low)
+        self.assertLess(res_p0_low["es"], 28.0)
+        self.assertTrue(res_p0_low["verdict"].startswith("❌"), res_p0_low["verdict"])
+
+        # 单固定值 85 红 +0：同向协同且估ES>=28.0 -> 放行
+        it_single_p0_ok = make_item(
+            enhance=0,
+            set_name="DestructionSet",
+            subs=[("AttackPercent", 8), ("CriticalHitChancePercent", 5), ("CriticalHitDamagePercent", 7), ("Attack", 44)],
+        )
+        res_p0_ok = ge.evaluate_piece(it_single_p0_ok)
+        self.assertGreaterEqual(res_p0_ok["es"], 28.0)
+        self.assertTrue(res_p0_ok["verdict"].startswith("✅"), res_p0_ok["verdict"])
+
+        # 单固定值 85 红 +0：不同向协同即使 ES>=28.0 -> 止损
+        it_single_p0_mixed = make_item(
+            enhance=0,
+            set_name="HealthSet",
+            subs=[("CriticalHitChancePercent", 5), ("EffectivenessPercent", 7), ("EffectResistancePercent", 7), ("Attack", 44)],
+        )
+        self.assertTrue(ge.evaluate_piece(it_single_p0_mixed)["verdict"].startswith("❌"))
+
+        # 单固定值半成品 +3 0 跳固攻过绿线 -> 绿灯
+        it_single_p3_ok = make_item(
             enhance=3,
             set_name="DestructionSet",
-            subs=[("AttackPercent", 12), ("CriticalHitChancePercent", 6), ("CriticalHitDamagePercent", 7), ("Attack", 44)],
+            subs=[("AttackPercent", 12, 2), ("CriticalHitChancePercent", 6, 1), ("CriticalHitDamagePercent", 7, 1), ("Attack", 44, 1)],
         )
-        res_ok = ge.evaluate_piece(it_single_ok)
-        self.assertGreaterEqual(res_ok["es"], 38.0)
-        self.assertTrue(res_ok["verdict"].startswith("✅"), res_ok["verdict"])
+        self.assertTrue(ge.evaluate_piece(it_single_p3_ok)["verdict"].startswith("✅"))
 
-        # 单固定值 85 红：其余 3 条同向协同，但仅在黄灯(36 < 38) -> 止损
+        # 单固定值半成品 +9 固定值已吸收跳数 (rolls>=2) -> 止损
+        it_single_p9_flat_rolled = make_item(
+            enhance=9,
+            set_name="SpeedSet",
+            gear="Ring",
+            main_type="AttackPercent",
+            subs=[("CriticalHitChancePercent", 10, 2), ("CriticalHitDamagePercent", 14, 2), ("Speed", 4, 1), ("Attack", 80, 2)],
+        )
+        res_rolled = ge.evaluate_piece(it_single_p9_flat_rolled)
+        self.assertTrue(res_rolled["verdict"].startswith("❌"), res_rolled["verdict"])
+        self.assertIn("rolls=2", res_rolled["verdict"])
+
+        # 单固定值半成品 +3 仅黄灯无跨界保底 -> 止损
         it_single_yellow = make_item(
             enhance=3,
             set_name="DestructionSet",
-            subs=[("AttackPercent", 10), ("CriticalHitChancePercent", 5), ("CriticalHitDamagePercent", 6), ("Attack", 33)],
+            subs=[("AttackPercent", 10, 2), ("CriticalHitChancePercent", 5, 1), ("CriticalHitDamagePercent", 6, 1), ("Attack", 33, 1)],
         )
         res_y = ge.evaluate_piece(it_single_yellow)
         self.assertTrue(35.0 <= res_y["es"] < 38.0, res_y["es"])
         self.assertTrue(res_y["verdict"].startswith("❌"), res_y["verdict"])
 
-        # 单固定值 85 红：其余 3 条不同向协同，即使达绿线 -> 止损
-        it_single_mixed = make_item(
-            enhance=3,
-            set_name="HealthSet",
-            subs=[("CriticalHitChancePercent", 10), ("EffectivenessPercent", 8), ("EffectResistancePercent", 8), ("Attack", 44)],
+    def test_zero_flat_uncohesive_split_intercept(self):
+        # 无固定值四不像（暴%+命%+抗%+攻%）在富余/常规套直接止损，在稀缺套降级为稀缺观察
+        it_abundant = make_item(
+            enhance=0,
+            set_name="SpeedSet",
+            gear="Boots",
+            main_type="Speed",
+            subs=[("EffectivenessPercent", 6), ("EffectResistancePercent", 6), ("AttackPercent", 7), ("CriticalHitChancePercent", 5)],
         )
-        res_m = ge.evaluate_piece(it_single_mixed)
-        self.assertGreaterEqual(res_m["es"], 38.0)
-        self.assertTrue(res_m["verdict"].startswith("❌"), res_m["verdict"])
+        res_ab = ge.evaluate_piece(it_abundant, set_counts={"SpeedSet": 200})
+        self.assertTrue(res_ab["verdict"].startswith("❌"), res_ab["verdict"])
+        self.assertIn("四不像", res_ab["verdict"])
+
+        it_scarce = dict(it_abundant, set="TorrentSet")
+        res_sc = ge.evaluate_piece(it_scarce, set_counts={"TorrentSet": 15})
+        self.assertTrue(res_sc["verdict"].startswith("⚠️"), res_sc["verdict"])
+        self.assertIn("稀缺套观察", res_sc["verdict"])
+
+    def test_heroic_plus0_non_track_b_synergy_and_no_flat(self):
+        # 85 紫装 +0 非赌速：含固定值拦截
+        it_flat = make_item(
+            rank="Heroic",
+            enhance=0,
+            set_name="HealthSet",
+            gear="Armor",
+            main_type="Defense",
+            subs=[("HealthPercent", 8), ("DefensePercent", 8), ("Attack", 44)],
+        )
+        self.assertTrue(ge.evaluate_piece(it_flat)["verdict"].startswith("❌"))
+
+        # 85 紫装 +0 非赌速：3 条不同向协同拦截（血%+暴%+抗%）
+        it_uncohesive = make_item(
+            rank="Heroic",
+            enhance=0,
+            set_name="TorrentSet",
+            gear="Armor",
+            main_type="Defense",
+            subs=[("HealthPercent", 7), ("CriticalHitChancePercent", 5), ("EffectResistancePercent", 8)],
+        )
+        res_unc = ge.evaluate_piece(it_uncohesive)
+        self.assertGreaterEqual(res_unc["es"], 22.0)
+        self.assertTrue(res_unc["verdict"].startswith("❌"), res_unc["verdict"])
+
+        # 85 紫装 +0 非赌速：0 固值 + 3 条同向协同 + ES>=22 -> 绿灯
+        it_good = make_item(
+            rank="Heroic",
+            enhance=0,
+            set_name="PenetrationSet",
+            gear="Helmet",
+            main_type="Health",
+            subs=[("CriticalHitDamagePercent", 7), ("DefensePercent", 7), ("CriticalHitChancePercent", 5)],
+        )
+        self.assertTrue(ge.evaluate_piece(it_good)["verdict"].startswith("✅"))
 
     def test_eff_res_no_plus0_veto_and_plus6_fork_stoploss(self):
-        # +0 速度主属鞋带命+抗（ES=25）必须保留
         it_spd_boots = make_item(
             enhance=0,
             set_name="CounterSet",
@@ -291,7 +482,6 @@ class TestSynergyAndNewSets(unittest.TestCase):
         self.assertAlmostEqual(res_b["es"], 25.0, places=1)
         self.assertTrue(res_b["verdict"].startswith("✅"), res_b["verdict"])
 
-        # +0 纯辅助 血%+防%+命%+抗%（ES=26）必须保留
         it_sup = make_item(
             enhance=0,
             set_name="HealthSet",
@@ -303,7 +493,6 @@ class TestSynergyAndNewSets(unittest.TestCase):
         self.assertAlmostEqual(res_s["es"], 26.0, places=1)
         self.assertTrue(res_s["verdict"].startswith("✅"), res_s["verdict"])
 
-        # +6 仅命中跳点（rolls=2），抗性未跳点（rolls=1）-> 不触发分叉止损
         it_p6_one = make_item(
             enhance=6,
             set_name="HealthSet",
@@ -311,10 +500,8 @@ class TestSynergyAndNewSets(unittest.TestCase):
             main_type="Defense",
             subs=[("HealthPercent", 10, 1), ("DefensePercent", 8, 1), ("EffectivenessPercent", 14, 2), ("EffectResistancePercent", 6, 1)],
         )
-        res_one = ge.evaluate_piece(it_p6_one)
-        self.assertTrue(res_one["verdict"].startswith("✅"), res_one["verdict"])
+        self.assertTrue(ge.evaluate_piece(it_p6_one)["verdict"].startswith("✅"))
 
-        # +6 命中与抗性双向均跳点（rolls>=2）-> 触发分叉止损
         it_p6_fork = make_item(
             enhance=6,
             set_name="HealthSet",
@@ -326,7 +513,6 @@ class TestSynergyAndNewSets(unittest.TestCase):
         self.assertTrue(res_fork["verdict"].startswith("❌"), res_fork["verdict"])
         self.assertIn("双向分叉", res_fork["verdict"])
 
-        # 未提供 rolls 时，+6 命>=9 且 抗>=9 也可自动反推 rolls>=2 触发分叉止损
         it_p6_inferred = make_item(
             enhance=6,
             set_name="HealthSet",
@@ -337,8 +523,8 @@ class TestSynergyAndNewSets(unittest.TestCase):
         self.assertTrue(ge.evaluate_piece(it_p6_inferred)["verdict"].startswith("❌"))
 
 
-class TestCalibratedESAndDualTrack(unittest.TestCase):
-    """需求 4：按等级校准 est_ingame_es() + 轨道 A / 轨道 B 修订线。"""
+class TestCalibratedESAndTrackBDeInversion(unittest.TestCase):
+    """校准 ES + 轨道 B 解倒挂（消除速度套 3 速低分倒挂）+ 稀缺保护。"""
 
     def test_est_ingame_es_calibrated_by_level_and_enhance(self):
         subs = [("AttackPercent", 10), ("HealthPercent", 10)]
@@ -346,20 +532,16 @@ class TestCalibratedESAndDualTrack(unittest.TestCase):
         scores_p15 = [ge.est_ingame_es(make_item(level=lv, enhance=15, subs=subs)) for lv in levels]
         self.assertEqual(scores_p15, sorted(scores_p15))
         self.assertEqual(len(set(scores_p15)), len(levels))
-        # Lv85 校准基准：+0=+4, +3=+8, +6=+12, +9=+16, +12=+20, +15=+25
         for enh, bonus in [(0, 4.0), (3, 8.0), (6, 12.0), (9, 16.0), (12, 20.0), (15, 25.0)]:
             es = ge.est_ingame_es(make_item(level=85, enhance=enh, subs=subs))
             self.assertAlmostEqual(es, 20.0 + bonus, places=1)
 
     def test_track_a_plus0_tiered_cuts(self):
-        # 稀缺套（免疫/激流/穿透）+0 放宽至 25
         for sname in ("ImmunitySet", "TorrentSet", "PenetrationSet"):
             it_25 = make_item(set_name=sname, subs=[("AttackPercent", 6), ("CriticalHitChancePercent", 5), ("CriticalHitDamagePercent", 6), ("HealthPercent", 0.2)])
-            # GS = 6 + 8 + 6.84 + 0.2 = 21.0 -> ES = 25.0
             self.assertAlmostEqual(ge.est_ingame_es(it_25), 25.0, places=1)
             self.assertTrue(ge.evaluate_piece(it_25)["verdict"].startswith("✅"))
 
-        # 普通有协同套 +0 要求 >=26（25.5 止损，26.0 绿灯）
         it_syn_255 = make_item(set_name="SpeedSet", subs=[("AttackPercent", 7), ("CriticalHitChancePercent", 5), ("CriticalHitDamagePercent", 5.7), ("HealthPercent", 0)])
         self.assertAlmostEqual(ge.est_ingame_es(it_syn_255), 25.5, places=1)
         self.assertTrue(ge.evaluate_piece(it_syn_255)["verdict"].startswith("❌"))
@@ -368,25 +550,60 @@ class TestCalibratedESAndDualTrack(unittest.TestCase):
         self.assertGreaterEqual(ge.est_ingame_es(it_syn_26), 26.0)
         self.assertTrue(ge.evaluate_piece(it_syn_26)["verdict"].startswith("✅"))
 
-        # 无协同普通套 +0 要求 >=28（27.0 止损，28.0 绿灯）
-        it_nosyn_27 = make_item(set_name="HitSet", subs=[("CriticalHitChancePercent", 5), ("HealthPercent", 5), ("EffectivenessPercent", 5), ("EffectResistancePercent", 5)])
-        self.assertAlmostEqual(ge.est_ingame_es(it_nosyn_27), 27.0, places=1)
-        self.assertTrue(ge.evaluate_piece(it_nosyn_27)["verdict"].startswith("❌"))
+    def test_track_b_no_speed_set_3spd_inversion(self):
+        # 27.5 ES 速度套 3 速链（低分单固）不再被轨道 B 误留
+        spd_low = make_item(
+            set_name="SpeedSet",
+            rank="Epic",
+            enhance=0,
+            gear="Necklace",
+            main_type="CriticalHitDamagePercent",
+            subs=[("AttackPercent", 6), ("EffectResistancePercent", 8), ("Speed", 3), ("Health", 195)],
+        )
+        res_low = ge.evaluate_piece(spd_low)
+        self.assertAlmostEqual(res_low["es"], 27.5, places=1)
+        self.assertTrue(res_low["verdict"].startswith("❌"), res_low["verdict"])
 
-        it_nosyn_28 = make_item(set_name="HitSet", subs=[("CriticalHitChancePercent", 5), ("HealthPercent", 6), ("EffectivenessPercent", 5), ("EffectResistancePercent", 5)])
-        self.assertAlmostEqual(ge.est_ingame_es(it_nosyn_28), 28.0, places=1)
-        self.assertTrue(ge.evaluate_piece(it_nosyn_28)["verdict"].startswith("✅"))
+        # 31.3 ES 穿透套 3 速链（<=1 固值且 ES>=28）正常进赌速观察
+        pen_hi = make_item(
+            set_name="PenetrationSet",
+            rank="Epic",
+            enhance=0,
+            gear="Necklace",
+            main_type="CriticalHitDamagePercent",
+            subs=[("AttackPercent", 8), ("HealthPercent", 8), ("Speed", 3), ("Defense", 32)],
+        )
+        res_hi = ge.evaluate_piece(pen_hi)
+        self.assertAlmostEqual(res_hi["es"], 31.3, places=1)
+        self.assertTrue(res_hi["verdict"].startswith("🔥"), res_hi["verdict"])
 
-    def test_track_b_speed_set_epic_revised(self):
-        # 85 速度套红：+0>=3 / +3>=6 / +6>=8 / +9>=10 / +12>=12
-        for enh, cut in [(0, 3), (3, 6), (6, 8), (9, 10), (12, 12)]:
+        # 武器/头盔含双固定值时 3 速不进轨 B，必须 4 速
+        wh_dual_3 = make_item(
+            set_name="SpeedSet",
+            rank="Epic",
+            enhance=0,
+            gear="Weapon",
+            subs=[("Speed", 3), ("AttackPercent", 8), ("Attack", 40), ("Health", 180)],
+        )
+        self.assertFalse(ge.evaluate_piece(wh_dual_3)["verdict"].startswith("🔥"))
+        wh_dual_4 = make_item(
+            set_name="SpeedSet",
+            rank="Epic",
+            enhance=0,
+            gear="Weapon",
+            subs=[("Speed", 4), ("AttackPercent", 8), ("Attack", 40), ("Health", 180)],
+        )
+        self.assertTrue(ge.evaluate_piece(wh_dual_4)["verdict"].startswith("🔥"))
+
+    def test_track_b_mid_stages_speed_and_non_speed(self):
+        # 85 速度套红：+3>=6 / +6>=8 / +9>=10 / +12>=12
+        for enh, cut in [(3, 6), (6, 8), (9, 10), (12, 12)]:
             ok = make_item(set_name="SpeedSet", rank="Epic", enhance=enh, gear="Armor", subs=[("Speed", cut)])
             bad = make_item(set_name="SpeedSet", rank="Epic", enhance=enh, gear="Armor", subs=[("Speed", cut - 1)])
             self.assertTrue(ge.evaluate_piece(ok)["verdict"].startswith("🔥"), f"+{enh} cut={cut}")
             self.assertFalse(ge.evaluate_piece(bad)["verdict"].startswith("🔥"), f"+{enh} cut={cut-1}")
 
-    def test_track_b_non_speed_epic_revised(self):
-        # 85 非速度红：武器/头盔 +0 放宽至 3，衣服/项链/戒指需 4；+3>=7/+6>=10/+9>=12/+12>=14
+        # 85 非速度红武/头 +0 3速允许；衣/链/戒低分3速拦截、4速放行；+3/+6/+9/+12 保持 7/10/12/14
         for gear in ("Weapon", "Helmet"):
             it3 = make_item(set_name="CounterSet", rank="Epic", enhance=0, gear=gear, subs=[("Speed", 3)])
             self.assertTrue(ge.evaluate_piece(it3)["verdict"].startswith("🔥"), gear)
@@ -404,7 +621,6 @@ class TestCalibratedESAndDualTrack(unittest.TestCase):
             self.assertFalse(ge.evaluate_piece(bad)["verdict"].startswith("🔥"), f"+{enh} cut={cut-1}")
 
     def test_track_b_heroic_weapon_helmet_vs_other_slots(self):
-        # 85 紫装武/头：+0>=3 / +3>=6 / +6>=9 / +9>=12
         for gear in ("Weapon", "Helmet"):
             for enh, cut in [(0, 3), (3, 6), (6, 9), (9, 12)]:
                 ok = make_item(set_name="HitSet", rank="Heroic", enhance=enh, gear=gear, subs=[("Speed", cut)])
@@ -412,7 +628,6 @@ class TestCalibratedESAndDualTrack(unittest.TestCase):
                 self.assertTrue(ge.evaluate_piece(ok)["verdict"].startswith("🔥"), f"{gear} +{enh}")
                 self.assertFalse(ge.evaluate_piece(bad)["verdict"].startswith("🔥"), f"{gear} +{enh} low")
 
-        # 85 紫装其余非鞋部位：+0>=4 / +3>=7 / +6>=11 / +9>=14
         for enh, cut in [(0, 4), (3, 7), (6, 11), (9, 14)]:
             ok = make_item(set_name="SpeedSet", rank="Heroic", enhance=enh, gear="Armor", subs=[("Speed", cut)])
             bad = make_item(set_name="SpeedSet", rank="Heroic", enhance=enh, gear="Armor", subs=[("Speed", cut - 1)])
@@ -420,22 +635,18 @@ class TestCalibratedESAndDualTrack(unittest.TestCase):
             self.assertFalse(ge.evaluate_piece(bad)["verdict"].startswith("🔥"), f"Armor +{enh} low")
 
     def test_track_b_flat_right_rules(self):
-        # 右三件固定主属：3 速即使速度套红也止损
         it0_3 = make_item(set_name="SpeedSet", rank="Epic", enhance=0, gear="Ring", main_type="Attack", subs=[("Speed", 3)])
         self.assertTrue(ge.evaluate_piece(it0_3)["verdict"].startswith("❌"))
 
-        # +0 4 速允许起赌
         it0_4 = make_item(set_name="HitSet", rank="Epic", enhance=0, gear="Ring", main_type="Attack", subs=[("Speed", 4)])
         self.assertTrue(ge.evaluate_piece(it0_4)["verdict"].startswith("🔥"))
 
-        # +3 不跳速（rolls=1）直接止损；跳速（rolls=2, 6速）继续
         it3_nojump = make_item(set_name="SpeedSet", rank="Epic", enhance=3, gear="Necklace", main_type="Health", subs=[("Speed", 4, 1), ("AttackPercent", 14, 2)])
         self.assertTrue(ge.evaluate_piece(it3_nojump)["verdict"].startswith("❌"))
 
         it3_jump = make_item(set_name="SpeedSet", rank="Epic", enhance=3, gear="Necklace", main_type="Health", subs=[("Speed", 6, 2), ("AttackPercent", 6, 1)])
         self.assertTrue(ge.evaluate_piece(it3_jump)["verdict"].startswith("🔥"))
 
-        # 一旦 +9 >= 11 或 +12 >= 13 绝不止损
         it9_11 = make_item(set_name="HitSet", rank="Epic", enhance=9, gear="Ring", main_type="Defense", subs=[("Speed", 11, 4)])
         res9 = ge.evaluate_piece(it9_11)
         self.assertTrue(res9["verdict"].startswith("🔥"))
@@ -447,11 +658,256 @@ class TestCalibratedESAndDualTrack(unittest.TestCase):
         self.assertIn("绝不止损", res12["verdict"])
 
 
+class TestDynamicScarcityReforgeLockAndProfile(unittest.TestCase):
+    """修 1/2/5/6 + AccountProfile 成长自适应 + 未知新套装兜底 + herodata 过期检测。"""
+
+    def test_is_locked_supports_locked_and_raw_l(self):
+        self.assertTrue(ge.is_locked({"locked": True}))
+        self.assertTrue(ge.is_locked({"l": True}))
+        self.assertTrue(ge.is_locked({"l": 1}))
+        self.assertTrue(ge.is_locked({"l": "true"}))
+        self.assertFalse(ge.is_locked({"l": False}))
+        self.assertFalse(ge.is_locked({"l": None}))
+        self.assertFalse(ge.is_locked({}))
+
+    def test_estimate_reforged_lv90_pen_boots_and_12spd_weapons(self):
+        # 穿透速鞋 Lv85+15（GS=49.6）重铸 Lv90 应达 88.4 ES，受保护不淘汰
+        pen_boots = make_item(
+            level=85,
+            enhance=15,
+            set_name="PenetrationSet",
+            gear="Boots",
+            main_type="Speed",
+            subs=[
+                ("CriticalHitDamagePercent", 11.0, 2),
+                ("EffectResistancePercent", 17.0, 3),
+                ("HealthPercent", 13.0, 2),
+                ("Health", 394.0, 2),
+            ],
+        )
+        rgs, res, rspd = ge.estimate_reforged_lv90(pen_boots)
+        self.assertAlmostEqual(rgs, 60.9, places=1)
+        self.assertAlmostEqual(res, 88.4, places=1)
+        self.assertEqual(rspd, 0)
+
+        # Lv85+15 12速武器（rolls=3 -> 14速，rolls=4 -> 15速）均受高速保护
+        wep_r3 = make_item(
+            level=85,
+            enhance=15,
+            set_name="SpeedSet",
+            gear="Weapon",
+            subs=[("Speed", 12.0, 3), ("AttackPercent", 10.0, 2), ("Health", 339.0, 2), ("CriticalHitChancePercent", 4.0, 1)],
+        )
+        wep_r4 = make_item(
+            level=85,
+            enhance=15,
+            set_name="CriticalSet",
+            gear="Weapon",
+            subs=[("Speed", 12.0, 4), ("AttackPercent", 7.0, 1), ("CriticalHitChancePercent", 3.0, 1), ("CriticalHitDamagePercent", 11.0, 2)],
+        )
+        _, es3, spd3 = ge.estimate_reforged_lv90(wep_r3)
+        _, es4, spd4 = ge.estimate_reforged_lv90(wep_r4)
+        self.assertEqual(spd3, 14)
+        self.assertEqual(spd4, 15)
+        self.assertGreaterEqual(es3, 80.0)
+        self.assertGreaterEqual(es4, 80.0)
+        self.assertTrue(ge.is_p15_high_speed_protected(wep_r3))
+        self.assertTrue(ge.is_p15_high_speed_protected(wep_r4))
+
+        # Lv88+15 不可重铸，返回原值
+        lv88_low = make_item(
+            level=88,
+            enhance=15,
+            set_name="AttackSet",
+            gear="Ring",
+            main_type="AttackPercent",
+            subs=[("CriticalHitChancePercent", 8.0, 2), ("CriticalHitDamagePercent", 12.0, 2), ("EffectResistancePercent", 15.0, 3), ("HealthPercent", 8.0, 2)],
+        )
+        rgs88, res88, rspd88 = ge.estimate_reforged_lv90(lv88_low)
+        self.assertEqual(rgs88, ge.calc_gs(lv88_low))
+        self.assertEqual(res88, ge.est_ingame_es(lv88_low))
+        self.assertLess(res88, 80.0)
+        self.assertEqual(rspd88, 0)
+
+    def test_dynamic_scarcity_rescues_rage_weapon_plus9_and_tightens_when_abundant(self):
+        # 愤怒套紫武器 +9（估ES=53.7，仅差黄线 54.0 0.3 分）
+        rage_wep = make_item(
+            level=85,
+            rank="Heroic",
+            enhance=9,
+            set_name="RageSet",
+            gear="Weapon",
+            subs=[("Speed", 7.0, 2), ("CriticalHitDamagePercent", 11.0, 2), ("CriticalHitChancePercent", 7.0, 2)],
+        )
+        # 稀缺（全号仅 8 件 < 30）-> 黄线宽容 1.0 ES，降级为稀缺套人工确认
+        res_scarce = ge.evaluate_piece(rage_wep, set_counts={"RageSet": 8})
+        self.assertAlmostEqual(res_scarce["es"], 53.7, places=1)
+        self.assertEqual(res_scarce["scarcity"], "scarce")
+        self.assertTrue(res_scarce["verdict"].startswith("⚠️稀缺套人工确认"), res_scarce["verdict"])
+
+        # 未来刷成富余套（>=100 件且部位 > 2）-> 严格执行红灯止损
+        res_abundant = ge.evaluate_piece(
+            rage_wep,
+            set_counts={"RageSet": 120},
+            slot_set_counts={("RageSet", "Weapon"): 20},
+        )
+        self.assertEqual(res_abundant["scarcity"], "abundant")
+        self.assertTrue(res_abundant["verdict"].startswith("❌"), res_abundant["verdict"])
+
+        # 套装总数 >= 30 但单部位 <= 2 -> 仍触发稀缺缺位保护
+        res_slot_scarce = ge.evaluate_piece(
+            rage_wep,
+            set_counts={"RageSet": 45},
+            slot_set_counts={("RageSet", "Weapon"): 2},
+        )
+        self.assertEqual(res_slot_scarce["scarcity"], "scarce")
+        self.assertTrue(res_slot_scarce["verdict"].startswith("⚠️稀缺套人工确认"), res_slot_scarce["verdict"])
+
+    def test_audit_protects_locked_high_spd_reforged_and_flags_ui_collisions(self):
+        # 构造足够装备使账号进入 mid_late（Lv90>=100, 中位GS~62，且覆盖各部位避免 SpeedSet Ring 误判为缺位）
+        base_items = [
+            make_item(
+                level=90,
+                enhance=15,
+                set_name="SpeedSet",
+                gear=ge.ALL_SLOTS[i % len(ge.ALL_SLOTS)],
+                subs=[("AttackPercent", 40), ("Speed", 12)],
+                equipped_id="h1",
+            )
+            for i in range(120)
+        ]
+        # 1) 旧等级 <=80 已锁装 (l=True) -> 严禁入 old_trash，计入 old_locked_skipped
+        old_locked = make_item(level=75, enhance=15, set_name="HealthSet", gear="Helmet", main_type="Health", subs=[("AttackPercent", 20)], raw_l=True)
+        # 2) 旧等级 <=80 未锁低分装 + 同外观碰撞装 -> 进 old_trash 且触发 UI 碰撞提醒
+        old_cull = make_item(level=75, enhance=15, set_name="HealthSet", gear="Helmet", main_type="Health", subs=[("AttackPercent", 18)])
+        # 3) Lv85+15 12速武器 -> 高速保护，不入 lv85_low_cull
+        wep_12spd = make_item(level=85, enhance=15, set_name="CriticalSet", gear="Weapon", subs=[("Speed", 12, 4), ("AttackPercent", 7, 1), ("CriticalHitDamagePercent", 11, 2), ("CriticalHitChancePercent", 3, 1)])
+        # 4) Lv85+15 穿透速鞋 (GS=49.6 -> 重铸 88.4 ES) -> 不入 lv85_low_cull
+        pen_boots = make_item(level=85, enhance=15, set_name="PenetrationSet", gear="Boots", main_type="Speed", subs=[("CriticalHitDamagePercent", 11, 2), ("EffectResistancePercent", 17, 3), ("HealthPercent", 13, 2), ("Health", 394, 2)])
+        # 5) Lv88+15 不可重铸低分未锁非稀缺装 (ES=76.0 < 80) -> 进入 lv85_low_cull
+        lv88_cull = make_item(level=88, enhance=15, set_name="SpeedSet", gear="Ring", main_type="AttackPercent", subs=[("AttackPercent", 20), ("HealthPercent", 15), ("DefensePercent", 14.5)])
+        # 6) 未知新套装低分 +15 -> 自动保护，不入 lv85_low_cull
+        future_set_item = make_item(level=88, enhance=15, set_name="CelestialFutureSet", gear="Ring", main_type="AttackPercent", subs=[("AttackPercent", 20), ("HealthPercent", 15), ("DefensePercent", 10)])
+
+        report = ge.audit_inventory(
+            base_items + [old_locked, old_cull, wep_12spd, pen_boots, lv88_cull, future_set_item],
+            heroes=[{"id": "h1", "name": "Sigret"}],
+        )
+        self.assertEqual(report["profile"].stage, "mid_late")
+        self.assertEqual(len(report["old_locked_skipped"]), 1)
+        self.assertNotIn(old_locked, report["old_trash"])
+        self.assertIn(old_cull, report["old_trash"])
+        self.assertNotIn(wep_12spd, report["lv85_low_cull"])
+        self.assertNotIn(pen_boots, report["lv85_low_cull"])
+        self.assertIn(lv88_cull, report["lv85_low_cull"])
+        self.assertNotIn(future_set_item, report["lv85_low_cull"])
+        self.assertIn("CelestialFutureSet", report["unknown_sets"])
+        self.assertTrue(any(sig[0] == "HealthSet" and sig[1] == "Helmet" for sig, _, _ in report["collisions"]))
+
+    def test_account_profile_tightens_from_early_to_mid_late_to_endgame(self):
+        # 1) early: 少 Lv90 (15 件)、低中位 GS (~52)、低部位速度
+        early_items = [
+            make_item(level=90 if i < 15 else 85, enhance=15, set_name="SpeedSet", gear=ge.NON_BOOTS_SLOTS[i % 5], subs=[("AttackPercent", 32), ("Speed", 10)], equipped_id="h1")
+            for i in range(60)
+        ]
+        # 2) mid_late: 250 件 Lv90、中位 GS ~62、武器/头盔短板 Top-5 第 5 名=15、戒指=18
+        mid_items = []
+        for i in range(300):
+            sl = ge.NON_BOOTS_SLOTS[i % 5]
+            spd = 15 if sl in ("Weapon", "Helmet") else 17
+            mid_items.append(
+                make_item(level=90 if i < 250 else 85, enhance=15, set_name="SpeedSet", gear=sl, subs=[("AttackPercent", 28), ("Speed", spd)], equipped_id="h1")
+            )
+        # 3) endgame: 600 件 Lv90、中位 GS ~68、各部位 Top-5 均达 20–22 速
+        end_items = []
+        for i in range(620):
+            sl = ge.NON_BOOTS_SLOTS[i % 5]
+            spd = 20 if sl in ("Weapon", "Helmet") else 22
+            end_items.append(
+                make_item(level=90 if i < 600 else 85, enhance=15, set_name="SpeedSet", gear=sl, subs=[("AttackPercent", 24), ("Speed", spd)], equipped_id="h1")
+            )
+
+        p_early = ge.AccountProfile.from_items(early_items)
+        p_mid = ge.AccountProfile.from_items(mid_items)
+        p_end = ge.AccountProfile.from_items(end_items)
+
+        self.assertEqual(p_early.stage, "early")
+        self.assertEqual(p_mid.stage, "mid_late")
+        self.assertEqual(p_end.stage, "endgame")
+
+        # 重铸淘汰 ES 线单调收紧：74 < 80 < 84
+        self.assertEqual(p_early.reforge_cull_es, 74.0)
+        self.assertEqual(p_mid.reforge_cull_es, 80.0)
+        self.assertEqual(p_end.reforge_cull_es, 84.0)
+
+        # +0 严格度单调收紧：-1.0 < 0.0 < +1.0
+        self.assertLess(p_early.plus0_strictness_delta, p_mid.plus0_strictness_delta)
+        self.assertLess(p_mid.plus0_strictness_delta, p_end.plus0_strictness_delta)
+
+        # 部位保护速线随高速池成长自动上浮（短板 12 -> 成熟 13 -> 大后期 14/15）
+        self.assertEqual(p_early.slot_speed_protect("Weapon"), 12)
+        self.assertEqual(p_mid.slot_speed_protect("Weapon"), 12)
+        self.assertEqual(p_mid.slot_speed_protect("Ring"), 13)
+        self.assertGreaterEqual(p_end.slot_speed_protect("Weapon"), 14)
+        self.assertGreaterEqual(p_end.slot_speed_protect("Ring"), 15)
+
+        # 同一件 +0 边缘协同装 (ES=26.0)：early/mid_late 绿灯，endgame 需 27.0 被止损
+        borderline_p0 = make_item(
+            level=85,
+            rank="Epic",
+            enhance=0,
+            set_name="SpeedSet",
+            gear="Weapon",
+            subs=[("AttackPercent", 7), ("CriticalHitChancePercent", 5), ("CriticalHitDamagePercent", 6.14), ("HealthPercent", 0)],
+        )
+        self.assertTrue(ge.evaluate_piece(borderline_p0, profile=p_early)["verdict"].startswith("✅"))
+        self.assertTrue(ge.evaluate_piece(borderline_p0, profile=p_mid)["verdict"].startswith("✅"))
+        self.assertTrue(ge.evaluate_piece(borderline_p0, profile=p_end)["verdict"].startswith("❌"))
+
+    def test_unknown_future_set_never_miskilled_and_herodata_freshness(self):
+        # 未知新套装 ID 即使分数偏低或双固值也不得自动淘汰
+        unknown_it = make_item(
+            level=85,
+            rank="Epic",
+            enhance=0,
+            set_name="LunarEclipseNewSet",
+            gear="Armor",
+            main_type="Defense",
+            subs=[("AttackPercent", 5), ("Attack", 35), ("Defense", 25), ("HealthPercent", 5)],
+        )
+        res = ge.evaluate_piece(unknown_it)
+        self.assertEqual(res["scarcity"], "unknown")
+        self.assertFalse(res["verdict"].startswith("❌"), res["verdict"])
+        self.assertIn("未知新套装", res["verdict"])
+        self.assertIn("请核对版本更新", res["verdict"])
+
+        # herodata.json 过期天数提醒测试
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = os.path.join(tmpdir, "data", "cache")
+            os.makedirs(cache_dir, exist_ok=True)
+            hd_file = os.path.join(cache_dir, "herodata.json")
+            with open(hd_file, "w", encoding="utf-8") as f:
+                json.dump({}, f)
+
+            now = time.time()
+            # 刚更新（2 天前）-> 未过期
+            os.utime(hd_file, (now - 2 * 86400, now - 2 * 86400))
+            fresh = ge.check_herodata_freshness(tmpdir, stale_days=30, now_ts=now)
+            self.assertTrue(fresh["found"])
+            self.assertFalse(fresh["is_stale"])
+
+            # 45 天前 -> 过期提醒
+            os.utime(hd_file, (now - 45 * 86400, now - 45 * 86400))
+            stale = ge.check_herodata_freshness(tmpdir, stale_days=30, now_ts=now)
+            self.assertTrue(stale["found"])
+            self.assertTrue(stale["is_stale"])
+            self.assertIn("已过期", stale["message"])
+
+
 class TestTightenedCrossArchetypes(unittest.TestCase):
-    """需求 5：收紧 K1–K8 跨界保底双门槛。"""
+    """收紧 K1–K8 跨界保底双门槛。"""
 
     def test_k1_k7_require_yellow_es_and_raised_core_thresholds(self):
-        # +9 达黄灯(57 >= 56)，但核心单条仅 15% < 16% -> 不触发 K7
         it_p9_low_core = make_item(
             enhance=9,
             set_name="DestructionSet",
@@ -463,7 +919,6 @@ class TestTightenedCrossArchetypes(unittest.TestCase):
         self.assertAlmostEqual(res["es"], 57.0, places=1)
         self.assertEqual(res["archetypes"], [])
 
-        # +9 达黄灯(58 >= 56) 且核心单条 16% >= 16% -> 触发 K7 黄灯跨界保留
         it_p9_ok = make_item(
             enhance=9,
             set_name="DestructionSet",
@@ -476,7 +931,6 @@ class TestTightenedCrossArchetypes(unittest.TestCase):
         self.assertTrue(any("K7" in a for a in res_ok["archetypes"]))
         self.assertTrue(res_ok["verdict"].startswith("💎"), res_ok["verdict"])
 
-        # +9 未达黄灯(54 < 56) 即使单条 18% -> K7 不保底，红灯止损
         it_p9_below_yellow = make_item(
             enhance=9,
             set_name="DestructionSet",
@@ -489,7 +943,6 @@ class TestTightenedCrossArchetypes(unittest.TestCase):
         self.assertEqual(res_bad["archetypes"], [])
         self.assertTrue(res_bad["verdict"].startswith("❌"), res_bad["verdict"])
 
-        # +12 要求核心单条 >= 20%：19% 不触发 K1，20% 触发 K1
         it_p12_19 = make_item(
             enhance=12,
             set_name="DestructionSet",
@@ -512,7 +965,6 @@ class TestTightenedCrossArchetypes(unittest.TestCase):
         self.assertTrue(res_20["verdict"].startswith("💎"), res_20["verdict"])
 
     def test_k1_k7_set_compatibility_enforced(self):
-        # 暴击套不兼容 K1 必暴核（0 暴击浪费暴击套）
         it_crit_k1 = make_item(
             enhance=12,
             set_name="CriticalSet",
@@ -521,7 +973,6 @@ class TestTightenedCrossArchetypes(unittest.TestCase):
         )
         self.assertFalse(any("K1" in a for a in ge.detect_cross_archetypes(it_crit_k1)))
 
-        # 抗性套不兼容 K5 命中输出
         it_res_k5 = make_item(
             enhance=9,
             set_name="ResistSet",
@@ -531,7 +982,6 @@ class TestTightenedCrossArchetypes(unittest.TestCase):
         self.assertFalse(any("K5" in a for a in ge.detect_cross_archetypes(it_res_k5)))
 
     def test_only_k8_rescues_below_yellow(self):
-        # +12 ES=63.8 < 67（红灯），但单条生命% 35% 命中 K8 极值 -> 允许保底
         it_k8 = make_item(
             enhance=12,
             set_name="AttackSet",
@@ -544,8 +994,81 @@ class TestTightenedCrossArchetypes(unittest.TestCase):
         self.assertTrue(res["verdict"].startswith("💎"), res["verdict"])
 
 
+class TestAdbCleanerSafetyHardening(unittest.TestCase):
+    """安全清包加固：heroic_spd=3、Pillow 缺失 fail-closed、1280x720 分辨率核验。"""
+
+    def test_default_clean_constants_v21(self):
+        self.assertEqual(ac.DEFAULT_CLEAN_MAX_SCORE, 24)
+        self.assertEqual(ac.DEFAULT_CLEAN_HEROIC_SPD, 3)
+        self.assertEqual(ac.DEFAULT_CLEAN_EPIC_SPD, 3)
+        self.assertIs(ac.DEFAULT_CLEAN_FLAT_RIGHT, False)
+        self.assertIs(ac.DEFAULT_CLEAN_SKIP_OTHERWORLD, True)
+        self.assertEqual(sorted(ac.COORDS["score_slider"].keys()), [22, 24, 26, 28, 30, 32])
+
+    def test_pillow_missing_fail_closed_in_execute_and_default_mode(self):
+        with mock.patch.object(ac, "_import_pil_image", side_effect=ImportError("No module named PIL")):
+            # --execute 模式缺失 Pillow 必须 fail-closed 抛异常中止
+            args_exec = argparse.Namespace(execute=True, dry_run=False)
+            with self.assertRaises(RuntimeError):
+                ac._check_pillow(args_exec, "复选框校验")
+
+            # 未显式传 --dry-run 时也必须 fail-closed 报错中止
+            args_implicit = argparse.Namespace(execute=False, dry_run=False)
+            with self.assertRaises(RuntimeError):
+                ac._check_pillow(args_implicit, "蓝光页签熔断")
+
+            # 同时传 --execute 和 --dry-run 时仍按 execute 处理，必须 fail-closed
+            args_both = argparse.Namespace(execute=True, dry_run=True)
+            with self.assertRaises(RuntimeError):
+                ac._check_pillow(args_both, "复选框校验")
+
+            # 仅显式 --dry-run 且未 --execute 允许带警告返回 False
+            args_dry = argparse.Namespace(execute=False, dry_run=True)
+            self.assertFalse(ac._check_pillow(args_dry, "预演"))
+
+    def test_run_clean_bag_and_vault_abort_on_missing_pillow_or_bad_resolution(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args_exec = argparse.Namespace(
+                adb="adb",
+                serial="127.0.0.1:5555",
+                out_dir=tmpdir,
+                execute=True,
+                dry_run=False,
+                already_in_arrange=False,
+                action="extract",
+                confirm_xy="",
+                max_score=24,
+                heroic_spd=3,
+                epic_spd=3,
+                flat_right=False,
+                skip_otherworld=True,
+            )
+            with mock.patch.object(ac, "_import_pil_image", side_effect=ImportError("no PIL")):
+                self.assertEqual(ac.run_clean_bag(args_exec), 4)
+                self.assertEqual(ac.run_clean_vault(args_exec), 4)
+
+            # 分辨率解析与 1280x720 核验
+            self.assertEqual(ac._parse_wm_size("Physical size: 1280x720"), (1280, 720))
+            self.assertEqual(ac._parse_wm_size("Physical size: 1920x1080\nOverride size: 1280x720"), (1280, 720))
+            self.assertEqual(ac._parse_wm_size("Physical size: 1920x1080"), (1920, 1080))
+
+            # 非 1280x720 时 clean-bag / clean-vault 均安全熔断返回 5
+            def fake_adb(adb, serial, *cmd_args):
+                if "dumpsys" in cmd_args:
+                    return "mCurrentFocus=Window{com.stove.epic7.google}"
+                if "wm" in cmd_args:
+                    return "Physical size: 1920x1080"
+                return ""
+
+            with mock.patch.object(ac, "_import_pil_image", return_value=object()), mock.patch.object(
+                ac, "_run_adb", side_effect=fake_adb
+            ):
+                self.assertEqual(ac.run_clean_bag(args_exec), 5)
+                self.assertEqual(ac.run_clean_vault(args_exec), 5)
+
+
 class TestReforgeAndStorageAndCLI(unittest.TestCase):
-    """需求 6：重铸推荐过滤 + storage 布尔判定 + 全部 CLI 子命令自检。"""
+    """重铸推荐过滤 + storage 布尔判定 + 全部 CLI 子命令自检。"""
 
     def test_storage_helper_and_reforge_filter(self):
         self.assertTrue(ge.is_in_storage({"storage": True}))
@@ -554,15 +1077,10 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
         self.assertFalse(ge.is_in_storage({}))
 
         items = [
-            # 低分且低速 (GS=52 < 55, spd=10 < 13) -> 过滤
             make_item(level=85, enhance=15, subs=[("AttackPercent", 32), ("Speed", 10)]),
-            # 达 GS>=55 (GS=56, spd=8) -> 保留
             make_item(level=85, enhance=15, subs=[("AttackPercent", 40), ("Speed", 8)]),
-            # 低分但达速>=13 (GS=46, spd=14) -> 保留
             make_item(level=85, enhance=15, subs=[("AttackPercent", 18), ("Speed", 14)]),
-            # 非 Lv85 (esh1_ 真实 Lv78) -> 过滤
             make_item(code="esh1_w", level=56, enhance=15, main_type="Attack", main_val=475, subs=[("AttackPercent", 45), ("Speed", 15)]),
-            # 未满级 (+12) -> 过滤
             make_item(level=85, enhance=12, subs=[("AttackPercent", 45), ("Speed", 15)]),
         ]
         recs = ge.recommend_reforge(items)
@@ -570,44 +1088,37 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
         self.assertEqual(int(ge.spd_sub(recs[0])), 14)
         self.assertAlmostEqual(ge.calc_gs(recs[1]), 56.0, places=1)
 
-    def test_clean_bag_cli_defaults_and_flag_compat(self):
+    def test_clean_bag_and_vault_cli_defaults_and_flag_compat(self):
         parser = e7_cli.build_parser()
 
-        # 1) 红队 v2.0 默认参数校验（并与 adb_cleaner 常量保持一致）
-        args_default = parser.parse_args(["clean-bag"])
-        self.assertEqual(args_default.max_score, 24)
-        self.assertEqual(args_default.max_score, ac.DEFAULT_CLEAN_MAX_SCORE)
-        self.assertEqual(args_default.heroic_spd, 4)
-        self.assertEqual(args_default.heroic_spd, ac.DEFAULT_CLEAN_HEROIC_SPD)
-        self.assertEqual(args_default.epic_spd, 3)
-        self.assertEqual(args_default.epic_spd, ac.DEFAULT_CLEAN_EPIC_SPD)
-        self.assertIs(args_default.flat_right, False)
-        self.assertIs(args_default.flat_right, ac.DEFAULT_CLEAN_FLAT_RIGHT)
-        self.assertIs(args_default.skip_otherworld, True)
-        self.assertIs(args_default.skip_otherworld, ac.DEFAULT_CLEAN_SKIP_OTHERWORLD)
-        self.assertEqual(args_default.action, "extract")
-        self.assertFalse(args_default.dry_run)
-        self.assertFalse(args_default.execute)
+        for subcmd in ("clean-bag", "clean-vault"):
+            args_default = parser.parse_args([subcmd])
+            self.assertEqual(args_default.max_score, 24)
+            self.assertEqual(args_default.max_score, ac.DEFAULT_CLEAN_MAX_SCORE)
+            self.assertEqual(args_default.heroic_spd, 3)
+            self.assertEqual(args_default.heroic_spd, ac.DEFAULT_CLEAN_HEROIC_SPD)
+            self.assertEqual(args_default.epic_spd, 3)
+            self.assertEqual(args_default.epic_spd, ac.DEFAULT_CLEAN_EPIC_SPD)
+            self.assertIs(args_default.flat_right, False)
+            self.assertIs(args_default.flat_right, ac.DEFAULT_CLEAN_FLAT_RIGHT)
+            self.assertIs(args_default.skip_otherworld, True)
+            self.assertIs(args_default.skip_otherworld, ac.DEFAULT_CLEAN_SKIP_OTHERWORLD)
+            self.assertEqual(args_default.action, "extract")
+            self.assertFalse(args_default.dry_run)
+            self.assertFalse(args_default.execute)
 
-        # 2) --flat-right 显式开启与 --no-flat-right 兼容开关
-        args_flat_on = parser.parse_args(["clean-bag", "--flat-right"])
-        self.assertIs(args_flat_on.flat_right, True)
-
-        args_flat_off = parser.parse_args(["clean-bag", "--no-flat-right"])
-        self.assertIs(args_flat_off.flat_right, False)
-
-        # 双向覆盖顺序以最后一个标志为准
+        self.assertIs(parser.parse_args(["clean-bag", "--flat-right"]).flat_right, True)
+        self.assertIs(parser.parse_args(["clean-bag", "--no-flat-right"]).flat_right, False)
         self.assertIs(parser.parse_args(["clean-bag", "--flat-right", "--no-flat-right"]).flat_right, False)
         self.assertIs(parser.parse_args(["clean-bag", "--no-flat-right", "--flat-right"]).flat_right, True)
 
-        # 3) 其他参数显式覆盖仍正常工作
         args_custom = parser.parse_args(
             [
                 "clean-bag",
                 "--max-score",
                 "28",
                 "--heroic-spd",
-                "3",
+                "4",
                 "--epic-spd",
                 "4",
                 "--no-skip-otherworld",
@@ -617,7 +1128,7 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
             ]
         )
         self.assertEqual(args_custom.max_score, 28)
-        self.assertEqual(args_custom.heroic_spd, 3)
+        self.assertEqual(args_custom.heroic_spd, 4)
         self.assertEqual(args_custom.epic_spd, 4)
         self.assertIs(args_custom.skip_otherworld, False)
         self.assertEqual(args_custom.action, "sell")
@@ -626,7 +1137,6 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
     def test_all_cli_subcommands_smoke(self):
         cli = os.path.join(SCRIPT_DIR, "e7_cli.py")
         utf8_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
-        # 1) 顶层及全部 6 个子命令 --help 自检
         for argv in (
             ["--help"],
             ["capture", "--help"],
@@ -641,8 +1151,10 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
             if argv == ["clean-bag", "--help"]:
                 self.assertIn("--flat-right", proc.stdout)
                 self.assertIn("--no-flat-right", proc.stdout)
+            if argv == ["eval", "--help"]:
+                self.assertIn("--stage", proc.stdout)
 
-        # 2) eval --single 自检（含新套装 + esh1_ 赠装 + 命抗 rolls）
+        # eval --single --stage 自检
         proc_single = subprocess.run(
             [
                 sys.executable,
@@ -650,6 +1162,8 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
                 "eval",
                 "--single",
                 "code=esh1_01 lv=56 rank=红 enh=15 set=全力套 gear=武器 main=固定攻:475 subs=攻击%:20,暴击率%:12,暴击伤害%:14,速度:8",
+                "--stage",
+                "endgame",
             ],
             capture_output=True,
             text=True,
@@ -659,8 +1173,9 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
         self.assertEqual(proc_single.returncode, 0, proc_single.stderr)
         self.assertIn("Lv78(原Lv56)", proc_single.stdout)
         self.assertIn("全力套武器", proc_single.stdout)
+        self.assertIn("大后期", proc_single.stdout)
 
-        # 3) eval / audit / analyze 完整导出 JSON 自检（纯临时目录 mock 数据）
+        # eval / audit / analyze 完整导出 JSON 自检（纯临时目录 mock 数据）
         mock_export = {
             "heroes": [{"id": "101", "name": "Sigret"}],
             "items": [
@@ -669,6 +1184,7 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
                 make_item(level=85, enhance=15, set_name="ReversalSet", gear="Armor", main_type="Defense", subs=[("HealthPercent", 40), ("Speed", 8)], storage=True),
                 make_item(level=85, enhance=6, set_name="HealthSet", gear="Armor", main_type="Defense", subs=[("HealthPercent", 8, 1), ("DefensePercent", 8, 1), ("EffectivenessPercent", 14, 2), ("EffectResistancePercent", 13, 2)]),
                 make_item(level=85, enhance=0, set_name="ImmunitySet", gear="Weapon", subs=[("AttackPercent", 7), ("CriticalHitChancePercent", 5), ("CriticalHitDamagePercent", 6), ("Speed", 0)]),
+                make_item(level=75, enhance=15, set_name="HealthSet", gear="Helmet", main_type="Health", subs=[("AttackPercent", 18)], raw_l=True),
             ],
         }
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -687,8 +1203,12 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, f"{subcmd} failed: {proc.stderr}")
                 if subcmd == "analyze":
                     self.assertIn("装备保管箱", proc.stdout)
-                    # GS=40, spd=10 的 FervorSet Ring 必须被重铸推荐过滤掉，仅保留 2 件 (SpeedSet 15速 + ReversalSet GS=56)
                     self.assertIn("共 2 件", proc.stdout)
+                if subcmd == "audit":
+                    self.assertIn(f"v{ge.RULE_VERSION}", proc.stdout)
+                    self.assertIn(ge.GAME_BASELINE, proc.stdout)
+                    self.assertIn("已锁定跳过件数汇总", proc.stdout)
+                    self.assertIn("UI 碰撞风险提醒", proc.stdout)
 
 
 if __name__ == "__main__":
