@@ -137,19 +137,35 @@ def _build_ctl_cmd(ctl_path: str, sub_args: list[str], *, api_url: str = "", cfg
     return base + sub_args
 
 
+def _build_ctl_env(token: str) -> dict[str, str]:
+    """构造调用 E7_AES_CTL 子进程的环境变量：若设置了 E7_AES_API_TOKEN 则透传为 AES_LOCAL_API_TOKEN。"""
+    env = dict(os.environ)
+    if token:
+        env["AES_LOCAL_API_TOKEN"] = token
+    return env
+
+
 def _extract_current_combat_values(raw_payload: Any, keys: list[str]) -> dict[str, Any]:
     """从 AES config get 返回结构中提取 Combat.Combat.RepeatCombat* 当前值。"""
     found: dict[str, Any] = {}
     if not isinstance(raw_payload, dict):
         return found
-    # 兼容直接嵌套 {"Combat": {"Combat": {...}}}、{"data": {"Combat": ...}} 或平铺键
-    candidates: list[dict[str, Any]] = [raw_payload]
+    # 兼容真实 AES API 两段结构 {"config": ..., "task": "Combat", "data": {"Combat": {...}}}、
+    # 直接嵌套 {"Combat": {"Combat": {...}}}、{"data": {"Combat": {"Combat": ...}}} 或平铺键
+    candidates: list[dict[str, Any]] = []
+    task_name = raw_payload.get("task")
+    inner_data = raw_payload.get("data")
+    if isinstance(task_name, str) and task_name.strip() and isinstance(inner_data, dict):
+        candidates.append({task_name.strip(): inner_data})
+    candidates.append(raw_payload)
     for wrap_key in ("config", "data", "values"):
         inner = raw_payload.get(wrap_key)
         if isinstance(inner, dict):
             candidates.append(inner)
     for root in candidates:
         for full_key in keys:
+            if full_key in found:
+                continue
             if full_key in root:
                 found[full_key] = root[full_key]
                 continue
@@ -207,6 +223,7 @@ def _fetch_current_aes_config(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_build_ctl_env(token),
                 timeout=8,
             )
             if proc.returncode == 0 and proc.stdout.strip():
@@ -272,6 +289,7 @@ def apply_aes_config(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_build_ctl_env(token),
                 timeout=20,
             )
         except Exception as exc:

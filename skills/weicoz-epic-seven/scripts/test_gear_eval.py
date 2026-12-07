@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-skills/weicoz-epic-seven/scripts/gear_eval.py、adb_cleaner.py 与 e7_cli.py 自动化测试套件。
-覆盖红队 v2.1（1,354 件实盘回测 + 三方跨模型对抗审查 6 项修复 + AccountProfile 成长自适应 + 未知新套装兜底）全部规则。
+skills/weicoz-epic-seven/scripts/gear_eval.py、adb_cleaner.py、unified_driver.py 与 e7_cli.py 自动化测试套件。
+覆盖红队 v2.2（双表变换石、禁洗速度、套装定位保护、净收益门槛、Lv88单固+0拦截、Lv85+15重铸口径统一、K8+15保底、Lv81-84审计、AES两段API+Token透传与ADB安全熔断）全部规则。
 所有测试用例均使用虚拟构造装备数据，严禁引用任何个人路径或真实账号数据。
 """
 
@@ -917,6 +917,89 @@ class TestDynamicScarcityReforgeLockAndProfile(unittest.TestCase):
             self.assertTrue(stale["is_stale"])
             self.assertIn("已过期", stale["message"])
 
+    def test_audit_k8_p15_protection_and_lv81_84_boundary(self):
+        base_items = [
+            make_item(
+                level=90,
+                enhance=15,
+                set_name="SpeedSet",
+                gear=ge.ALL_SLOTS[i % len(ge.ALL_SLOTS)],
+                subs=[("AttackPercent", 40), ("Speed", 12)],
+                equipped_id="h1",
+            )
+            for i in range(120)
+        ]
+        # K8 +15 保护：Lv90 反击套鞋子 5 跳 29% 爆伤（总 ES < 80）绝不进 lv85_low_cull
+        k8_boots = {
+            "id": "mock_k8_boots",
+            "level": 90,
+            "rank": "Epic",
+            "enhance": 15,
+            "set": "CounterSet",
+            "gear": "Boots",
+            "main": {"type": "Speed", "value": 45},
+            "substats": [
+                {"type": "CriticalHitDamagePercent", "value": 29.0, "rolls": 5, "modified": False},
+                {"type": "AttackPercent", "value": 7.0, "rolls": 1, "modified": True},
+                {"type": "CriticalHitChancePercent", "value": 5.0, "rolls": 1, "modified": False},
+                {"type": "Health", "value": 218.0, "rolls": 1, "modified": False},
+            ],
+            "storage": False,
+            "ingameEquippedId": "",
+        }
+        # Lv81-84 黑洞修复：Lv82+15 低分未锁装必须归入 old_trash
+        lv82_old = make_item(
+            level=82,
+            enhance=15,
+            set_name="SpeedSet",
+            gear="Helmet",
+            main_type="Health",
+            subs=[("AttackPercent", 20), ("HealthPercent", 12)],
+        )
+        # CounterSet 补足至非稀缺，确保只有 K8 在起保护作用
+        counter_fill = [
+            make_item(level=90, enhance=15, set_name="CounterSet", gear="Boots", main_type="Speed", subs=[("AttackPercent", 40)], equipped_id="h1")
+            for _ in range(35)
+        ]
+        report = ge.audit_inventory(
+            base_items + counter_fill + [k8_boots, lv82_old],
+            heroes=[{"id": "h1", "name": "Sigret"}],
+        )
+        self.assertNotIn(k8_boots, report["lv85_low_cull"])
+        self.assertIn(k8_boots, report["lv85_k8_protected"])
+        self.assertIn(lv82_old, report["old_trash"])
+
+    def test_scarce_tol_applies_to_k1_k7(self):
+        # 稀缺套 +9 装备 ES=55.5（距黄线 56.0 差 0.5 <= scarce_tol=1.0），命中 K3 血核双暴 -> K1-K7 同步享稀缺宽容
+        it_k3_scarce = make_item(
+            level=85,
+            rank="Epic",
+            enhance=9,
+            set_name="InjurySet",
+            gear="Armor",
+            main_type="Defense",
+            subs=[
+                ("HealthPercent", 18.0),
+                ("CriticalHitChancePercent", 8.0),
+                ("CriticalHitDamagePercent", 7.6),
+                ("DefensePercent", 0.0),
+            ],
+        )
+        res_scarce = ge.evaluate_piece(it_k3_scarce, set_counts={"InjurySet": 10})
+        self.assertAlmostEqual(res_scarce["es"], 55.5, places=1)
+        self.assertEqual(res_scarce["scarcity"], "scarce")
+        self.assertTrue(any("K3" in a for a in res_scarce["archetypes"]), res_scarce)
+        self.assertTrue(res_scarce["verdict"].startswith("💎"), res_scarce["verdict"])
+
+        # 同件装备在富余套 (>=100) 不享宽容，K3 不触发且判红灯止损
+        res_abundant = ge.evaluate_piece(
+            it_k3_scarce,
+            set_counts={"InjurySet": 150},
+            slot_set_counts={("InjurySet", "Armor"): 20},
+        )
+        self.assertEqual(res_abundant["archetypes"], [])
+        self.assertTrue(res_abundant["verdict"].startswith("❌"), res_abundant["verdict"])
+
 
 class TestTightenedCrossArchetypes(unittest.TestCase):
     """收紧 K1–K8 跨界保底双门槛。"""
@@ -1080,6 +1163,106 @@ class TestAdbCleanerSafetyHardening(unittest.TestCase):
                 self.assertEqual(ac.run_clean_bag(args_exec), 5)
                 self.assertEqual(ac.run_clean_vault(args_exec), 5)
 
+    def test_exact_foreground_focus_matching(self):
+        # 后台历史窗口含 com.stove.epic7 但当前焦点是桌面 -> 必须判 False
+        bg_only = (
+            "Window #4 Window{abc com.stove.epic7.google/kr.supercreative.epic7.AppActivity}\n"
+            "  mCurrentFocus=Window{def u0 com.android.launcher3/com.android.launcher3.Launcher}\n"
+            "  mFocusedApp=AppWindowToken{ghi token=Token{com.android.launcher3}}\n"
+        )
+        self.assertFalse(ac._is_game_in_foreground(bg_only))
+
+        # 仅有前台 mCurrentFocus 命中 -> True
+        fg_focus = (
+            "  mCurrentFocus=Window{abc u0 com.stove.epic7.google/kr.supercreative.epic7.AppActivity}\n"
+            "  mFocusedApp=AppWindowToken{ghi token=Token{com.stove.epic7.google}}\n"
+        )
+        self.assertTrue(ac._is_game_in_foreground(fg_focus))
+        self.assertFalse(ac._is_game_in_foreground("com.stove.epic7.google without focus field"))
+
+    def test_ensure_checkbox_post_tap_verification_aborts_on_failure(self):
+        # 第一次回读 False，点击后二次回读仍为 False -> 必须抛 RuntimeError 中止
+        with mock.patch.object(ac, "_screencap", return_value="tmp.png"), mock.patch.object(
+            ac, "_tap"
+        ) as mock_tap, mock.patch.object(ac, "_is_checkbox_checked", side_effect=[False, False]):
+            with self.assertRaises(RuntimeError) as ctx:
+                ac._ensure_checkbox("adb", "127.0.0.1:5555", "tmp.png", "chk_skip_otherworld", True)
+            self.assertIn("二次回读校验失败", str(ctx.exception))
+            mock_tap.assert_called_once()
+
+        # 第一次回读 False，点击后二次回读变为 True -> 成功通过
+        with mock.patch.object(ac, "_screencap", return_value="tmp.png"), mock.patch.object(
+            ac, "_tap"
+        ) as mock_tap, mock.patch.object(ac, "_is_checkbox_checked", side_effect=[False, True]):
+            ac._ensure_checkbox("adb", "127.0.0.1:5555", "tmp.png", "chk_skip_otherworld", True)
+            mock_tap.assert_called_once()
+
+    def test_confirm_xy_validation_and_fast_fail(self):
+        self.assertIsNone(ac._parse_confirm_xy(""))
+        self.assertEqual(ac._parse_confirm_xy("640,480"), (640, 480))
+        self.assertEqual(ac._parse_confirm_xy("0,0"), (0, 0))
+        self.assertEqual(ac._parse_confirm_xy("1280,720"), (1280, 720))
+
+        for bad in ("abc", "640", "640,480,10", "640,abc", "-1,480", "1281,480", "640,-5", "640,721"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ac._parse_confirm_xy(bad)
+
+        args_bad = argparse.Namespace(confirm_xy="1500,800", adb="adb", serial="127.0.0.1:5555")
+        self.assertEqual(ac.run_clean_bag(args_bad), 2)
+        self.assertEqual(ac.run_clean_vault(args_bad), 2)
+
+    def test_clean_vault_visual_check_and_stage_defaults_from_rules(self):
+        # --stage endgame 应从 gear_rules.json 读取 max_score=26, heroic_spd=4，且显式 CLI 参数优先覆盖
+        parser = e7_cli.build_parser()
+        args_end = parser.parse_args(["clean-bag", "--stage", "endgame"])
+        self.assertEqual(ac._resolve_clean_params(args_end), (26, 4, 3, False, True))
+
+        args_end_override = parser.parse_args(["clean-bag", "--stage", "endgame", "--max-score", "24", "--flat-right"])
+        self.assertEqual(ac._resolve_clean_params(args_end_override), (24, 4, 3, True, True))
+
+        # 保管箱视觉校验：黑屏 / 非 1280x720 / 仍停在普通背包蓝光页签均须拦截，正常保管箱页面通过
+        class _FakeImage:
+            def __init__(self, size, pixel_fn):
+                self.size = size
+                self._fn = pixel_fn
+
+            def convert(self, mode):
+                return self
+
+            def getpixel(self, xy):
+                return self._fn(xy)
+
+        class _FakePIL:
+            def __init__(self, img):
+                self._img = img
+
+            def open(self, path):
+                return self._img
+
+        # 1) 纯黑屏 -> False
+        with mock.patch.object(ac, "_import_pil_image", return_value=_FakePIL(_FakeImage((1280, 720), lambda xy: (0, 0, 0)))):
+            self.assertFalse(ac._is_vault_screen_open("fake.png"))
+        # 2) 错误分辨率 -> False
+        with mock.patch.object(ac, "_import_pil_image", return_value=_FakePIL(_FakeImage((1920, 1080), lambda xy: (100, 100, 100)))):
+            self.assertFalse(ac._is_vault_screen_open("fake.png"))
+        # 3) 仍命中背包普通装备蓝光页签 -> False
+        with mock.patch.object(
+            ac,
+            "_import_pil_image",
+            return_value=_FakePIL(_FakeImage((1280, 720), lambda xy: (10, 40, 220) if xy[0] < 100 else (80, 80, 80))),
+        ):
+            self.assertFalse(ac._is_vault_screen_open("fake.png"))
+        # 4) 正常保管箱画面（无左侧装备蓝光，管理/关闭按钮区域有丰富 UI 像素）-> True
+        with mock.patch.object(
+            ac,
+            "_import_pil_image",
+            return_value=_FakePIL(
+                _FakeImage((1280, 720), lambda xy: (180, 150, 90) if xy[0] > 620 else (45, 45, 55))
+            ),
+        ):
+            self.assertTrue(ac._is_vault_screen_open("fake.png"))
+
 
 class TestReforgeAndStorageAndCLI(unittest.TestCase):
     """重铸推荐过滤 + storage 布尔判定 + 全部 CLI 子命令自检。"""
@@ -1090,17 +1273,47 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
         self.assertFalse(ge.is_in_storage({"storage": "storage"}))
         self.assertFalse(ge.is_in_storage({}))
 
-        items = [
-            make_item(level=85, enhance=15, subs=[("AttackPercent", 32), ("Speed", 10)]),
-            make_item(level=85, enhance=15, subs=[("AttackPercent", 40), ("Speed", 8)]),
-            make_item(level=85, enhance=15, subs=[("AttackPercent", 18), ("Speed", 14)]),
-            make_item(code="esh1_w", level=56, enhance=15, main_type="Attack", main_val=475, subs=[("AttackPercent", 45), ("Speed", 15)]),
-            make_item(level=85, enhance=12, subs=[("AttackPercent", 45), ("Speed", 15)]),
-        ]
+        # v2.2 统一 recommend_reforge 口径：按 estimate_reforged_lv90 + AccountProfile 判定并排除不可重铸特装
+        speed_armor_916 = make_item(
+            level=85,
+            enhance=15,
+            set_name="SpeedSet",
+            gear="Armor",
+            main_type="Defense",
+            subs=[("Speed", 11, 3), ("HealthPercent", 14, 2), ("DefensePercent", 10, 2), ("EffectResistancePercent", 6, 1)],
+        )
+        high_gs_item = make_item(level=85, enhance=15, subs=[("AttackPercent", 40, 5), ("Speed", 8, 2)])
+        high_spd_item = make_item(level=85, enhance=15, subs=[("AttackPercent", 18, 3), ("Speed", 14, 4)])
+        low_ref_es_item = make_item(
+            level=85,
+            enhance=15,
+            set_name="SpeedSet",
+            gear="Ring",
+            main_type="AttackPercent",
+            subs=[("AttackPercent", 12, 2), ("HealthPercent", 10, 2), ("DefensePercent", 10, 2), ("EffectResistancePercent", 6, 1)],
+        )
+        gaveleets_abyss = dict(
+            make_item(level=85, enhance=15, set_name="LifestealSet", subs=[("AttackPercent", 40, 5), ("Speed", 10, 3)]),
+            name="Gaveleet's Boots",
+        )
+        explicit_nonref = dict(
+            make_item(level=85, enhance=15, subs=[("AttackPercent", 40, 5), ("Speed", 10, 3)]),
+            reforgeable=False,
+        )
+        esh1_lv78 = make_item(code="esh1_w", level=56, enhance=15, main_type="Attack", main_val=475, subs=[("AttackPercent", 45), ("Speed", 15)])
+        wip_p12 = make_item(level=85, enhance=12, subs=[("AttackPercent", 45), ("Speed", 15)])
+
+        items = [speed_armor_916, high_gs_item, high_spd_item, low_ref_es_item, gaveleets_abyss, explicit_nonref, esh1_lv78, wip_p12]
         recs = ge.recommend_reforge(items)
-        self.assertEqual(len(recs), 2)
-        self.assertEqual(int(ge.spd_sub(recs[0])), 14)
-        self.assertAlmostEqual(ge.calc_gs(recs[1]), 56.0, places=1)
+        self.assertEqual(len(recs), 3)
+        self.assertIn(speed_armor_916, recs)
+        self.assertIn(high_gs_item, recs)
+        self.assertIn(high_spd_item, recs)
+        self.assertNotIn(low_ref_es_item, recs)
+        self.assertNotIn(gaveleets_abyss, recs)
+        self.assertNotIn(explicit_nonref, recs)
+        self.assertNotIn(esh1_lv78, recs)
+        self.assertNotIn(wip_p12, recs)
 
     def test_clean_bag_and_vault_cli_defaults_and_flag_compat(self):
         parser = e7_cli.build_parser()
@@ -1220,7 +1433,7 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, f"{subcmd} failed: {proc.stderr}")
                 if subcmd == "analyze":
                     self.assertIn("装备保管箱", proc.stdout)
-                    self.assertIn("共 2 件", proc.stdout)
+                    self.assertIn("共 3 件", proc.stdout)
                 if subcmd == "audit":
                     self.assertIn(f"v{ge.RULE_VERSION}", proc.stdout)
                     self.assertIn(ge.GAME_BASELINE, proc.stdout)
@@ -1233,12 +1446,15 @@ class TestSingleSourceOfTruthAndGoldenCases(unittest.TestCase):
 
     def test_load_gear_rules_default_schema(self):
         rules = ge.load_gear_rules()
-        self.assertEqual(rules["rule_version"], "2.1")
+        self.assertEqual(rules["rule_version"], "2.2")
         self.assertEqual(rules["game_baseline"], "Origin-2026.12")
         self.assertEqual(rules["last_verified"], "2026-12-08")
         self.assertEqual(len(rules["cohesive_clusters"]), 11)
         self.assertEqual(rules["track_b_speed_rules"]["mid_stages"]["heroic_other"]["9"], 12)
         self.assertEqual(rules["track_b_speed_rules"]["mid_stages"]["heroic_other"]["12"], 12)
+        self.assertEqual(rules["mod_gem"]["expected_roll_quality"], 0.50)
+        self.assertIn("6", rules["mod_gem"]["reforged_greater_ranges"]["AttackPercent"])
+        self.assertIn("6", rules["mod_gem"]["unreforged_greater_ranges"]["AttackPercent"])
 
         stages = rules["account_stages"]["stages"]
         self.assertEqual(stages["early"]["auto_arrange"]["max_score"], 24)
@@ -1296,7 +1512,8 @@ class TestSingleSourceOfTruthAndGoldenCases(unittest.TestCase):
             payload = json.load(f)
 
         cases = payload["cases"]
-        self.assertGreaterEqual(len(cases), 20)
+        self.assertEqual(payload["rule_version"], "2.2")
+        self.assertGreaterEqual(len(cases), 42)
 
         for case in cases:
             cid = case["id"]
@@ -1349,12 +1566,15 @@ class TestSingleSourceOfTruthAndGoldenCases(unittest.TestCase):
                     for field_key in (
                         "recommended",
                         "high_mod_potential",
+                        "range_tier",
                         "locked_to_modified_slot",
                         "modified_slot_index",
                         "source_index",
                         "source_stat",
                         "source_rolls",
                         "target_stat",
+                        "expected_range",
+                        "expected_value",
                         "tier",
                     ):
                         if field_key in mexp:
@@ -1363,6 +1583,12 @@ class TestSingleSourceOfTruthAndGoldenCases(unittest.TestCase):
                         self.assertIn(mexp["warning_contains"], mp["warning"])
                     if "target_stat_not_in" in mexp:
                         self.assertNotIn(mp["target_stat"], mexp["target_stat_not_in"])
+                    if "source_stat_not_in" in mexp:
+                        self.assertNotIn(mp["source_stat"], mexp["source_stat_not_in"])
+                if "eval_mod_potential" in exp:
+                    emp = res["mod_potential"]
+                    for fk, fv in exp["eval_mod_potential"].items():
+                        self.assertEqual(emp[fk], fv, f"{cid}.eval_mod_potential.{fk}")
 
 
 class TestModGemAnalysis(unittest.TestCase):
@@ -1524,6 +1750,109 @@ class TestModGemAnalysis(unittest.TestCase):
             self.assertIn("Top 待转换装备清单", proc_b.stdout)
             self.assertIn("fribbels_optimize(use_substat_mods=True)", proc_b.stdout)
 
+    def test_mod_gem_v22_unreforged_rolls6_speed_set_net_delta_and_stoploss_gates(self):
+        # 1) Lv88 使用 unreforged_greater_ranges 且均值 0.50
+        lv88_item = make_item(
+            level=88,
+            enhance=15,
+            set_name="SpeedSet",
+            gear="Helmet",
+            main_type="Health",
+            subs=[("AttackPercent", 24, 3), ("CriticalHitChancePercent", 12, 2), ("Speed", 12, 3), ("Attack", 45, 1)],
+        )
+        mp88 = ge.recommend_mod_gem(lv88_item)
+        self.assertEqual(mp88["range_tier"], "unreforged")
+        self.assertEqual(mp88["expected_range"], [4, 7])
+        self.assertAlmostEqual(mp88["expected_value"], 5.5, places=1)
+        self.assertTrue(mp88["recommended"])
+
+        # 2) 默认禁止将 Speed 作为 target_stat，显式 allow_speed_target=True 才允许
+        dps_no_spd = make_item(
+            level=90,
+            enhance=15,
+            set_name="DestructionSet",
+            gear="Helmet",
+            main_type="Health",
+            subs=[
+                ("AttackPercent", 24, 3),
+                ("CriticalHitChancePercent", 12, 2),
+                ("CriticalHitDamagePercent", 20, 3),
+                ("Health", 200, 1),
+            ],
+        )
+        mp_default = ge.recommend_mod_gem(dps_no_spd)
+        self.assertNotEqual(mp_default["target_stat"], "Speed")
+        mp_allow = ge.recommend_mod_gem(dps_no_spd, allow_speed_target=True)
+        self.assertEqual(mp_allow["target_stat"], "Speed")
+        self.assertTrue(mp_allow["recommended"])
+
+        # 3) 套装核心定位：ResistSet 不洗抗性、CriticalSet 不洗双暴
+        resist_item = make_item(
+            level=90,
+            enhance=15,
+            set_name="ResistSet",
+            gear="Helmet",
+            main_type="Health",
+            subs=[
+                ("AttackPercent", 22, 3),
+                ("CriticalHitChancePercent", 12, 2),
+                ("CriticalHitDamagePercent", 20, 3),
+                ("EffectResistancePercent", 8, 1),
+            ],
+        )
+        mp_res = ge.recommend_mod_gem(resist_item)
+        self.assertFalse(mp_res["recommended"])
+        self.assertNotEqual(mp_res["source_stat"], "EffectResistancePercent")
+
+        # 4) 已改装槽位重洗净增 < 3.0 拦截，>= 3.0 放行
+        remod_tiny = {
+            "level": 90,
+            "rank": "Epic",
+            "enhance": 15,
+            "set": "SpeedSet",
+            "gear": "Helmet",
+            "main": {"type": "Health", "value": 2835},
+            "substats": [
+                {"type": "AttackPercent", "value": 24, "rolls": 3},
+                {"type": "CriticalHitChancePercent", "value": 12, "rolls": 2},
+                {"type": "Speed", "value": 12, "rolls": 3},
+                {"type": "CriticalHitDamagePercent", "value": 5.5, "rolls": 1, "modified": True},
+            ],
+        }
+        mp_tiny = ge.recommend_mod_gem(remod_tiny)
+        self.assertFalse(mp_tiny["recommended"])
+
+        # 5) Lv<=84 旧装、Heroic +0、+9 rolls=2 一律不推荐
+        lv78_it = make_item(
+            level=78,
+            enhance=15,
+            set_name="SpeedSet",
+            gear="Helmet",
+            subs=[("AttackPercent", 24, 3), ("CriticalHitChancePercent", 12, 2), ("Speed", 12, 3), ("Attack", 45, 1)],
+        )
+        self.assertFalse(ge.recommend_mod_gem(lv78_it)["recommended"])
+
+        heroic_p0 = make_item(
+            level=85,
+            rank="Heroic",
+            enhance=0,
+            set_name="SpeedSet",
+            gear="Weapon",
+            subs=[("AttackPercent", 7, 1), ("CriticalHitChancePercent", 5, 1), ("Attack", 40, 1)],
+        )
+        self.assertFalse(ge.recommend_mod_gem(heroic_p0)["recommended"])
+        self.assertFalse(ge.recommend_mod_gem(heroic_p0)["high_mod_potential"])
+
+        wip_p9_r2 = make_item(
+            level=85,
+            rank="Epic",
+            enhance=9,
+            set_name="SpeedSet",
+            gear="Helmet",
+            subs=[("AttackPercent", 16, 2), ("CriticalHitChancePercent", 12, 2), ("Speed", 10, 2), ("Attack", 90, 2)],
+        )
+        self.assertFalse(ge.recommend_mod_gem(wip_p9_r2)["recommended"])
+
 
 class TestUnifiedDriverSyncAesAndStatus(unittest.TestCase):
     """统一驱动层：sync-aes (--dry-run / --apply) 与 driver-status 脱敏体检测试。"""
@@ -1633,6 +1962,80 @@ class TestUnifiedDriverSyncAesAndStatus(unittest.TestCase):
             self.assertIn("Combat.Combat.RepeatCombatFlatMainStatExceptSpeed=false", sent_pairs)
             self.assertIn("Combat.Combat.RepeatCombatExcludeOtherworldLegendary=true", sent_pairs)
 
+    def test_sync_aes_real_two_level_api_response_and_token_passthrough(self):
+        # 1) 验证真实 AES 两段响应 {"config": ..., "task": "Combat", "data": {"Combat": {...}}} 全部 8 键无 <unknown>
+        real_payload = {
+            "config": "e7_global",
+            "task": "Combat",
+            "data": {
+                "Combat": {
+                    "RepeatCombatGearMode": "Sell",
+                    "RepeatCombatEquipmentScore": 28,
+                    "RepeatCombatHeroSpeedFilter": True,
+                    "RepeatCombatHeroSpeed": 4,
+                    "RepeatCombatLegendarySpeedFilter": True,
+                    "RepeatCombatLegendarySpeed": 3,
+                    "RepeatCombatFlatMainStatExceptSpeed": True,
+                    "RepeatCombatExcludeOtherworldLegendary": False,
+                }
+            },
+        }
+        target_cfg = ud.build_aes_repeat_combat_config("mid_late")
+        extracted = ud._extract_current_combat_values(real_payload, list(target_cfg.keys()))
+        self.assertEqual(len(extracted), len(target_cfg))
+        self.assertEqual(extracted["Combat.Combat.RepeatCombatGearMode"], "Sell")
+        self.assertEqual(extracted["Combat.Combat.RepeatCombatEquipmentScore"], 28)
+        self.assertIs(extracted["Combat.Combat.RepeatCombatFlatMainStatExceptSpeed"], True)
+        self.assertIs(extracted["Combat.Combat.RepeatCombatExcludeOtherworldLegendary"], False)
+        diff = ud.compute_aes_diff(target_cfg, extracted)
+        self.assertFalse(any(row["current"] == "<unknown>" for row in diff))
+
+        # 2) 验证走 E7_AES_CTL 调用子进程时，E7_AES_API_TOKEN 自动透传为 AES_LOCAL_API_TOKEN
+        cli = os.path.join(SCRIPT_DIR, "e7_cli.py")
+        fake_tok = "tok_passthrough_test_only_12345"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tok_record = os.path.join(tmpdir, "seen_token.txt")
+            mock_ctl = os.path.join(tmpdir, "mock_aesctl_tok.py")
+            with open(mock_ctl, "w", encoding="utf-8") as f:
+                f.write(
+                    "import json, os, sys\n"
+                    f"TOK_FILE = {tok_record!r}\n"
+                    "with open(TOK_FILE, 'w', encoding='utf-8') as fp:\n"
+                    "    fp.write(os.environ.get('AES_LOCAL_API_TOKEN', ''))\n"
+                    "print(json.dumps({'config': 'e7_global', 'task': 'Combat', 'data': {'Combat': {"
+                    "'RepeatCombatGearMode': 'Sell', 'RepeatCombatEquipmentScore': 28, "
+                    "'RepeatCombatHeroSpeedFilter': True, 'RepeatCombatHeroSpeed': 4, "
+                    "'RepeatCombatLegendarySpeedFilter': True, 'RepeatCombatLegendarySpeed': 3, "
+                    "'RepeatCombatFlatMainStatExceptSpeed': True, 'RepeatCombatExcludeOtherworldLegendary': True"
+                    "}}}))\n"
+                )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("AES_LOCAL_API_TOKEN", "E7_AES_API_URL", "AES_LOCAL_API_URL", "E7_EXPORT_JSON")
+            }
+            env.update(
+                {
+                    "E7_AES_CTL": mock_ctl,
+                    "E7_AES_API_TOKEN": fake_tok,
+                    "PYTHONUTF8": "1",
+                    "PYTHONIOENCODING": "utf-8",
+                }
+            )
+            proc = subprocess.run(
+                [sys.executable, cli, "sync-aes", "--stage", "mid_late", "--dry-run", "--json-out"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["current_source"], "aes_ctl")
+            self.assertFalse(any(r["current"] == "<unknown>" for r in out["diff"]))
+            with open(tok_record, encoding="utf-8") as fp:
+                self.assertEqual(fp.read(), fake_tok)
+
     def test_driver_status_desensitized_report(self):
         cli = os.path.join(SCRIPT_DIR, "e7_cli.py")
         fake_secret = "tok_secret_should_never_echo_998877"
@@ -1662,7 +2065,7 @@ class TestUnifiedDriverSyncAesAndStatus(unittest.TestCase):
             data = json.loads(proc.stdout)
             self.assertTrue(data["overall_ready"])
             self.assertTrue(data["components"]["gear_rules"]["ready"])
-            self.assertEqual(data["components"]["gear_rules"]["rule_version"], "2.1")
+            self.assertEqual(data["components"]["gear_rules"]["rule_version"], "2.2")
             self.assertTrue(data["components"]["autoepicseven"]["ready"])
             self.assertTrue(data["components"]["autoepicseven"]["api_token_configured"])
             self.assertTrue(data["components"]["fribbels"]["ready"])

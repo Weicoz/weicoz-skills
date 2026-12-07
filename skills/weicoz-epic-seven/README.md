@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.1.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.1.1）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -11,8 +11,8 @@
 ```text
                     ┌──────────────────────────────────────────────┐
                     │   Single Source of Truth (单一规则真源)        │
-                    │   references/gear_rules.json (v2.1)          │
-                    │   + scripts/golden_cases.json (35 黄金用例)   │
+                    │   references/gear_rules.json (v2.2)          │
+                    │   + scripts/golden_cases.json (47 黄金用例)   │
                     └──────────────────────┬───────────────────────┘
                                            │ load_gear_rules(path=None)
                                            │ (优先 E7_GEAR_RULES_PATH)
@@ -42,7 +42,7 @@
    - 自动校准 `+15` 重铸淘汰 ES 线（`74 / 80 / 84`）、`+0` 严格度（`-1.0 / 0.0 / +1.0`）、各部位高速保护线（短板自动保底 `≥ 12` 速，成熟部位自动上浮至 `13–15` 速）以及全号实时套装/部位稀缺度保护（总件数 `< 30` 或单部位 `<= 2` 享 `1.0` ES 黄线宽容，成长至 `>= 100` 富余套自动收紧）。
 3. **紧跟版本更新防误杀**
    - 遇到官方新版本新增的未知套装 ID（不在 `gear_rules.json` 的 `sets.zh` 中），自动归入 `unknown` 最高保护级并输出 `未知新套装(请核对版本更新)`，绝不自动淘汰；
-   - 自动检测 `herodata.json` 缓存时效（超过 30 天提示更新），并在每次分析/审计头部打印规则版本（`v2.1`）与游戏基线（`Origin-2026.12`）。
+   - 自动检测 `herodata.json` 缓存时效（超过 30 天提示更新），并在每次分析/审计头部打印规则版本（`v2.2`）与游戏基线（`Origin-2026.12`）。
 
 ---
 
@@ -64,15 +64,16 @@
 | **Lv88** | +4.5 | +8.5 | +13.0 | +17.5 | +21.5 | +26.5 | 不可重铸，终生按当前 ES 判定 |
 | **Lv90** | +4.5 | +9.0 | +13.5 | +18.0 | +22.5 | +27.5 | 重铸成品 |
 
-- **v2.1 核心止损与防误杀要点**（细则见 [`references/enhance-rules.md`](./references/enhance-rules.md)）：
+- **v2.2 核心止损与防误杀要点**（细则见 [`references/enhance-rules.md`](./references/enhance-rules.md)）：
   - **轨道 B `+9` 紫装非鞋边界修复**：所有非鞋装备在 `+9` 达到 `≥ 12` 速（含紫暴击项链等衣/链/戒 `+9` 12 速，仅差 1 跳即 16–18 速）一律保护，`+12` 开第 4 条维持 `≥ 12` 速不误杀；
   - **所有鞋子不进轨道 B**；消除 3 速速度套/稀缺套倒挂；
-  - **单固定值 85 红按阶段解耦**：`+0` 严守 `ES ≥ 28.0(+delta)` 且其余 3 条同向协同，`+3~+12` 仅在固定值吸收跳点（`rolls ≥ 2`）或未过线无跨界保底时止损；
-  - **K1–K8 跨界保底**：K1–K7 需同时过阶段黄灯线 + 套装/主属兼容 + 核心单条阈值（`+6≥12%` / `+9≥16%` / `+12≥20%`）；仅 K8 单条极值怪可无视黄灯线直保；
-  - **属性变换石（上级变换石）潜能评分（`mod_gem`）**：
-    - 内置 Lv85重铸/Lv88/Lv90 上级变换石 `rolls=1..5` 数值区间（与 Fribbels `reforged.greater` 零漂移对齐），严格执行**部位禁区**（武器禁防/防%、衣服禁攻/攻%）、**主/副词条唯一性**与**已转换槽位（`modified=True`）唯一锁定**；
-    - 跳数折损分级：`rolls==1` 极佳（无折损/净赚有效分）、`rolls==2` 轻折损（仅高分/高速主力件推荐）、`rolls>=3` 折损极大警告不建议洗；
-    - 自动识别「3 条同向协同 + 1 条单跳废条/固定值」高变换潜能件，输出变换前 vs 变换后预期有效分（`post_mod_effective_gs`），并支持 `e7_cli.py mod` 榜单与 `fribbels_optimize(use_substat_mods=True)` 联动配装。
+  - **单固定值 Lv85+ 红装全覆盖**：`+0` 同时覆盖 Lv85（`ES ≥ 28.0+delta`）与 Lv88+（`ES ≥ 31.0+delta`）并强制其余 3 条同向协同，彻底堵住 Lv88 单固分裂垃圾直通绿灯；`+3~+12` 仅在固定值吸收跳点（`rolls ≥ 2`）或未过线无跨界保底时止损；
+  - **Lv85+15 评估、重铸推荐与审计全链路统一**：`evaluate_piece`、`recommend_reforge` 与 `audit_inventory` 全部按 `estimate_reforged_lv90()` + `AccountProfile` 动态淘汰线 + 高速保护 + **K8 单条极值保底** + 稀缺套保护判定（并排除深渊 Gaveleet's 等不可重铸特装）；旧等级 `+15` 审计覆盖 `<= Lv84`（消除 Lv81–84 审计黑洞）；
+  - **K1–K8 跨界保底**：K1–K7 需同时过阶段黄灯线（稀缺套同步享 `1.0` ES 宽容）+ 套装/主属兼容 + 核心单条阈值（`+6≥12%` / `+9≥16%` / `+12≥20%`）；仅 K8 单条极值怪可无视黄灯线直保并贯穿 `+15` 淘汰池；
+  - **属性变换石（上级变换石）双表精算（`mod_gem` v2.2）**：
+    - 严格拆分 **`reforged_greater_ranges`**（Lv90）与 **`unreforged_greater_ranges`**（Lv88 不可重铸 & Lv85 未重铸）双表并补齐 `rolls=1..6`（与 Fribbels `constants.js` 零漂移对齐），采用均值 `expected_roll_quality = 0.50` 杜绝乐观虚高；
+    - **禁洗速度 + 尊重套装核心定位 + 净收益门槛**：默认禁止洗入速度（除非显式 `allow_speed_target=True`）、禁止洗掉未锁定速度与套装核心属性（命中套不洗命中、抗性套不洗抗性、暴击/毁灭套不洗双暴）；需同时满足 `effective_gs_gain ≥ 4.0` 且 `net_total_gs_delta ≥ -2.0`（已改装重洗额外要求 `≥ +3.0`，速度重洗需 `≥ +1.5` 速）；
+    - **过滤止损垃圾与紫+0**：止损装、`<=Lv84` 旧装与紫装 `+0` 一律禁止推荐与高潜能标记；`+9/+12` 仅过黄/绿线且 `rolls == 1` 给潜力提示，`rolls == 2` 仅限 `+15` 高分/高速主力件；联动 `fribbels_optimize(use_substat_mods=True)` 自动求解最优变换石组合。
 
 ---
 
@@ -107,7 +108,7 @@
    - 强化至 `+3 / +6 / +9 / +12` 时，用 `e7_cli.py eval --single "..."` 1 秒判定继续、跨界保底还是立刻出售止损回粉。
 5. **步骤 5｜按短板集中敲铁、炼制与重铸 Lv85+15**
    - 结合 `analyze` 输出的套装稀缺度与部位高速短板顺序，集中消耗材料敲铁与炼制右三件主属；
-   - 优先重铸 `recommend_reforge` 榜单中的优质 Lv85+15（已自动过滤 `GS < 55` 且 `速 < 13` 的低分装）。
+   - 优先重铸 `recommend_reforge` 榜单中的优质 Lv85+15（基于 `estimate_reforged_lv90()` + `AccountProfile` 动态阈值 `reforged_es ≥ reforge_cull_es` 或高速保护，与 Fribbels 0 差异）。
 6. **步骤 6｜终版全量导出 + Fribbels 原生零冲突重配 + 同步状态**
    - 全部强化与重铸完毕后，再次打开一次装备保管箱并执行 `capture` 生成终版全量导出 JSON；
    - 通过 `fribbels` MCP（或 `E7_FRIBBELS_CTL`）调用原生 `backend.jar` 执行全员零冲突优化重配（严守 PvP/PvE 防拆装铁律），并同步更新账号状态文档。
@@ -171,7 +172,7 @@ python "$CLI" clean-vault --dry-run
    - 任何实机批量装备脚本（清包 / 萃取 / 出售 / 强化 / 敲铁 / 重铸）在正式放量执行前，必须先挑选 **1 件 100% 无争议底层垃圾装**（且先经第 1 条列明细表获授权）完成端到端金丝雀实测：**校准按钮坐标 → 四元组 OCR 核对 → 二次确认弹窗 OCR 核对 → 完成后库存/结果回读**；
    - 确认无坐标偏移、无误选异常，并将修正后的坐标与流程沉淀回本 Skill（`references/adb-ops-templates.md` 与对应脚本）后，才允许放量批量执行。
 3. **技术层多重熔断**
-   - `clean-bag` / `clean-vault` 默认 `--dry-run`，强制校验 `1280x720` 分辨率，缺失 `Pillow` 时执行模式 fail-closed 直接报错中止，未传 `--confirm-xy` 强制停在游戏二次确认弹窗；
+   - `clean-bag` / `clean-vault` 默认 `--dry-run`，默认参数全部动态读取 `gear_rules.json`（支持 `--stage`），内置 `mCurrentFocus`/`mFocusedApp` 精确前台校验、`1280x720` 分辨率校验、保管箱进入视觉校验、复选框点击后二次截屏回读确认、`--confirm-xy` 坐标范围校验；缺失 `Pillow` 时执行模式 fail-closed 直接报错中止，未传 `--confirm-xy` 强制停在游戏二次确认弹窗；
    - `audit` 识别 `locked` 与 Fribbels 原始锁键 `l`，严禁已锁装进入任何淘汰清单，并主动告警同外观 UI 碰撞组；
    - 严守 PvP/PvE 防拆装铁律（详见 [`references/pve-safety.md`](./references/pve-safety.md)），绝不拆现役 PvP 主力装备给 PvE 工具人。
 
@@ -183,7 +184,7 @@ python "$CLI" clean-vault --dry-run
 # 1) 字节码编译检查
 python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/capture_pktmon.py
 
-# 2) 全量单元测试（含 gear_rules.json 加载、E7_GEAR_RULES_PATH 覆盖、golden_cases.json 35 条 0 漂移回归、mod_gem、sync-aes 与 driver-status）
+# 2) 全量单元测试（含 gear_rules.json 加载、E7_GEAR_RULES_PATH 覆盖、golden_cases.json 47 条 0 漂移回归、mod_gem 双表、sync-aes 与 adb_cleaner 安全熔断）
 python -m unittest discover -s skills/weicoz-epic-seven/scripts -p "test_*.py" -v
 
 # 3) 仓库级 Skill 结构与开源卫生校验

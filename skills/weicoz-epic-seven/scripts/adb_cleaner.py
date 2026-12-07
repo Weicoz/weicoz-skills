@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 《第七史诗》国际服（1280x720 简体中文 ADB）安全清包与清仓库模块。
-基于游戏官方「快速选择」机制 + 1280x720 分辨率核验 + 左侧蓝光装备页签视觉熔断 + 复选框像素回读校验：
+基于游戏官方「快速选择」机制 + mCurrentFocus/mFocusedApp 精确前台校验 + 1280x720 分辨率核验 +
+左侧蓝光装备页签/保管箱视觉熔断 + 复选框点击后二次回读校验 + --confirm-xy 坐标范围校验：
   - 默认 --dry-run，只预选并保存配置/预览截图，不删除任何装备；
-  - 红队 v2.1 默认安全基线：装备分数上限 24（原生刻度）、英雄留>=3速、传说留>=3速、不勾选右三固值、保护异界传说；
+  - 红队 v2.2 默认安全参数全部从 gear_eval.load_gear_rules() 动态加载（消除硬编码，支持 --stage early|mid_late|endgame）；
   - Pillow 像素校验 fail-closed：缺失 Pillow 时执行模式（及未显式 --dry-run）直接报错中止，绝不静默跳过安全熔断；
   - --execute 未传 --confirm-xy 时停在二次确认弹窗等待人工核实；
   - 绝不触碰已穿戴、已锁定、+1~+15 强化装及异界传说装。
@@ -12,14 +13,42 @@
 import os
 import re
 import subprocess
+import sys
 import time
+from typing import Any
 
-DEFAULT_CLEAN_MAX_SCORE = 24
-DEFAULT_CLEAN_HEROIC_SPD = 3
-DEFAULT_CLEAN_EPIC_SPD = 3
-DEFAULT_CLEAN_FLAT_RIGHT = False
-DEFAULT_CLEAN_SKIP_OTHERWORLD = True
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import gear_eval as ge
+
 EXPECTED_RESOLUTION = (1280, 720)
+
+
+def get_clean_defaults(stage: str = "mid_late", rules: dict[str, Any] | None = None) -> dict[str, Any]:
+    """从单一规则真源 gear_rules.json 读取指定账号阶段的安全清包默认参数（消除硬编码）。"""
+    active_rules = rules if rules is not None else ge.load_gear_rules()
+    stages_cfg = active_rules["account_stages"]["stages"]
+    norm = stage if stage in stages_cfg else "mid_late"
+    aa = stages_cfg[norm]["auto_arrange"]
+    return {
+        "stage": norm,
+        "action": str(aa.get("action", "extract")),
+        "max_score": int(aa["max_score"]),
+        "heroic_spd": int(aa["heroic_spd"]),
+        "epic_spd": int(aa["epic_spd"]),
+        "flat_right": bool(aa["flat_right"]),
+        "skip_otherworld": bool(aa["skip_otherworld"]),
+    }
+
+
+_DEFAULT_CLEAN_CFG = get_clean_defaults("mid_late")
+DEFAULT_CLEAN_MAX_SCORE = _DEFAULT_CLEAN_CFG["max_score"]
+DEFAULT_CLEAN_HEROIC_SPD = _DEFAULT_CLEAN_CFG["heroic_spd"]
+DEFAULT_CLEAN_EPIC_SPD = _DEFAULT_CLEAN_CFG["epic_spd"]
+DEFAULT_CLEAN_FLAT_RIGHT = _DEFAULT_CLEAN_CFG["flat_right"]
+DEFAULT_CLEAN_SKIP_OTHERWORLD = _DEFAULT_CLEAN_CFG["skip_otherworld"]
 
 COORDS = {
     "lobby_bag_btn": (1065, 36),
@@ -151,6 +180,64 @@ def _verify_resolution_1280x720(adb: str, serial: str) -> tuple[bool, str]:
     return True, "1280x720"
 
 
+def _is_game_in_foreground(dumpsys_output: str, package_prefix: str = "") -> bool:
+    """精准校验 dumpsys window 中的 mCurrentFocus / mFocusedApp 行是否命中《第七史诗》（禁止全文泛匹配）。"""
+    pkg = (package_prefix or os.environ.get("E7_PACKAGE_NAME", "").strip() or "com.stove.epic7").lower()
+    focus_lines = [
+        line.strip()
+        for line in (dumpsys_output or "").splitlines()
+        if re.search(r"\b(mCurrentFocus|mFocusedApp)\b", line)
+    ]
+    if not focus_lines:
+        return False
+    return any(pkg in line.lower() for line in focus_lines)
+
+
+def _parse_confirm_xy(raw: str | None) -> tuple[int, int] | None:
+    """校验 --confirm-xy 坐标格式（'x,y' 整数）与 0..1280 / 0..720 合法范围。"""
+    if not raw or not str(raw).strip():
+        return None
+    parts = [p.strip() for p in str(raw).split(",")]
+    if len(parts) != 2:
+        raise ValueError(f"非法的 --confirm-xy 坐标 '{raw}'：必须为 'x,y' 两段整数格式")
+    try:
+        cx, cy = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"非法的 --confirm-xy 坐标 '{raw}'：x 与 y 必须为整数") from exc
+    max_x, max_y = EXPECTED_RESOLUTION
+    if not (0 <= cx <= max_x and 0 <= cy <= max_y):
+        raise ValueError(
+            f"非法的 --confirm-xy 坐标 ({cx}, {cy})：超出允许范围 0..{max_x} / 0..{max_y}"
+        )
+    return cx, cy
+
+
+def _resolve_clean_params(args) -> tuple[int, int, int, bool, bool]:
+    """合并 gear_rules.json 阶段默认参数与 CLI 显式覆盖参数。"""
+    stage = getattr(args, "stage", None) or "mid_late"
+    rules_path = getattr(args, "rules", None) or ""
+    loaded_rules = ge.load_gear_rules(rules_path) if rules_path else None
+    defaults = get_clean_defaults(stage, rules=loaded_rules)
+
+    explicit = getattr(args, "_explicit_clean_args", None)
+
+    def _pick(name: str):
+        if explicit is not None:
+            if name in explicit:
+                return getattr(args, name)
+            return defaults[name]
+        val = getattr(args, name, None)
+        return defaults[name] if val is None else val
+
+    return (
+        int(_pick("max_score")),
+        int(_pick("heroic_spd")),
+        int(_pick("epic_spd")),
+        bool(_pick("flat_right")),
+        bool(_pick("skip_otherworld")),
+    )
+
+
 def _is_tab_highlighted_blue(img_path: str, cx: int, cy: int) -> bool:
     Image = _import_pil_image()
     im = Image.open(img_path).convert("RGB")
@@ -161,6 +248,29 @@ def _is_tab_highlighted_blue(img_path: str, cx: int, cy: int) -> bool:
             if b > 140 and b > r + 50:
                 hits += 1
     return hits >= 5
+
+
+def _is_vault_screen_open(img_path: str) -> bool:
+    """进入装备保管箱后的基础视觉校验：核验 1280x720、非黑屏/纯色卡死、且已离开背包普通装备蓝光页签。"""
+    Image = _import_pil_image()
+    im = Image.open(img_path).convert("RGB")
+    if im.size != EXPECTED_RESOLUTION:
+        return False
+    # 若仍命中左侧普通装备页签蓝光，说明未成功切入保管箱弹窗
+    if _is_tab_highlighted_blue(img_path, COORDS["bag_equip_tab"][0], COORDS["bag_equip_tab"][1]):
+        return False
+    # 采样保管箱「管理」与右上角「关闭」按钮附近像素，排除黑屏/加载中/纯色异常页
+    sample_points = []
+    for key in ("vault_manage_btn", "vault_close_btn"):
+        bx, by = COORDS[key]
+        for dx in (-15, 0, 15):
+            for dy in (-10, 0, 10):
+                px = max(0, min(EXPECTED_RESOLUTION[0] - 1, bx + dx))
+                py = max(0, min(EXPECTED_RESOLUTION[1] - 1, by + dy))
+                sample_points.append(im.getpixel((px, py)))
+    bright_cnt = sum(1 for r, g, b in sample_points if max(r, g, b) > 35)
+    distinct_colors = len(set(sample_points))
+    return bright_cnt >= 3 and distinct_colors >= 2
 
 
 def _is_checkbox_checked(img_path: str, cx: int, cy: int) -> bool:
@@ -176,10 +286,17 @@ def _is_checkbox_checked(img_path: str, cx: int, cy: int) -> bool:
 
 
 def _ensure_checkbox(adb: str, serial: str, tmp_img: str, key: str, want: bool) -> None:
+    """勾选/取消复选框并在点击后二次截屏回读确认状态已切换成功；失败立即报错中止。"""
     xy = COORDS[key]
     _screencap(adb, serial, tmp_img)
     if _is_checkbox_checked(tmp_img, xy[0], xy[1]) != want:
         _tap(adb, serial, xy, 0.4)
+        _screencap(adb, serial, tmp_img)
+        actual = _is_checkbox_checked(tmp_img, xy[0], xy[1])
+        if actual != want:
+            raise RuntimeError(
+                f"安全熔断：复选框「{key}」点击后二次回读校验失败（期望={want}，实际={actual}），已立即中止防止误删。"
+            )
 
 
 def _apply_quick_select_params(
@@ -190,11 +307,7 @@ def _apply_quick_select_params(
     has_pil: bool,
 ) -> tuple[int, int, int, bool, bool]:
     """统一配置并校验快速选择保护参数（背包与仓库共用，杜绝依赖未知历史状态）。"""
-    max_score = getattr(args, "max_score", DEFAULT_CLEAN_MAX_SCORE)
-    heroic_spd = getattr(args, "heroic_spd", DEFAULT_CLEAN_HEROIC_SPD)
-    epic_spd = getattr(args, "epic_spd", DEFAULT_CLEAN_EPIC_SPD)
-    flat_right = getattr(args, "flat_right", DEFAULT_CLEAN_FLAT_RIGHT)
-    skip_otherworld = getattr(args, "skip_otherworld", DEFAULT_CLEAN_SKIP_OTHERWORLD)
+    max_score, heroic_spd, epic_spd, flat_right, skip_otherworld = _resolve_clean_params(args)
 
     _tap(adb, serial, COORDS["score_slider"][max_score], 0.4)
     if has_pil:
@@ -208,6 +321,12 @@ def _apply_quick_select_params(
 
 
 def run_clean_bag(args) -> int:
+    try:
+        confirm_xy = _parse_confirm_xy(getattr(args, "confirm_xy", ""))
+    except ValueError as exc:
+        print(f"错误：{exc}")
+        return 2
+
     adb, serial = _resolve_adb(args)
     out_dir = args.out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
     os.makedirs(out_dir, exist_ok=True)
@@ -221,8 +340,8 @@ def run_clean_bag(args) -> int:
 
     print(f"[1/5] 检查设备前台与分辨率 {serial} ...")
     focus = _run_adb(adb, serial, "shell", "dumpsys", "window")
-    if "com.stove.epic7" not in focus:
-        print("错误：当前模拟器前台不是《第七史诗》，已安全中止。")
+    if not _is_game_in_foreground(focus):
+        print("错误：当前模拟器前台焦点（mCurrentFocus/mFocusedApp）不是《第七史诗》，已安全中止。")
         return 2
     res_ok, actual_res = _verify_resolution_1280x720(adb, serial)
     if not res_ok:
@@ -243,11 +362,7 @@ def run_clean_bag(args) -> int:
     else:
         _tap(adb, serial, COORDS["arrange_reset_btn"], 0.6)
 
-    max_score = getattr(args, "max_score", DEFAULT_CLEAN_MAX_SCORE)
-    heroic_spd = getattr(args, "heroic_spd", DEFAULT_CLEAN_HEROIC_SPD)
-    epic_spd = getattr(args, "epic_spd", DEFAULT_CLEAN_EPIC_SPD)
-    flat_right = getattr(args, "flat_right", DEFAULT_CLEAN_FLAT_RIGHT)
-    skip_otherworld = getattr(args, "skip_otherworld", DEFAULT_CLEAN_SKIP_OTHERWORLD)
+    max_score, heroic_spd, epic_spd, flat_right, skip_otherworld = _resolve_clean_params(args)
 
     print(
         f"[3/5] 配置并校验快速选择: 分数<{max_score}（原生刻度）, 英雄留>={heroic_spd}速, "
@@ -255,7 +370,13 @@ def run_clean_bag(args) -> int:
     )
     _tap(adb, serial, COORDS["arrange_gear_btn"], 0.8)
     _tap(adb, serial, COORDS["tab_quick_select"], 0.6)
-    _apply_quick_select_params(adb, serial, tmp_img, args, has_pil)
+    try:
+        _apply_quick_select_params(adb, serial, tmp_img, args, has_pil)
+    except RuntimeError as exc:
+        print(f"错误：{exc}")
+        if os.path.exists(tmp_img):
+            os.remove(tmp_img)
+        return 6
 
     cfg_shot = os.path.join(out_dir, f"bag_clean_cfg_{ts}.png")
     _screencap(adb, serial, cfg_shot)
@@ -280,9 +401,8 @@ def run_clean_bag(args) -> int:
     modal_shot = os.path.join(out_dir, f"bag_clean_modal_{ts}.png")
     _screencap(adb, serial, modal_shot)
     print(f"[5/5] 二次确认弹窗截图: {modal_shot}")
-    if args.confirm_xy:
-        cx, cy = (int(v) for v in args.confirm_xy.split(","))
-        _tap(adb, serial, (cx, cy), 1.6)
+    if confirm_xy is not None:
+        _tap(adb, serial, confirm_xy, 1.6)
         _tap(adb, serial, (640, 650), 0.7)
         after_shot = os.path.join(out_dir, f"bag_clean_after_{ts}.png")
         _screencap(adb, serial, after_shot)
@@ -296,6 +416,12 @@ def run_clean_bag(args) -> int:
 
 
 def run_clean_vault(args) -> int:
+    try:
+        confirm_xy = _parse_confirm_xy(getattr(args, "confirm_xy", ""))
+    except ValueError as exc:
+        print(f"错误：{exc}")
+        return 2
+
     adb, serial = _resolve_adb(args)
     out_dir = args.out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
     os.makedirs(out_dir, exist_ok=True)
@@ -303,14 +429,14 @@ def run_clean_vault(args) -> int:
     tmp_img = os.path.join(out_dir, f"vault_tmp_{ts}.png")
 
     try:
-        has_pil = _check_pillow(args, "装备保管箱快速选择复选框像素校验")
+        has_pil = _check_pillow(args, "装备保管箱视觉与复选框像素校验")
     except RuntimeError:
         return 4
 
     print(f"[1/4] 检查设备前台与分辨率 {serial} ...")
     focus = _run_adb(adb, serial, "shell", "dumpsys", "window")
-    if "com.stove.epic7" not in focus:
-        print("错误：当前模拟器前台不是《第七史诗》，已安全中止。")
+    if not _is_game_in_foreground(focus):
+        print("错误：当前模拟器前台焦点（mCurrentFocus/mFocusedApp）不是《第七史诗》，已安全中止。")
         return 2
     res_ok, actual_res = _verify_resolution_1280x720(adb, serial)
     if not res_ok:
@@ -320,14 +446,17 @@ def run_clean_vault(args) -> int:
     print("[2/4] 导航至 背包 -> 装备保管箱 -> 管理 -> 整理 ...")
     _tap(adb, serial, COORDS["lobby_bag_btn"], 1.5)
     _tap(adb, serial, COORDS["bag_vault_tab"], 1.3)
+    if has_pil:
+        _screencap(adb, serial, tmp_img)
+        if not _is_vault_screen_open(tmp_img):
+            print("安全熔断：进入装备保管箱视觉校验未通过（可能未切入保管箱或画面异常），已中止。")
+            if os.path.exists(tmp_img):
+                os.remove(tmp_img)
+            return 3
     _tap(adb, serial, COORDS["vault_manage_btn"], 1.0)
     _tap(adb, serial, COORDS["vault_arrange_btn"], 1.0)
 
-    max_score = getattr(args, "max_score", DEFAULT_CLEAN_MAX_SCORE)
-    heroic_spd = getattr(args, "heroic_spd", DEFAULT_CLEAN_HEROIC_SPD)
-    epic_spd = getattr(args, "epic_spd", DEFAULT_CLEAN_EPIC_SPD)
-    flat_right = getattr(args, "flat_right", DEFAULT_CLEAN_FLAT_RIGHT)
-    skip_otherworld = getattr(args, "skip_otherworld", DEFAULT_CLEAN_SKIP_OTHERWORLD)
+    max_score, heroic_spd, epic_spd, flat_right, skip_otherworld = _resolve_clean_params(args)
 
     print(
         f"[3/4] 显式校验并同步仓库快速选择保护参数（不盲目依赖上次状态）: "
@@ -336,7 +465,13 @@ def run_clean_vault(args) -> int:
     )
     _tap(adb, serial, COORDS["vault_gear_btn"], 0.7)
     _tap(adb, serial, COORDS["tab_quick_select"], 0.6)
-    _apply_quick_select_params(adb, serial, tmp_img, args, has_pil)
+    try:
+        _apply_quick_select_params(adb, serial, tmp_img, args, has_pil)
+    except RuntimeError as exc:
+        print(f"错误：{exc}")
+        if os.path.exists(tmp_img):
+            os.remove(tmp_img)
+        return 6
 
     cfg_shot = os.path.join(out_dir, f"vault_clean_cfg_{ts}.png")
     _screencap(adb, serial, cfg_shot)
@@ -362,9 +497,8 @@ def run_clean_vault(args) -> int:
     modal_shot = os.path.join(out_dir, f"vault_clean_modal_{ts}.png")
     _screencap(adb, serial, modal_shot)
     print(f"[4/4] 二次确认弹窗截图: {modal_shot}")
-    if args.confirm_xy:
-        cx, cy = (int(v) for v in args.confirm_xy.split(","))
-        _tap(adb, serial, (cx, cy), 1.6)
+    if confirm_xy is not None:
+        _tap(adb, serial, confirm_xy, 1.6)
         _tap(adb, serial, (640, 650), 0.7)
         after_shot = os.path.join(out_dir, f"vault_clean_after_{ts}.png")
         _screencap(adb, serial, after_shot)

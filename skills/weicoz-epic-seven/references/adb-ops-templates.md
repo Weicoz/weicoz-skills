@@ -49,5 +49,5 @@
 - 二次确认弹窗「结束」：`(748, 461)`（退回副本难度选择页，门票/体力不扣）
 
 ### 4. 背包与装备保管箱清仓
-- 统一调用 `scripts/e7_cli.py clean-bag` / `clean-vault`（内置 `1280x720` 分辨率核验、蓝光页签熔断与 Pillow 复选框像素回读，缺失 Pillow 时执行模式 fail-closed 报错中止，详见 `scripts/adb_cleaner.py`）。
-- `clean-bag` 与 `clean-vault` 均默认套用红队 v2.1 安全参数：`--max-score 24`（游戏原生偶数刻度 `[22,24,26,28,30,32]`，严格保护 25+ 胚）、`--heroic-spd 3`（保护 3 速 Lv85 紫武/头短板）、`--epic-spd 3`、默认不勾选右三件固定主属（需时可用 `--flat-right` 显式开启，保留 `--no-flat-right` 兼容）、默认勾选保护异界传说装；`clean-vault` 每次操作前均显式提示并校准快速选择面板保护参数，不再盲目依赖上次状态。
+- 统一调用 `scripts/e7_cli.py clean-bag` / `clean-vault`（内置 `mCurrentFocus`/`mFocusedApp` 精确前台焦点校验、`1280x720` 分辨率核验、左侧蓝光页签/保管箱进入视觉熔断、Pillow 复选框点击后二次截屏回读校验与 `--confirm-xy` 坐标范围校验，缺失 Pillow 时执行模式 fail-closed 报错中止，详见 `scripts/adb_cleaner.py`）。
+- `clean-bag` 与 `clean-vault` 默认参数全部动态从 `references/gear_rules.json`（v2.2）按 `--stage early|mid_late|endgame` 加载（`mid_late` 默认 `--max-score 24`、`--heroic-spd 3`、`--epic-spd 3`、`--no-flat-right`、保护异界传说装；`endgame` 自动收紧为 `--max-score 26`、`--heroic-spd 4`）；显式 CLI 参数优先覆盖；`clean-vault` 每次操作前均校验进入保管箱画面并同步快速选择面板保护参数，不再盲目依赖上次状态。

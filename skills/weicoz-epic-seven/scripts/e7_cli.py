@@ -6,8 +6,8 @@ weicoz-epic-seven 统一 CLI 总入口：
   - eval         +0/+3/+6/+9/+12 双轨强化止损、AccountProfile 自适应校准、属性变换石潜能与 K1–K8 跨界保底评估
   - mod          属性变换石（上级变换石）单件分析与全号 Top 待转换 +15 极品清单（联动 fribbels_optimize）
   - audit        背包未穿戴旧 +15（Lv90 重铸预估）、锁字段保护、UI 碰撞提醒与 +0 好胚结构审计
-  - clean-bag    纯 ADB 调用官方「快速选择」安全清理装备背包（默认 --dry-run，红队 v2.1 基线）
-  - clean-vault  纯 ADB 调用官方「快速选择」安全清理装备保管箱（默认 --dry-run，强制 1280x720 与参数校验）
+  - clean-bag    纯 ADB 调用官方「快速选择」安全清理装备背包（默认 --dry-run，红队 v2.2 基线，支持 --stage）
+  - clean-vault  纯 ADB 调用官方「快速选择」安全清理装备保管箱（默认 --dry-run，强制 1280x720 与参数校验，支持 --stage）
   - sync-aes     按 gear_rules.json 与账号阶段同步 AutoEpicSeven 自动整理安全参数（默认 --dry-run）
   - driver-status 统一探测本机规则真源、AutoEpicSeven、Fribbels 与 ADB/Pillow 可用性（脱敏体检）
 """
@@ -34,46 +34,84 @@ from gear_eval import run_analyze, run_audit, run_eval, run_mod
 from unified_driver import run_driver_status, run_sync_aes
 
 
+class _TrackExplicitStore(argparse.Action):
+    """记录用户显式传入的清包覆盖参数，未传时由 --stage 从 gear_rules.json 动态填充。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        explicit = set(getattr(namespace, "_explicit_clean_args", set()))
+        explicit.add(self.dest)
+        setattr(namespace, "_explicit_clean_args", explicit)
+
+
+class _TrackExplicitConst(argparse.Action):
+    def __init__(self, option_strings, dest, const, default=None, required=False, help=None):
+        super().__init__(option_strings=option_strings, dest=dest, nargs=0, const=const, default=default, required=required, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, self.const)
+        explicit = set(getattr(namespace, "_explicit_clean_args", set()))
+        explicit.add(self.dest)
+        setattr(namespace, "_explicit_clean_args", explicit)
+
+
 def _add_clean_protection_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--stage",
+        choices=["early", "mid_late", "endgame"],
+        default="mid_late",
+        help="从 gear_rules.json 读取对应账号阶段的安全默认清包参数（默认 mid_late；显式参数优先覆盖）",
+    )
+    parser.add_argument(
+        "--rules",
+        default="",
+        help="可选覆盖 gear_rules.json 路径（或设 E7_GEAR_RULES_PATH）",
+    )
     parser.add_argument(
         "--max-score",
         type=int,
         default=DEFAULT_CLEAN_MAX_SCORE,
         choices=[22, 24, 26, 28, 30, 32],
-        help="快速选择装备分数上限（原生偶数刻度，红队 v2.1 默认 24，保护 25+ 稀缺套/速度鞋）",
+        action=_TrackExplicitStore,
+        help="快速选择装备分数上限（原生偶数刻度，默认从 gear_rules.json 读取）",
     )
     parser.add_argument(
         "--heroic-spd",
         type=int,
         default=DEFAULT_CLEAN_HEROIC_SPD,
         choices=[2, 3, 4],
-        help="英雄紫装速度保护下限（红队 v2.1 默认 3，保护 3 速 Lv85 紫武/头短板）",
+        action=_TrackExplicitStore,
+        help="英雄紫装速度保护下限（默认从 gear_rules.json 读取）",
     )
     parser.add_argument(
         "--epic-spd",
         type=int,
         default=DEFAULT_CLEAN_EPIC_SPD,
         choices=[2, 3, 4, 5],
-        help="传说红装速度保护下限（默认 3）",
+        action=_TrackExplicitStore,
+        help="传说红装速度保护下限（默认从 gear_rules.json 读取）",
     )
     parser.add_argument(
         "--flat-right",
         dest="flat_right",
-        action="store_true",
-        help="显式勾选必选右三件固定主属（红队 v2.1 默认关闭，防误删 4 速起赌胚）",
+        const=True,
+        action=_TrackExplicitConst,
+        help="显式勾选必选右三件固定主属（默认关闭，防误删 4 速起赌胚）",
     )
     parser.add_argument(
         "--no-flat-right",
         dest="flat_right",
-        action="store_false",
-        help="不勾选右三件固定主属（红队 v2.1 默认行为，保留兼容）",
+        const=False,
+        action=_TrackExplicitConst,
+        help="不勾选右三件固定主属（默认行为，保留兼容）",
     )
-    parser.set_defaults(flat_right=DEFAULT_CLEAN_FLAT_RIGHT)
+    parser.set_defaults(flat_right=DEFAULT_CLEAN_FLAT_RIGHT, _explicit_clean_args=set())
     parser.add_argument(
         "--no-skip-otherworld",
         dest="skip_otherworld",
-        action="store_false",
+        const=False,
         default=DEFAULT_CLEAN_SKIP_OTHERWORLD,
+        action=_TrackExplicitConst,
         help="取消保护异界传说装备（默认保护）",
     )
 
