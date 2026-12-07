@@ -3,6 +3,7 @@
 《第七史诗》国际服（1280x720 简体中文 ADB）安全清包与清仓库模块。
 基于游戏官方「快速选择」机制 + 左侧蓝光装备页签视觉熔断 + 复选框像素回读校验：
   - 默认 --dry-run，只预选并保存配置/预览截图，不删除任何装备；
+  - 红队 v2.0 默认安全基线：装备分数上限 24、英雄留>=4速、传说留>=3速、不勾选右三固值、保护异界传说；
   - --execute 未传 --confirm-xy 时停在二次确认弹窗等待人工核实；
   - 绝不触碰已穿戴、已锁定、+1~+15 强化装及异界传说装。
 """
@@ -10,6 +11,12 @@
 import os
 import subprocess
 import time
+
+DEFAULT_CLEAN_MAX_SCORE = 24
+DEFAULT_CLEAN_HEROIC_SPD = 4
+DEFAULT_CLEAN_EPIC_SPD = 3
+DEFAULT_CLEAN_FLAT_RIGHT = False
+DEFAULT_CLEAN_SKIP_OTHERWORLD = True
 
 COORDS = {
     "lobby_bag_btn": (1065, 36),
@@ -146,25 +153,31 @@ def run_clean_bag(args) -> int:
     else:
         _tap(adb, serial, COORDS["arrange_reset_btn"], 0.6)
 
+    max_score = getattr(args, "max_score", DEFAULT_CLEAN_MAX_SCORE)
+    heroic_spd = getattr(args, "heroic_spd", DEFAULT_CLEAN_HEROIC_SPD)
+    epic_spd = getattr(args, "epic_spd", DEFAULT_CLEAN_EPIC_SPD)
+    flat_right = getattr(args, "flat_right", DEFAULT_CLEAN_FLAT_RIGHT)
+    skip_otherworld = getattr(args, "skip_otherworld", DEFAULT_CLEAN_SKIP_OTHERWORLD)
+
     print(
-        f"[3/5] 配置快速选择: 分数<{args.max_score}, 英雄留>={args.heroic_spd}速, "
-        f"传说留>={args.epic_spd}速, 固值右三件={args.flat_right}, 保护异界传说={args.skip_otherworld}"
+        f"[3/5] 配置快速选择: 分数<{max_score}, 英雄留>={heroic_spd}速, "
+        f"传说留>={epic_spd}速, 固值右三件={flat_right}, 保护异界传说={skip_otherworld}"
     )
     _tap(adb, serial, COORDS["arrange_gear_btn"], 0.8)
     _tap(adb, serial, COORDS["tab_quick_select"], 0.6)
-    _tap(adb, serial, COORDS["score_slider"][args.max_score], 0.4)
+    _tap(adb, serial, COORDS["score_slider"][max_score], 0.4)
 
     try:
         import PIL  # noqa: F401
         _ensure_checkbox(adb, serial, tmp_img, "chk_heroic_spd", True)
         _ensure_checkbox(adb, serial, tmp_img, "chk_epic_spd", True)
-        _ensure_checkbox(adb, serial, tmp_img, "chk_flat_right", args.flat_right)
-        _ensure_checkbox(adb, serial, tmp_img, "chk_skip_otherworld", args.skip_otherworld)
+        _ensure_checkbox(adb, serial, tmp_img, "chk_flat_right", flat_right)
+        _ensure_checkbox(adb, serial, tmp_img, "chk_skip_otherworld", skip_otherworld)
     except ImportError:
         pass
 
-    _tap(adb, serial, COORDS["heroic_spd_slider"][args.heroic_spd], 0.4)
-    _tap(adb, serial, COORDS["epic_spd_slider"][args.epic_spd], 0.4)
+    _tap(adb, serial, COORDS["heroic_spd_slider"][heroic_spd], 0.4)
+    _tap(adb, serial, COORDS["epic_spd_slider"][epic_spd], 0.4)
 
     cfg_shot = os.path.join(out_dir, f"bag_clean_cfg_{ts}.png")
     _screencap(adb, serial, cfg_shot)
@@ -222,7 +235,12 @@ def run_clean_vault(args) -> int:
     _tap(adb, serial, COORDS["vault_manage_btn"], 1.0)
     _tap(adb, serial, COORDS["vault_arrange_btn"], 1.0)
 
-    print("[3/4] 触发快速选择（复用已校准打铁保护参数）...")
+    print(
+        f"[3/4] 触发快速选择（复用已校准保护参数；红队 v2.0 推荐先经 clean-bag --dry-run 同步："
+        f"分数<{DEFAULT_CLEAN_MAX_SCORE}、英雄留>={DEFAULT_CLEAN_HEROIC_SPD}速、"
+        f"传说留>={DEFAULT_CLEAN_EPIC_SPD}速、固值右三件={DEFAULT_CLEAN_FLAT_RIGHT}、"
+        f"保护异界传说={DEFAULT_CLEAN_SKIP_OTHERWORLD}）..."
+    )
     _tap(adb, serial, COORDS["vault_gear_btn"], 0.7)
     _tap(adb, serial, COORDS["tab_quick_select"], 0.5)
     _tap(adb, serial, COORDS["vault_gear_btn"], 0.6)

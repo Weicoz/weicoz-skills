@@ -17,7 +17,15 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from adb_cleaner import run_clean_bag, run_clean_vault
+from adb_cleaner import (
+    DEFAULT_CLEAN_EPIC_SPD,
+    DEFAULT_CLEAN_FLAT_RIGHT,
+    DEFAULT_CLEAN_HEROIC_SPD,
+    DEFAULT_CLEAN_MAX_SCORE,
+    DEFAULT_CLEAN_SKIP_OTHERWORLD,
+    run_clean_bag,
+    run_clean_vault,
+)
 from capture_pktmon import run_capture
 from gear_eval import run_analyze, run_audit, run_eval
 
@@ -62,11 +70,35 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--adb", default="", help="adb 路径（或设 E7_ADB_PATH）")
     pb.add_argument("--serial", default="", help="ADB 序列号（或设 E7_ADB_SERIAL）")
     pb.add_argument("--out-dir", default="", help="日志与截图目录（或设 E7_LOG_DIR）")
-    pb.add_argument("--max-score", type=int, default=28, choices=[22, 24, 26, 28, 30, 32])
-    pb.add_argument("--heroic-spd", type=int, default=4, choices=[2, 3, 4])
-    pb.add_argument("--epic-spd", type=int, default=3, choices=[2, 3, 4, 5])
-    pb.add_argument("--no-flat-right", dest="flat_right", action="store_false", default=True)
-    pb.add_argument("--no-skip-otherworld", dest="skip_otherworld", action="store_false", default=True)
+    pb.add_argument(
+        "--max-score",
+        type=int,
+        default=DEFAULT_CLEAN_MAX_SCORE,
+        choices=[22, 24, 26, 28, 30, 32],
+        help="快速选择装备分数上限（红队 v2.0 默认 24，保护 25+ 稀缺套/速度鞋）",
+    )
+    pb.add_argument("--heroic-spd", type=int, default=DEFAULT_CLEAN_HEROIC_SPD, choices=[2, 3, 4], help="英雄紫装速度保护下限（默认 4）")
+    pb.add_argument("--epic-spd", type=int, default=DEFAULT_CLEAN_EPIC_SPD, choices=[2, 3, 4, 5], help="传说红装速度保护下限（默认 3）")
+    pb.add_argument(
+        "--flat-right",
+        dest="flat_right",
+        action="store_true",
+        help="显式勾选必选右三件固定主属（红队 v2.0 默认关闭，防误删 4 速起赌胚）",
+    )
+    pb.add_argument(
+        "--no-flat-right",
+        dest="flat_right",
+        action="store_false",
+        help="不勾选右三件固定主属（红队 v2.0 默认行为，保留兼容）",
+    )
+    pb.set_defaults(flat_right=DEFAULT_CLEAN_FLAT_RIGHT)
+    pb.add_argument(
+        "--no-skip-otherworld",
+        dest="skip_otherworld",
+        action="store_false",
+        default=DEFAULT_CLEAN_SKIP_OTHERWORLD,
+        help="取消保护异界传说装备（默认保护）",
+    )
     pb.add_argument("--already-in-arrange", action="store_true")
     pb.add_argument("--action", choices=["extract", "sell"], default="extract")
     pb.add_argument("--dry-run", action="store_true")

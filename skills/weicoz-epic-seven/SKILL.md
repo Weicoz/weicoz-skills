@@ -57,7 +57,7 @@ python "$CLI" eval --single "lv=85 rank=红 enh=9 set=毁灭套 gear=衣服 main
 # 4) 背包旧 +15 与好胚结构审计
 python "$CLI" audit --json "<path-to-export.json>"
 
-# 5) 背包 / 装备保管箱安全清仓（默认 --dry-run 仅预选截屏；核对无误后加 --execute）
+# 5) 背包 / 装备保管箱安全清仓（默认 --dry-run 仅预选截屏，采用红队 v2.0 安全值：max-score=24、heroic-spd=4、epic-spd=3、不勾选右三固值、保护异界传说；核对无误后加 --execute）
 python "$CLI" clean-bag --dry-run
 python "$CLI" clean-bag --execute --action extract
 python "$CLI" clean-vault --dry-run
@@ -81,7 +81,7 @@ python "$CLI" clean-vault --execute --action extract
 5. **MuMu 必须使用纯 ADB + OCR 逐步核验**：
    - MuMu 模拟器内所有点击、滑动与读屏一律走纯 ADB，严禁跨页盲连点；复用并沉淀经过实测的页面坐标与操作脚本至 `references/adb-ops-templates.md`。
 6. **清理不可逆操作二次防呆**：
-   - `clean-bag` / `clean-vault` 默认 `--dry-run`，不删除任何装备；
+   - `clean-bag` / `clean-vault` 默认 `--dry-run`，不删除任何装备；`clean-bag` 默认套用红队 v2.0 安全值（`--max-score 24`、`--heroic-spd 4`、`--epic-spd 3`、默认不勾选右三件固定主属，仅显式传 `--flat-right` 才勾选，默认保护异界传说装）；
    - `--execute` 未传 `--confirm-xy` 时强制停在游戏二次确认弹窗等待核对；
    - 严禁未经确认在「自动选择」里勾选 `Lv.85` / `Lv.86+` 或取消保护异界传说装；
    - 处理旧等级 `+13~15` 装前，必须先按速度降序锁定高速度旧装与高分旧装。

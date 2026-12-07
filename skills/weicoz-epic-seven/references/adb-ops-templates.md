@@ -46,3 +46,4 @@
 
 ### 4. 背包与装备保管箱清仓
 - 统一调用 `scripts/e7_cli.py clean-bag` / `clean-vault`（内置蓝光页签熔断与 Pillow 复选框像素回读，详见 `scripts/adb_cleaner.py`）。
+- `clean-bag` 默认套用红队 v2.0 安全参数：`--max-score 24`、`--heroic-spd 4`、`--epic-spd 3`、默认不勾选右三件固定主属（需时可用 `--flat-right` 显式开启，保留 `--no-flat-right` 兼容）、默认勾选保护异界传说装；`clean-vault` 复用游戏内已校准的快速选择面板参数（建议先执行 `clean-bag --dry-run` 同步校验）。

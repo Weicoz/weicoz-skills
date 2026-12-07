@@ -15,6 +15,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import adb_cleaner as ac
+import e7_cli
 import gear_eval as ge
 
 
@@ -568,6 +570,59 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
         self.assertEqual(int(ge.spd_sub(recs[0])), 14)
         self.assertAlmostEqual(ge.calc_gs(recs[1]), 56.0, places=1)
 
+    def test_clean_bag_cli_defaults_and_flag_compat(self):
+        parser = e7_cli.build_parser()
+
+        # 1) 红队 v2.0 默认参数校验（并与 adb_cleaner 常量保持一致）
+        args_default = parser.parse_args(["clean-bag"])
+        self.assertEqual(args_default.max_score, 24)
+        self.assertEqual(args_default.max_score, ac.DEFAULT_CLEAN_MAX_SCORE)
+        self.assertEqual(args_default.heroic_spd, 4)
+        self.assertEqual(args_default.heroic_spd, ac.DEFAULT_CLEAN_HEROIC_SPD)
+        self.assertEqual(args_default.epic_spd, 3)
+        self.assertEqual(args_default.epic_spd, ac.DEFAULT_CLEAN_EPIC_SPD)
+        self.assertIs(args_default.flat_right, False)
+        self.assertIs(args_default.flat_right, ac.DEFAULT_CLEAN_FLAT_RIGHT)
+        self.assertIs(args_default.skip_otherworld, True)
+        self.assertIs(args_default.skip_otherworld, ac.DEFAULT_CLEAN_SKIP_OTHERWORLD)
+        self.assertEqual(args_default.action, "extract")
+        self.assertFalse(args_default.dry_run)
+        self.assertFalse(args_default.execute)
+
+        # 2) --flat-right 显式开启与 --no-flat-right 兼容开关
+        args_flat_on = parser.parse_args(["clean-bag", "--flat-right"])
+        self.assertIs(args_flat_on.flat_right, True)
+
+        args_flat_off = parser.parse_args(["clean-bag", "--no-flat-right"])
+        self.assertIs(args_flat_off.flat_right, False)
+
+        # 双向覆盖顺序以最后一个标志为准
+        self.assertIs(parser.parse_args(["clean-bag", "--flat-right", "--no-flat-right"]).flat_right, False)
+        self.assertIs(parser.parse_args(["clean-bag", "--no-flat-right", "--flat-right"]).flat_right, True)
+
+        # 3) 其他参数显式覆盖仍正常工作
+        args_custom = parser.parse_args(
+            [
+                "clean-bag",
+                "--max-score",
+                "28",
+                "--heroic-spd",
+                "3",
+                "--epic-spd",
+                "4",
+                "--no-skip-otherworld",
+                "--action",
+                "sell",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(args_custom.max_score, 28)
+        self.assertEqual(args_custom.heroic_spd, 3)
+        self.assertEqual(args_custom.epic_spd, 4)
+        self.assertIs(args_custom.skip_otherworld, False)
+        self.assertEqual(args_custom.action, "sell")
+        self.assertTrue(args_custom.dry_run)
+
     def test_all_cli_subcommands_smoke(self):
         cli = os.path.join(SCRIPT_DIR, "e7_cli.py")
         utf8_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
@@ -583,6 +638,9 @@ class TestReforgeAndStorageAndCLI(unittest.TestCase):
         ):
             proc = subprocess.run([sys.executable, cli, *argv], capture_output=True, text=True, encoding="utf-8", env=utf8_env)
             self.assertEqual(proc.returncode, 0, f"{argv} failed: {proc.stderr}")
+            if argv == ["clean-bag", "--help"]:
+                self.assertIn("--flat-right", proc.stdout)
+                self.assertIn("--no-flat-right", proc.stdout)
 
         # 2) eval --single 自检（含新套装 + esh1_ 赠装 + 命抗 rolls）
         proc_single = subprocess.run(
