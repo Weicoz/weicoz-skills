@@ -1,0 +1,191 @@
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.1.0）
+
+面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
+
+`weicoz-epic-seven` 将《第七史诗》（Epic Seven，国际服 Origin 版本）的装备评估规则、账号成长自适应校准、游戏内自动整理基线、实时抓包采数、安全清仓与第三方工具编排收敛到同一套零硬编码框架中，实现 **规则只写一份，多工具零漂移协同**。
+
+---
+
+## 一、总控架构（单一真源 → 统一驱动）
+
+```text
+                    ┌──────────────────────────────────────────────┐
+                    │   Single Source of Truth (单一规则真源)        │
+                    │   references/gear_rules.json (v2.1)          │
+                    │   + scripts/golden_cases.json (35 黄金用例)   │
+                    └──────────────────────┬───────────────────────┘
+                                           │ load_gear_rules(path=None)
+                                           │ (优先 E7_GEAR_RULES_PATH)
+              ┌────────────────────────────┼────────────────────────────┐
+              ▼                            ▼                            ▼
+┌──────────────────────────┐ ┌──────────────────────────┐ ┌──────────────────────────┐
+│  e7_cli.py (本 Skill)     │ │  AutoEpicSeven (AES)     │ │  Fribbels Optimizer      │
+│  - capture (pktmon抓包)   │ │  - sync-aes 自动整理推送  │ │  - 原生 backend.jar 优化  │
+│  - analyze / eval / audit│ │  - 无人值守刷本/日常调度   │ │  - MCP 零冲突穿装/回滚    │
+│  - clean-bag/clean-vault │ │  - MCP: autoepicseven    │ │  - MCP: fribbels         │
+│  - driver-status 体检     │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
+└──────────────────────────┘ └──────────────────────────┘ └──────────────────────────┘
+```
+
+- **零耦合集成**：本 Skill 不硬编码任何下游仓库路径、私有 IP、凭据或账号 ID；所有外部工具均通过环境变量（`E7_AES_CTL`、`E7_AES_API_URL`、`E7_FRIBBELS_CTL`、`E7_FRIBBELS_DIR` 等）或 MCP 服务约定解耦协作。
+- **跨仓 0 漂移校验**：`references/gear_rules.json` 对外暴露标准 JSON Schema 与 `gear_eval.load_gear_rules()` 接口；`scripts/golden_cases.json` 供 `weicoz-skills` 与 `Fribbels-Epic-7-Optimizer` 共同执行回归校验。
+
+---
+
+## 二、三大设计原则
+
+1. **通用与零硬编码**
+   - 全部路径、设备序列号、网卡组件 ID 与 API 端点外置为环境变量或 CLI 参数；
+   - `driver-status` 默认输出脱敏报告（隐藏宿主机用户名与 Token 明文）。
+2. **伴随账号成长自动收紧（`AccountProfile`）**
+   - 批量评估时根据全号 `Lv85+15` 中位 GS、`Lv90` 件数与各部位 Top-5 副速分布，自动划分 `early`（前中期）/ `mid_late`（中后期）/ `endgame`（大后期）；
+   - 自动校准 `+15` 重铸淘汰 ES 线（`74 / 80 / 84`）、`+0` 严格度（`-1.0 / 0.0 / +1.0`）、各部位高速保护线（短板自动保底 `≥ 12` 速，成熟部位自动上浮至 `13–15` 速）以及全号实时套装/部位稀缺度保护（总件数 `< 30` 或单部位 `<= 2` 享 `1.0` ES 黄线宽容，成长至 `>= 100` 富余套自动收紧）。
+3. **紧跟版本更新防误杀**
+   - 遇到官方新版本新增的未知套装 ID（不在 `gear_rules.json` 的 `sets.zh` 中），自动归入 `unknown` 最高保护级并输出 `未知新套装(请核对版本更新)`，绝不自动淘汰；
+   - 自动检测 `herodata.json` 缓存时效（超过 30 天提示更新），并在每次分析/审计头部打印规则版本（`v2.1`）与游戏基线（`Origin-2026.12`）。
+
+---
+
+## 三、估 ES 与经典 GS 换算口径
+
+讨论强化与清包阈值时必须严格区分 **ES（游戏内装备分数）** 与 **GS（经典副词条分）**：
+
+- **经典副词条分（GS）**：
+  - `攻% / 血% / 防% / 命中% / 抗性%`：`× 1.0`
+  - `暴击率%`：`× 1.6`；`暴击伤害%`：`× 1.14`；`速度`：`× 2.0`
+  - 固定值（Lv85 等效折算）：`固定攻 ÷ 11`、`固定血 ÷ 56`、`固定防 ÷ 6`
+- **估算游戏内 ES**：`ES ≈ 经典 GS + 主属性强化加分`（按真实等级校准）：
+
+| 装备真实等级 | +0 | +3 | +6 | +9 | +12 | +15 | 备注 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Lv70** | +3.0 | +6.0 | +9.0 | +12.5 | +16.0 | +20.0 | 旧级装备 |
+| **Lv78** | +3.5 | +7.0 | +10.5 | +14.0 | +18.0 | +22.5 | 含 Origin `esh1_*` 赠装（标称 Lv56 实为 Lv78 主属） |
+| **Lv85** | +4.0 | +8.0 | +12.0 | +16.0 | +20.0 | +25.0 | 可重铸至 Lv90（按 `rolls` 精确预估 `reforged_es` / `reforged_spd`） |
+| **Lv88** | +4.5 | +8.5 | +13.0 | +17.5 | +21.5 | +26.5 | 不可重铸，终生按当前 ES 判定 |
+| **Lv90** | +4.5 | +9.0 | +13.5 | +18.0 | +22.5 | +27.5 | 重铸成品 |
+
+- **v2.1 核心止损与防误杀要点**（细则见 [`references/enhance-rules.md`](./references/enhance-rules.md)）：
+  - **轨道 B `+9` 紫装非鞋边界修复**：所有非鞋装备在 `+9` 达到 `≥ 12` 速（含紫暴击项链等衣/链/戒 `+9` 12 速，仅差 1 跳即 16–18 速）一律保护，`+12` 开第 4 条维持 `≥ 12` 速不误杀；
+  - **所有鞋子不进轨道 B**；消除 3 速速度套/稀缺套倒挂；
+  - **单固定值 85 红按阶段解耦**：`+0` 严守 `ES ≥ 28.0(+delta)` 且其余 3 条同向协同，`+3~+12` 仅在固定值吸收跳点（`rolls ≥ 2`）或未过线无跨界保底时止损；
+  - **K1–K8 跨界保底**：K1–K7 需同时过阶段黄灯线 + 套装/主属兼容 + 核心单条阈值（`+6≥12%` / `+9≥16%` / `+12≥20%`）；仅 K8 单条极值怪可无视黄灯线直保；
+  - **属性变换石（上级变换石）潜能评分（`mod_gem`）**：
+    - 内置 Lv85重铸/Lv88/Lv90 上级变换石 `rolls=1..5` 数值区间（与 Fribbels `reforged.greater` 零漂移对齐），严格执行**部位禁区**（武器禁防/防%、衣服禁攻/攻%）、**主/副词条唯一性**与**已转换槽位（`modified=True`）唯一锁定**；
+    - 跳数折损分级：`rolls==1` 极佳（无折损/净赚有效分）、`rolls==2` 轻折损（仅高分/高速主力件推荐）、`rolls>=3` 折损极大警告不建议洗；
+    - 自动识别「3 条同向协同 + 1 条单跳废条/固定值」高变换潜能件，输出变换前 vs 变换后预期有效分（`post_mod_effective_gs`），并支持 `e7_cli.py mod` 榜单与 `fribbels_optimize(use_substat_mods=True)` 联动配装。
+
+---
+
+## 四、各阶段推荐游戏内自动整理参数（`sync-aes` 唯一真源）
+
+以下参数定义于 `references/gear_rules.json` 的 `account_stages.stages.*.auto_arrange`，同时服务于游戏内手动设置、`clean-bag`/`clean-vault` 与 `e7_cli.py sync-aes`：
+
+| 账号阶段 | 处置模式 (`GearMode`) | 分数上限 (`EquipmentScore`) | 英雄紫装保护 (`HeroSpeed`) | 传说红装保护 (`LegendarySpeed`) | 必选右三固值 (`FlatMainStatExceptSpeed`) | 不选异界传说 (`ExcludeOtherworldLegendary`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`early`（前中期）** | `Extract` | **`24`** | `≥ 3` | `≥ 3` | `false` | `true` |
+| **`mid_late`（中后期）** | `Extract` | **`24`** | `≥ 3` | `≥ 3` | `false` | `true` |
+| **`endgame`（大后期）** | `Extract` | **`26`** | `≥ 4` | `≥ 3` | `false` | `true` |
+
+---
+
+## 五、端到端实战闭环 SOP（刷本 → 抓包 → 清包 → 强化 → 敲铁重铸 → 配装）
+
+每次完整装备整理与练度提升周期，严格按以下 6 步推进，避免资源浪费与误删：
+
+1. **步骤 1｜开刷前同步安全自动整理参数（`sync-aes`）**
+   - 先执行 `e7_cli.py sync-aes --json "<最新导出.json>" --dry-run`（或指定 `--stage`），按当前 `AccountProfile` 阶段预览 `Combat.Combat.RepeatCombat*` 目标配置与差异；
+   - 核对无误后加 `--apply` 推送至 AutoEpicSeven，再开启无人值守刷本，确保刷本途中自动整理绝不误杀好胚。
+2. **步骤 2｜刷本/买装结束后全量抓包采数（`capture`）**
+   - 刷本与商店购装结束后，**先在游戏内打开一次「装备保管箱（仓库）」**让客户端加载完整仓库数据；
+   - 再执行 `e7_cli.py capture`（Windows 内置 `pktmon`，兼容虚拟网卡代理、零 Npcap），获取包含背包与保管箱的 100% 全量实时导出 JSON。
+3. **步骤 3｜分层审计与安全清仓（`audit` / `eval` → 确认授权 → 清理）**
+   - 运行 `e7_cli.py audit` 与 `e7_cli.py eval` 区分两类目标：
+     - **底层垃圾（+0 低分无速胚）**：核对明细并获用户明确授权后，按安全参数用游戏原生「快速选择」一键萃取（`clean-bag` / `clean-vault` 默认 `--dry-run`）；
+     - **高分/旧 `+15` 争议件与 UI 碰撞组**：**先在游戏内锁定所有救回件、高速件与边界件**，列出完整装备明细表获用户授权后，再逐件核对四元组（套装 + 部位 + 强化/等级 + 主/副词条）清理，回收强化粉、金币与炼制核心。
+4. **步骤 4｜先强现有库存高优胚并即时止损（`eval --single`）**
+   - 优先强化当前库存中已筛选出的高优 `+0` 赌速胚（轨道 B）、绿灯红胚（轨道 A）与绿灯半成品；
+   - 强化至 `+3 / +6 / +9 / +12` 时，用 `e7_cli.py eval --single "..."` 1 秒判定继续、跨界保底还是立刻出售止损回粉。
+5. **步骤 5｜按短板集中敲铁、炼制与重铸 Lv85+15**
+   - 结合 `analyze` 输出的套装稀缺度与部位高速短板顺序，集中消耗材料敲铁与炼制右三件主属；
+   - 优先重铸 `recommend_reforge` 榜单中的优质 Lv85+15（已自动过滤 `GS < 55` 且 `速 < 13` 的低分装）。
+6. **步骤 6｜终版全量导出 + Fribbels 原生零冲突重配 + 同步状态**
+   - 全部强化与重铸完毕后，再次打开一次装备保管箱并执行 `capture` 生成终版全量导出 JSON；
+   - 通过 `fribbels` MCP（或 `E7_FRIBBELS_CTL`）调用原生 `backend.jar` 执行全员零冲突优化重配（严守 PvP/PvE 防拆装铁律），并同步更新账号状态文档。
+
+---
+
+## 六、环境变量与常用命令
+
+所有环境变量模板集中收录于仓库根目录 [`.env.example`](../../.env.example)（全部可选或按需配置，零硬编码）：
+
+| 环境变量 | 用途 | 备注 |
+| :--- | :--- | :--- |
+| `E7_GEAR_RULES_PATH` | 覆盖单一规则真源 `gear_rules.json` 路径 | 留空默认加载本 Skill `references/gear_rules.json` |
+| `E7_AES_CTL` | AutoEpicSeven `aesctl.py` 路径 | 供 `sync-aes` 与 `driver-status` 调用 |
+| `E7_AES_API_URL` | AutoEpicSeven 本机控制 API 地址（如 `http://127.0.0.1:22670`） | 备选于 `E7_AES_CTL`，配合 `E7_AES_API_TOKEN` |
+| `E7_AES_CONFIG` | AutoEpicSeven 配置实例名 | 可选，未设时使用 AES 默认配置 |
+| `E7_FRIBBELS_CTL` | Fribbels `fribbelsctl.py` 路径 | 供统一驱动状态探测与原生配装编排 |
+| `E7_FRIBBELS_DIR` | Fribbels 安装目录 | 自动读取 `herodata.json` 与简体中文译名表 |
+| `E7_FRIBBELS_API_URL` | Fribbels 解包接口地址 | 可选，留空使用官方公开端点 |
+| `E7_EXPORT_JSON` | 最新实时导出 JSON 默认路径 | `analyze`/`eval`/`audit`/`sync-aes` 通用默认输入 |
+| `E7_ADB_PATH` / `E7_ADB_SERIAL` | 模拟器 `adb` 路径与设备序列号 | 纯 ADB 操作与清包入口 |
+| `E7_PACKAGE_NAME` | 游戏包名 | 国际服默认 `com.stove.epic7.google` |
+| `E7_PKTMON_COMP_ID` | Windows `pktmon` 网卡组件 ID | 留空先用 `capture --list-nics` 查询 |
+| `E7_LOG_DIR` | 清包截图与预演日志目录 | 默认当前目录 `e7_logs/` |
+
+### 常用命令速查
+
+```powershell
+$CLI = "skills/weicoz-epic-seven/scripts/e7_cli.py"
+
+# 0) 统一驱动与环境脱敏体检
+python "$CLI" driver-status
+
+# 1) 按当前账号阶段预览/同步 AutoEpicSeven 自动整理安全参数
+python "$CLI" sync-aes --json "<export.json>" --dry-run
+python "$CLI" sync-aes --stage mid_late --dry-run
+python "$CLI" sync-aes --json "<export.json>" --apply
+
+# 2) 抓包导出 / 体检 / 强化止损 / 结构审计
+python "$CLI" capture --list-nics
+python "$CLI" capture --comp-id <ID> --out "<export.json>"
+python "$CLI" analyze --json "<export.json>"
+python "$CLI" eval --json "<export.json>"
+python "$CLI" eval --single "lv=85 rank=紫 enh=9 set=暴击套 gear=项链 main=暴击伤害% subs=速度:12:4,攻击%:7:1,生命%:6:1"
+python "$CLI" mod --json "<export.json>"
+python "$CLI" mod --single "lv=90 rank=红 enh=15 set=速度套 gear=头盔 main=固定血 subs=攻击%:24:3,暴击率%:12:2,速度:12:3,固定攻:45:1"
+python "$CLI" audit --json "<export.json>"
+
+# 3) 安全清仓（默认 --dry-run，必须先列明细表获授权 + 单件垃圾装金丝雀验证后才可执行）
+python "$CLI" clean-bag --dry-run
+python "$CLI" clean-vault --dry-run
+```
+
+---
+
+## 七、不可违背的安全防呆铁律
+
+1. **先列明细表、获用户明确授权后再萃取/出售（硬红线）**
+   - 任何涉及装备萃取或出售的实机操作——**包括 1 件金丝雀测试装、快速选择清理或按表批清**——动手前必须先向用户展示完整装备明细确认表（套装、部位、等级强化、品质、主属性、全部副属性、估 ES/GS、判定原因与拟执行动作），**拿到用户明确授权后才可执行萃取/出售**；未获授权严禁删除任何装备。
+2. **实机批量操作前必须单件垃圾装金丝雀验证并沉淀回 Skill（硬红线）**
+   - 任何实机批量装备脚本（清包 / 萃取 / 出售 / 强化 / 敲铁 / 重铸）在正式放量执行前，必须先挑选 **1 件 100% 无争议底层垃圾装**（且先经第 1 条列明细表获授权）完成端到端金丝雀实测：**校准按钮坐标 → 四元组 OCR 核对 → 二次确认弹窗 OCR 核对 → 完成后库存/结果回读**；
+   - 确认无坐标偏移、无误选异常，并将修正后的坐标与流程沉淀回本 Skill（`references/adb-ops-templates.md` 与对应脚本）后，才允许放量批量执行。
+3. **技术层多重熔断**
+   - `clean-bag` / `clean-vault` 默认 `--dry-run`，强制校验 `1280x720` 分辨率，缺失 `Pillow` 时执行模式 fail-closed 直接报错中止，未传 `--confirm-xy` 强制停在游戏二次确认弹窗；
+   - `audit` 识别 `locked` 与 Fribbels 原始锁键 `l`，严禁已锁装进入任何淘汰清单，并主动告警同外观 UI 碰撞组；
+   - 严守 PvP/PvE 防拆装铁律（详见 [`references/pve-safety.md`](./references/pve-safety.md)），绝不拆现役 PvP 主力装备给 PvE 工具人。
+
+---
+
+## 八、验证与回归测试（`weicoz-verify`）
+
+```powershell
+# 1) 字节码编译检查
+python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/capture_pktmon.py
+
+# 2) 全量单元测试（含 gear_rules.json 加载、E7_GEAR_RULES_PATH 覆盖、golden_cases.json 35 条 0 漂移回归、mod_gem、sync-aes 与 driver-status）
+python -m unittest discover -s skills/weicoz-epic-seven/scripts -p "test_*.py" -v
+
+# 3) 仓库级 Skill 结构与开源卫生校验
+STRICT_HYGIENE=1 bash scripts/validate-skills.sh --no-links
+```

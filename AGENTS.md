@@ -46,10 +46,12 @@
 ## Skill 目录与元数据要求
 
 1. **单 Skill 独立性**：每个 Skill 独立维护在 `skills/<skill-name>/` 下，目录名必须与 `SKILL.md` frontmatter 中的 `name` 完全一致。
-2. **规范文件结构**：
-   - `SKILL.md`：核心定义，包含 `name`、`description` 及详细操作指引。
-   - `scripts/` 或 `bin/`：实现脚本。
-   - `references/`：参考资料或格式示例。
+2. **规范文件结构与仓库级文档分层**：
+   - `SKILL.md`：面向 Agent 的精炼入口（包含 `name`、`version`、`description`、触发条件、能力矩阵、环境变量、核心命令与红线，严格控制体积防撑爆上下文）。
+   - `README.md`（各 Skill 目录内）：面向人类与开源用户的完整手册（架构设计、口径说明、配置与实战指南、安全防呆与验收方式）。
+   - `scripts/` 或 `bin/`：实现脚本、自动化测试与跨仓共享回归夹具（如 `golden_cases.json`）。
+   - `references/`：结构化规则真源（如 JSON 配置）、细则参考与操作模板。
+   - 仓库根目录 `README.md`：同步维护所有在用 Skill 的索引、版本号（与 `SKILL.md` 的 `version` 一致）与简介。
 3. **跨 Harness 兼容**：Skill 遵循标准规范，确保 DSH、Codex、Claude Code、Antigravity、Kimi Code 五端均可识别与调用。
 4. **职责单一与委派**：一个 Skill 只定义一个产物的主流程。编排/归档类 Skill 只负责路径、命名、交付对象和参数基线，不得复制专项 Skill 的输出模板、表结构或生成脚本；专项任务必须委派，并在 `SKILL.md` 写明 Skill 名称和优先级。
    - 功能清单 -> `weicoz-custom-feature-checklist`

@@ -3,10 +3,13 @@
 weicoz-epic-seven 统一 CLI 总入口：
   - capture      Windows pktmon 兼容代理抓包导出最新全量英雄/装备 JSON（零 Npcap）
   - analyze      全简体中文账号体检（英雄池、套装、一速上限、闲置极品、优先重铸）
-  - eval         +0/+3/+6/+9/+12 双轨强化止损、AccountProfile 自适应校准与 K1–K8 跨界保底评估
+  - eval         +0/+3/+6/+9/+12 双轨强化止损、AccountProfile 自适应校准、属性变换石潜能与 K1–K8 跨界保底评估
+  - mod          属性变换石（上级变换石）单件分析与全号 Top 待转换 +15 极品清单（联动 fribbels_optimize）
   - audit        背包未穿戴旧 +15（Lv90 重铸预估）、锁字段保护、UI 碰撞提醒与 +0 好胚结构审计
   - clean-bag    纯 ADB 调用官方「快速选择」安全清理装备背包（默认 --dry-run，红队 v2.1 基线）
   - clean-vault  纯 ADB 调用官方「快速选择」安全清理装备保管箱（默认 --dry-run，强制 1280x720 与参数校验）
+  - sync-aes     按 gear_rules.json 与账号阶段同步 AutoEpicSeven 自动整理安全参数（默认 --dry-run）
+  - driver-status 统一探测本机规则真源、AutoEpicSeven、Fribbels 与 ADB/Pillow 可用性（脱敏体检）
 """
 
 import argparse
@@ -27,7 +30,8 @@ from adb_cleaner import (
     run_clean_vault,
 )
 from capture_pktmon import run_capture
-from gear_eval import run_analyze, run_audit, run_eval
+from gear_eval import run_analyze, run_audit, run_eval, run_mod
+from unified_driver import run_driver_status, run_sync_aes
 
 
 def _add_clean_protection_args(parser: argparse.ArgumentParser) -> None:
@@ -116,6 +120,14 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("--json", default="", help="导出 JSON 路径（或设 E7_EXPORT_JSON）")
     pu.add_argument("--fribbels-dir", default="", help="Fribbels 目录（用于核验 herodata.json 缓存时效）")
 
+    # mod
+    pm = sub.add_parser("mod", help="属性变换石（上级变换石）潜能分析与 Top 待转换 +15 极品清单")
+    pm.add_argument("--json", default="", help="导出 JSON 路径（或设 E7_EXPORT_JSON）")
+    pm.add_argument("--single", default="", help="单件即时变换石分析，例: 'lv=90 rank=红 enh=15 set=速度套 gear=武器 main=固定攻 subs=攻击%%:18:3,暴击率%%:10:2,速度:12:3,固定攻:45:1'")
+    pm.add_argument("--fribbels-dir", default="", help="Fribbels 目录（用于简体英雄译名）")
+    pm.add_argument("--top", type=int, default=15, help="展示 Top 待转换件数（默认 15）")
+    pm.add_argument("--min-enhance", type=int, default=15, help="最低强化等级（默认 15；传 9/12 可看高潜能半成品）")
+
     # clean-bag
     pb = sub.add_parser("clean-bag", help="纯 ADB 安全清理装备背包 +0 低分无高速装备")
     pb.add_argument("--adb", default="", help="adb 路径（或设 E7_ADB_PATH）")
@@ -139,6 +151,24 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("--execute", action="store_true")
     pv.add_argument("--confirm-xy", default="", help="二次确认坐标 x,y（留空安全暂停）")
 
+    # sync-aes
+    psa = sub.add_parser("sync-aes", help="按 gear_rules.json 与账号阶段生成/同步 AutoEpicSeven 安全自动整理参数")
+    psa.add_argument("--json", default="", help="导出 JSON 路径（可选，用于自动识别 AccountProfile 阶段；或设 E7_EXPORT_JSON）")
+    psa.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="", help="显式指定账号阶段（覆盖自动识别）")
+    psa.add_argument("--rules", default="", help="可选覆盖 gear_rules.json 路径（或设 E7_GEAR_RULES_PATH）")
+    psa.add_argument("--aes-ctl", default="", help="AutoEpicSeven aesctl.py 路径（或设 E7_AES_CTL）")
+    psa.add_argument("--aes-api-url", default="", help="AutoEpicSeven 本地 API 地址（或设 E7_AES_API_URL）")
+    psa.add_argument("--aes-config", default="", help="AutoEpicSeven 配置实例名（或设 E7_AES_CONFIG）")
+    psa.add_argument("--dry-run", action="store_true", help="仅预览目标配置 JSON 与差异（默认行为）")
+    psa.add_argument("--apply", action="store_true", help="将目标安全参数推送至 AutoEpicSeven")
+    psa.add_argument("--json-out", action="store_true", help="以纯 JSON 格式输出结果")
+
+    # driver-status
+    pds = sub.add_parser("driver-status", help="统一探测规则真源、AutoEpicSeven、Fribbels 与 ADB/Pillow 就绪状态（脱敏）")
+    pds.add_argument("--rules", default="", help="可选覆盖 gear_rules.json 路径（或设 E7_GEAR_RULES_PATH）")
+    pds.add_argument("--probe-live", action="store_true", help="可选探测已配置的本机回环服务连通性")
+    pds.add_argument("--json-out", action="store_true", help="以纯 JSON 格式输出结果")
+
     return p
 
 
@@ -152,10 +182,16 @@ def main() -> int:
         return run_eval(args.json, args.single, args.stage)
     if args.cmd == "audit":
         return run_audit(args.json, args.fribbels_dir)
+    if args.cmd == "mod":
+        return run_mod(args.json, args.single, args.fribbels_dir, args.top, args.min_enhance)
     if args.cmd == "clean-bag":
         return run_clean_bag(args)
     if args.cmd == "clean-vault":
         return run_clean_vault(args)
+    if args.cmd == "sync-aes":
+        return run_sync_aes(args)
+    if args.cmd == "driver-status":
+        return run_driver_status(args)
     return 1
 
 

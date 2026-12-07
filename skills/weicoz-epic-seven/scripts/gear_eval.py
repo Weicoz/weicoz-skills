@@ -11,43 +11,199 @@ import statistics
 import sys
 import time
 from collections import Counter, defaultdict
+from typing import Any
 
-RULE_VERSION = "2.1"
-GAME_BASELINE = "Origin-2026.12"
-HERODATA_STALE_DAYS = 30
+DEFAULT_RULES_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "references",
+    "gear_rules.json",
+)
+_REQUIRED_RULE_SECTIONS = (
+    "rule_version",
+    "game_baseline",
+    "last_verified",
+    "es_bonus_anchors",
+    "flat_gs_divisors",
+    "substat_gs_weights",
+    "reforge_lv90_gains",
+    "sets",
+    "cohesive_clusters",
+    "stage_thresholds",
+    "track_b_speed_rules",
+    "k_archetypes",
+    "account_stages",
+    "mod_gem",
+)
+_RULES_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
 
-STAGE_ZH = {
-    "early": "前中期",
-    "mid_late": "中后期",
-    "endgame": "大后期",
-}
 
-SET_ZH = {
-    "SpeedSet": "速度套",
-    "HealthSet": "生命套",
-    "CriticalSet": "暴击套",
-    "HitSet": "命中套",
-    "DestructionSet": "毁灭套",
-    "PenetrationSet": "穿透套",
-    "CounterSet": "反击套",
-    "AttackSet": "攻击套",
-    "LifestealSet": "吸血套",
-    "ResistSet": "抗性套",
-    "InjurySet": "伤痕套",
-    "TorrentSet": "激流套",
-    "ImmunitySet": "免疫套",
-    "DefenseSet": "防御套",
-    "RageSet": "愤怒套",
-    "ProtectionSet": "守护套",
-    "RevengeSet": "复仇套",
-    "UnitySet": "夹攻套",
-    "ReversalSet": "逆转套",
-    "RiposteSet": "反制套",
-    "FervorSet": "全力套",
-    "WeakeningSet": "弱化套",
-    "WarfareSet": "开战套",
-    "PursuitSet": "追击套",
-}
+def resolve_gear_rules_path(path: str | None = None) -> str:
+    """解析单一规则真源路径：显式参数 > 环境变量 E7_GEAR_RULES_PATH > 同 Skill references/gear_rules.json。"""
+    if path and str(path).strip():
+        return os.path.abspath(str(path).strip())
+    env_path = os.environ.get("E7_GEAR_RULES_PATH", "").strip()
+    if env_path:
+        return os.path.abspath(env_path)
+    return DEFAULT_RULES_PATH
+
+
+def _validate_gear_rules(data: Any, src_path: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError(f"gear_rules.json 根节点必须为 JSON 对象: {src_path}")
+    missing = [key for key in _REQUIRED_RULE_SECTIONS if key not in data]
+    if missing:
+        raise ValueError(f"gear_rules.json 缺少必需字段 {missing}: {src_path}")
+    return data
+
+
+def load_gear_rules(path: str | None = None) -> dict[str, Any]:
+    """
+    加载《第七史诗》单一规则真源 gear_rules.json（对外公开接口，供 Fribbels MCP 等下游零耦合复用）。
+    优先级：显式 path > 环境变量 E7_GEAR_RULES_PATH > 本 Skill 内置 references/gear_rules.json。
+    """
+    resolved = resolve_gear_rules_path(path)
+    if not os.path.isfile(resolved):
+        raise FileNotFoundError(
+            f"未找到装备规则真源 JSON：{resolved}\n"
+            "请检查文件是否存在，或正确设置环境变量 E7_GEAR_RULES_PATH。"
+        )
+    with open(resolved, encoding="utf-8") as f:
+        raw = json.load(f)
+    return _validate_gear_rules(raw, resolved)
+
+
+def _compile_rules_bundle(raw: dict[str, Any], resolved_path: str) -> dict[str, Any]:
+    sets_cfg = raw["sets"]
+    set_zh = dict(sets_cfg["zh"])
+    extended = set(sets_cfg["extended_whitelist"])
+    pure_offense = set(sets_cfg["pure_offense_conflict"])
+    pure_offense_mains = set(sets_cfg.get("pure_offense_conflict_mains", ("EffectResistancePercent", "EffectivenessPercent")))
+    torrent_mains = set(sets_cfg.get("torrent_conflict_mains", ("HealthPercent", "DefensePercent")))
+    relaxed_plus0 = set(sets_cfg["relaxed_plus0"])
+    default_scarce = set(sets_cfg["default_scarce"])
+    scarcity_cuts = sets_cfg["scarcity_cuts"]
+
+    es_anchors = {
+        int(lv): tuple(float(v) for v in vals)
+        for lv, vals in raw["es_bonus_anchors"].items()
+    }
+    reforge_gains = {
+        stat: {int(rolls): int(gain) for rolls, gain in tbl.items()}
+        for stat, tbl in raw["reforge_lv90_gains"].items()
+    }
+    clusters = tuple(set(c["stats"]) for c in raw["cohesive_clusters"])
+    pure_support_quartet = set(raw.get("pure_support_quartet", (
+        "HealthPercent", "DefensePercent", "EffectivenessPercent", "EffectResistancePercent"
+    )))
+
+    st = raw["stage_thresholds"]
+    heroic_green = {int(k): float(v) for k, v in st["heroic"]["green"].items()}
+    heroic_yellow = {int(k): float(v) for k, v in st["heroic"]["yellow"].items()}
+    epic88_green = {int(k): float(v) for k, v in st["epic_88_plus"]["green"].items()}
+    epic88_yellow = {int(k): float(v) for k, v in st["epic_88_plus"]["yellow"].items()}
+    epic85_green = {int(k): float(v) for k, v in st["epic_85"]["green"].items()}
+    epic85_yellow = {int(k): float(v) for k, v in st["epic_85"]["yellow"].items()}
+    epic85_p0 = {k: float(v) for k, v in st["epic_85"]["plus0_base"].items()}
+
+    tb = raw["track_b_speed_rules"]
+    tb_mid = {
+        group: {int(k): int(v) for k, v in tbl.items()}
+        for group, tbl in tb["mid_stages"].items()
+    }
+
+    k_cfg = raw["k_archetypes"]
+    k_core_cuts = {int(k): float(v) for k, v in k_cfg["common"]["core_cuts"].items()}
+
+    acct = raw["account_stages"]
+    stage_zh = {k: v["label_zh"] for k, v in acct["stages"].items()}
+
+    mg = raw["mod_gem"]
+    mg_ranges = {
+        stat: {int(r): (int(bounds[0]), int(bounds[1])) for r, bounds in tbl.items()}
+        for stat, tbl in mg["greater_ranges"].items()
+    }
+    mg_forbidden = {slot: set(stats) for slot, stats in mg.get("slot_forbidden_stats", {}).items()}
+
+    return {
+        "raw": raw,
+        "path": resolved_path,
+        "rule_version": str(raw["rule_version"]),
+        "game_baseline": str(raw["game_baseline"]),
+        "last_verified": str(raw["last_verified"]),
+        "herodata_stale_days": int(raw.get("herodata_stale_days", 30)),
+        "stage_zh": stage_zh,
+        "set_zh": set_zh,
+        "extended_sets": extended,
+        "pure_offense_sets": pure_offense,
+        "pure_offense_mains": pure_offense_mains,
+        "torrent_mains": torrent_mains,
+        "relaxed_plus0_sets": relaxed_plus0,
+        "default_scarce_sets": default_scarce,
+        "scarce_set_total_cut": int(scarcity_cuts["scarce_set_total"]),
+        "scarce_slot_set_cut": int(scarcity_cuts["scarce_slot_set"]),
+        "abundant_set_total_cut": int(scarcity_cuts["abundant_set_total"]),
+        "scarce_yellow_tolerance": float(scarcity_cuts.get("scarce_yellow_tolerance", 1.0)),
+        "cohesive_clusters": clusters,
+        "pure_support_quartet": pure_support_quartet,
+        "es_bonus_anchors": es_anchors,
+        "es_below_70_min_scale": float(raw.get("es_below_70_min_scale", 0.45)),
+        "flat_gs_divisors": {k: float(v) for k, v in raw["flat_gs_divisors"].items()},
+        "substat_gs_weights": {k: float(v) for k, v in raw["substat_gs_weights"].items()},
+        "reforge_lv90_gains": reforge_gains,
+        "heroic_green": heroic_green,
+        "heroic_yellow": heroic_yellow,
+        "epic88_green": epic88_green,
+        "epic88_yellow": epic88_yellow,
+        "epic85_green": epic85_green,
+        "epic85_yellow": epic85_yellow,
+        "epic85_p0": epic85_p0,
+        "track_b_exclude_slots": set(tb.get("exclude_slots", ["Boots"])),
+        "track_b_plus0": tb["plus0"],
+        "track_b_flat_right": tb["flat_right"],
+        "track_b_mid": tb_mid,
+        "k_cfg": k_cfg,
+        "k_core_cuts": k_core_cuts,
+        "account_stages": acct,
+        "mod_gem": mg,
+        "mod_gem_ranges": mg_ranges,
+        "mod_gem_forbidden": mg_forbidden,
+    }
+
+
+def _get_rules_bundle(rules: dict[str, Any] | None = None, path: str | None = None) -> dict[str, Any]:
+    """获取已编译的规则束；优先使用显式 rules，其次按 (resolved_path, mtime_ns) 自动热感知 E7_GEAR_RULES_PATH。"""
+    if rules is not None:
+        if "_compiled_bundle" in rules:
+            return rules["_compiled_bundle"]
+        validated = _validate_gear_rules(rules, "<in-memory>")
+        return _compile_rules_bundle(validated, "<in-memory>")
+    resolved = resolve_gear_rules_path(path)
+    if not os.path.isfile(resolved):
+        raise FileNotFoundError(
+            f"未找到装备规则真源 JSON：{resolved}\n"
+            "请检查文件是否存在，或正确设置环境变量 E7_GEAR_RULES_PATH。"
+        )
+    mtime_ns = os.stat(resolved).st_mtime_ns
+    cache_key = (resolved, mtime_ns)
+    cached = _RULES_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    raw = load_gear_rules(resolved)
+    bundle = _compile_rules_bundle(raw, resolved)
+    _RULES_CACHE.clear()
+    _RULES_CACHE[cache_key] = bundle
+    return bundle
+
+
+_INITIAL_BUNDLE = _get_rules_bundle()
+
+RULE_VERSION = _INITIAL_BUNDLE["rule_version"]
+GAME_BASELINE = _INITIAL_BUNDLE["game_baseline"]
+LAST_VERIFIED = _INITIAL_BUNDLE["last_verified"]
+HERODATA_STALE_DAYS = _INITIAL_BUNDLE["herodata_stale_days"]
+
+STAGE_ZH = dict(_INITIAL_BUNDLE["stage_zh"])
+SET_ZH = dict(_INITIAL_BUNDLE["set_zh"])
 GEAR_ZH = {
     "Weapon": "武器",
     "Helmet": "头盔",
@@ -72,30 +228,14 @@ STAT_ZH = {
     "DualAttackChancePercent": "夹攻率%",
 }
 
-# 6 套扩展/新套装白名单（纳入规则识别与协同评估）
-EXTENDED_SET_WHITELIST = {
-    "FervorSet",      # 全力套
-    "WeakeningSet",   # 弱化套
-    "ReversalSet",    # 逆转套
-    "RiposteSet",     # 反制套
-    "RevengeSet",     # 复仇套
-    "UnitySet",       # 夹攻套
-}
-
-# 强攻击向套装（配抗性%/命中%主属构成强冲突）
-PURE_OFFENSE_SETS = {"AttackSet", "DestructionSet", "PenetrationSet", "FervorSet"}
-# +0 放宽至 25 分的稀缺高价值套装（无全号统计时默认生效；若该套已成长为富余套 >=100 件则自动收紧）
-RELAXED_PLUS0_SETS = {"ImmunitySet", "TorrentSet", "PenetrationSet"}
-# --single 无全号库存统计时的默认稀缺套回退白名单
-DEFAULT_SCARCE_SETS = (
-    RELAXED_PLUS0_SETS
-    | {"RageSet", "InjurySet", "ProtectionSet", "DefenseSet", "WarfareSet", "PursuitSet"}
-    | EXTENDED_SET_WHITELIST
-)
-# 动态稀缺度分档阈值（按账号实盘总件数与套装×部位件数自适应切换）
-SCARCE_SET_TOTAL_CUT = 30
-SCARCE_SLOT_SET_CUT = 2
-ABUNDANT_SET_TOTAL_CUT = 100
+# 以下模块级常量均从单一规则真源 references/gear_rules.json 初始化（保持向后兼容）
+EXTENDED_SET_WHITELIST = set(_INITIAL_BUNDLE["extended_sets"])
+PURE_OFFENSE_SETS = set(_INITIAL_BUNDLE["pure_offense_sets"])
+RELAXED_PLUS0_SETS = set(_INITIAL_BUNDLE["relaxed_plus0_sets"])
+DEFAULT_SCARCE_SETS = set(_INITIAL_BUNDLE["default_scarce_sets"])
+SCARCE_SET_TOTAL_CUT = _INITIAL_BUNDLE["scarce_set_total_cut"]
+SCARCE_SLOT_SET_CUT = _INITIAL_BUNDLE["scarce_slot_set_cut"]
+ABUNDANT_SET_TOTAL_CUT = _INITIAL_BUNDLE["abundant_set_total_cut"]
 
 # 固定值副词条集合（速度不属于固定值废条）
 FLAT_SUBS = {"Attack", "Health", "Defense"}
@@ -110,51 +250,10 @@ PERCENT_MAIN_STATS = {
     "EffectResistancePercent",
 }
 
-# 同向协同词条簇（用于单固定值 85 红 3 条同向校验、85 紫装 +0 协同校验与无固值四不像拦截）
-COHESIVE_STAT_CLUSTERS = (
-    {"AttackPercent", "CriticalHitChancePercent", "CriticalHitDamagePercent", "Speed"},  # 纯输出
-    {"HealthPercent", "CriticalHitChancePercent", "CriticalHitDamagePercent", "Speed"},  # 血核双暴
-    {"DefensePercent", "CriticalHitChancePercent", "CriticalHitDamagePercent", "Speed"},  # 防核双暴
-    {"CriticalHitDamagePercent", "AttackPercent", "HealthPercent", "Speed"},  # 穿透爆伤满跳链（攻%/血%/速）
-    {"DefensePercent", "HealthPercent", "CriticalHitChancePercent", "CriticalHitDamagePercent", "Speed"},  # 血防双暴战士（防%穿透戒等）
-    {"AttackPercent", "HealthPercent", "DefensePercent", "Speed"},  # 无暴攻肉
-    {"AttackPercent", "HealthPercent", "DefensePercent", "EffectResistancePercent", "Speed"},  # 无暴高抗攻肉
-    {"HealthPercent", "DefensePercent", "Speed", "EffectivenessPercent"},  # 控场/命中辅助
-    {"HealthPercent", "DefensePercent", "Speed", "EffectResistancePercent"},  # 抗性奶/坦克
-    {"AttackPercent", "EffectivenessPercent", "Speed"},  # 命中引爆/Debuff输出
-    {"AttackPercent", "HealthPercent", "EffectivenessPercent", "Speed"},  # 控场/引爆速度鞋（命中+攻%+血%）
-)
-# 纯辅助 4 件套（+0 禁止因命中+抗性一票否决，单独识别）
-PURE_SUPPORT_QUARTET = {
-    "HealthPercent",
-    "DefensePercent",
-    "EffectivenessPercent",
-    "EffectResistancePercent",
-}
-
-# 按装备等级校准的主属性强化加分表（锚点：+0/+3/+6/+9/+12/+15）
-LEVEL_ES_BONUS_ANCHORS = {
-    70: (3.0, 6.0, 9.0, 12.5, 16.0, 20.0),
-    78: (3.5, 7.0, 10.5, 14.0, 18.0, 22.5),
-    85: (4.0, 8.0, 12.0, 16.0, 20.0, 25.0),
-    88: (4.5, 8.5, 13.0, 17.5, 21.5, 26.5),
-    90: (4.5, 9.0, 13.5, 18.0, 22.5, 27.5),
-}
-
-# Lv85 -> Lv90 重铸副词条增量表（按 Fribbels rolls=1..6，即 0..5 次强化跳点）
-REFORGE_LV90_GAINS = {
-    "AttackPercent":            {1: 1, 2: 3, 3: 4, 4: 5, 5: 7, 6: 8},
-    "HealthPercent":            {1: 1, 2: 3, 3: 4, 4: 5, 5: 7, 6: 8},
-    "DefensePercent":           {1: 1, 2: 3, 3: 4, 4: 5, 5: 7, 6: 8},
-    "EffectivenessPercent":     {1: 1, 2: 3, 3: 4, 4: 5, 5: 7, 6: 8},
-    "EffectResistancePercent":  {1: 1, 2: 3, 3: 4, 4: 5, 5: 7, 6: 8},
-    "CriticalHitChancePercent": {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6},
-    "CriticalHitDamagePercent": {1: 1, 2: 2, 3: 3, 4: 4, 5: 6, 6: 7},
-    "Speed":                    {1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 4},
-    "Attack":                   {1: 11, 2: 22, 3: 33, 4: 44, 5: 55, 6: 66},
-    "Health":                   {1: 56, 2: 112, 3: 168, 4: 224, 5: 280, 6: 336},
-    "Defense":                  {1: 9, 2: 18, 3: 27, 4: 36, 5: 45, 6: 54},
-}
+COHESIVE_STAT_CLUSTERS = _INITIAL_BUNDLE["cohesive_clusters"]
+PURE_SUPPORT_QUARTET = set(_INITIAL_BUNDLE["pure_support_quartet"])
+LEVEL_ES_BONUS_ANCHORS = dict(_INITIAL_BUNDLE["es_bonus_anchors"])
+REFORGE_LV90_GAINS = dict(_INITIAL_BUNDLE["reforge_lv90_gains"])
 
 # 默认 PvE 讨伐/远征/裂痕保护名单（未逐一核对现役编队前默认不动）
 DEFAULT_PVE_PROTECTED = {
@@ -178,16 +277,18 @@ def _as_bool(val) -> bool:
     return False
 
 
-def is_unknown_set(set_name: str) -> bool:
-    """判断是否为官方新版本新增的未知套装 ID（不在 SET_ZH 字典中）。"""
-    return bool(set_name) and set_name not in SET_ZH
+def is_unknown_set(set_name: str, rules: dict[str, Any] | None = None) -> bool:
+    """判断是否为官方新版本新增的未知套装 ID（不在当前 gear_rules.json sets.zh 中）。"""
+    b = _get_rules_bundle(rules)
+    return bool(set_name) and set_name not in b["set_zh"]
 
 
-def set_display_name(set_name: str) -> str:
+def set_display_name(set_name: str, rules: dict[str, Any] | None = None) -> str:
     """返回套装简体中文名；未知新套装自动标注提示防误杀。"""
-    if is_unknown_set(set_name):
+    b = _get_rules_bundle(rules)
+    if bool(set_name) and set_name not in b["set_zh"]:
         return f"未知新套装:{set_name}(请核对版本更新)"
-    return SET_ZH.get(set_name, set_name)
+    return b["set_zh"].get(set_name, set_name)
 
 
 def is_in_storage(it: dict) -> bool:
@@ -291,31 +392,18 @@ def effective_level(it: dict) -> int:
     return lv
 
 
-def calc_gs(it: dict) -> float:
-    """经典副词条 Gear Score 计算。"""
+def calc_gs(it: dict, rules: dict[str, Any] | None = None) -> float:
+    """经典副词条 Gear Score 计算（权重与固定值除数取自 gear_rules.json）。"""
+    b = _get_rules_bundle(rules)
+    weights = b["substat_gs_weights"]
+    divisors = b["flat_gs_divisors"]
     gs = 0.0
     for s in it.get("substats", []):
         t, v = s["type"], float(s["value"])
-        if t in (
-            "AttackPercent",
-            "HealthPercent",
-            "DefensePercent",
-            "EffectivenessPercent",
-            "EffectResistancePercent",
-        ):
-            gs += v
-        elif t == "CriticalHitChancePercent":
-            gs += v * 1.6
-        elif t == "CriticalHitDamagePercent":
-            gs += v * 1.14
-        elif t == "Speed":
-            gs += v * 2.0
-        elif t == "Attack":
-            gs += v / 11.0
-        elif t == "Health":
-            gs += v / 56.0
-        elif t == "Defense":
-            gs += v / 6.0
+        if t in weights:
+            gs += v * weights[t]
+        elif t in divisors and divisors[t] > 0:
+            gs += v / divisors[t]
     return round(gs, 1)
 
 
@@ -323,26 +411,22 @@ def spd_sub(it: dict) -> float:
     return sum(float(s["value"]) for s in it.get("substats", []) if s["type"] == "Speed")
 
 
-def _level_bonus_curve(lv: int) -> tuple[float, float, float, float, float, float]:
+def _level_bonus_curve(lv: int, bundle: dict[str, Any] | None = None) -> tuple[float, float, float, float, float, float]:
     """按装备等级（70/78/85/88/90）返回主属性强化加分锚点。"""
-    if lv >= 90:
-        return LEVEL_ES_BONUS_ANCHORS[90]
-    if lv >= 88:
-        return LEVEL_ES_BONUS_ANCHORS[88]
-    if lv >= 85:
-        return LEVEL_ES_BONUS_ANCHORS[85]
-    if lv >= 78:
-        return LEVEL_ES_BONUS_ANCHORS[78]
-    if lv >= 70:
-        return LEVEL_ES_BONUS_ANCHORS[70]
-    scale = max(0.45, lv / 70.0)
-    return tuple(round(x * scale, 2) for x in LEVEL_ES_BONUS_ANCHORS[70])
+    b = bundle if bundle is not None else _get_rules_bundle()
+    anchors = b["es_bonus_anchors"]
+    for threshold in sorted(anchors.keys(), reverse=True):
+        if lv >= threshold:
+            return anchors[threshold]
+    min_lv = min(anchors.keys())
+    scale = max(b["es_below_70_min_scale"], lv / float(min_lv))
+    return tuple(round(x * scale, 2) for x in anchors[min_lv])
 
 
-def _main_enhance_bonus(lv: int, enh: int) -> float:
+def _main_enhance_bonus(lv: int, enh: int, bundle: dict[str, Any] | None = None) -> float:
     """按装备等级与强化等级插值计算主属性加分。"""
     clamped = max(0, min(15, int(enh)))
-    anchors = _level_bonus_curve(lv)
+    anchors = _level_bonus_curve(lv, bundle)
     idx = clamped // 3
     rem = clamped % 3
     if idx >= 5 or rem == 0:
@@ -352,12 +436,13 @@ def _main_enhance_bonus(lv: int, enh: int) -> float:
     return lo + (hi - lo) * (rem / 3.0)
 
 
-def est_ingame_es(it: dict) -> float:
+def est_ingame_es(it: dict, rules: dict[str, Any] | None = None) -> float:
     """估算游戏内显示装备分数（ES）：副词条分(GS) + 按装备等级(70/78/85/88/90)与强化等级校准的主属加分。"""
-    gs = calc_gs(it)
+    b = _get_rules_bundle(rules)
+    gs = calc_gs(it, rules={"_compiled_bundle": b})
     eff_lv = effective_level(it)
     enh = int(it.get("enhance", 0))
-    bonus = _main_enhance_bonus(eff_lv, enh)
+    bonus = _main_enhance_bonus(eff_lv, enh, b)
     return round(gs + bonus, 1)
 
 
@@ -429,35 +514,38 @@ def _estimate_rolls_for_reforge(sub: dict) -> int:
     return 6
 
 
-def estimate_reforged_lv90(it: dict) -> tuple[float, float, int]:
+def estimate_reforged_lv90(it: dict, rules: dict[str, Any] | None = None) -> tuple[float, float, int]:
     """
     计算装备重铸至 Lv90 后的预期 (reforged_gs, reforged_es, reforged_spd)：
     - 仅 Lv85 且 +15 装备可重铸：按各词条 rolls 查官方 Lv90 增量表（速度 rolls 1->0, 2->1, 3->2, 4->3, 5+->4），
       主属性加分取 Lv90 标准 +27.5；
     - Lv88/Lv90/<=Lv84 或未满 +15 装备不可重铸，原样返回当前 (gs, es, spd)。
     """
+    b = _get_rules_bundle(rules)
+    r_wrap = {"_compiled_bundle": b}
     eff_lv = effective_level(it)
     enh = int(it.get("enhance", 0))
-    gs = calc_gs(it)
-    es = est_ingame_es(it)
+    gs = calc_gs(it, rules=r_wrap)
+    es = est_ingame_es(it, rules=r_wrap)
     spd = int(round(spd_sub(it)))
     if eff_lv != 85 or enh < 15:
         return gs, es, spd
 
     reforged_subs = []
     reforged_spd = 0.0
+    gains_tbl = b["reforge_lv90_gains"]
     for s in it.get("substats", []):
         stype = s.get("type", "")
         val = float(s.get("value", 0) or 0)
         rolls = _estimate_rolls_for_reforge(s)
-        gain = REFORGE_LV90_GAINS.get(stype, {}).get(rolls, 0)
+        gain = gains_tbl.get(stype, {}).get(rolls, 0)
         new_val = val + gain
         reforged_subs.append({"type": stype, "value": new_val})
         if stype == "Speed":
             reforged_spd += new_val
 
-    reforged_gs = calc_gs({"substats": reforged_subs})
-    reforged_es = round(reforged_gs + LEVEL_ES_BONUS_ANCHORS[90][5], 1)
+    reforged_gs = calc_gs({"substats": reforged_subs}, rules=r_wrap)
+    reforged_es = round(reforged_gs + b["es_bonus_anchors"][90][5], 1)
     return reforged_gs, reforged_es, int(round(reforged_spd))
 
 
@@ -520,49 +608,29 @@ class AccountProfile:
     has_inventory_stats: bool = False
 
     @classmethod
-    def for_stage(cls, stage: str = "mid_late") -> "AccountProfile":
-        norm = stage if stage in ("early", "mid_late", "endgame") else "mid_late"
-        if norm == "early":
-            return cls(
-                stage="early",
-                reforge_cull_es=74.0,
-                plus0_strictness_delta=-1.0,
-                slot_spd_protect={sl: 12 for sl in ALL_SLOTS},
-                has_inventory_stats=False,
-            )
-        if norm == "endgame":
-            return cls(
-                stage="endgame",
-                reforge_cull_es=84.0,
-                plus0_strictness_delta=1.0,
-                slot_spd_protect={
-                    "Weapon": 13,
-                    "Helmet": 13,
-                    "Armor": 14,
-                    "Necklace": 14,
-                    "Ring": 14,
-                    "Boots": 13,
-                },
-                has_inventory_stats=False,
-            )
+    def for_stage(cls, stage: str = "mid_late", rules: dict[str, Any] | None = None) -> "AccountProfile":
+        b = _get_rules_bundle(rules)
+        stages_cfg = b["account_stages"]["stages"]
+        norm = stage if stage in stages_cfg else "mid_late"
+        cfg = stages_cfg[norm]
         return cls(
-            stage="mid_late",
-            reforge_cull_es=80.0,
-            plus0_strictness_delta=0.0,
-            slot_spd_protect={
-                "Weapon": 12,
-                "Helmet": 12,
-                "Armor": 13,
-                "Necklace": 13,
-                "Ring": 13,
-                "Boots": 13,
-            },
+            stage=norm,
+            reforge_cull_es=float(cfg["reforge_cull_es"]),
+            plus0_strictness_delta=float(cfg["plus0_strictness_delta"]),
+            slot_spd_protect={k: int(v) for k, v in cfg["default_slot_spd_protect"].items()},
             has_inventory_stats=False,
         )
 
     @classmethod
-    def from_items(cls, items: list[dict]) -> "AccountProfile":
-        """根据账号完整导出装备列表动态计算练度分档、部位速度保护线与套装稀缺度。"""
+    def from_items(cls, items: list[dict], rules: dict[str, Any] | None = None) -> "AccountProfile":
+        """根据账号完整导出装备列表动态计算练度分档、部位速度保护线与套装稀缺度（阈值取自 gear_rules.json）。"""
+        b = _get_rules_bundle(rules)
+        r_wrap = {"_compiled_bundle": b}
+        acct_cfg = b["account_stages"]
+        cls_cfg = acct_cfg["classification"]
+        stages_cfg = acct_cfg["stages"]
+        cal_cfg = acct_cfg["slot_top5_calibration"]
+
         set_counts, set_p15_counts, slot_set_counts = compute_inventory_stats(items)
 
         p15_85plus = [
@@ -570,26 +638,35 @@ class AccountProfile:
             if int(it.get("enhance", 0)) >= 15 and effective_level(it) >= 85
         ]
         lv90_count = sum(1 for it in items if effective_level(it) >= 90)
-        gs_values = [calc_gs(it) for it in p15_85plus]
+        gs_values = [calc_gs(it, rules=r_wrap) for it in p15_85plus]
         median_gs = round(float(statistics.median(gs_values)), 1) if gs_values else 0.0
 
         # 1) 动态账号练度分档
-        if lv90_count < 50 or len(p15_85plus) < 80 or (median_gs < 56.0 and lv90_count < 100):
+        early_c = cls_cfg["early"]
+        end_c = cls_cfg["endgame"]
+        if (
+            lv90_count < int(early_c["lv90_lt"])
+            or len(p15_85plus) < int(early_c["lv85_plus_p15_lt"])
+            or (median_gs < float(early_c["low_median_gs_lt"]) and lv90_count < int(early_c["low_median_lv90_lt"]))
+        ):
             stage = "early"
-            reforge_cull_es = 74.0
-            plus0_delta = -1.0
-        elif (lv90_count >= 500 and median_gs >= 66.0) or (lv90_count >= 700 and median_gs >= 64.0):
+        elif (
+            (lv90_count >= int(end_c["high_lv90_ge"]) and median_gs >= float(end_c["high_median_gs_ge"]))
+            or (lv90_count >= int(end_c["very_high_lv90_ge"]) and median_gs >= float(end_c["very_high_median_gs_ge"]))
+        ):
             stage = "endgame"
-            reforge_cull_es = 84.0
-            plus0_delta = 1.0
         else:
             stage = "mid_late"
-            reforge_cull_es = 80.0
-            plus0_delta = 0.0
+
+        st_cfg = stages_cfg[stage]
+        reforge_cull_es = float(st_cfg["reforge_cull_es"])
+        plus0_delta = float(st_cfg["plus0_strictness_delta"])
 
         # 2) 动态部位速度保护线（按全号各部位 Top-5 副速分布动态校准）
         slot_top5_spd: dict[str, list[int]] = {}
         slot_spd_protect: dict[str, int] = {}
+        bins = cal_cfg["bins"]
+        above_max = int(cal_cfg["above_max_protect_spd"])
         for sl in NON_BOOTS_SLOTS:
             spds = sorted(
                 (int(round(spd_sub(it))) for it in items if it.get("gear") == sl),
@@ -598,16 +675,20 @@ class AccountProfile:
             top5 = spds[:5]
             slot_top5_spd[sl] = top5
             fifth = top5[4] if len(top5) >= 5 else (top5[-1] if top5 else 0)
-            if stage == "early" or fifth <= 15:
-                protect = 12
-            elif fifth <= 18:
-                protect = 13
-            elif fifth <= 20:
-                protect = 14
+            if stage == "early":
+                protect = int(bins[0]["protect_spd"])
             else:
-                protect = 15
+                protect = above_max
+                for entry in bins:
+                    if fifth <= int(entry["max_fifth"]):
+                        protect = int(entry["protect_spd"])
+                        break
             slot_spd_protect[sl] = protect
-        slot_spd_protect["Boots"] = 12 if stage == "early" else 13
+        slot_spd_protect["Boots"] = (
+            int(cal_cfg["boots_early_protect_spd"])
+            if stage == "early"
+            else int(cal_cfg["boots_default_protect_spd"])
+        )
         slot_top5_spd["Boots"] = sorted(
             (int(round(spd_sub(it))) for it in items if it.get("gear") == "Boots"),
             reverse=True,
@@ -639,15 +720,17 @@ def classify_scarcity(
     set_counts: dict | None = None,
     slot_set_counts: dict[tuple[str, str], int] | None = None,
     profile: AccountProfile | None = None,
+    rules: dict[str, Any] | None = None,
 ) -> str:
     """
     判定当前套装×部位的动态稀缺等级：
-    - unknown: 官方新版本未知套装 ID（不在 SET_ZH），最高优先级保护绝不误杀；
-    - scarce: 套装总件数 < 30 或 套装×部位件数 <= 2（无实盘统计时回退 DEFAULT_SCARCE_SETS）；
+    - unknown: 官方新版本未知套装 ID（不在 gear_rules.json sets.zh），最高优先级保护绝不误杀；
+    - scarce: 套装总件数 < 30 或 套装×部位件数 <= 2（无实盘统计时回退 default_scarce）；
     - abundant: 套装总件数 >= 100（严格执行止损线）；
     - normal: 常规套装。
     """
-    if is_unknown_set(set_name):
+    b = _get_rules_bundle(rules)
+    if bool(set_name) and set_name not in b["set_zh"]:
         return "unknown"
 
     eff_sc = set_counts if set_counts is not None else (
@@ -660,24 +743,27 @@ def classify_scarcity(
     if eff_sc is not None or eff_ssc is not None:
         total_cnt = _extract_set_total(eff_sc.get(set_name, 0)) if eff_sc is not None else None
         slot_cnt = int(eff_ssc.get((set_name, gear), 0)) if eff_ssc is not None else None
-        if (total_cnt is not None and total_cnt < SCARCE_SET_TOTAL_CUT) or (
-            slot_cnt is not None and slot_cnt <= SCARCE_SLOT_SET_CUT
+        if (total_cnt is not None and total_cnt < b["scarce_set_total_cut"]) or (
+            slot_cnt is not None and slot_cnt <= b["scarce_slot_set_cut"]
         ):
             return "scarce"
-        if total_cnt is not None and total_cnt >= ABUNDANT_SET_TOTAL_CUT:
+        if total_cnt is not None and total_cnt >= b["abundant_set_total_cut"]:
             return "abundant"
         return "normal"
 
-    if set_name in DEFAULT_SCARCE_SETS:
+    if set_name in b["default_scarce_sets"]:
         return "scarce"
     return "normal"
 
 
-def is_strong_set_main_conflict(set_name: str, main_type: str) -> bool:
+def is_strong_set_main_conflict(
+    set_name: str, main_type: str, rules: dict[str, Any] | None = None
+) -> bool:
     """检测套装 × 主属性强冲突胚。"""
-    if set_name == "TorrentSet" and main_type in ("HealthPercent", "DefensePercent"):
+    b = _get_rules_bundle(rules)
+    if set_name == "TorrentSet" and main_type in b["torrent_mains"]:
         return True
-    if set_name in PURE_OFFENSE_SETS and main_type in ("EffectResistancePercent", "EffectivenessPercent"):
+    if set_name in b["pure_offense_sets"] and main_type in b["pure_offense_mains"]:
         return True
     return False
 
@@ -706,32 +792,35 @@ def _main_compatible_with_cluster(gear: str, main_type: str, cluster: set[str]) 
     return False
 
 
-def has_three_cohesive_non_flat(it: dict) -> bool:
+def has_three_cohesive_non_flat(it: dict, rules: dict[str, Any] | None = None) -> bool:
     """校验装备的 3 条非固定副词条是否同向协同（且与右三件主属兼容）。"""
+    b = _get_rules_bundle(rules)
     gear = it.get("gear", "Weapon")
     main_type = (it.get("main") or {}).get("type", "")
     non_flat = {s["type"] for s in it.get("substats", []) if s.get("type") not in FLAT_SUBS}
     if len(non_flat) < 3:
         return False
-    for cluster in COHESIVE_STAT_CLUSTERS:
+    for cluster in b["cohesive_clusters"]:
         if non_flat.issubset(cluster) and _main_compatible_with_cluster(gear, main_type, cluster):
             return True
     return False
 
 
-def has_plus0_synergy(it: dict) -> bool:
+def has_plus0_synergy(it: dict, rules: dict[str, Any] | None = None) -> bool:
     """判定 +0 85 红胚是否具备有效词条协同（纯辅助 血%+防%+命%+抗% 显式保留）。"""
+    b = _get_rules_bundle(rules)
     gear = it.get("gear", "Weapon")
     main_type = (it.get("main") or {}).get("type", "")
     non_flat = {s["type"] for s in it.get("substats", []) if s.get("type") not in FLAT_SUBS}
 
+    quartet = b["pure_support_quartet"]
     # 纯辅助 血%+防%+命%+抗% 在 +0 明确保留（不按命中+抗性冲突否决）
-    if PURE_SUPPORT_QUARTET.issubset(non_flat) and _main_compatible_with_cluster(
-        gear, main_type, PURE_SUPPORT_QUARTET | {"Speed"}
+    if quartet.issubset(non_flat) and _main_compatible_with_cluster(
+        gear, main_type, quartet | {"Speed"}
     ):
         return True
 
-    for cluster in COHESIVE_STAT_CLUSTERS:
+    for cluster in b["cohesive_clusters"]:
         if len(non_flat & cluster) >= 3 and _main_compatible_with_cluster(gear, main_type, cluster):
             return True
     return False
@@ -742,8 +831,11 @@ def _track_a_thresholds(
     eff_lv: int,
     scarcity: str = "normal",
     profile: AccountProfile | None = None,
+    rules: dict[str, Any] | None = None,
 ) -> tuple[dict[int, float], dict[int, float]]:
     """计算轨道 A 绿灯 / 黄灯阈值（严格遵循品质判断优先于等级判断，并叠加账号练度 +0 严格度）。"""
+    b = _get_rules_bundle(rules)
+    r_wrap = {"_compiled_bundle": b}
     rank = it.get("rank", "Epic")
     gear = it.get("gear", "Weapon")
     set_name = it.get("set", "")
@@ -751,47 +843,61 @@ def _track_a_thresholds(
     delta0 = profile.plus0_strictness_delta if profile is not None else 0.0
 
     if rank == "Heroic":
-        c0 = round(22.0 + delta0, 1)
-        green = {0: c0, 3: 32.0, 6: 43.0, 9: 54.0, 12: 66.0, 15: 80.0}
-        yellow = {0: c0, 3: 32.0, 6: 43.0, 9: 54.0, 12: 66.0, 15: 78.0}
+        green = dict(b["heroic_green"])
+        yellow = dict(b["heroic_yellow"])
+        c0 = round(green[0] + delta0, 1)
+        green[0] = c0
+        yellow[0] = round(yellow[0] + delta0, 1)
         return green, yellow
 
     if eff_lv >= 88:
-        green = {0: round(29.0 + delta0, 1), 3: 40.0, 6: 52.0, 9: 64.0, 12: 76.0, 15: 90.0}
-        yellow = {0: round(27.0 + delta0, 1), 3: 37.0, 6: 48.0, 9: 60.0, 12: 72.0, 15: 84.0}
+        green = dict(b["epic88_green"])
+        yellow = dict(b["epic88_yellow"])
+        green[0] = round(green[0] + delta0, 1)
+        yellow[0] = round(yellow[0] + delta0, 1)
         return green, yellow
 
     # 85 级传说红装：+0 区分稀缺高价值套/速度鞋(25)、有协同(26)、无协同普通套(28)
-    relaxed_set = (set_name in RELAXED_PLUS0_SETS and scarcity != "abundant") or scarcity in ("scarce", "unknown")
-    if (relaxed_set and (set_name in RELAXED_PLUS0_SETS or has_plus0_synergy(it))) or (
+    relaxed_sets = b["relaxed_plus0_sets"]
+    p0_cfg = b["epic85_p0"]
+    relaxed_set = (set_name in relaxed_sets and scarcity != "abundant") or scarcity in ("scarce", "unknown")
+    if (relaxed_set and (set_name in relaxed_sets or has_plus0_synergy(it, rules=r_wrap))) or (
         gear == "Boots" and main_type == "Speed"
     ):
-        base0 = 25.0
-    elif has_plus0_synergy(it):
-        base0 = 26.0
+        base0 = p0_cfg["relaxed_or_speed_boots"]
+    elif has_plus0_synergy(it, rules=r_wrap):
+        base0 = p0_cfg["synergy"]
     else:
-        base0 = 28.0
+        base0 = p0_cfg["no_synergy"]
     cut0 = round(base0 + delta0, 1)
 
-    green = {0: cut0, 3: 38.0, 6: 49.0, 9: 60.0, 12: 71.0, 15: 85.0}
-    yellow = {0: cut0, 3: 35.0, 6: 45.0, 9: 56.0, 12: 67.0, 15: 80.0}
+    green = {0: cut0, **b["epic85_green"]}
+    yellow = {0: cut0, **b["epic85_yellow"]}
     return green, yellow
 
 
-def detect_cross_archetypes(it: dict, yellow_cut: float | None = None) -> list[str]:
+def detect_cross_archetypes(
+    it: dict,
+    yellow_cut: float | None = None,
+    rules: dict[str, Any] | None = None,
+) -> list[str]:
     """
-    检测 K1–K8 跨界与未来角色保底原型（双门槛收紧版）：
+    检测 K1–K8 跨界与未来角色保底原型（双门槛收紧版，参数取自 gear_rules.json）：
     - K1–K7 必须同时满足：阶段 >= +6、达到该阶段轨道 A 黄灯分、套装/主属兼容、无命抗双向分叉、
       且核心单条达到 +6 >= 12% / +9 >= 16% / +12 >= 20%；
     - 仅 K8 单条极值怪允许无视黄灯分直接保底。
     """
+    b = _get_rules_bundle(rules)
+    r_wrap = {"_compiled_bundle": b}
+    k_cfg = b["k_cfg"]
+    common_cfg = k_cfg["common"]
     eff_lv = effective_level(it)
     enh = int(it.get("enhance", 0))
     stage = 15 if enh >= 15 else (enh // 3) * 3
     gear = it.get("gear", "Weapon")
     set_name = it.get("set", "")
     main_type = (it.get("main") or {}).get("type", "")
-    es = est_ingame_es(it)
+    es = est_ingame_es(it, rules=r_wrap)
 
     subs = {s["type"]: float(s["value"]) for s in it.get("substats", [])}
     atk = subs.get("AttackPercent", 0.0)
@@ -805,97 +911,112 @@ def detect_cross_archetypes(it: dict, yellow_cut: float | None = None) -> list[s
     hits: list[str] = []
 
     if yellow_cut is None:
-        _, y_map = _track_a_thresholds(it, eff_lv)
+        _, y_map = _track_a_thresholds(it, eff_lv, rules=r_wrap)
         yellow_cut = y_map[stage]
 
     is_right = gear in ("Necklace", "Ring", "Boots")
     flat_right = is_right and main_type in FLAT_SUBS
-    strong_conflict = is_strong_set_main_conflict(set_name, main_type)
+    strong_conflict = is_strong_set_main_conflict(set_name, main_type, rules=r_wrap)
+    w_cr = b["substat_gs_weights"].get("CriticalHitChancePercent", 1.6)
+    w_cd = b["substat_gs_weights"].get("CriticalHitDamagePercent", 1.14)
+    w_spd = b["substat_gs_weights"].get("Speed", 2.0)
 
-    if stage >= 6 and es >= yellow_cut and not flat_right and not strong_conflict and not has_eff_res_fork(it, eff_lv):
-        if stage >= 12:
-            core_cut = 20.0
-        elif stage >= 9:
-            core_cut = 16.0
-        else:
-            core_cut = 12.0
+    min_stage = int(common_cfg["min_stage"])
+    require_yellow = bool(common_cfg.get("require_yellow_es", True))
+    es_ok = (es >= yellow_cut) if require_yellow else True
+
+    if stage >= min_stage and es_ok and not flat_right and not strong_conflict and not has_eff_res_fork(it, eff_lv):
+        core_cuts = b["k_core_cuts"]
+        core_cut = core_cuts.get(stage, core_cuts[max(k for k in core_cuts if k <= stage)])
 
         # K1 必暴核
+        k1 = k_cfg["K1"]
         if (
-            cr == 0
+            (cr == 0 if k1.get("cr_must_be_zero", True) else True)
             and max(atk, cd) >= core_cut
-            and (atk + cd) >= max(22.0, core_cut + 6.0)
-            and set_name != "CriticalSet"
-            and (not is_right or main_type not in ("CriticalHitChancePercent", "EffectResistancePercent", "EffectivenessPercent"))
+            and (atk + cd) >= max(float(k1["sum_min_base"]), core_cut + float(k1["sum_min_core_offset"]))
+            and set_name not in k1["excluded_sets"]
+            and (not is_right or main_type not in k1["excluded_right_mains"])
         ):
-            hits.append("K1必暴核(午时戏水芙兰/暗扇/暗肯)")
+            hits.append(k1["label"])
 
         # K2 无暴攻核/引爆
+        k2 = k_cfg["K2"]
         if (
-            cr == 0
-            and cd == 0
+            (cr == 0 if k2.get("cr_must_be_zero", True) else True)
+            and (cd == 0 if k2.get("cd_must_be_zero", True) else True)
             and atk >= core_cut
-            and (hp + df + spd * 2 + eff + res) >= 18.0
-            and set_name not in ("CriticalSet", "DestructionSet")
-            and (not is_right or main_type not in ("CriticalHitChancePercent", "CriticalHitDamagePercent"))
+            and (hp + df + spd * w_spd + eff + res) >= float(k2["support_sum_min"])
+            and set_name not in k2["excluded_sets"]
+            and (not is_right or main_type not in k2["excluded_right_mains"])
         ):
-            hits.append("K2无暴攻核/引爆(镇魂萝安纳/南国伊赛丽亚/烈焰卡瓦朱)")
+            hits.append(k2["label"])
 
         # K3 血核双暴
+        k3 = k_cfg["K3"]
         if (
-            atk == 0
+            (atk == 0 if k3.get("atk_must_be_zero", True) else True)
             and hp >= core_cut
-            and (cr * 1.6 + cd * 1.14) >= 16.0
-            and set_name not in ("AttackSet", "TorrentSet")
-            and (not is_right or main_type not in ("AttackPercent", "EffectResistancePercent", "EffectivenessPercent"))
+            and (cr * w_cr + cd * w_cd) >= float(k3["crit_score_min"])
+            and set_name not in k3["excluded_sets"]
+            and (not is_right or main_type not in k3["excluded_right_mains"])
         ):
-            hits.append("K3血核双暴(赫尔赛蒂/小泡芙/魔勒/末日萝菲)")
+            hits.append(k3["label"])
 
         # K4 防核体系
-        k4_crit = (cr * 1.6 + cd * 1.14) >= 16.0
-        k4_tank = (hp + res) >= 18.0
+        k4 = k_cfg["K4"]
+        k4_crit = (cr * w_cr + cd * w_cd) >= float(k4["crit_score_min"])
+        k4_tank = (hp + res) >= float(k4["tank_sum_min"])
         k4_main_ok = not is_right or (
-            main_type not in ("AttackPercent", "EffectivenessPercent")
-            and (k4_crit or main_type not in ("CriticalHitChancePercent", "CriticalHitDamagePercent"))
+            main_type not in k4["excluded_right_mains"]
+            and (k4_crit or main_type not in k4["tank_only_excluded_right_mains"])
         )
-        if df >= core_cut and (k4_crit or k4_tank) and set_name not in ("AttackSet", "TorrentSet") and k4_main_ok:
-            hits.append("K4防核体系(深渊优芬妮/狮心王/艾莉雅)")
+        if df >= core_cut and (k4_crit or k4_tank) and set_name not in k4["excluded_sets"] and k4_main_ok:
+            hits.append(k4["label"])
 
         # K5 命中输出
+        k5 = k_cfg["K5"]
         if (
             eff >= core_cut
-            and (spd >= 6.0 or atk >= 12.0 or (cr * 1.6 + cd * 1.14) >= 14.0)
-            and set_name != "ResistSet"
-            and (not is_right or main_type != "EffectResistancePercent")
+            and (spd >= float(k5["min_spd"]) or atk >= float(k5["min_atk"]) or (cr * w_cr + cd * w_cd) >= float(k5["min_crit_score"]))
+            and set_name not in k5["excluded_sets"]
+            and (not is_right or main_type not in k5["excluded_right_mains"])
         ):
-            hits.append("K5命中输出(智武/佛里蒂丝/水扇/暗飞剑)")
+            hits.append(k5["label"])
 
         # K6 抗性反手
+        k6 = k_cfg["K6"]
+        sec_min = float(k6["secondary_min"])
+        sec_ok = any(subs.get(st_key, 0.0) >= sec_min for st_key in k6["secondary_stats"])
         if (
             res >= core_cut
-            and (atk >= 12.0 or df >= 12.0 or hp >= 12.0 or cd >= 12.0)
-            and set_name not in ("HitSet", "WeakeningSet", "TorrentSet")
-            and (not is_right or main_type != "EffectivenessPercent")
+            and sec_ok
+            and set_name not in k6["excluded_sets"]
+            and (not is_right or main_type not in k6["excluded_right_mains"])
         ):
-            hits.append("K6抗性反手(暗肯/艾莉雅/不灭悟空/光瑞儿/海香璐璐卡)")
+            hits.append(k6["label"])
 
         # K7 输出套全肉散件
+        k7 = k_cfg["K7"]
         if (
-            set_name in ("DestructionSet", "CriticalSet", "PenetrationSet", "AttackSet", "TorrentSet", "FervorSet")
+            set_name in k7["allowed_sets"]
             and max(hp, df) >= core_cut
-            and (hp + df + res + eff) >= 26.0
-            and (not is_right or main_type in ("HealthPercent", "DefensePercent", "Speed", "CriticalHitDamagePercent", "CriticalHitChancePercent"))
+            and (hp + df + res + eff) >= float(k7["bulk_sum_min"])
+            and (not is_right or main_type in k7["allowed_right_mains"])
         ):
-            hits.append("K7输出套全肉散件(赫尔赛蒂/小小赛娜/龙伴赛娜)")
+            hits.append(k7["label"])
 
     # K8 单条极值怪：唯一允许无视黄灯分直接保底的原型
+    k8 = k_cfg["K8"]
+    k8_t = k8["thresholds_le_9"] if stage <= 9 else k8["thresholds_gt_9"]
     max_pct = max([atk, hp, df, eff, res], default=0.0)
-    k8_pct = 28.0 if stage <= 9 else 32.0
-    k8_cd = 24.0 if stage <= 9 else 28.0
-    k8_cr = 18.0 if stage <= 9 else 22.0
-    k8_spd = 16.0 if stage <= 9 else 17.0
-    if max_pct >= k8_pct or cd >= k8_cd or cr >= k8_cr or spd >= k8_spd:
-        hits.append("K8单条极值怪(未来特化神散件)")
+    if (
+        max_pct >= float(k8_t["pct"])
+        or cd >= float(k8_t["cd"])
+        or cr >= float(k8_t["cr"])
+        or spd >= float(k8_t["spd"])
+    ):
+        hits.append(k8["label"])
 
     return hits
 
@@ -908,19 +1029,22 @@ def _evaluate_track_b(
     es: float | None = None,
     flat_sub_count: int | None = None,
     plus0_delta: float = 0.0,
+    rules: dict[str, Any] | None = None,
 ) -> tuple[str | None, bool]:
     """
-    轨道 B（赌一速防误杀 + 消除 3 速倒挂 v2.1）：
+    轨道 B（赌一速防误杀 + 消除 3 速倒挂 v2.1，阈值全部取自 gear_rules.json）：
     - 所有鞋子（Boots）均不进轨道 B；
     - <=Lv84 的 +0 胚子仅 4 速红/紫允许进入；
     - 右三件固定主属仅 4 速起、+3 不跳速即止，一旦 +9 >= 11 或 +12 >= 13 绝不止损；
     - +0 武器/头盔全套装：85 红 >=3 速（若含双固定值则要求 >=4 速），85 紫 >=3 速（试 +3）；
-    - +0 衣服/项链/戒指全套装：>=4 速直接进；3 速仅在「<=1 固定值且 估ES >= 28.0(+delta)」时允许进赌速观察（速度套与稀缺套统一口径，消除倒挂）；
-    - +3/+6/+9/+12：速度套红 6/8/10/12；非速红 7/10/12/14；紫武/头 6/9/12/12；紫其他 7/11/14/14。
+    - +0 衣服/项链/戒指全套装：>=4 速直接进；3 速仅在「<=1 固定值且 估ES >= 28.0(+delta)」时允许进赌速观察；
+    - +3/+6/+9/+12：速度套红 6/8/10/12；非速红 7/10/12/14；紫武/头 6/9/12/12；紫衣/链/戒 7/11/12/12（+9 全非鞋 >=12 速保护）。
     返回: (spd_verdict, is_hard_protected_flat_right)
     """
+    b = _get_rules_bundle(rules)
+    r_wrap = {"_compiled_bundle": b}
     gear = it.get("gear", "Weapon")
-    if gear == "Boots":
+    if gear in b["track_b_exclude_slots"]:
         return None, False
 
     rank = it.get("rank", "Epic")
@@ -931,80 +1055,86 @@ def _evaluate_track_b(
     flat_right = gear in ("Necklace", "Ring") and main_type in FLAT_SUBS
 
     if es is None:
-        es = est_ingame_es(it)
+        es = est_ingame_es(it, rules=r_wrap)
     if flat_sub_count is None:
         flat_sub_count = sum(1 for s in it.get("substats", []) if s.get("type") in FLAT_SUBS)
 
+    fr = b["track_b_flat_right"]
     if flat_right:
         if stage == 0:
-            if spd >= 4:
-                return f"🔥赌速达标(右三固值4速起赌，当前{int(spd)}速 >= +0红线4速)", False
+            req0 = int(fr["plus0_min_spd"])
+            if spd >= req0:
+                return f"🔥赌速达标(右三固值{req0}速起赌，当前{int(spd)}速 >= +0红线{req0}速)", False
             return None, False
         if stage == 3:
+            req3 = int(fr["plus3_min_spd"])
+            min_rolls = int(fr["plus3_min_rolls"])
             explicit_rolls = _explicit_stat_rolls(it, "Speed")
-            jumped = (explicit_rolls >= 2 and spd >= 6) if explicit_rolls is not None else (spd >= 6)
+            jumped = (explicit_rolls >= min_rolls and spd >= req3) if explicit_rolls is not None else (spd >= req3)
             if jumped:
                 return f"🔥赌速达标(右三固值+3已跳速，当前{int(spd)}速)", False
             return None, False
         if stage == 6:
-            cut6 = 8 if is_speed_set else 9
+            cut6 = int(fr["plus6_speed_set_min_spd"] if is_speed_set else fr["plus6_other_set_min_spd"])
             if spd >= cut6:
                 return f"🔥赌速达标(右三固值当前{int(spd)}速 >= +6红线{cut6}速)", False
             return None, False
         if stage == 9:
-            if spd >= 11:
-                return f"🔥赌速达标(右三固值+9达{int(spd)}速 >= 11速绝不止损线)", True
+            cut9 = int(fr["plus9_hard_protect_min_spd"])
+            if spd >= cut9:
+                return f"🔥赌速达标(右三固值+9达{int(spd)}速 >= {cut9}速绝不止损线)", True
             return None, False
         if stage >= 12:
-            cut = 13 if stage == 12 else 15
+            cut = int(fr["plus12_hard_protect_min_spd"] if stage == 12 else fr["plus15_hard_protect_min_spd"])
             if spd >= cut:
                 return f"🔥赌速达标(右三固值+{stage}达{int(spd)}速 >= {cut}速绝不止损线)", True
             return None, False
 
     # +0 赌速解倒挂规则
+    p0 = b["track_b_plus0"]
     if stage == 0:
         if eff_lv <= 84:
-            if spd >= 4:
-                return f"🔥赌速达标(Lv{eff_lv}<=84 4速起赌，当前{int(spd)}速 >= +0红线4速)", False
+            req_low = int(p0["lv84_or_lower_min_spd"])
+            if spd >= req_low:
+                return f"🔥赌速达标(Lv{eff_lv}<=84 {req_low}速起赌，当前{int(spd)}速 >= +0红线{req_low}速)", False
             return None, False
 
         if is_wh:
             if rank == "Epic":
-                req = 4 if flat_sub_count >= 2 else 3
+                req = int(p0["epic_wh_dual_flat_min_spd"] if flat_sub_count >= 2 else p0["epic_wh_min_spd"])
                 if spd >= req:
-                    extra = "（含双固值要求>=4速）" if flat_sub_count >= 2 else ""
+                    extra = f"（含双固值要求>={req}速）" if flat_sub_count >= 2 else ""
                     return f"🔥赌速达标(武/头当前{int(spd)}速 >= +0红线{req}速{extra})", False
                 return None, False
             # 85 紫武/头放开 3 速起赌（试 +3）
-            if spd >= 3:
-                return f"🔥赌速达标(紫装武/头当前{int(spd)}速 >= +0红线3速，试+3)", False
+            req_h_wh = int(p0["heroic_wh_min_spd"])
+            if spd >= req_h_wh:
+                return f"🔥赌速达标(紫装武/头当前{int(spd)}速 >= +0红线{req_h_wh}速，试+3)", False
             return None, False
 
         # 衣服 / 项链 / 戒指（非固值主属）：全套装统一口径
         if rank == "Epic":
-            if spd >= 4:
-                return f"🔥赌速达标(当前{int(spd)}速 >= +0红线4速)", False
-            spd3_es_cut = round(28.0 + plus0_delta, 1)
-            if spd >= 3 and flat_sub_count <= 1 and es >= spd3_es_cut:
-                return f"🔥赌速达标(3速高分观察：<=1固值且估ES={es} >= {spd3_es_cut})", False
+            req_eo = int(p0["epic_other_min_spd"])
+            if spd >= req_eo:
+                return f"🔥赌速达标(当前{int(spd)}速 >= +0红线{req_eo}速)", False
+            obs = p0["epic_other_3spd_high_es"]
+            spd3_es_cut = round(float(obs["base_es_cut"]) + plus0_delta, 1)
+            if spd >= int(obs["min_spd"]) and flat_sub_count <= int(obs["max_flat_subs"]) and es >= spd3_es_cut:
+                return f"🔥赌速达标(3速高分观察：<={int(obs['max_flat_subs'])}固值且估ES={es} >= {spd3_es_cut})", False
             return None, False
 
         # 85 紫装衣服/项链/戒指仅 4 速起
-        if spd >= 4:
-            return f"🔥赌速达标(紫装当前{int(spd)}速 >= +0红线4速)", False
+        req_ho = int(p0["heroic_other_min_spd"])
+        if spd >= req_ho:
+            return f"🔥赌速达标(紫装当前{int(spd)}速 >= +0红线{req_ho}速)", False
         return None, False
 
     # +3 / +6 / +9 / +12 / +15 阶段赌速线
+    mid = b["track_b_mid"]
     if rank == "Epic":
-        if is_speed_set:
-            spd_cuts = {3: 6, 6: 8, 9: 10, 12: 12, 15: 15}
-        else:
-            spd_cuts = {3: 7, 6: 10, 9: 12, 12: 14, 15: 16}
+        spd_cuts = mid["epic_speed_set"] if is_speed_set else mid["epic_other_set"]
     else:
-        if is_wh:
-            spd_cuts = {3: 6, 6: 9, 9: 12, 12: 12, 15: 14}
-        else:
-            spd_cuts = {3: 7, 6: 11, 9: 14, 12: 14, 15: 15}
+        spd_cuts = mid["heroic_wh"] if is_wh else mid["heroic_other"]
 
     cut = spd_cuts[stage]
     if spd >= cut:
@@ -1019,28 +1149,375 @@ def _disposal_hint(enh: int, eff_lv: int) -> str:
     return "出售换金币+强化粉"
 
 
+def _stat_gs_value(stype: str, val: float, bundle: dict[str, Any]) -> float:
+    weights = bundle["substat_gs_weights"]
+    divisors = bundle["flat_gs_divisors"]
+    if stype in weights:
+        return val * weights[stype]
+    if stype in divisors and divisors[stype] > 0:
+        return val / divisors[stype]
+    return 0.0
+
+
+def _best_cluster_for_substats(
+    subs: list[dict],
+    gear: str,
+    main_type: str,
+    set_name: str,
+    bundle: dict[str, Any],
+    *,
+    forbidden_stats: set[str] | None = None,
+    occupied_stats: set[str] | None = None,
+) -> set[str]:
+    """根据给定副词条列表、部位主属与套装，挑选得分最高且存在合法可洗词条的同向协同簇。"""
+    best_cluster: set[str] = set()
+    best_score = -1.0
+    forb = forbidden_stats or set()
+    occ = occupied_stats or set()
+    offense_sets = {"DestructionSet", "CriticalSet", "AttackSet", "PenetrationSet", "FervorSet", "TorrentSet", "RageSet"}
+    tank_sets = {"HealthSet", "DefenseSet", "CounterSet", "LifestealSet", "ProtectionSet", "InjurySet"}
+    for cluster in bundle["cohesive_clusters"]:
+        if not _main_compatible_with_cluster(gear, main_type, cluster):
+            continue
+        matched = [s for s in subs if s.get("type") in cluster and s.get("type") not in FLAT_SUBS]
+        cnt = len(matched)
+        gs_sum = sum(_stat_gs_value(s.get("type", ""), float(s.get("value", 0) or 0), bundle) for s in matched)
+        bonus = 0.0
+        if occupied_stats is not None:
+            has_legal_fill = any(
+                st not in FLAT_SUBS and st not in forb and st != main_type and st not in occ
+                for st in cluster
+            )
+            if has_legal_fill:
+                bonus += 50.0
+        if set_name in offense_sets and ("CriticalHitDamagePercent" in cluster or "AttackPercent" in cluster):
+            bonus += 6.0
+        if set_name in tank_sets and ("HealthPercent" in cluster or "DefensePercent" in cluster):
+            bonus += 4.0
+        if set_name == "HitSet" and "EffectivenessPercent" in cluster:
+            bonus += 6.0
+        if set_name == "ResistSet" and "EffectResistancePercent" in cluster:
+            bonus += 6.0
+        score = cnt * 100.0 + gs_sum + bonus
+        if score > best_score:
+            best_score = score
+            best_cluster = cluster
+    return best_cluster
+
+
+def recommend_mod_gem(it: dict, rules: dict[str, Any] | None = None) -> dict[str, Any]:
+    """
+    属性变换石（上级变换石 Greater Mod Gem）分析与潜能评分引擎（规则取自 gear_rules.json mod_gem）：
+    - 已存在 modified=True 词条时，严格锁定仅评估重洗该唯一已转换词条槽位；
+    - 严格遵守部位禁区（武器禁防/防%、衣服禁攻/攻%）与主/副词条唯一性约束；
+    - 跳数折损分级：rolls==1 极佳推荐、rolls==2 仅高分/高速主力件推荐、rolls>=3 折损极大警告不建议洗；
+    - 自动识别「3 条同向协同 + 1 条单跳(rolls==1)废条/固定值」高变换潜能件，输出变换前后有效分对比与具体改词条建议。
+    """
+    b = _get_rules_bundle(rules)
+    r_wrap = {"_compiled_bundle": b}
+    mg_cfg = b["mod_gem"]
+    ranges_tbl = b["mod_gem_ranges"]
+    forbidden_map = b["mod_gem_forbidden"]
+    tiers_cfg = mg_cfg["roll_efficiency_tiers"]
+    roll_quality = float(mg_cfg.get("expected_roll_quality", 0.75))
+
+    gear = it.get("gear", "Weapon")
+    set_name = it.get("set", "")
+    main_type = (it.get("main") or {}).get("type", "")
+    enh = int(it.get("enhance", 0))
+    subs = list(it.get("substats", []))
+    total_gs = calc_gs(it, rules=r_wrap)
+    spd = int(round(spd_sub(it)))
+    _, ref_es, _ = estimate_reforged_lv90(it, rules=r_wrap)
+
+    empty_res: dict[str, Any] = {
+        "eligible": False,
+        "recommended": False,
+        "high_mod_potential": False,
+        "locked_to_modified_slot": False,
+        "modified_slot_index": None,
+        "source_index": None,
+        "source_stat": "",
+        "source_stat_zh": "",
+        "source_value": 0.0,
+        "source_rolls": 0,
+        "target_stat": "",
+        "target_stat_zh": "",
+        "expected_range": None,
+        "expected_value": 0.0,
+        "tier": "none",
+        "tier_label": "",
+        "pre_mod_effective_gs": total_gs,
+        "post_mod_effective_gs": total_gs,
+        "effective_gs_gain": 0.0,
+        "pre_mod_total_gs": total_gs,
+        "post_mod_total_gs": total_gs,
+        "post_mod_reforged_es": ref_es,
+        "warning": "",
+        "suggestion": "",
+        "fribbels_hint": "可联动 fribbels_optimize(use_substat_mods=True) 在全员配装时自动模拟上级变换石增益",
+    }
+    if not subs:
+        return empty_res
+
+    modified_indices = [idx for idx, s in enumerate(subs) if _as_bool(s.get("modified", False))]
+    locked_to_mod = bool(modified_indices)
+    mod_slot_idx = modified_indices[0] if locked_to_mod else None
+    eligible_indices = [mod_slot_idx] if locked_to_mod and mod_slot_idx is not None else list(range(len(subs)))
+    forbidden_stats = forbidden_map.get(gear, set())
+
+    # 识别无锁定时是否存在废条/偏散词条，防止优先去洗本来已协同的好词条
+    full_cluster = _best_cluster_for_substats(subs, gear, main_type, set_name, b)
+    waste_indices: list[int] = []
+    if not locked_to_mod:
+        for idx in eligible_indices:
+            stype = subs[idx].get("type", "")
+            if stype in FLAT_SUBS or (full_cluster and stype not in full_cluster):
+                waste_indices.append(idx)
+        if not waste_indices:
+            # 4 条均在同向协同簇内，无需变换石
+            eff_gs_all = round(
+                sum(_stat_gs_value(s.get("type", ""), float(s.get("value", 0) or 0), b) for s in subs if s.get("type") not in FLAT_SUBS),
+                1,
+            )
+            empty_res["pre_mod_effective_gs"] = eff_gs_all
+            empty_res["post_mod_effective_gs"] = eff_gs_all
+            empty_res["suggestion"] = "副词条已同向协同，无需使用属性变换石"
+            return empty_res
+        candidate_indices = waste_indices
+    else:
+        candidate_indices = eligible_indices
+
+    best_plan: dict[str, Any] | None = None
+    best_rank_key: tuple | None = None
+
+    min_gs_r2 = float(tiers_cfg["2"].get("min_gs_for_roll2", 58.0))
+    min_spd_r2 = int(tiers_cfg["2"].get("min_spd_for_roll2", 14))
+
+    for idx in candidate_indices:
+        src_sub = subs[idx]
+        src_type = src_sub.get("type", "")
+        src_val = float(src_sub.get("value", 0) or 0)
+        src_rolls = max(1, int(src_sub["rolls"])) if src_sub.get("rolls") is not None else _estimate_rolls_for_reforge(src_sub)
+        clamped_rolls = max(1, min(5, src_rolls))
+        other_subs = [s for j, s in enumerate(subs) if j != idx]
+        other_types = {s.get("type", "") for s in other_subs}
+
+        target_cluster = _best_cluster_for_substats(
+            other_subs,
+            gear,
+            main_type,
+            set_name,
+            b,
+            forbidden_stats=forbidden_stats,
+            occupied_stats=other_types,
+        )
+        other_cohesive_cnt = sum(1 for s in other_subs if s.get("type") in target_cluster and s.get("type") not in FLAT_SUBS)
+        other_eff_gs = sum(
+            _stat_gs_value(s.get("type", ""), float(s.get("value", 0) or 0), b)
+            for s in other_subs
+            if s.get("type") in target_cluster and s.get("type") not in FLAT_SUBS
+        )
+        src_in_cluster = src_type in target_cluster and src_type not in FLAT_SUBS
+        src_eff_gs = _stat_gs_value(src_type, src_val, b) if src_in_cluster else 0.0
+        pre_eff_gs = round(other_eff_gs + src_eff_gs, 1)
+
+        # 跳数分级
+        if src_rolls == 1:
+            t_info = tiers_cfg["1"]
+            tier = t_info["tier"]
+            tier_label = t_info["label"]
+            roll_ok = True
+            warning = ""
+        elif src_rolls == 2:
+            t_info = tiers_cfg["2"]
+            tier = t_info["tier"]
+            tier_label = t_info["label"]
+            is_high_val = total_gs >= min_gs_r2 or spd >= min_spd_r2 or (enh < 15 and est_ingame_es(it, rules=r_wrap) >= 45.0)
+            roll_ok = is_high_val
+            warning = "" if roll_ok else f"「{STAT_ZH.get(src_type, src_type)}」已跳 2 次（轻折损），当前分数/速度未达主力门槛，暂不建议洗"
+        else:
+            t_info = tiers_cfg["3"]
+            tier = t_info["tier"]
+            tier_label = t_info["label"]
+            roll_ok = False
+            warning = f"警告：「{STAT_ZH.get(src_type, src_type)}」已跳 {src_rolls} 次（rolls>=3），属性变换折损极大，不建议洗"
+
+        # 枚举合法替换词条（严守部位禁区 + 主/副词条唯一性）
+        preferred_stats = [st for st in target_cluster if st not in FLAT_SUBS]
+        fallback_stats = [
+            "CriticalHitDamagePercent",
+            "CriticalHitChancePercent",
+            "Speed",
+            "AttackPercent",
+            "HealthPercent",
+            "DefensePercent",
+            "EffectivenessPercent",
+            "EffectResistancePercent",
+        ]
+        ordered_candidates = list(dict.fromkeys(preferred_stats + fallback_stats))
+
+        for tgt_stat in ordered_candidates:
+            if tgt_stat not in ranges_tbl:
+                continue
+            if tgt_stat in forbidden_stats:
+                continue
+            if tgt_stat == main_type:
+                continue
+            if tgt_stat in other_types:
+                continue
+            if (not locked_to_mod) and tgt_stat == src_type:
+                continue
+
+            lo, hi = ranges_tbl[tgt_stat][clamped_rolls]
+            exp_val = round(lo + (hi - lo) * roll_quality, 1)
+            if locked_to_mod and tgt_stat == src_type and exp_val <= src_val:
+                continue
+
+            tgt_in_cluster = tgt_stat in target_cluster and tgt_stat not in FLAT_SUBS
+            tgt_eff_gs = _stat_gs_value(tgt_stat, exp_val, b) if tgt_in_cluster else 0.0
+            post_eff_gs = round(other_eff_gs + tgt_eff_gs, 1)
+            eff_gain = round(post_eff_gs - pre_eff_gs, 1)
+            src_raw_gs = _stat_gs_value(src_type, src_val, b)
+            tgt_raw_gs = _stat_gs_value(tgt_stat, exp_val, b)
+            post_total_gs = round(total_gs - src_raw_gs + tgt_raw_gs, 1)
+
+            # 估算重铸 Lv90 后再打变换石的预期 ES
+            ref_src_gain = b["reforge_lv90_gains"].get(src_type, {}).get(min(6, src_rolls), 0) if (effective_level(it) == 85 and enh >= 15) else 0
+            ref_src_gs = _stat_gs_value(src_type, src_val + ref_src_gain, b)
+            post_mod_ref_es = round(ref_es - ref_src_gs + tgt_raw_gs, 1)
+
+            recommended = bool(roll_ok and tgt_in_cluster and eff_gain > 0)
+            high_potential = bool(
+                recommended
+                and src_rolls == 1
+                and other_cohesive_cnt >= 3
+                and (src_type in FLAT_SUBS or not src_in_cluster)
+            )
+
+            src_zh = STAT_ZH.get(src_type, src_type)
+            tgt_zh = STAT_ZH.get(tgt_stat, tgt_stat)
+            unit = "%" if "Percent" in tgt_stat else ""
+            stage_prefix = "建议+15后用上级变换石" if enh < 15 else "建议用上级变换石"
+            lock_note = "（已转换槽位锁定，仅可重洗此条）" if locked_to_mod else ""
+            if recommended:
+                suggestion = (
+                    f"{stage_prefix}将「{src_zh}({src_rolls}跳)」换为「{tgt_zh}」"
+                    f"（上级石 {lo}-{hi}{unit}，有效GS {pre_eff_gs}->{post_eff_gs}，+{eff_gain}）{lock_note}"
+                )
+            elif warning:
+                suggestion = f"{warning}{lock_note}"
+            else:
+                suggestion = f"不建议洗「{src_zh}({src_rolls}跳)」：换为「{tgt_zh}」有效收益不足（{eff_gain:+.1f}）{lock_note}"
+
+            plan = {
+                "eligible": True,
+                "recommended": recommended,
+                "high_mod_potential": high_potential,
+                "locked_to_modified_slot": locked_to_mod,
+                "modified_slot_index": mod_slot_idx,
+                "source_index": idx,
+                "source_stat": src_type,
+                "source_stat_zh": src_zh,
+                "source_value": src_val,
+                "source_rolls": src_rolls,
+                "target_stat": tgt_stat,
+                "target_stat_zh": tgt_zh,
+                "expected_range": [lo, hi],
+                "expected_value": exp_val,
+                "tier": tier,
+                "tier_label": tier_label,
+                "pre_mod_effective_gs": pre_eff_gs,
+                "post_mod_effective_gs": post_eff_gs,
+                "effective_gs_gain": eff_gain,
+                "pre_mod_total_gs": total_gs,
+                "post_mod_total_gs": post_total_gs,
+                "post_mod_reforged_es": post_mod_ref_es,
+                "warning": warning,
+                "suggestion": suggestion,
+                "fribbels_hint": "可联动 fribbels_optimize(use_substat_mods=True) 在全员配装时自动模拟上级变换石增益",
+            }
+            rank_key = (
+                1 if recommended else 0,
+                1 if high_potential else 0,
+                1 if tgt_in_cluster else 0,
+                -src_rolls,
+                eff_gain,
+                post_eff_gs,
+            )
+            if best_rank_key is None or rank_key > best_rank_key:
+                best_rank_key = rank_key
+                best_plan = plan
+
+    return best_plan if best_plan is not None else empty_res
+
+
+def recommend_mod_candidates(
+    items: list[dict],
+    rules: dict[str, Any] | None = None,
+    min_enhance: int = 15,
+) -> list[tuple[dict, dict[str, Any]]]:
+    """筛选适合使用上级变换石的 Top 装备清单（按高潜能、有效 GS 增益与变换后有效分排序）。"""
+    b = _get_rules_bundle(rules)
+    r_wrap = {"_compiled_bundle": b}
+    mg_cfg = b["mod_gem"]
+    min_gs = float(mg_cfg.get("min_p15_gs_for_top_list", 55.0))
+    min_spd = int(mg_cfg.get("min_p15_spd_for_top_list", 13))
+
+    results: list[tuple[dict, dict[str, Any]]] = []
+    for it in items:
+        if effective_level(it) < 85:
+            continue
+        if int(it.get("enhance", 0)) < min_enhance:
+            continue
+        if it.get("rank") not in ("Epic", "Heroic"):
+            continue
+        gs = calc_gs(it, rules=r_wrap)
+        spd = int(round(spd_sub(it)))
+        if min_enhance >= 15 and gs < min_gs and spd < min_spd:
+            continue
+        mod_info = recommend_mod_gem(it, rules=r_wrap)
+        if mod_info["recommended"]:
+            results.append((it, mod_info))
+
+    results.sort(
+        key=lambda pair: (
+            1 if pair[1]["high_mod_potential"] else 0,
+            -pair[1]["source_rolls"],
+            pair[1]["effective_gs_gain"],
+            pair[1]["post_mod_effective_gs"],
+        ),
+        reverse=True,
+    )
+    return results
+
+
 def evaluate_piece(
     it: dict,
     set_counts: dict | None = None,
     slot_set_counts: dict[tuple[str, str], int] | None = None,
     profile: AccountProfile | None = None,
+    rules: dict[str, Any] | None = None,
 ) -> dict:
     """
     按双轨止损红线（轨道 A 常规高分 / 轨道 B 赌一速）+ 协同校验 + K1–K8 跨界保底 + 动态稀缺保护评估单件装备。
     - set_counts / slot_set_counts：可选传入本账号实盘套装统计（batch eval/audit 自动计算传入）；
-    - profile：可选传入 AccountProfile（含动态练度分档与部位保护线；缺省回退 mid_late）。
+    - profile：可选传入 AccountProfile（含动态练度分档与部位保护线；缺省回退 mid_late）；
+    - rules：可选传入已加载的 gear_rules.json 字典（缺省按 E7_GEAR_RULES_PATH -> 内置 gear_rules.json 自动解析）。
     """
-    prof = profile if profile is not None else AccountProfile.for_stage("mid_late")
+    b = _get_rules_bundle(rules)
+    r_wrap = {"_compiled_bundle": b}
+    prof = profile if profile is not None else AccountProfile.for_stage("mid_late", rules=r_wrap)
     eff_lv = effective_level(it)
     rank = it.get("rank", "Epic")
     enh = int(it.get("enhance", 0))
     gear = it.get("gear", "Weapon")
     set_name = it.get("set", "")
     main_type = (it.get("main") or {}).get("type", "")
-    gs = calc_gs(it)
-    es = est_ingame_es(it)
+    gs = calc_gs(it, rules=r_wrap)
+    es = est_ingame_es(it, rules=r_wrap)
     spd = spd_sub(it)
-    ref_gs, ref_es, ref_spd = estimate_reforged_lv90(it)
+    ref_gs, ref_es, ref_spd = estimate_reforged_lv90(it, rules=r_wrap)
     stage = 15 if enh >= 15 else (enh // 3) * 3
     disposal = _disposal_hint(enh, eff_lv)
     locked = is_locked(it)
@@ -1050,8 +1527,11 @@ def evaluate_piece(
         set_counts=set_counts,
         slot_set_counts=slot_set_counts,
         profile=prof,
+        rules=r_wrap,
     )
     flat_sub_count = sum(1 for s in it.get("substats", []) if s.get("type") in FLAT_SUBS)
+    scarce_tol = b["scarce_yellow_tolerance"]
+    mod_info = recommend_mod_gem(it, rules=r_wrap)
 
     def _result(verdict: str, archetypes: list[str] | None = None) -> dict:
         return {
@@ -1067,18 +1547,19 @@ def evaluate_piece(
             "reforged_gs": ref_gs,
             "reforged_es": ref_es,
             "reforged_spd": ref_spd,
+            "mod_potential": mod_info,
         }
 
     def _protect_unknown(verdict: str) -> str:
         if scarcity == "unknown" and verdict.startswith("❌"):
-            return f"⚠️未知新套装保护({set_display_name(set_name)}，绝不误杀，请人工复核；原判:{verdict})"
+            return f"⚠️未知新套装保护({set_display_name(set_name, rules=r_wrap)}，绝不误杀，请人工复核；原判:{verdict})"
         return verdict
 
     # 1. 品质判断优先于等级判断：蓝/绿/白装直接止损
     if rank not in ("Epic", "Heroic"):
         return _result(f"❌止损(品质为{RANK_ZH.get(rank, rank)}装，直接淘汰，建议{disposal})")
 
-    # 2. 轨道 B 赌速判定（所有鞋子不进轨道 B；消除 3 速倒挂）
+    # 2. 轨道 B 赌速判定（所有鞋子不进轨道 B；消除 3 速倒挂；+9 非鞋 >=12 速保护）
     spd_verdict, hard_protected_flat = _evaluate_track_b(
         it,
         eff_lv,
@@ -1087,6 +1568,7 @@ def evaluate_piece(
         es=es,
         flat_sub_count=flat_sub_count,
         plus0_delta=prof.plus0_strictness_delta,
+        rules=r_wrap,
     )
 
     # 3. <=Lv84 拦截扩大至 0 <= enh < 15（除非已进高跳赌速轨 B）
@@ -1104,16 +1586,16 @@ def evaluate_piece(
         return _result(_protect_unknown(f"❌止损(右三件固值主属且未达赌速线，建议{disposal})"))
 
     # 5. 套装 × 主属性强冲突拦截（无 4 速赌速直接止损）
-    if is_strong_set_main_conflict(set_name, main_type):
+    if is_strong_set_main_conflict(set_name, main_type, rules=r_wrap):
         has_4spd_gamble = bool(spd_verdict) and (spd >= 4 if stage == 0 else True)
         if has_4spd_gamble:
             return _result(f"{spd_verdict}，优先继续强化")
-        set_cn = set_display_name(set_name)
+        set_cn = set_display_name(set_name, rules=r_wrap)
         main_cn = STAT_ZH.get(main_type, main_type)
         return _result(_protect_unknown(f"❌止损(套装与主属强冲突：{set_cn}配{main_cn}且无4速赌速，建议{disposal})"))
 
-    green, yellow = _track_a_thresholds(it, eff_lv, scarcity=scarcity, profile=prof)
-    archetypes = detect_cross_archetypes(it, yellow_cut=yellow[stage])
+    green, yellow = _track_a_thresholds(it, eff_lv, scarcity=scarcity, profile=prof, rules=r_wrap)
+    archetypes = detect_cross_archetypes(it, yellow_cut=yellow[stage], rules=r_wrap)
     has_k8 = any("K8" in a for a in archetypes)
 
     # 6. 轨道 B 达标直接优先继续强化
@@ -1132,7 +1614,7 @@ def evaluate_piece(
     if rank == "Heroic" and stage == 0:
         if flat_sub_count >= 1:
             return _result(_protect_unknown(f"❌止损(紫装+0非赌速含固定值副词条，建议{disposal})"))
-        if not has_three_cohesive_non_flat(it):
+        if not has_three_cohesive_non_flat(it, rules=r_wrap):
             return _result(_protect_unknown(f"❌止损(紫装+0非赌速3条副词条未同向协同，建议{disposal})"))
 
     # 10. 单固定值 85 红校验：
@@ -1140,8 +1622,8 @@ def evaluate_piece(
     #     - stage in (3, 6, 9, 12): 不再套用 +0 一刀切，仅当固定值吸收跳数(rolls>=2)或未达绿/黄+K1-K8保底时止损。
     if flat_sub_count == 1 and rank == "Epic" and eff_lv <= 85 and not has_k8:
         if stage == 0:
-            single_flat_cut0 = round(28.0 + prof.plus0_strictness_delta, 1)
-            if not has_three_cohesive_non_flat(it):
+            single_flat_cut0 = round(b["epic85_p0"]["single_flat"] + prof.plus0_strictness_delta, 1)
+            if not has_three_cohesive_non_flat(it, rules=r_wrap):
                 return _result(_protect_unknown(f"❌止损(单固定值85红其余3条未同向协同，建议{disposal})"))
             if es < single_flat_cut0:
                 return _result(_protect_unknown(f"❌止损(单固定值85红+0估ES={es} < 单固门槛{single_flat_cut0}，建议{disposal})"))
@@ -1152,33 +1634,38 @@ def evaluate_piece(
                 return _result(_protect_unknown(f"❌止损(单固定值85红+{stage}固定值已吸收跳数 rolls={flat_rolls}>=2，建议{disposal})"))
             # 0 跳固定值优质半成品：过绿线或黄线+K1-K8 放行，否则按稀缺度裁决
             if es < green[stage] and not (es >= yellow[stage] and archetypes):
-                if scarcity in ("scarce", "unknown") and es >= round(yellow[stage] - 1.0, 1):
-                    label = set_display_name(set_name) if scarcity == "unknown" else "稀缺套"
+                if scarcity in ("scarce", "unknown") and es >= round(yellow[stage] - scarce_tol, 1):
+                    label = set_display_name(set_name, rules=r_wrap) if scarcity == "unknown" else "稀缺套"
                     return _result(f"⚠️稀缺套人工确认({label}单固定值0跳+{stage}估ES={es}，接近绿/黄线，人工复核)", archetypes)
                 return _result(_protect_unknown(f"❌止损(单固定值85红+{stage}估ES={es}未达绿线{green[stage]}且无跨界保底，建议{disposal})"))
 
     # 11. 无固定值四不像拦截（stage == 0 红装，非赌速、非纯辅助四件套、任意 3 条副词条无协同簇）
-    if rank == "Epic" and stage == 0 and flat_sub_count == 0 and not has_plus0_synergy(it):
+    if rank == "Epic" and stage == 0 and flat_sub_count == 0 and not has_plus0_synergy(it, rules=r_wrap):
         if scarcity == "unknown":
-            return _result(f"⚠️稀缺套观察({set_display_name(set_name)}词条偏散，人工复核)")
+            return _result(f"⚠️稀缺套观察({set_display_name(set_name, rules=r_wrap)}词条偏散，人工复核)")
         if scarcity == "scarce":
             return _result("⚠️稀缺套观察(词条偏散，人工复核)")
         return _result(f"❌止损(无固值词条分裂四不像，建议{disposal})")
 
-    # 12. 轨道 A 绿/黄/红灯 + K1–K8 跨界保底 + 稀缺套 1.0 ES 黄线宽容裁决
+    # 12. 轨道 A 绿/黄/红灯 + K1–K8 跨界保底 + 稀缺套黄线宽容裁决 + 高变换潜能标注
+    mod_tag = (
+        f"｜💎高变换潜能(换「{mod_info['source_stat_zh']}」->「{mod_info['target_stat_zh']}」有效GS≈{mod_info['post_mod_effective_gs']})"
+        if mod_info["high_mod_potential"]
+        else ""
+    )
     if es >= green[stage]:
-        verdict = f"✅绿灯继续强(估ES={es} >= +{stage}绿线{green[stage]})"
+        verdict = f"✅绿灯继续强(估ES={es} >= +{stage}绿线{green[stage]}){mod_tag}"
     elif es >= yellow[stage]:
         if archetypes:
-            verdict = f"💎黄灯+跨界保留(估ES={es}，可留给跨界/后续角色)"
+            verdict = f"💎黄灯+跨界保留(估ES={es}，可留给跨界/后续角色){mod_tag}"
         else:
-            verdict = f"⚠️黄灯观望(估ES={es}，仅当词条高度协同或稀缺套才继续)"
+            verdict = f"⚠️黄灯观望(估ES={es}，仅当词条高度协同或稀缺套才继续){mod_tag}"
     else:
         if has_k8:
             verdict = f"💎单条极值保底(估ES={es}，命中K8极值，建议锁定留作特化散件)"
-        elif scarcity in ("scarce", "unknown") and es >= round(yellow[stage] - 1.0, 1):
-            tag = f"{set_display_name(set_name)}，" if scarcity == "unknown" else ""
-            verdict = f"⚠️稀缺套人工确认({tag}估ES={es}，距+{stage}黄线{yellow[stage]}差<=1.0分，稀缺保护)"
+        elif scarcity in ("scarce", "unknown") and es >= round(yellow[stage] - scarce_tol, 1):
+            tag = f"{set_display_name(set_name, rules=r_wrap)}，" if scarcity == "unknown" else ""
+            verdict = f"⚠️稀缺套人工确认({tag}估ES={es}，距+{stage}黄线{yellow[stage]}差<={scarce_tol}分，稀缺保护){mod_tag}"
         else:
             verdict = _protect_unknown(f"❌红灯止损(估ES={es} < +{stage}黄线{yellow[stage]}，建议{disposal})")
 
@@ -1238,15 +1725,21 @@ def is_p15_high_speed_protected(it: dict, profile: AccountProfile | None = None)
     return spd >= 12 or ref_spd >= slot_cut
 
 
-def is_p15_scarce_slot_protected(it: dict, profile: AccountProfile | None = None) -> bool:
+def is_p15_scarce_slot_protected(
+    it: dict,
+    profile: AccountProfile | None = None,
+    rules: dict[str, Any] | None = None,
+) -> bool:
     """判定 +15 低分装是否属于稀缺套、未知新套装或稀缺缺位保底（如穿透速鞋、全号<=2件部位）。"""
+    b = _get_rules_bundle(rules)
+    r_wrap = {"_compiled_bundle": b}
     set_name = it.get("set", "")
     gear = it.get("gear", "Weapon")
     main_type = (it.get("main") or {}).get("type", "")
-    scarcity = classify_scarcity(set_name, gear, profile=profile)
+    scarcity = classify_scarcity(set_name, gear, profile=profile, rules=r_wrap)
     if scarcity in ("unknown", "scarce"):
         return True
-    if set_name in RELAXED_PLUS0_SETS and gear == "Boots" and main_type == "Speed":
+    if set_name in b["relaxed_plus0_sets"] and gear == "Boots" and main_type == "Speed":
         return True
     return False
 
@@ -1308,7 +1801,11 @@ def audit_inventory(items: list[dict], heroes: list[dict] | None = None) -> dict
                 elif is_p15_scarce_slot_protected(it, profile):
                     lv85_scarce_protected.append(it)
                 else:
-                    lv85_low_cull.append(it)
+                    mod_p = recommend_mod_gem(it)
+                    if mod_p["high_mod_potential"] and mod_p["post_mod_reforged_es"] >= cull_es:
+                        lv85_mid_watch.append(it)
+                    else:
+                        lv85_low_cull.append(it)
             elif cull_es <= ref_es < (cull_es + 5.0) and ref_spd < 12:
                 if locked:
                     lv85_mid_locked_skipped.append(it)
@@ -1390,9 +1887,13 @@ def parse_single_spec(spec: str) -> dict:
         if ":" in pair:
             parts = pair.split(":")
             sk, sv = parts[0].strip(), parts[1].strip()
-            entry = {"type": stat_alias.get(sk, sk), "value": float(sv.rstrip("%"))}
-            if len(parts) >= 3 and parts[2].strip().isdigit():
-                entry["rolls"] = int(parts[2].strip())
+            entry: dict[str, Any] = {"type": stat_alias.get(sk, sk), "value": float(sv.rstrip("%"))}
+            for extra in parts[2:]:
+                tok = extra.strip().lower()
+                if tok.isdigit():
+                    entry["rolls"] = int(tok)
+                elif tok in ("mod", "modified", "m"):
+                    entry["modified"] = True
             subs.append(entry)
 
     raw_main = kv.get("main", "固定攻")
@@ -1443,9 +1944,10 @@ def _ensure_utf8_stdout() -> None:
 
 
 def _print_profile_header(profile: AccountProfile, fribbels_dir: str | None = None) -> None:
-    stage_cn = STAGE_ZH.get(profile.stage, profile.stage)
+    b = _get_rules_bundle()
+    stage_cn = b["stage_zh"].get(profile.stage, profile.stage)
     print(
-        f"规则基线: v{RULE_VERSION} ({GAME_BASELINE}) | 账号练度: {stage_cn}({profile.stage}) | "
+        f"规则基线: v{b['rule_version']} ({b['game_baseline']}) | 账号练度: {stage_cn}({profile.stage}) | "
         f"Lv85+15中位GS={profile.median_gs_85plus_p15} | Lv90={profile.lv90_count}件"
     )
     print(
@@ -1454,13 +1956,14 @@ def _print_profile_header(profile: AccountProfile, fribbels_dir: str | None = No
         f"衣{profile.slot_speed_protect('Armor')}/链{profile.slot_speed_protect('Necklace')}/"
         f"戒{profile.slot_speed_protect('Ring')}"
     )
-    hd = check_herodata_freshness(fribbels_dir)
+    hd = check_herodata_freshness(fribbels_dir, stale_days=b["herodata_stale_days"])
     if hd["found"] or hd["is_stale"]:
         print(f"元数据核验: {hd['message']}")
 
 
 def run_eval(json_path: str | None, single: str = "", stage: str = "mid_late") -> int:
     _ensure_utf8_stdout()
+    b = _get_rules_bundle()
     if single:
         prof = AccountProfile.for_stage(stage)
         it = parse_single_spec(single)
@@ -1472,7 +1975,7 @@ def run_eval(json_path: str | None, single: str = "", stage: str = "mid_late") -
         )
         lock_tag = " [🔒已锁]" if res["locked"] else ""
         print(
-            f"单件评估 [v{RULE_VERSION}/{GAME_BASELINE}/{STAGE_ZH.get(prof.stage, prof.stage)}] | "
+            f"单件评估 [v{b['rule_version']}/{b['game_baseline']}/{b['stage_zh'].get(prof.stage, prof.stage)}] | "
             f"{lv_label}+{it['enhance']} {RANK_ZH.get(it['rank'], it['rank'])} "
             f"{set_display_name(it['set'])}{GEAR_ZH.get(it['gear'], it['gear'])}{lock_tag}"
         )
@@ -1483,6 +1986,11 @@ def run_eval(json_path: str | None, single: str = "", stage: str = "mid_late") -
             print(f"  决策: {res['verdict']}")
         if res["archetypes"]:
             print(f"  跨界保底命中: {'；'.join(res['archetypes'])}")
+        mp = res.get("mod_potential") or {}
+        if mp.get("suggestion"):
+            print(f"  变换石分析: {mp['suggestion']}")
+            if mp.get("recommended"):
+                print(f"  联动建议: {mp['fribbels_hint']}")
         return 0
 
     src = _require_export_json(json_path)
@@ -1666,6 +2174,17 @@ def run_analyze(json_path: str | None, fribbels_dir: str | None = None, top_n: i
         owner_cn = cn(owner["name"]) if owner else ("装备保管箱" if is_in_storage(i) else "背包闲置")
         print(f"  {set_display_name(i['set'])}{GEAR_ZH.get(i['gear'], i['gear'])} GS={i['_gs']:4.1f} 速={int(i['_spd']):2d} <- {owner_cn}")
 
+    mod_cands = recommend_mod_candidates(items, min_enhance=15)
+    print(f"\n--- Top 待转换 +15 极品清单（上级变换石；建议联动 fribbels_optimize(use_substat_mods=True)）: 共 {len(mod_cands)} 件，展示前 {min(10, len(mod_cands))} 件 ---")
+    for i, mp in mod_cands[:10]:
+        owner = hero_by_id.get(str(i.get("ingameEquippedId", "")))
+        owner_cn = cn(owner["name"]) if owner else ("装备保管箱" if is_in_storage(i) else "背包闲置")
+        print(
+            f"  Lv{i['_eff_lv']}+15 {set_display_name(i['set'])}{GEAR_ZH.get(i['gear'], i['gear'])} "
+            f"有效GS {mp['pre_mod_effective_gs']}->{mp['post_mod_effective_gs']}(+{mp['effective_gs_gain']}) "
+            f"[{mp['source_stat_zh']}({mp['source_rolls']}跳)->{mp['target_stat_zh']}] <- {owner_cn}"
+        )
+
     if herodata:
         unbuilt_ml5 = []
         for h in heroes:
@@ -1674,4 +2193,61 @@ def run_analyze(json_path: str | None, fribbels_dir: str | None = None, top_n: i
                 unbuilt_ml5.append(cn(h["name"]))
         if unbuilt_ml5:
             print(f"\n--- 未穿装光暗 5★ ({len(unbuilt_ml5)}): {'、'.join(sorted(set(unbuilt_ml5)))} ---")
+    return 0
+
+
+def run_mod(
+    json_path: str | None,
+    single: str = "",
+    fribbels_dir: str | None = None,
+    top_n: int = 15,
+    min_enhance: int = 15,
+) -> int:
+    """属性变换石（上级变换石）单件分析或全号 Top 待转换极品榜单。"""
+    _ensure_utf8_stdout()
+    b = _get_rules_bundle()
+    if single:
+        it = parse_single_spec(single)
+        mp = recommend_mod_gem(it)
+        print(
+            f"属性变换石分析 [v{b['rule_version']}/{b['game_baseline']}] | "
+            f"Lv{effective_level(it)}+{it['enhance']} {RANK_ZH.get(it['rank'], it['rank'])} "
+            f"{set_display_name(it['set'])}{GEAR_ZH.get(it['gear'], it['gear'])}"
+        )
+        print(
+            f"  变换前有效GS={mp['pre_mod_effective_gs']} -> 变换后预期有效GS={mp['post_mod_effective_gs']} "
+            f"(增益 {mp['effective_gs_gain']:+.1f}) | 跳数分级={mp['tier_label'] or mp['tier']}"
+        )
+        if mp["locked_to_modified_slot"]:
+            print(f"  槽位约束: 已存在 modified 词条，锁定仅可重洗「{mp['source_stat_zh']}」")
+        print(f"  建议: {mp['suggestion']}")
+        if mp["warning"]:
+            print(f"  风险提示: {mp['warning']}")
+        print(f"  配装联动: {mp['fribbels_hint']}")
+        return 0
+
+    src = _require_export_json(json_path)
+    with open(src, encoding="utf-8") as f:
+        d = json.load(f)
+    _, zh_map = load_fribbels_meta(fribbels_dir)
+    cn = lambda name: zh_map.get(name, name)
+    heroes = d.get("heroes", [])
+    items = d.get("items", [])
+    hero_by_id = {str(h.get("id")): h for h in heroes}
+    cands = recommend_mod_candidates(items, min_enhance=min_enhance)
+
+    print(
+        f"=== 属性变换石 Top 待转换装备清单 ({os.path.basename(src)}, +{min_enhance} 及以上) ==="
+    )
+    print(f"规则基线: v{b['rule_version']} ({b['game_baseline']}) | 符合推荐条件: {len(cands)} 件，展示前 {min(top_n, len(cands))} 件")
+    for it, mp in cands[:top_n]:
+        owner = hero_by_id.get(str(it.get("ingameEquippedId", "")))
+        owner_cn = cn(owner["name"]) if owner else ("装备保管箱" if is_in_storage(it) else "背包闲置")
+        hp_tag = " [💎高潜能]" if mp["high_mod_potential"] else ""
+        print(
+            f"  Lv{effective_level(it)}+{it['enhance']:2d} {set_display_name(it['set'])}{GEAR_ZH.get(it['gear'], it['gear'])}{hp_tag} "
+            f"有效GS {mp['pre_mod_effective_gs']}->{mp['post_mod_effective_gs']}(+{mp['effective_gs_gain']}) | "
+            f"{mp['suggestion']} <- {owner_cn}"
+        )
+    print("提示: 实际换装优化时，请联动调用 fribbels_optimize(use_substat_mods=True) 自动搜索最优变换石组合。")
     return 0
