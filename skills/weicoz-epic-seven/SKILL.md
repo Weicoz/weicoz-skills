@@ -1,6 +1,6 @@
 ---
 name: weicoz-epic-seven
-version: 1.0.2
+version: 1.0.3
 description: >-
   《第七史诗》（Epic Seven）国际服一站式运维、配装分析、强化止损与安全清包总入口：
   支持 Windows 内置 pktmon 兼容虚拟网卡代理抓包导出最新全量英雄与装备 JSON（零 Npcap）、
