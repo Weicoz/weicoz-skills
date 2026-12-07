@@ -1,0 +1,79 @@
+---
+name: weicoz-epic-seven
+version: 1.0.0
+description: >-
+  《第七史诗》（Epic Seven）国际服一站式运维、配装分析、强化止损与安全清包总入口：
+  支持 Windows 内置 pktmon 兼容虚拟网卡代理抓包导出最新全量英雄与装备 JSON（零 Npcap）、
+  全简体中文账号体检与一速上限推算、+0/+3/+6/+9/+12 双轨强化止损与 K1–K8 跨界角色保底评估、
+  以及基于 ADB + 像素熔断的背包/仓库安全清仓。
+  用于处理《第七史诗》配装采数、账号诊断、装备强化决策、清背包/清仓库、以及路由攻略问答与挂机工具协作。
+---
+
+# 《第七史诗》统一操作与配装决策 SOP
+
+一句话：所有《第七史诗》非挂机类操作（抓包采数、全中文账号体检、强化止损评估、安全清包/清仓库、攻略路由）统一走本 Skill；长时间无人值守刷本与剧情连推转交挂机工具（如 AutoEpicSeven），保持零耦合。
+
+## 0. 能力矩阵与职责路由
+
+| 需求类型 | 执行入口 | 说明 |
+| :--- | :--- | :--- |
+| 实时抓包导最新英雄/装备 JSON | `scripts/e7_cli.py capture` | Windows 内置 `pktmon` 直连 TUN/物理网卡抓 TCP `3333/5222` 经 Fribbels 接口解码，兼容代理且无需装 Npcap |
+| 全中文账号体检、一速上限、闲置极品与重铸清单 | `scripts/e7_cli.py analyze` | 自动加载 Fribbels 简体中文译名表，输出全中文英雄/套装诊断，严格划出 PvE 保护名单 |
+| `+0/+3/+6/+9/+12` 强化止损与 K1–K8 跨界保底 | `scripts/e7_cli.py eval` | 批量扫描未满级装备，或 `--single` 1 秒评估单件刚强化的胚子去留；规则详见 `references/enhance-rules.md` |
+| 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 统计旧等级无高速 `+15`、低分 `+15` 与待强赌速红/紫胚 |
+| 背包 / 装备保管箱（仓库）安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 纯 ADB 调用游戏原生「快速选择」，内置蓝光页签熔断与复选框像素回读校验，默认 `--dry-run` |
+| 版本更新、卡池、活动、玩法机制问答 | 委派 `weicoz-game-guide` | 维护与查阅游戏攻略库（主源 + 2–3 交叉源），不把过时攻略当当前结论 |
+| 长时间无人值守刷本 / 剧情推进 / 秘密商店连刷 | 转交本机挂机工具（如 AutoEpicSeven） | 涉及长时间状态机循环与定时调度的任务不塞进本 Skill |
+
+## 1. 环境变量约定（全部外置，零硬编码）
+
+所有本机路径与设备参数通过环境变量或 CLI 参数注入（模板见仓库 `.env.example`）：
+
+- `E7_ADB_PATH`：模拟器 `adb.exe` 路径（未设时尝试 PATH 中的 `adb`）
+- `E7_ADB_SERIAL`：ADB 设备序列号（如 `127.0.0.1:<adb-port>`）
+- `E7_PACKAGE_NAME`：游戏包名（国际服默认 `com.stove.epic7.google`）
+- `E7_PKTMON_COMP_ID`：Windows `pktmon comp list` 中游戏流量经过的网卡组件 ID（如 TUN 虚拟网卡 ID，留空时可先运行 `capture --list-nics` 查询）
+- `E7_FRIBBELS_DIR`：Fribbels 安装目录（用于自动读取 `data/py`、`data/cache/herodata.json` 与 `data/locales/zh/translation.json`）
+- `E7_EXPORT_JSON`：最新实时导出 JSON 的默认读写路径
+- `E7_LOG_DIR`：清包预演截图与日志目录（默认当前目录下 `e7_logs/`）
+- `E7_FRIBBELS_API_URL`：可选，Fribbels 解包接口地址（默认官方公开端点）
+
+## 2. 常用命令速查
+
+```powershell
+$CLI = "<skill-dir>\scripts\e7_cli.py"
+
+# 1) 查本机网卡组件 ID 并实时抓包导出最新全量 JSON（兼容虚拟网卡代理，需管理员终端）
+python "$CLI" capture --list-nics
+python "$CLI" capture --comp-id <ID> --out "<path-to-export.json>"
+
+# 2) 全中文账号体检（英雄池、光暗5★、一速上限、背包闲置极品、优先重铸清单）
+python "$CLI" analyze --json "<path-to-export.json>"
+
+# 3) +0/+3/+6/+9/+12 强化止损与 K1–K8 跨界保底评估（批量 / 单件即时问诊）
+python "$CLI" eval --json "<path-to-export.json>"
+python "$CLI" eval --single "lv=85 rank=红 enh=9 set=毁灭套 gear=衣服 main=固定防 subs=生命%:22,防御%:12,暴击伤害%:14,效果抗性%:8"
+
+# 4) 背包旧 +15 与好胚结构审计
+python "$CLI" audit --json "<path-to-export.json>"
+
+# 5) 背包 / 装备保管箱安全清仓（默认 --dry-run 仅预选截屏；核对无误后加 --execute）
+python "$CLI" clean-bag --dry-run
+python "$CLI" clean-bag --execute --action extract
+python "$CLI" clean-vault --dry-run
+python "$CLI" clean-vault --execute --action extract
+```
+
+> 提示：若需使用复选框像素回读与左侧页签蓝光熔断，建议使用安装有 `Pillow` 的 Python 环境（如本机挂机工具自带的虚拟环境）运行。
+
+## 3. 核心红线（执行必守）
+
+1. **绝不用旧导出档冒充当前现状**：动手分析前先核对 JSON 文件修改时间；若明显过期，先用 `capture` 实时抓最新数据。
+2. **全简体中文输出**：向用户汇报英雄名、套装名、部位名与属性名时，一律使用游戏内官方简体中文名（可附常用简称），不得只丢英文名。
+3. **PvE 现役讨伐/远征编队保护**：拆装或收拢装备前必须划出 PvE 保护名单，详见 `references/pve-safety.md`；未确认某角色是否在现役讨伐/远征队时，默认不拆其装备。
+4. **清理不可逆操作二次防呆**：
+   - `clean-bag` / `clean-vault` 默认 `--dry-run`，不删除任何装备；
+   - `--execute` 未传 `--confirm-xy` 时强制停在游戏二次确认弹窗等待核对；
+   - 严禁未经确认在「自动选择」里勾选 `Lv.85` / `Lv.86+` 或取消保护异界传说装；
+   - 处理旧等级 `+13~15` 装前，必须先按速度降序锁定高速度旧装与高分旧装。
+5. **拒绝多图上下文膨胀**：批量巡检多张游戏截图时，优先用本地 OCR 或轻量只读子代理提取纯文本，严禁往主会话堆叠大量高清 PNG。
