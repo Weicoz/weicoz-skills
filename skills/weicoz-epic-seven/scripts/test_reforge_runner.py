@@ -339,6 +339,154 @@ class TestReforgeRunner(unittest.TestCase):
             self.assertEqual(ab_data["status"], "aborted")
             self.assertEqual(ab_data["error"]["code"], "THRESHOLD_VIOLATION")
 
+    def test_real_ui_export_plan_end_to_end_and_rejects_wrong_same_slot(self) -> None:
+        # 终审 P1 回归：export 推导的 must_tokens 严禁出现缩写/套装名，且 100% 命中实机预览与确认弹窗
+        real_helmet_preview = (
+            "道具等级 | 85 | v | 90 | 生命值 | 2,700 | 2,835 | 防御力 | 5% | 6% | "
+            "暴击伤害 | 7% | 8% | 速度(3) | 16 | 19 | 效果命中 (2) | 21% | 25% | 装备分数 | 91 | 104"
+        )
+        real_helmet_popup = (
+            "重铸后的装备无法恢复 只能重铸1次 道具等级 85 90 生命值 2,700 2,835 "
+            "防御力 5% 6% 暴击伤害 7% 8% 速度 16 19 效果命中 21% 25% 装备分数 91 104"
+        )
+        real_weapon_preview = (
+            "道具等级 | 85 | v | 90 | 攻击力 | 500 | 525 | 速度(3) | 16 | 19 | "
+            "暴击率(1) | 10% | 12% | 暴击伤害(1) | 14% | 17% | 攻击力 | 8% | 9% | 装备分数 | 88 | 101"
+        )
+        decoy_helmets = [
+            (
+                "道具等级 | 85 | v | 90 | 生命值 | 2,700 | 2,835 | 防御力 | 8% | 9% | "
+                "暴击伤害 | 14% | 17% | 速度(2) | 12 | 15 | 效果命中(1) | 13% | 16% | 装备分数 | 86 | 97"
+            ),
+            (
+                "道具等级 | 85 | v | 90 | 生命值 | 2,700 | 2,835 | 防御力 | 5% | 6% | "
+                "暴击伤害 | 7% | 8% | 速度(3) | 16 | 19 | 效果命中 (1) | 14% | 17% | 装备分数 | 84 | 96"
+            ),
+            (
+                "道具等级 | 85 | v | 90 | 生命值 | 2,700 | 2,835 | 攻击力 | 16% | 19% | "
+                "效果命中 (2) | 21% | 25% | 暴击伤害 (2) | 18% | 22% | 暴击率 | 6% | 7% | 装备分数 | 90 | 102"
+            ),
+        ]
+        prev_parsed = rr.parse_reforge_preview(real_helmet_preview)
+        self.assertEqual(prev_parsed["level_before"], 85)
+        self.assertEqual(prev_parsed["level_after"], 90)
+        self.assertEqual(prev_parsed["es_before"], 91.0)
+        self.assertEqual(prev_parsed["es_after"], 104.0)
+        self.assertEqual(prev_parsed["spd_before"], 16)
+        self.assertEqual(prev_parsed["spd_after"], 19)
+
+        helmet_item = {
+            "id": "real-counter-helm",
+            "set": "CounterSet",
+            "gear": "Helmet",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 15,
+            "main": {"type": "Health", "value": 2700},
+            "substats": [
+                {"type": "DefensePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+                {"type": "Speed", "value": 16, "rolls": 4},
+                {"type": "EffectivenessPercent", "value": 21, "rolls": 3},
+            ],
+        }
+        weapon_item = {
+            "id": "real-speed-weapon",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 15,
+            "main": {"type": "Attack", "value": 500},
+            "substats": [
+                {"type": "Speed", "value": 16, "rolls": 4},
+                {"type": "CriticalHitChancePercent", "value": 10, "rolls": 2},
+                {"type": "CriticalHitDamagePercent", "value": 14, "rolls": 2},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+            ],
+        }
+        forbidden_tokens = {
+            "固定攻", "固定血", "固定防", "攻击%", "生命%", "防御%",
+            "暴击率%", "暴击伤害%", "效果命中%", "效果抗性%", "反击套", "速度套",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            exp_helm = os.path.join(td, "exp_helm.json")
+            with open(exp_helm, "w", encoding="utf-8") as f:
+                json.dump({"heroes": [], "items": [helmet_item]}, f, ensure_ascii=False)
+            plan_helm = rr.build_reforge_plan_from_export(exp_helm)
+            self.assertEqual(len(plan_helm), 1)
+            toks_h = plan_helm[0]["must_tokens"]
+            self.assertEqual(toks_h, ["生命值", "16", "19", "21%"])
+            self.assertTrue(forbidden_tokens.isdisjoint(toks_h))
+
+            # _normalize_plan_target 不带 must_tokens 时同样用 STAT_UI_ZH 推导，禁止套装名凑数
+            norm_h = rr._normalize_plan_target(
+                {k: v for k, v in plan_helm[0].items() if k != "must_tokens"},
+                0,
+            )
+            self.assertEqual(norm_h["must_tokens"], ["生命值", "16", "19", "21%"])
+            with self.assertRaises(rr.ReforgeSafetyError) as ctx_only_set_main:
+                rr._normalize_plan_target(
+                    {"hunt": "wyvern", "set": "SpeedSet", "gear": "Weapon", "main": "Attack"},
+                    0,
+                )
+            self.assertEqual(ctx_only_set_main.exception.code, "PLAN_CONFLICT")
+
+            # 1) 同部位仅含 3 件干扰装备时严禁命中且 0 确认点击
+            drv_decoy_only = FakeReforgeDriver(
+                cards_by_hunt_slot={("banshee", "Helmet"): decoy_helmets, ("manifest", "Helmet"): []},
+                essence_by_hunt={"banshee": 1200, "manifest": 1200},
+                gold=3000000,
+            )
+            rep_decoy = rr.ReforgeStateMachine(
+                plan_helm, drv_decoy_only, dry_run=False, poll_interval_s=0.0,
+            ).run()
+            self.assertEqual(rep_decoy["executed_count"], 0)
+            self.assertEqual(len(rep_decoy["skipped_not_found"]), 1)
+            self.assertNotIn(rr.REFORGE_COORDS["confirm_btn"], [xy for xy, _ in drv_decoy_only.taps])
+
+            # 2) 干扰装备 + 真实反击套头盔 OCR + 真实确认弹窗 -> 精准跳过 3 干扰件并完成重铸
+            drv_helm_ok = FakeReforgeDriver(
+                cards_by_hunt_slot={("banshee", "Helmet"): decoy_helmets + [real_helmet_preview]},
+                essence_by_hunt={"banshee": 1200},
+                gold=3000000,
+                popup_override=real_helmet_popup,
+            )
+            rep_helm = rr.ReforgeStateMachine(
+                plan_helm, drv_helm_ok, dry_run=False, poll_interval_s=0.0,
+            ).run()
+            self.assertEqual(rep_helm["status"], "completed")
+            self.assertEqual(rep_helm["executed_count"], 1)
+            self.assertEqual(rep_helm["executed"][0]["id"], "real-counter-helm")
+            self.assertEqual(rep_helm["executed"][0]["es_after"], 104.0)
+            self.assertEqual(rep_helm["executed"][0]["spd_after"], 19)
+            self.assertEqual(rep_helm["executed"][0]["essence_after"], 1000)
+            self.assertEqual(rep_helm["executed"][0]["gold_after"], 2650000)
+
+            # 3) 多装备（反击套头盔 + 速度套武器）联调验证
+            exp_both = os.path.join(td, "exp_both.json")
+            with open(exp_both, "w", encoding="utf-8") as f:
+                json.dump({"heroes": [], "items": [helmet_item, weapon_item]}, f, ensure_ascii=False)
+            plan_both = rr.build_reforge_plan_from_export(exp_both)
+            self.assertEqual(len(plan_both), 2)
+            for tgt in plan_both:
+                self.assertTrue(forbidden_tokens.isdisjoint(tgt["must_tokens"]))
+                self.assertGreaterEqual(len(tgt["must_tokens"]), 2)
+            drv_both = FakeReforgeDriver(
+                cards_by_hunt_slot={
+                    ("banshee", "Helmet"): decoy_helmets + [real_helmet_preview],
+                    ("wyvern", "Weapon"): [real_weapon_preview],
+                },
+                essence_by_hunt={"banshee": 1200, "wyvern": 1200},
+                gold=5000000,
+            )
+            rep_both = rr.ReforgeStateMachine(
+                plan_both, drv_both, dry_run=False, poll_interval_s=0.0,
+            ).run()
+            self.assertEqual(rep_both["status"], "completed")
+            self.assertEqual(rep_both["executed_count"], 2)
+            self.assertEqual({e["id"] for e in rep_both["executed"]}, {"real-counter-helm", "real-speed-weapon"})
+
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("reforge_runner.py", "test_reforge_runner.py"):
             path = os.path.join(SCRIPT_DIR, fname)

@@ -105,21 +105,48 @@ SET_TO_HUNT: dict[str, str] = {
     "PursuitSet": "otherworld",
 }
 
+# 游戏实机重铸预览区与确认弹窗官方简体中文属性全称（严禁使用 ge.STAT_ZH 缩写）
+STAT_UI_ZH: dict[str, str] = {
+    "Attack": "攻击力",
+    "AttackPercent": "攻击力",
+    "Health": "生命值",
+    "HealthPercent": "生命值",
+    "Defense": "防御力",
+    "DefensePercent": "防御力",
+    "Speed": "速度",
+    "CriticalHitChancePercent": "暴击率",
+    "CriticalHitDamagePercent": "暴击伤害",
+    "EffectivenessPercent": "效果命中",
+    "EffectResistancePercent": "效果抗性",
+}
+_UI_STAT_VALUES: frozenset[str] = frozenset(STAT_UI_ZH.values())
+_PCT_STATS: frozenset[str] = frozenset({
+    "AttackPercent",
+    "HealthPercent",
+    "DefensePercent",
+    "CriticalHitChancePercent",
+    "CriticalHitDamagePercent",
+    "EffectivenessPercent",
+    "EffectResistancePercent",
+})
+
 _ESSENCE_RE = re.compile(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)")
 _GOLD_RE = re.compile(r"(\d[\d,]{3,})")
+_THOUSAND_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))")
 _LEVEL_ARROW_RE = re.compile(
-    r"(?:Lv\.?|道具等级|装备等级)\s*(?<!\d)(\d{2})(?!\d)\s*(?:->|→|▶|>)\s*(?:Lv\.?\s*)?(\d{2})(?!\d)",
-    re.IGNORECASE,
-)
-_LEVEL_LABEL_RE = re.compile(
-    r"(?:道具等级|装备等级|Lv\.?)\s*(?<!\d)85(?!\d)\s{1,8}(?:Lv\.?\s*)?(?<!\d)90(?!\d)",
+    r"(?:Lv\.?|道具等级|装备等级)[\s|｜:：]*(?<!\d)(\d{2})(?![\d%％])"
+    r"(?:[\s|｜]*(?:->|→|▶|>>?|»|[vV])[\s|｜]*|[\s|｜]+)(?:Lv\.?\s*)?(\d{2})(?![\d%％])",
     re.IGNORECASE,
 )
 _SCORE_ARROW_RE = re.compile(
-    r"(?:装备分数|分数|ES)\s*[:：]?\s*(?<!\d)(\d{2,3})(?!\d)\s*(?:->|→|▶|>)\s*(?<!\d)(\d{2,3})(?!\d)",
+    r"(?:装备分数|分数|ES)[\s|｜:：]*(?<!\d)(\d{2,3})(?![\d%％])"
+    r"(?:[\s|｜]*(?:->|→|▶|>>?|»|[vV])[\s|｜]*|[\s|｜]+)(?<!\d)(\d{2,3})(?![\d%％])",
     re.IGNORECASE,
 )
-_SPD_ARROW_RE = re.compile(r"速度\s*(?<!\d)(\d{1,2})(?!\d)\s*(?:->|→|▶|>)\s*(?<!\d)(\d{1,2})(?!\d)")
+_SPD_ARROW_RE = re.compile(
+    r"速度(?:\s*[（(]\s*\d\s*[)）])?[\s|｜:：]*(?<!\d)(\d{1,2})(?![\d%％])"
+    r"(?:[\s|｜]*(?:->|→|▶|>>?|»|[vV])[\s|｜]*|[\s|｜]+)(?<!\d)(\d{1,2})(?![\d%％])"
+)
 
 
 class ReforgeSafetyError(RuntimeError):
@@ -173,18 +200,110 @@ def _compact_text(text: str) -> str:
     return re.sub(r"\s+", "", str(text or ""))
 
 
+def _strip_thousand_commas(text: str) -> str:
+    return _THOUSAND_COMMA_RE.sub("", str(text or ""))
+
+
 def _token_in_text(token: str, raw_text: str, compact_text: str) -> bool:
-    """带数字边界保护的 token 匹配，杜绝 95 命中 950 或 17 命中 170。"""
-    tok = _compact_text(token)
+    """带数字与百分号边界保护的 token 匹配，杜绝 95 命中 950 或 16 命中 16%/160。"""
+    tok = _strip_thousand_commas(_compact_text(token))
     if not tok:
         return False
     if not re.search(r"\d", tok):
         return tok in compact_text
+    raw_norm = _strip_thousand_commas(raw_text)
+    compact_norm = _strip_thousand_commas(compact_text)
     esc = re.escape(tok).replace(r"\%", r"[%％]").replace("％", r"[%％]")
     prefix = r"(?<!\d)" if tok[0].isdigit() else ""
-    suffix = r"(?!\d)" if tok[-1].isdigit() else ""
+    suffix = r"(?![\d%％])" if tok[-1].isdigit() else ""
     pat = re.compile(f"{prefix}{esc}{suffix}")
-    return bool(pat.search(raw_text) or pat.search(compact_text))
+    return bool(pat.search(raw_norm) or pat.search(compact_norm))
+
+
+def _format_ui_stat_value(stat_type: str, value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    try:
+        fv = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(fv) or fv <= 0:
+        return ""
+    iv = int(round(fv))
+    return f"{iv}%" if stat_type in _PCT_STATS else str(iv)
+
+
+def _derive_ui_must_tokens(
+    *,
+    main_type: str = "",
+    main_value: Any = None,
+    substats: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    reforged_spd: int = 0,
+    reforged_es: float = 0.0,
+    spd_rolls_known: bool = False,
+    max_tokens: int = 4,
+) -> list[str]:
+    """按实机重铸预览区与确认弹窗原文推导 must_tokens（禁用缩写与套装名）。"""
+    candidates: list[str] = []
+
+    def _add(tok: str) -> None:
+        clean = str(tok or "").strip()
+        if clean and clean not in candidates:
+            candidates.append(clean)
+
+    main_ui = STAT_UI_ZH.get(main_type, main_type if main_type in _UI_STAT_VALUES else "")
+    if main_ui:
+        _add(main_ui)
+
+    valid_subs = [s for s in substats if isinstance(s, dict) and str(s.get("type", "") or "").strip()]
+
+    def _sub_rank(sub: dict[str, Any]) -> tuple[int, int, float]:
+        st = str(sub.get("type", ""))
+        val = float(sub.get("value", 0) or 0)
+        rolls = int(sub.get("rolls", 0) or 0)
+        is_spd = 1 if st == "Speed" and val >= 8 else 0
+        norm_val = val * 2.0 if st == "Speed" else (val if st in _PCT_STATS else val / 10.0)
+        return (is_spd, rolls, norm_val)
+
+    ranked_subs = sorted(valid_subs, key=_sub_rank, reverse=True)
+    spd_sub = next((s for s in ranked_subs if s.get("type") == "Speed"), None)
+    if spd_sub is not None:
+        spd_before_tok = _format_ui_stat_value("Speed", spd_sub.get("value"))
+        if spd_before_tok:
+            _add(spd_before_tok)
+        cur_spd = int(round(float(spd_sub.get("value", 0) or 0)))
+        if reforged_spd > cur_spd and (spd_rolls_known or spd_sub.get("rolls") is not None):
+            _add(str(int(reforged_spd)))
+
+    for sub in ranked_subs:
+        if sub is spd_sub:
+            continue
+        val_tok = _format_ui_stat_value(str(sub.get("type", "")), sub.get("value"))
+        if val_tok:
+            _add(val_tok)
+        if len(candidates) >= max_tokens:
+            break
+
+    if len(candidates) < max_tokens:
+        for sub in ranked_subs:
+            st = str(sub.get("type", ""))
+            ui_name = STAT_UI_ZH.get(st, st if st in _UI_STAT_VALUES else "")
+            if ui_name:
+                _add(ui_name)
+            if len(candidates) >= max_tokens:
+                break
+
+    if len(candidates) < max_tokens:
+        main_val_tok = _format_ui_stat_value(main_type, main_value)
+        if main_val_tok:
+            _add(main_val_tok)
+
+    if len(candidates) < 2 and reforged_spd > 0:
+        _add(str(int(reforged_spd)))
+    if len(candidates) < 2 and reforged_es > 0:
+        _add(str(int(round(reforged_es))))
+
+    return candidates[:max(2, max_tokens)]
 
 
 def parse_essence_stock(text: str) -> tuple[int, int]:
@@ -223,8 +342,6 @@ def parse_reforge_preview(text: str) -> dict[str, Any]:
     m_lv = _LEVEL_ARROW_RE.search(raw) or _LEVEL_ARROW_RE.search(compact)
     if m_lv:
         lv_before, lv_after = int(m_lv.group(1)), int(m_lv.group(2))
-    elif _LEVEL_LABEL_RE.search(raw):
-        lv_before, lv_after = 85, 90
     else:
         raise ReforgeSafetyError("PARSE_ERROR", f"无法从预览区确认 85->90 重铸等级: '{raw}'")
     if lv_before != 85 or lv_after != 90:
@@ -280,24 +397,24 @@ def _normalize_plan_target(entry: dict[str, Any], idx: int) -> dict[str, Any]:
         fallback_hunt = "manifest"
     must_tokens = [str(t).strip() for t in (entry.get("must_tokens") or []) if str(t).strip()]
     main_raw = entry.get("main")
-    main_type = str(main_raw.get("type", "") if isinstance(main_raw, dict) else (main_raw or "")).strip()
+    if isinstance(main_raw, dict):
+        main_type = str(main_raw.get("type", "") or "").strip()
+        main_value = main_raw.get("value")
+    else:
+        main_type = str(main_raw or "").strip()
+        main_value = entry.get("main_value")
     subs_list = list(entry.get("substats") or [])
+    ref_spd_val = int(entry.get("reforged_spd", 0) or 0)
+    ref_es_val = float(entry.get("reforged_es", 0.0) or 0.0)
     if not must_tokens:
-        derived: list[str] = []
-        if set_name:
-            derived.append(ge.SET_ZH.get(set_name, set_name))
-        if main_type and main_type in ge.STAT_ZH:
-            derived.append(ge.STAT_ZH[main_type])
-        elif main_type:
-            derived.append(main_type)
-        for sub in subs_list:
-            if isinstance(sub, dict) and sub.get("type") in ge.STAT_ZH:
-                derived.append(ge.STAT_ZH[sub["type"]])
-        seen_tok: set[str] = set()
-        for tok in derived:
-            if tok and tok not in seen_tok:
-                seen_tok.add(tok)
-                must_tokens.append(tok)
+        must_tokens = _derive_ui_must_tokens(
+            main_type=main_type,
+            main_value=main_value,
+            substats=subs_list,
+            reforged_spd=ref_spd_val,
+            reforged_es=ref_es_val,
+            spd_rolls_known=ref_spd_val > 0,
+        )
     if len(must_tokens) < 2:
         raise ReforgeSafetyError(
             "PLAN_CONFLICT",
@@ -369,10 +486,24 @@ def build_reforge_plan_from_export(
         hunt = SET_TO_HUNT.get(sn, "manifest")
         cur_spd = int(ge.spd_sub(it))
         cur_es = float(ge.est_ingame_es(it, rules=rules_obj))
-        mt = str((it.get("main") or {}).get("type", "") or "")
-        must_tokens = [ge.SET_ZH.get(sn, sn)] if sn in ge.SET_ZH else []
-        if mt in ge.STAT_ZH:
-            must_tokens.append(ge.STAT_ZH[mt])
+        main_obj = it.get("main") if isinstance(it.get("main"), dict) else {}
+        mt = str(main_obj.get("type", "") or "")
+        mv = main_obj.get("value")
+        substats_out: list[dict[str, Any]] = []
+        for s in it.get("substats", ()):
+            sub_entry: dict[str, Any] = {"type": s["type"], "value": s["value"]}
+            if s.get("rolls") is not None:
+                sub_entry["rolls"] = int(s["rolls"])
+            substats_out.append(sub_entry)
+        spd_rolls_known = any(s.get("type") == "Speed" and s.get("rolls") is not None for s in substats_out)
+        must_tokens = _derive_ui_must_tokens(
+            main_type=mt,
+            main_value=mv,
+            substats=substats_out,
+            reforged_spd=int(r_spd),
+            reforged_es=round(r_es, 1),
+            spd_rolls_known=spd_rolls_known,
+        )
         plan.append({
             "id": str(it.get("id", f"export-{idx}")),
             "hunt": hunt,
@@ -382,15 +513,13 @@ def build_reforge_plan_from_export(
             "gear": gear,
             "gear_zh": ge.GEAR_ZH.get(gear, gear),
             "main": mt,
+            "main_value": mv,
             "es_before": round(cur_es, 1),
             "reforged_es": round(r_es, 1),
             "spd_before": cur_spd,
             "reforged_spd": int(r_spd),
             "must_tokens": must_tokens,
-            "substats": [
-                {"type": s["type"], "value": s["value"], "rolls": int(s.get("rolls", 1))}
-                for s in it.get("substats", ())
-            ],
+            "substats": substats_out,
         })
         if len(plan) >= max(1, int(limit)):
             break
