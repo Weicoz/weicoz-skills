@@ -12,6 +12,10 @@ import urllib.request
 from typing import Any, Iterable
 
 DEFAULT_FRIBBELS_API = "https://krivpfvxi0.execute-api.us-west-2.amazonaws.com/dev/getItems"
+DEFAULT_BOOT_WAIT_S: int = 18
+DEFAULT_LOBBY_WAIT_S: int = 22
+DEFAULT_MANUAL_WAIT_S: int = 30
+FORCE_STOP_WAIT_S: int = 3
 STAT_MAP = {
     "att_rate": "AttackPercent", "max_hp_rate": "HealthPercent", "def_rate": "DefensePercent",
     "att": "Attack", "max_hp": "Health", "def": "Defense", "speed": "Speed",
@@ -292,13 +296,17 @@ def run_capture(args) -> int:
             ser = args.serial or os.environ.get("E7_ADB_SERIAL", "").strip()
             pkg = args.package or os.environ.get("E7_PACKAGE_NAME", "").strip() or "com.stove.epic7.google"
             base = [adb] + (["-s", ser] if ser else [])
+            boot_wait = getattr(args, "boot_wait", None)
+            boot_wait = DEFAULT_BOOT_WAIT_S if boot_wait is None else int(boot_wait)
+            lobby_wait = getattr(args, "lobby_wait", None)
+            lobby_wait = DEFAULT_LOBBY_WAIT_S if lobby_wait is None else int(lobby_wait)
             subprocess.run(base + ["shell", "am", "force-stop", pkg], capture_output=True)
-            time.sleep(1)
+            time.sleep(FORCE_STOP_WAIT_S)
             launch_cmd = base + ["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]
             subprocess.run(launch_cmd, capture_output=True)
-            time.sleep(args.boot_wait)
+            time.sleep(boot_wait)
             subprocess.run(base + ["shell", "input", "tap", "640", "360"], capture_output=True)
-            time.sleep(args.lobby_wait)
+            time.sleep(lobby_wait)
         else:
             print(f"pktmon 监听中：请在 {args.manual_wait}s 内重登进大厅...")
             time.sleep(args.manual_wait)

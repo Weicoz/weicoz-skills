@@ -26,7 +26,12 @@ from adb_cleaner import (
 from bag_finder import run_find_bag
 from batch_enhancer import run_batch_enhance
 from batch_selector import run_select_batch
-from capture_pktmon import run_capture
+from capture_pktmon import (
+    DEFAULT_BOOT_WAIT_S,
+    DEFAULT_LOBBY_WAIT_S,
+    DEFAULT_MANUAL_WAIT_S,
+    run_capture,
+)
 from equip_runner import run_equip_cli
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
 from reforge_runner import DEFAULT_MIN_ESSENCE_RESERVE, DEFAULT_MIN_REFORGED_ES, DEFAULT_MIN_REFORGED_SPD, run_reforge
@@ -75,7 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--relaunch-adb", action="store_true")
     for f in ("--comp-id", "--pcap", "--out", "--fribbels-dir", "--api-url", "--adb", "--serial", "--package"):
         pc.add_argument(f, default="")
-    for f, d in (("--boot-wait", 14), ("--lobby-wait", 15), ("--manual-wait", 30)):
+    for f, d in (
+        ("--boot-wait", DEFAULT_BOOT_WAIT_S),
+        ("--lobby-wait", DEFAULT_LOBBY_WAIT_S),
+        ("--manual-wait", DEFAULT_MANUAL_WAIT_S),
+    ):
         pc.add_argument(f, type=int, default=d)
     pc.add_argument("--min-heroes", type=int, default=1, help="最小英雄数完整性门禁（默认 1，全量导出推荐 100）")
     pc.add_argument("--expect-lv90-ids", default="", help="期望已重铸为 Lv90 的装备 ID 列表（逗号分隔或文件/JSON 路径）")
@@ -184,7 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     pbe.add_argument("--max-stage", type=int, choices=[3, 6, 9, 12, 15], default=15)
     pbe.add_argument("--stop-on-yellow", action="store_true", help="遇 ⚠️黄灯观望 自动停手（默认已开启，同传时优先于 --allow-yellow）")
     pbe.add_argument("--allow-yellow", action="store_true", help="显式放行 ⚠️黄灯观望 继续强化（默认黄灯自动停手）")
-    for f in ("--adb", "--serial", "--out-dir", "--rules"):
+    for f in ("--adb", "--serial", "--nemu-folder", "--nemu-instance-id", "--out-dir", "--rules"):
         pbe.add_argument(f, default="")
     pbe.add_argument("--audit-log", default="", help="独立审计报告 JSON 输出路径（自动同步生成同名 .md 汇总）")
     pbe.add_argument("--wave-label", default="", help="可选波次归档标签（如 wave2-speed-lv88）")
@@ -220,7 +229,10 @@ def build_parser() -> argparse.ArgumentParser:
     prf.add_argument("--min-spd", type=int, default=DEFAULT_MIN_REFORGED_SPD)
     prf.add_argument("--min-reserve", type=int, default=DEFAULT_MIN_ESSENCE_RESERVE)
     prf.add_argument("--limit", type=int, default=20)
-    for f in ("--adb", "--serial", "--out-dir", "--rules", "--audit-log", "--wave-label"):
+    for f in (
+        "--adb", "--serial", "--nemu-folder", "--nemu-instance-id",
+        "--out-dir", "--rules", "--audit-log", "--wave-label",
+    ):
         prf.add_argument(f, default="")
     prf.add_argument("--dry-run", action="store_true")
     prf.add_argument("--execute", action="store_true")

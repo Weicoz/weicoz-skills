@@ -1,6 +1,6 @@
 ---
 name: weicoz-epic-seven
-version: 1.6.1
+version: 1.7.0
 description: >-
   《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、14 项机械硬门禁审核、全自动零金币换装与 AES/Fribbels 统一驱动入口：
   以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持 pktmon 代理兼容抓包与完整性门禁、
@@ -9,7 +9,7 @@ description: >-
   用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸、多波次配装编排、透明审核确认与实机全自动换装。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.6.1）
+# 《第七史诗》统一操作与配装决策 SOP（v1.7.0）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 
@@ -18,21 +18,22 @@ description: >-
 | 需求类型 | 执行入口 | 说明 |
 | :--- | :--- | :--- |
 | 单一规则真源与跨仓夹具 | `references/gear_rules.json` + `scripts/golden_cases.json` | 规则 `v2.2`：外置全部 ES/GS 权重、套装、11 协同簇、双轨阈值（含 `+9` 非鞋 `>=12` 速、Lv88 单固 `+0` 拦截）、K1–K8（同步享稀缺宽容）、双表上级变换石 `mod_gem`（`reforged`/`unreforged` 1–6 跳）与三档自动整理参数；`gear_eval.load_gear_rules()` 供下游零耦合复用 |
+| 公共高速实机驱动底座 | `scripts/e7_fast_driver.py` | 零硬编码统一驱动底座：`FastScreenCapture`（MuMu 12/15 `nemu_ipc` 11ms 共享内存 BGR 直读，异常平滑降级 `adb_stream`/`adb_pull`）+ `PersistentAdbShell`（持久 `adb shell` 36ms/tap、断线重连、0% 漏点，严禁默认走 MuMu 15 `nemu_ipc` 触控）+ `FastOcrEngine`（`ocr_line`/`ocr_lines`/`find_bright_bands`/`ocr_full` + `wait_until`）+ `has_gold_coin_pixels`；统一赋能 `equip`/`reforge`/`batch-enhance`/`clean-bag`/`clean-vault` |
 | 统一驱动环境体检 | `scripts/e7_cli.py driver-status` | 脱敏探测 `gear_rules.json`、AutoEpicSeven、Fribbels、ADB、MuMu 12 `nemu_ipc` 与 Pillow 就绪状态 |
 | 刷本前同步 AES 安全整理参数 | `scripts/e7_cli.py sync-aes` | 按 `AccountProfile` 阶段生成 `Combat.Combat.RepeatCombat*` JSON；兼容真实两段 `task/data` API 响应并自动透传 `AES_LOCAL_API_TOKEN`；默认 `--dry-run`，`--apply` 经 `E7_AES_CTL` / `E7_AES_API_URL` 推送 |
-| 实时抓包导全量 JSON | `scripts/e7_cli.py capture` | Windows 内置 `pktmon` 抓 TCP `3333/5222` 经 Fribbels 解码，兼容虚拟网卡代理且零 Npcap；补齐 `set_might`→`FervorSet`、`set_weak`→`WeakeningSet`；内置 `--min-heroes`（默认 1，全量推荐 100）与 `--expect-lv90-ids` 机械完整性门禁，防登录段 TCP 丢包解出残包或漏验重铸 |
+| 实时抓包导全量 JSON | `scripts/e7_cli.py capture` | Windows 内置 `pktmon` 抓 TCP `3333/5222` 经 Fribbels 解码，兼容虚拟网卡代理且零 Npcap；默认 `--boot-wait 18` / `--lobby-wait 22` + `force-stop` 后固定等 `3s` 防半开流干扰（支持 CLI 覆盖）；补齐 `set_might`→`FervorSet`、`set_weak`→`WeakeningSet`；内置 `--min-heroes`（默认 1，全量推荐 100）与 `--expect-lv90-ids` 机械完整性门禁 |
 | 全中文账号体检与重铸清单 | `scripts/e7_cli.py analyze` | 全简体中文英雄/套装诊断、一速上限、闲置极品与统一口径重铸清单（`estimate_reforged_lv90` + `AccountProfile` 零差异对齐 Fribbels），划出 PvE 保护名单 |
 | `+0~+15` 强化止损与 K1–K8 保底 | `scripts/e7_cli.py eval` | 批量复用 `evaluate_batch()`（位掩码 + 查表 O(1) 协同匹配）与 `AccountProfile` 校准、Lv85+15 重铸后评估、变换石潜能与稀缺保护，或 `--single [--stage early\|mid_late\|endgame]` 单件评估；细则见 `references/enhance-rules.md` |
 | 属性变换石潜能与 Top 改词条清单 | `scripts/e7_cli.py mod` | 区分 Lv90 重铸档与 Lv88/Lv85 未重铸档（均值 0.50、1–6 跳），严守禁洗速度、套装核心定位、扣源词条净收益门槛、已改装重洗门槛与 **库存预留底线 `min_reserve`**（默认留 2、速度留 3，严禁清零），联动 `fribbels_optimize(use_substat_mods=True)` |
 | 声明式多波次配装编排器 | `scripts/e7_cli.py regear-plan` + `scripts/regear_pipeline.py` | 声明式策略 JSON（模板 `references/regear-policy-template.json`）驱动：只读导出禁覆写 `autosave.json` → 波次顺序求解（`prefer_original_if_untouched`/`keep_if_worse`/`exclude_sets`/`pure_bag_only`/`max_item_gs`/0 保管箱/锁定 PvE 零改动断言）→ Phase B 严格后置 12 星座 60 槽祝福高分衣架自动填槽 → Step 6 严格 `totGS>=0` 定位契合变换石筛出 → 自动跑 14 项机械硬门禁，默认 `--dry-run` |
 | 配装 14 项机械硬门禁与透明审核报告 | `scripts/e7_cli.py regear-report` + `scripts/regear_report.py` | 0 Token 秒级执行 14 项机械硬门禁（0 冲突、PvE/3★4★ 保护、波次隔离、暴击/机制红线、主力低级装、高分闲置、Step 6 `KIT_PROTECTED_SOURCES`+`totGS>=0`+源/改/重复校验、保管箱 0 取出/护盾/纯背包隔离、机制套装硬冲突、5 系星座属性与克制暴击、12 星座 60 槽祝福 ES 重算、高分极品流向仓管与主力反降级/残留 Lv85 告警、`verdict=PASS\|NEEDS_FIX` 与 `--strict-exit`），输出 Orca/浏览器双兼容交互式 HTML 审核报告；SOP 见 `references/regear-review-checklist.md` |
-| 高性能实机全自动换装状态机 | `scripts/e7_cli.py equip` + `scripts/equip_runner.py` | 1280×720 简中高性能引擎（`nemu_ipc` 11ms 内存直读 + 持久 `adb shell` 36ms 触控 + `ocr_single_line` 10ms 单行区 + 左卡 0.2ms 亮带切行批量 `ocr_lines`）：零惯性 Tap-to-Advance 英雄轮盘 + 100% 召回小桶 `(1100,335)` 单步标题栏兜底（含全星级回退与别名容错）+ `enter_s` 防截断/防误触优化（实机 `Belian` `enter_s=2.67s`/`41.11s`、`Yulha` `bucket_walk` 6/6 槽）→ 状态化六重筛选（同套装跳过、主/副单选自动关闭+视觉关闭等待、`3->k` 逆序清 `All` 防左移、`best_minimal_subs` 最小副属性子集）；三重零风险硬门禁（任一槽失败重置退出、确认按钮 OCR+金币图标像素双锁 0 金币与确认前后金币差校验、双格式 checkpoint + 分阶段耗时），默认 `--dry-run` |
+| 高性能实机全自动换装状态机 | `scripts/e7_cli.py equip` + `scripts/equip_runner.py` | 1280×720 简中高性能引擎（全面复用 `e7_fast_driver.py`：`nemu_ipc` 11ms 内存直读 + 持久 `adb shell` 36ms 触控 + `ocr_line` 10ms 单行区 + 左卡 0.2ms 亮带切行批量 `ocr_lines`）：零惯性 Tap-to-Advance 英雄轮盘 + 100% 召回小桶 `(1100,335)` 单步标题栏兜底（含全星级回退与别名容错）+ `enter_s` 防截断/防误触优化（实机 74/74 英雄、357 槽、0 金币、0 失败）→ 状态化六重筛选；三重零风险硬门禁与双格式 checkpoint，默认 `--dry-run` |
 | 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 区分已穿戴旧 `+15`（零占格衣架默认保留不拆卖）与背包无主低分 `+15`（优先梯次下放，溢出才可选出售）、Lv90 重铸预估、K8 `+15` 保底、`<=Lv84` 旧装全覆盖、`locked`/`l` 锁保护、UI 碰撞告警、未知新套装兜底与 `herodata.json` 时效提醒 |
-| 背包 / 装备保管箱安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 支持 MuMu 12 `nemu_ipc` 共享内存截屏（自动降级 `adb_stream` → `adb_pull`）+ `mCurrentFocus`/`mFocusedApp` 前台校验 + `1280x720` 校验 + 蓝光页签/保管箱视觉熔断 + 复选框二次回读 + `--confirm-xy` 范围校验 + `--stage` 动态读真源，默认 `--dry-run`；清包前须先锁紫+0 绿灯/稀缺边缘/未知新套（详见 `references/invariants-proof-report.md` I8） |
+| 背包 / 装备保管箱安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 统一复用 `e7_fast_driver.py` 共享内存截屏（自动降级 `adb_stream` → `adb_pull`）与持久 `adb shell` 触控 + `mCurrentFocus`/`mFocusedApp` 前台校验 + `1280x720` 校验 + 蓝光页签/保管箱视觉熔断 + 复选框二次回读 + `--confirm-xy` 范围校验 + `--stage` 动态读真源，默认 `--dry-run`；清包前须先锁紫+0 绿灯/稀缺边缘/未知新套（详见 `references/invariants-proof-report.md` I8） |
 | 背包内置筛选与详细视图找装 | `scripts/e7_cli.py find-bag` + `scripts/bag_finder.py` | 导出 1280×720 实机标定筛选坐标、详细视图 4×4 网格几何与 `references/stat_icons/*.png` 8 大属性 `17×17` 灰度模板（OpenCV/NumPy/纯标准库 ZNCC，不达阈值 Fail-Closed 返回 `UNKNOWN` 回读右侧中文卡），默认 `--dry-run` |
-| 原生「批量强化」确定性状态机 | `scripts/e7_cli.py batch-enhance` + `scripts/batch_enhancer.py` | 5 重硬代码安全门禁（强制 `+3→+6→+9→+12→+15` 单步推进、单帧多卡 8 图标+避图标纯数字 ROI 批读、单进程惰性 CPU OCR 单例、`validate_enhance_ocr_transition`+`2×` 放大留白重扫兜底、`v2.2` 自动止损取消勾选+像素回读确认、绝不触碰出售/萃取），默认 `--dry-run`、默认黄灯停手（需 `--allow-yellow` 放行）并支持 `--audit-log`/`--out-dir`/`--wave-label` 全量基准落盘 |
+| 原生「批量强化」确定性状态机 | `scripts/e7_cli.py batch-enhance` + `scripts/batch_enhancer.py` | 复用 `e7_fast_driver.py` 持久 `adb shell` 触控、11ms 内存抓帧与分级 CPU OCR 句柄；保持 5 重硬代码安全门禁（强制 `+3→+6→+9→+12→+15` 单步推进、单帧多卡 8 图标+避图标纯数字 ROI 批读、`validate_enhance_ocr_transition`+`2×` 放大留白重扫兜底、`v2.2` 自动止损取消勾选+像素回读确认、绝不触碰出售/萃取），默认 `--dry-run`、默认黄灯停手（需 `--allow-yellow` 放行）并支持 `--audit-log`/`--out-dir`/`--wave-label` 全量基准落盘 |
 | 批量强化智能选装与五元组核验 | `scripts/e7_cli.py select-batch` + `scripts/batch_selector.py` | 离线从 Fribbels 导数按优先级筛出高优胚一键生成 `registry.json`；`--execute` 逐格点选后 OCR 右侧详情卡做五元组核验，不匹配立刻反选绝不误选错装，默认 `--dry-run` |
-| 钢铁工坊无损重铸状态机 | `scripts/e7_cli.py reforge` + `scripts/reforge_runner.py` | 5 重硬门禁 + 确定性精准直达：按 `code` 前缀确定性路由（`route_hunt_by_code` 自动过滤 `eus*` 深渊/特殊不可重铸装、`otherworld=(615,110)`/`manifest=(700,110)`）、部位蓝光幂等检测（`Blue > 85.0` 防反选关闭）+ 内置精准筛选直达第 1 格（默认仅校前 8 格禁止盲翻，批次末自动重置回 All/装分排序）、每件前顶栏在页守卫（同时含「钢铁工坊」与「重铸装备」防 18:00 跨日签到切大厅）、预览页 `85→90 + 主属 + 4/4 副属` + 确认弹窗全量识图核验（`4/4` 全副词条 + 主属性名值 + `200` + 对应精髓全称 + `只能重铸1次` + 禁词 `出售/萃取/删除/天空石`）、`0.65s×6` 动态轮询完成页与 `-350k` 金币/`-200` 精髓账实核对，默认 `--dry-run` |
+| 钢铁工坊无损重铸状态机 | `scripts/e7_cli.py reforge` + `scripts/reforge_runner.py` | 接入 `e7_fast_driver.py` 内存直读截屏 + 持久 `adb shell` 触控 + `ocr_line`（顶栏/精髓/金币）+ 亮带切行批量 `ocr_lines`（左预览卡与最终确认弹窗，低置信/缺字段自动回退 `ocr_full` 兜底，单件提速至 12–18s）；绝不放宽 5 重硬门禁与 100% 确认弹窗核验红线（`code` 前缀确定性路由自动过滤 `eus*`、部位蓝光幂等 + 内置精准筛选直达、顶栏在页守卫、确认弹窗 `只能重铸1次 + Lv85→90 + 主属 + 4/4 副属 + 精髓全称 + 200 + 0 禁词`、`0.65s×6` 动态轮询与 `-350k`/`-200` 账实核对），默认 `--dry-run` |
 | 装备保管箱批量取出规划与转移 | `scripts/e7_cli.py vault-move` + `scripts/vault_mover.py` | 自动筛保管箱高优待强化（单批硬上限 `<=20` 件）；`--execute` 严格核对 `N/20` 与确认弹窗 `已选择N个装备` 一致才点确认，不一致点取消熔断，默认 `--dry-run` |
 | 基准、属性测试与形式化证明 | `scripts/bench_e7.py` / `test_properties.py` / `verify_invariants.py` | 1,897 件实盘与截屏基准；18 类历史 Bug 属性测试（纯标准库确定性 RNG+缩减器）；I1–I14 隐式不变量形式化验证，报告见 `references/invariants-proof-report.md` |
 | 挂机刷本 / 全员原生配装 | MCP `autoepicseven` / `fribbels`（或 `E7_AES_CTL` / `E7_FRIBBELS_CTL`） | 长时间无人值守刷本走 AutoEpicSeven；原生 `backend.jar` 全员零冲突重配走 Fribbels |
@@ -92,3 +93,4 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 8. **攻略必须权威交叉核实 + 结合账号实况**：须引用官方主源 + 1–2 个活跃权威站标注来源与日期（禁用停更站 `epic7x.com`），结合玩家实时导出/实屏数据输出个体化决策。
 9. **换装前强制透明 HTML 确认 + 独立只读子代理 7 维度对抗审查**：未经用户核对交互式 HTML 审核报告并逐角色确认，严禁实机拆穿装或消耗变换石；每次配装必须过 `regear-report` 确定性预审 + 独立只读子代理（Antigravity / Claude Code，不用 Codex）7 维度对抗审查，P0/P1 必收敛复审通过后方可交付确认，详见 `references/regear-review-checklist.md`。
 10. **钢铁工坊重铸确定性直达与最终确认弹窗全量识图铁律**：重铸必须按 `code` 前缀确定性路由（自动过滤 `eus*` 深渊/特殊不可重铸装、`otherworld=615`/`manifest=700`）、部位蓝光幂等检测 + 内置精准筛选直达第 1 格（禁止盲翻）、每件前顶栏在页守卫（同时含「钢铁工坊」与「重铸装备」防跨日切大厅）、点击确认前必先截屏对最终确认弹窗执行 `4/4` 全副词条 + 主属性名值 + `200` + 对应精髓全称 + `只能重铸1次` + 零禁词（`出售/萃取/删除/天空石`）全量识图核验，并以 `0.65s×6` 动态轮询完成页（详见 `references/adb-ops-templates.md` 第 6 节）。
+11. **实机执行逐人/逐批实时汇报铁律**：凡执行实机换装（`equip`）、打铁/重铸（`reforge`）或批量强化（`batch-enhance`），每完成 **1 名角色** 或 **1 批装备** 必须立即向用户输出一条实时进度反馈（包含完成明细、单人/单批耗时、金币/材料消耗与累计进度），严禁长时间静默跑完全程后才汇报；全部完成后再统一输出最终汇总报告与总耗时统计。

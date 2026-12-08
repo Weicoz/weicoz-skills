@@ -18,7 +18,13 @@ if SCRIPT_DIR not in sys.path:
 import adb_cleaner as ac
 import bag_finder as bf
 import batch_enhancer as be
+import e7_fast_driver as fd
 import gear_eval as ge
+
+try:
+    import numpy as np  # type: ignore
+except ImportError:
+    np = None  # type: ignore
 
 AUDIT_SCHEMA_VERSION: str = "1.0"
 MIN_REFORGED_ES_FLOOR: float = 85.0
@@ -623,6 +629,53 @@ def detect_active_slot_tab(
     return best_slot if best_mean > float(threshold) else None
 
 
+def slot_tab_blue_mean_bgr(bgr: Any, slot_x: int) -> float:
+    """计算内存 BGR 帧（ndarray 或 2D 列表）中部位蓝光条（y=172..180, x±20）的 Blue 通道均值（BGR[0]）。"""
+    if np is not None and isinstance(bgr, np.ndarray):
+        if bgr.ndim < 3 or bgr.size == 0:
+            return 0.0
+        h, w = int(bgr.shape[0]), int(bgr.shape[1])
+        y0 = max(0, SLOT_GLOW_Y_RANGE[0])
+        y1 = min(h, SLOT_GLOW_Y_RANGE[1] + 1)
+        x0 = max(0, int(slot_x) - SLOT_GLOW_HALF_WIDTH)
+        x1 = min(w, int(slot_x) + SLOT_GLOW_HALF_WIDTH + 1)
+        if y0 >= y1 or x0 >= x1:
+            return 0.0
+        return float(bgr[y0:y1, x0:x1, 0].mean())
+    w, h = fd.frame_size(bgr)
+    if h == 0 or w == 0:
+        return 0.0
+    y0 = max(0, SLOT_GLOW_Y_RANGE[0])
+    y1 = min(h, SLOT_GLOW_Y_RANGE[1] + 1)
+    x0 = max(0, int(slot_x) - SLOT_GLOW_HALF_WIDTH)
+    x1 = min(w, int(slot_x) + SLOT_GLOW_HALF_WIDTH + 1)
+    if y0 >= y1 or x0 >= x1:
+        return 0.0
+    total_b = 0.0
+    count = 0
+    for y in range(y0, y1):
+        row = bgr[y]
+        for x in range(x0, x1):
+            total_b += float(row[x][0])
+            count += 1
+    return total_b / count if count else 0.0
+
+
+def detect_active_slot_tab_bgr(
+    bgr: Any,
+    threshold: float = SLOT_GLOW_BLUE_THRESHOLD,
+) -> str | None:
+    """基于内存 BGR 帧极速检测当前蓝光激活部位 tab。"""
+    best_slot: str | None = None
+    best_mean = 0.0
+    for slot, (sx, _) in REFORGE_COORDS["slot_tabs"].items():
+        mean_b = slot_tab_blue_mean_bgr(bgr, sx)
+        if mean_b > best_mean:
+            best_mean = mean_b
+            best_slot = slot
+    return best_slot if best_mean > float(threshold) else None
+
+
 def select_discriminative_substat(target: dict[str, Any]) -> str:
     """为内置副属性筛选挑选最具区分度副词条：速度>=5 选 Speed，否则选强化跳数/数值最高副属性。"""
     substats = target.get("substats") or []
@@ -899,24 +952,58 @@ class ReforgeDriver(Protocol):
 
 
 class AdbReforgeDriver:
-    """复用 adb_cleaner 与 batch_enhancer CPU OCR 单例的真实钢铁工坊重铸驱动。"""
+    """基于公共高速驱动 e7_fast_driver 的钢铁工坊重铸驱动（11ms 内存抓帧 + 持久 adb + 分级 OCR）。"""
 
     def __init__(
         self,
         *,
         adb: str = "",
         serial: str = "",
+        nemu_folder: str = "",
+        nemu_instance_id: int | None = None,
         out_dir: str = "",
         ocr_fn: Callable[[str, tuple[int, int, int, int]], str] | None = None,
+        ocr_engine: fd.FastOcrEngine | None = None,
+        capturer: fd.FastScreenCapture | None = None,
+        shell: fd.PersistentAdbShell | None = None,
     ) -> None:
         self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
         self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
+        self.nemu_folder = fd.resolve_nemu_folder(nemu_folder, self.adb)
+        self.nemu_instance_id = nemu_instance_id
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self._ocr_fn = ocr_fn
+        self._ocr = ocr_engine or fd.get_shared_fast_ocr()
+        self._capturer = capturer or fd.FastScreenCapture(
+            adb=self.adb,
+            serial=self.serial,
+            nemu_folder=self.nemu_folder,
+            nemu_instance_id=self.nemu_instance_id,
+            out_dir=self.out_dir,
+            fallback_name="reforge_fallback.png",
+        )
+        self._shell: fd.PersistentAdbShell | None = shell
         self._frame_path = ""
+        self._bgr_cache: Any = None
         self._rgb_cache: list[list[tuple[int, int, int]]] | None = None
         self._gray_cache: list[list[int]] | None = None
         self._frame_seq = 0
+
+    def _get_shell(self) -> fd.PersistentAdbShell:
+        if self._shell is None:
+            self._shell = fd.PersistentAdbShell(self.adb, self.serial)
+        return self._shell
+
+    def close(self) -> None:
+        if self._shell is not None:
+            self._shell.close()
+            self._shell = None
+
+    def __enter__(self) -> AdbReforgeDriver:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
 
     def verify_environment(self) -> None:
         if not self.serial:
@@ -928,16 +1015,35 @@ class AdbReforgeDriver:
             raise ReforgeSafetyError("ENVIRONMENT_ERROR", f"分辨率为 {res}，非 1280x720，已中止")
 
     def refresh_frame(self) -> str:
-        os.makedirs(self.out_dir, exist_ok=True)
         self._frame_seq += 1
-        shot = os.path.join(self.out_dir, f"reforge_{self._frame_seq:04d}.png")
-        shot_path, _ = ac.capture_screen(self.adb, self.serial, shot)
+        bgr = self._capturer.snap()
+        if bgr is not None:
+            w, h = fd.frame_size(bgr)
+            if (w, h) != ac.EXPECTED_RESOLUTION:
+                raise ReforgeSafetyError("ENVIRONMENT_ERROR", f"截屏实际尺寸为 {w}x{h}，非 1280x720，已中止")
+            self._bgr_cache = bgr
+            self._rgb_cache = None
+            self._gray_cache = None
+            self._frame_path = self._capturer.last_path or f"nemu_ram_{self._frame_seq:04d}"
+            return self._frame_path
+        shot_path = self._capturer.last_path
+        if not shot_path:
+            os.makedirs(self.out_dir, exist_ok=True)
+            shot = os.path.join(self.out_dir, f"reforge_{self._frame_seq:04d}.png")
+            shot_path, _ = ac.capture_screen(
+                self.adb,
+                self.serial,
+                shot,
+                nemu_folder=self.nemu_folder,
+                instance_id=self.nemu_instance_id,
+            )
         rgb = be.decode_png_rgb(shot_path)
         h = len(rgb)
         w = len(rgb[0]) if h else 0
         if (w, h) != ac.EXPECTED_RESOLUTION:
             raise ReforgeSafetyError("ENVIRONMENT_ERROR", f"截屏实际尺寸为 {w}x{h}，非 1280x720，已中止")
         self._frame_path = shot_path
+        self._bgr_cache = None
         self._rgb_cache = rgb
         self._gray_cache = [
             [int(round(0.299 * r + 0.587 * g + 0.114 * b)) for r, g, b in row]
@@ -946,7 +1052,7 @@ class AdbReforgeDriver:
         return shot_path
 
     def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
-        ac._tap(self.adb, self.serial, xy, wait_s)
+        self._get_shell().tap(xy, wait_s=wait_s)
 
     def swipe(
         self,
@@ -956,47 +1062,102 @@ class AdbReforgeDriver:
         wait_s: float = 0.5,
         label: str = "",
     ) -> None:
-        ac._run_adb(
-            self.adb,
-            self.serial,
-            "shell",
-            "input",
-            "swipe",
-            str(start_xy[0]),
-            str(start_xy[1]),
-            str(end_xy[0]),
-            str(end_xy[1]),
-            str(max(100, int(duration_ms))),
-        )
-        time.sleep(wait_s)
+        self._get_shell().swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s)
 
-    def _ocr_roi(self, roi: tuple[int, int, int, int]) -> str:
-        if not self._frame_path or self._gray_cache is None:
+    def _ensure_frame(self) -> None:
+        if self._bgr_cache is None and self._gray_cache is None:
             self.refresh_frame()
-        assert self._gray_cache is not None
+
+    def _ocr_roi_legacy(self, roi: tuple[int, int, int, int]) -> str:
+        self._ensure_frame()
         if self._ocr_fn is not None:
             return str(self._ocr_fn(self._frame_path, roi) or "").strip()
+        assert self._gray_cache is not None
         engine = be.get_shared_cpu_ocr()
         return engine.recognize_gray_roi(be._crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
 
+    def _ocr_single_line_or_full(
+        self,
+        roi: tuple[int, int, int, int],
+        validator: Callable[[str], bool],
+    ) -> str:
+        self._ensure_frame()
+        if self._ocr_fn is not None or self._bgr_cache is None:
+            return self._ocr_roi_legacy(roi)
+        fast_txt = self._ocr.ocr_line(self._bgr_cache, roi)
+        if fast_txt and validator(fast_txt):
+            return fast_txt
+        full_txt = self._ocr.ocr_full(self._bgr_cache, roi)
+        return full_txt or fast_txt
+
+    def _ocr_bands_or_full(
+        self,
+        roi: tuple[int, int, int, int],
+        validator: Callable[[list[tuple[int, int]], str], bool],
+    ) -> str:
+        self._ensure_frame()
+        if self._ocr_fn is not None or self._bgr_cache is None:
+            return self._ocr_roi_legacy(roi)
+        bands, lines = self._ocr.ocr_bands_lines(self._bgr_cache, roi)
+        fast_txt = " | ".join(t for t in lines if t)
+        if fast_txt and validator(bands, fast_txt):
+            return fast_txt
+        full_txt = self._ocr.ocr_full(self._bgr_cache, roi)
+        return full_txt or fast_txt
+
     def read_header_text(self) -> str:
-        return self._ocr_roi(REFORGE_COORDS["header_roi"])
+        return self._ocr_single_line_or_full(
+            REFORGE_COORDS["header_roi"],
+            lambda txt: verify_reforge_page_header(txt)[0],
+        )
 
     def read_preview_text(self) -> str:
-        return self._ocr_roi(REFORGE_COORDS["preview_roi"])
+        return self._ocr_bands_or_full(
+            REFORGE_COORDS["preview_roi"],
+            lambda bands, txt: (
+                len(bands) >= 3
+                and bool(_LEVEL_ARROW_RE.search(txt))
+                and bool(_SCORE_ARROW_RE.search(txt))
+            ),
+        )
+
+    def read_preview_text_full(self) -> str:
+        self._ensure_frame()
+        if self._ocr_fn is not None or self._bgr_cache is None:
+            return self._ocr_roi_legacy(REFORGE_COORDS["preview_roi"])
+        return self._ocr.ocr_full(self._bgr_cache, REFORGE_COORDS["preview_roi"])
 
     def read_essence_text(self) -> str:
-        return self._ocr_roi(REFORGE_COORDS["essence_roi"])
+        return self._ocr_single_line_or_full(
+            REFORGE_COORDS["essence_roi"],
+            lambda txt: bool(_ESSENCE_RE.search(txt)),
+        )
 
     def read_gold_text(self) -> str:
-        return self._ocr_roi(REFORGE_COORDS["gold_roi"])
+        return self._ocr_single_line_or_full(
+            REFORGE_COORDS["gold_roi"],
+            lambda txt: bool(_GOLD_RE.search(txt)),
+        )
 
     def read_popup_text(self) -> str:
-        return self._ocr_roi(REFORGE_COORDS["popup_roi"])
+        return self._ocr_bands_or_full(
+            REFORGE_COORDS["popup_roi"],
+            lambda bands, txt: (
+                (DONE_POPUP_KEYWORD in _compact_text(txt))
+                or (len(bands) >= 3 and CONFIRM_POPUP_KEYWORD in _compact_text(txt))
+            ),
+        )
+
+    def read_popup_text_full(self, scale: int = 1) -> str:
+        self._ensure_frame()
+        if self._ocr_fn is not None or self._bgr_cache is None:
+            return self._ocr_roi_legacy(REFORGE_COORDS["popup_roi"])
+        return self._ocr.ocr_full(self._bgr_cache, REFORGE_COORDS["popup_roi"], scale=scale)
 
     def get_active_slot_tab(self) -> str | None:
-        if not self._frame_path or self._rgb_cache is None:
-            self.refresh_frame()
+        self._ensure_frame()
+        if self._bgr_cache is not None:
+            return detect_active_slot_tab_bgr(self._bgr_cache)
         if self._rgb_cache is None:
             return None
         return detect_active_slot_tab(self._rgb_cache)
@@ -1269,6 +1430,21 @@ class ReforgeStateMachine:
                             return "reserve_low", avail, None
                     if self._matches_target(target, prev):
                         return "matched", avail, prev
+                    full_prev_fn = getattr(self.driver, "read_preview_text_full", None)
+                    if (
+                        callable(full_prev_fn)
+                        and prev.get("level_before") == 85
+                        and prev.get("level_after") == 90
+                        and self._passes_value_gate(prev.get("es_after"), prev.get("spd_after"))
+                    ):
+                        full_raw = str(full_prev_fn() or "").strip()
+                        if full_raw and _compact_text(full_raw) != prev_key:
+                            try:
+                                full_prev = parse_reforge_preview(full_raw)
+                                if self._matches_target(target, full_prev):
+                                    return "matched", avail, full_prev
+                            except ReforgeSafetyError:
+                                pass
             if page_new_previews == 0 or not last_cell_has_preview:
                 break
             if page_idx + 1 < pages_limit:
@@ -1304,6 +1480,14 @@ class ReforgeStateMachine:
         confirm_shot = self.driver.refresh_frame()
         popup_raw = self.driver.read_popup_text()
         chk = verify_confirm_popup(popup_raw, target, preview, hunt_used=hunt_used)
+        if not chk["ok"]:
+            full_popup_fn = getattr(self.driver, "read_popup_text_full", None)
+            if callable(full_popup_fn):
+                popup_full = str(full_popup_fn() or "").strip()
+                if popup_full and _compact_text(popup_full) != _compact_text(popup_raw):
+                    chk_full = verify_confirm_popup(popup_full, target, preview, hunt_used=hunt_used)
+                    if chk_full["ok"]:
+                        chk = chk_full
         if not chk["ok"]:
             self._safe_tap(REFORGE_COORDS["cancel_btn"], wait_s=0.4, label=f"cancel_mismatch:{target['id']}")
             raise ReforgeSafetyError(
@@ -1564,6 +1748,7 @@ def run_reforge(args: Any) -> int:
     min_spd = int(getattr(args, "min_spd", DEFAULT_MIN_REFORGED_SPD))
     min_reserve = int(getattr(args, "min_reserve", DEFAULT_MIN_ESSENCE_RESERVE))
     sm: ReforgeStateMachine | None = None
+    driver: ReforgeDriver | None = None
     t0 = time.monotonic()
     try:
         rules_path = str(getattr(args, "rules", "") or "").strip() or None
@@ -1579,11 +1764,13 @@ def run_reforge(args: Any) -> int:
                 stage=str(getattr(args, "stage", "") or ""),
                 rules=rules,
             )
-        driver: ReforgeDriver | None = None
         if not dry_run:
+            inst_raw = getattr(args, "nemu_instance_id", None)
             driver = AdbReforgeDriver(
                 adb=str(getattr(args, "adb", "") or ""),
                 serial=str(getattr(args, "serial", "") or ""),
+                nemu_folder=str(getattr(args, "nemu_folder", "") or ""),
+                nemu_instance_id=int(inst_raw) if inst_raw is not None and str(inst_raw).strip() != "" else None,
                 out_dir=out_dir,
             )
         sm = ReforgeStateMachine(
@@ -1636,6 +1823,10 @@ def run_reforge(args: Any) -> int:
                 write_reforge_audit_report(fallback, paths[0], paths[1])
         print(f"错误：{exc}", file=sys.stderr)
         return 2
+    finally:
+        close_fn = getattr(driver, "close", None)
+        if callable(close_fn):
+            close_fn()
     if getattr(args, "json_out", False):
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0

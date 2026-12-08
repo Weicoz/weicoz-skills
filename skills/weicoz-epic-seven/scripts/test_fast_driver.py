@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""公共高速驱动 e7_fast_driver.py 及四大实机脚本/抓包升级（v1.7.0）完整离线单元测试。"""
+from __future__ import annotations
+
+import argparse
+import ast
+import io
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tokenize
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import adb_cleaner as ac
+import batch_enhancer as be
+import capture_pktmon as cp
+import e7_cli
+import e7_fast_driver as fd
+import equip_runner as er
+import reforge_runner as rf
+
+try:
+    import numpy as np  # type: ignore
+except ImportError:
+    np = None  # type: ignore
+
+
+class _FakePipeWriter:
+    def __init__(self, on_write) -> None:
+        self._on_write = on_write
+        self.commands: list[str] = []
+
+    def write(self, data: str) -> int:
+        self.commands.append(data)
+        self._on_write(data)
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+
+class _FakePipeReader:
+    def __init__(self, lines: list[str]) -> None:
+        self._lines = lines
+
+    def readline(self) -> str:
+        return self._lines.pop(0) if self._lines else ""
+
+
+class _FakePopenProc:
+    def __init__(self, *, fail_on_write: bool = False, eof_once: bool = False, payload: str = "ok") -> None:
+        self._fail_on_write = fail_on_write
+        self._eof_once = eof_once
+        self._payload = payload
+        self._alive = True
+        self._out_lines: list[str] = []
+        self.terminated = False
+        self.stdin = _FakePipeWriter(self._handle_write)
+        self.stdout = _FakePipeReader(self._out_lines)
+
+    def _handle_write(self, data: str) -> None:
+        if self._fail_on_write:
+            self._alive = False
+            raise BrokenPipeError("simulated broken pipe")
+        if self._eof_once:
+            self._alive = False
+            self._out_lines.clear()
+            return
+        if self._payload:
+            self._out_lines.append(f"{self._payload}\n")
+        self._out_lines.append("__E7DONE__\n")
+
+    def poll(self) -> int | None:
+        return None if self._alive else 1
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self._alive = False
+
+
+class _FakeOcrBackend:
+    def __init__(
+        self,
+        *,
+        single_fn=None,
+        lines_fn=None,
+        detect_fn=None,
+        has_ocr_lines: bool = True,
+    ) -> None:
+        self._single_fn = single_fn or (lambda _crop: ("", 0.99))
+        self._lines_fn = lines_fn or (lambda crops: [(f"line{i}", 0.99) for i in range(len(crops))])
+        self._detect_fn = detect_fn or (lambda _crop: [])
+        self.single_calls = 0
+        self.lines_calls = 0
+        self.detect_calls = 0
+        if not has_ocr_lines:
+            self.ocr_lines = None  # type: ignore
+
+    def ocr_single_line(self, crop):
+        self.single_calls += 1
+        return self._single_fn(crop)
+
+    def ocr_lines(self, crops):
+        self.lines_calls += 1
+        return self._lines_fn(crops)
+
+    def detect_and_ocr(self, crop):
+        self.detect_calls += 1
+        return self._detect_fn(crop)
+
+
+def _make_1280x720_bgr_with_bands(band_ys: list[tuple[int, int]], x_range: tuple[int, int] = (260, 760)):
+    if np is not None:
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        for y1, y2 in band_ys:
+            img[y1:y2, x_range[0]:x_range[1], :] = 220
+        return img
+    black_row = [(0, 0, 0)] * 1280
+    bright_row = (
+        [(0, 0, 0)] * x_range[0]
+        + [(220, 220, 220)] * (x_range[1] - x_range[0])
+        + [(0, 0, 0)] * (1280 - x_range[1])
+    )
+    rows = [black_row for _ in range(720)]
+    for y1, y2 in band_ys:
+        for y in range(y1, y2):
+            rows[y] = list(bright_row)
+    return rows
+
+
+def _make_reforge_target() -> dict:
+    return {
+        "id": "rf-fast-1",
+        "hunt": "wyvern",
+        "fallback_hunt": "manifest",
+        "set": "SpeedSet",
+        "set_zh": "速度套",
+        "gear": "Weapon",
+        "gear_zh": "武器",
+        "main": "Attack",
+        "main_value": 500,
+        "es_before": 88.0,
+        "reforged_es": 97.0,
+        "spd_before": 14,
+        "reforged_spd": 17,
+        "must_tokens": ["攻击力", "500", "速度", "14", "17", "暴击率", "12%", "攻击力", "8%", "暴击伤害", "7%"],
+        "substats": [
+            {"type": "Speed", "value": 14},
+            {"type": "CriticalHitChancePercent", "value": 12},
+            {"type": "AttackPercent", "value": 8},
+            {"type": "CriticalHitDamagePercent", "value": 7},
+        ],
+    }
+
+
+_FULL_PREVIEW_TEXT = (
+    "道具等级 85 -> 90 | 装备分数 88 -> 97 | 攻击力 500 525 | "
+    "速度 14 -> 17 | 暴击率 12% 14% | 攻击力 8% 9% | 暴击伤害 7% 8%"
+)
+_FULL_POPUP_TEXT = (
+    f"只能重铸1次 | 古龙心脏 200 | {_FULL_PREVIEW_TEXT}"
+)
+
+
+class TestFastDriverCore(unittest.TestCase):
+    def test_persistent_adb_shell_framing_and_auto_reconnect(self) -> None:
+        procs = [
+            _FakePopenProc(fail_on_write=True),
+            _FakePopenProc(payload="tap_ok"),
+        ]
+        spawned: list[list[str]] = []
+        sleeps: list[float] = []
+
+        def _fake_popen(cmd, **_kw):
+            spawned.append(list(cmd))
+            return procs.pop(0)
+
+        with fd.PersistentAdbShell(
+            "adb",
+            "127.0.0.1:16384",
+            popen_fn=_fake_popen,
+            sleep_fn=sleeps.append,
+        ) as sh:
+            out = sh.exec("input tap 100 200")
+            self.assertEqual(out, "tap_ok")
+            self.assertEqual(sh.reconnect_count, 1)
+            self.assertEqual(len(spawned), 2)
+            self.assertEqual(spawned[0], ["adb", "-s", "127.0.0.1:16384", "shell"])
+
+            sh.tap((300, 400), wait_s=0.05)
+            sh.swipe((10, 20), (30, 40), duration_ms=50, wait_s=0.1)
+            self.assertEqual(len(spawned), 2)
+            self.assertEqual(sleeps, [0.05, 0.1])
+            sent = sh._proc.stdin.commands
+            self.assertIn("input tap 300 400; echo __E7DONE__\n", sent)
+            self.assertIn("input swipe 10 20 30 40 100; echo __E7DONE__\n", sent)
+
+        # EOF 断开时也自动重连 1 次并成功
+        procs_eof = [_FakePopenProc(eof_once=True), _FakePopenProc(payload="recovered")]
+        sh2 = fd.PersistentAdbShell("adb", "127.0.0.1:16384", popen_fn=lambda *_a, **_k: procs_eof.pop(0))
+        self.assertEqual(sh2.exec("echo hi"), "recovered")
+        self.assertEqual(sh2.reconnect_count, 1)
+        sh2.close()
+
+    def test_nemu_ipc_rgba_flip_and_smooth_degradation_to_adb(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dll_dir = os.path.join(td, "MuMu")
+            dll_path = os.path.join(dll_dir, "nx_main", "sdk", "external_renderer_ipc.dll")
+            os.makedirs(os.path.dirname(dll_path), exist_ok=True)
+            with open(dll_path, "wb") as fh:
+                fh.write(b"MZ")
+
+            # 动态探测：adb 路径向上探测 MuMu 目录
+            fake_adb = os.path.join(dll_dir, "nx_main", "adb.exe")
+            self.assertEqual(fd.resolve_nemu_folder("", fake_adb), dll_dir)
+
+            # 1) OpenGL bottom-up RGBA -> 正向 BGR（验证垂直翻转与 R/B 通道交换，兼容 NumPy 与纯标准库）
+            # 2x2: bottom row (y=0 in bottom-up) = red (255,0,0,255); top row (y=1 in bottom-up) = blue (0,0,255,255)
+            raw = bytes([255, 0, 0, 255] * 2 + [0, 0, 255, 255] * 2)
+            bgr = fd.rgba_bottom_up_to_bgr(2, 2, raw)
+            self.assertEqual(fd.frame_size(bgr), (2, 2))
+            if np is not None:
+                self.assertEqual(tuple(int(v) for v in bgr[0, 0]), (255, 0, 0))
+                self.assertEqual(tuple(int(v) for v in bgr[1, 0]), (0, 0, 255))
+            else:
+                self.assertEqual(bgr[0][0], (255, 0, 0))
+                self.assertEqual(bgr[1][0], (0, 0, 255))
+
+            # 2) nemu_ipc 抛异常 -> auto 平滑降级 adb_stream -> 零磁盘 PNG 返回 BGR
+            png_path = os.path.join(td, "sample.png")
+            be.write_gray_png(png_path, [[40] * 16 for _ in range(12)])
+            with open(png_path, "rb") as fh:
+                valid_png = fh.read()
+
+            nemu_calls = 0
+
+            def _failing_nemu(**_kw):
+                nonlocal nemu_calls
+                nemu_calls += 1
+                raise RuntimeError("nemu ipc crashed")
+
+            ok_stream = subprocess.CompletedProcess(["adb"], 0, stdout=valid_png, stderr=b"")
+            cap = fd.FastScreenCapture(
+                adb="adb",
+                serial="127.0.0.1:16384",
+                nemu_folder=dll_dir,
+                out_dir=td,
+                get_nemu_fn=_failing_nemu,
+                run_subproc_fn=lambda *_a, **_kw: ok_stream,
+            )
+            frame1 = cap.snap()
+            self.assertEqual(cap.last_backend, "adb_stream")
+            self.assertEqual(nemu_calls, 1)
+            if np is not None and fd.cv2 is not None:
+                self.assertIsNotNone(frame1)
+                self.assertEqual(frame1.shape[:2], (12, 16))
+            # 第二帧跳过已失败的 nemu_ipc
+            cap.snap()
+            self.assertEqual(nemu_calls, 1)
+
+            # 3) adb_stream 也失败 -> 平滑降级 adb_pull
+            bad_stream = subprocess.CompletedProcess(["adb"], 1, stdout=b"", stderr=b"fail")
+            adb_cmds: list[tuple[str, ...]] = []
+
+            def _fake_pull(_adb, _ser, *cmd_args):
+                adb_cmds.append(cmd_args)
+                if cmd_args and cmd_args[0] == "pull":
+                    with open(cmd_args[2], "wb") as out_fh:
+                        out_fh.write(valid_png)
+                return ""
+
+            cap2 = fd.FastScreenCapture(
+                adb="adb",
+                serial="127.0.0.1:16384",
+                nemu_folder="",
+                out_dir=td,
+                run_subproc_fn=lambda *_a, **_kw: bad_stream,
+                run_adb_fn=_fake_pull,
+            )
+            frame_pull = cap2.snap()
+            self.assertEqual(cap2.last_backend, "adb_pull")
+            self.assertEqual(len(adb_cmds), 3)
+            if np is not None and fd.cv2 is not None:
+                self.assertIsNotNone(frame_pull)
+
+            # 4) 显式 backend=nemu_ipc 且缺失 DLL -> Fail-Closed 抛异常
+            cap_strict = fd.FastScreenCapture(
+                adb="adb",
+                serial="127.0.0.1:16384",
+                nemu_folder="",
+                backend="nemu_ipc",
+                out_dir=td,
+            )
+            with self.assertRaises(RuntimeError):
+                cap_strict.snap()
+
+    def test_find_bright_bands_ocr_tiers_wait_until_and_gold_pixels(self) -> None:
+        # 1) find_bright_bands 兼容 NumPy 与纯 Python 2D 列表
+        py_img = [[(10, 10, 10)] * 120 for _ in range(100)]
+        for y in range(20, 32):
+            for x in range(15, 60):
+                py_img[y][x] = (200, 200, 200)
+        for y in range(55, 68):
+            for x in range(15, 60):
+                py_img[y][x] = (210, 210, 210)
+        # 短噪点（高 3px < min_height=8）应被过滤
+        for y in range(80, 83):
+            for x in range(15, 60):
+                py_img[y][x] = (220, 220, 220)
+
+        bands_py = fd.find_bright_bands(py_img, 10, 10, 100, 95)
+        self.assertEqual(len(bands_py), 2)
+        self.assertLessEqual(bands_py[0][0], 20)
+        self.assertGreaterEqual(bands_py[0][1], 32)
+        if np is not None:
+            np_img = np.asarray(py_img, dtype=np.uint8)
+            bands_np = fd.find_bright_bands(np_img, 10, 10, 100, 95)
+            self.assertEqual(bands_np, bands_py)
+
+        # 2) FastOcrEngine 分级调用与降级
+        box_a = SimpleNamespace(box=[[10, 30], [50, 30]], ocr_text="第二行")
+        box_b = SimpleNamespace(box=[[10, 5], [50, 5]], ocr_text="第一行")
+        ts = _FakeOcrBackend(
+            single_fn=lambda _c: ("123,456", 0.99),
+            lines_fn=lambda crops: [(f"行{i}", 0.98) for i in range(len(crops))],
+            detect_fn=lambda _c: [box_a, box_b],
+        )
+        ocr = fd.FastOcrEngine(text_system=ts)
+        self.assertEqual(ocr.ocr_line(py_img, (10, 10, 80, 40)), "123,456")
+        self.assertEqual(ts.single_calls, 1)
+        bands_o, texts_o = ocr.ocr_bands_lines(py_img, (10, 10, 100, 95))
+        self.assertEqual(len(bands_o), 2)
+        self.assertEqual(texts_o, ["行0", "行1"])
+        self.assertEqual(ts.lines_calls, 1)
+        self.assertEqual(ocr.ocr_full(py_img, (10, 10, 100, 95)), "第一行 | 第二行")
+        self.assertEqual(ts.detect_calls, 1)
+
+        # 后端无 ocr_lines 时自动降级逐行 ocr_single_line
+        class _SingleOnlyTs:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def ocr_single_line(self, _crop):
+                self.n += 1
+                return (f"s{self.n}", 0.95)
+
+        ts_single = _SingleOnlyTs()
+        ocr_s = fd.FastOcrEngine(text_system=ts_single)
+        self.assertEqual(ocr_s.ocr_lines(["a", "b", "c"]), ["s1", "s2", "s3"])
+
+        # 3) wait_until 轻量轮询
+        polls = [0]
+
+        def _on_poll() -> None:
+            polls[0] += 1
+
+        self.assertTrue(
+            fd.wait_until(
+                lambda: polls[0] >= 3,
+                timeout=1.0,
+                interval=0.0,
+                on_poll=_on_poll,
+                max_polls=5,
+            )
+        )
+        self.assertEqual(polls[0], 3)
+        self.assertFalse(fd.wait_until(lambda: False, timeout=0.0, interval=0.0, max_polls=3))
+
+        # 4) has_gold_coin_pixels 视觉金币守卫
+        gold_crop = [[(30, 175, 235) for _ in range(10)] for _ in range(6)]
+        clean_crop = [[(120, 120, 120) for _ in range(10)] for _ in range(6)]
+        self.assertTrue(fd.has_gold_coin_pixels(gold_crop))
+        self.assertFalse(fd.has_gold_coin_pixels(clean_crop))
+        if np is not None:
+            self.assertTrue(fd.has_gold_coin_pixels(np.asarray(gold_crop, dtype=np.uint8)))
+            self.assertFalse(fd.has_gold_coin_pixels(np.asarray(clean_crop, dtype=np.uint8)))
+
+
+class TestRunnersFastDriverIntegration(unittest.TestCase):
+    def test_reforge_driver_fast_ocr_and_popup_4of4_redline_never_relaxed(self) -> None:
+        # 构造带 6 条亮带（覆盖 preview_roi 与 popup_roi）以及 Weapon 部位蓝光条的 1280x720 BGR 帧
+        img = _make_1280x720_bgr_with_bands(
+            [(200, 214), (260, 274), (320, 334), (440, 454), (490, 504), (540, 554)],
+            x_range=(260, 900),
+        )
+        # 点亮 Weapon 部位蓝光条（x=950±20, y=172..180, BGR 通道 0 = 230）
+        if np is not None:
+            img[172:181, 930:971, 0] = 230
+        else:
+            blue_row = [(0, 0, 0)] * 930 + [(230, 0, 0)] * 41 + [(0, 0, 0)] * (1280 - 971)
+            for y in range(172, 181):
+                img[y] = list(blue_row)
+
+        class _StubCap:
+            last_path = ""
+            last_backend = "nemu_ipc"
+
+            def snap(self, **_kw):
+                return img
+
+        taps: list[tuple[int, int]] = []
+
+        class _StubShell:
+            def tap(self, xy, wait_s=0.08):
+                taps.append(xy)
+
+            def swipe(self, *_a, **_kw):
+                return None
+
+            def close(self):
+                return None
+
+        # 场景 A：ocr_line 命中顶栏/精髓/金币；ocr_lines 命中预览卡；弹窗首次漏读 1 条副属 -> 自动回退 ocr_full 100% 通过
+        single_responses = iter(["钢铁工坊 重铸装备", "1200 / 200", "5,000,000"])
+        ts_a = _FakeOcrBackend(
+            single_fn=lambda _c: (next(single_responses, ""), 0.99),
+            lines_fn=lambda crops: [(_FULL_PREVIEW_TEXT, 0.98)] + [("", 0.9) for _ in range(len(crops) - 1)],
+            detect_fn=lambda _c: [SimpleNamespace(box=[[0, 0]], ocr_text=_FULL_POPUP_TEXT)],
+        )
+        drv = rf.AdbReforgeDriver(
+            serial="127.0.0.1:16384",
+            ocr_engine=fd.FastOcrEngine(ts_a),
+            capturer=_StubCap(),
+            shell=_StubShell(),
+        )
+        frame_tag = drv.refresh_frame()
+        self.assertTrue(frame_tag.startswith("nemu_ram_"))
+        self.assertEqual(drv.get_active_slot_tab(), "Weapon")
+        self.assertIn("钢铁工坊", drv.read_header_text())
+        self.assertEqual(drv.read_essence_text(), "1200 / 200")
+        self.assertEqual(drv.read_gold_text(), "5,000,000")
+        self.assertEqual(ts_a.detect_calls, 0)
+        # 预览区通过亮带 ocr_lines 一次通过，不触发 ocr_full
+        prev_txt = drv.read_preview_text()
+        self.assertIn("85 -> 90", prev_txt)
+        self.assertEqual(ts_a.detect_calls, 0)
+        # 弹窗区若亮带未读出「只能重铸1次」则自动回退 ocr_full 兜底
+        pop_txt = drv.read_popup_text()
+        self.assertIn("只能重铸1次", pop_txt)
+        self.assertEqual(ts_a.detect_calls, 1)
+        drv.tap((100, 200), wait_s=0.0)
+        self.assertEqual(taps, [(100, 200)])
+
+        # 场景 B：状态机弹窗核验红线验证 —— fast 缺 1 副属时自动回退 read_popup_text_full，仍缺则必须取消并抛错
+        target = _make_reforge_target()
+        incomplete_popup = _FULL_POPUP_TEXT.replace("暴击伤害 7% 8%", "")
+
+        class _PopupFallbackDriver:
+            def __init__(self, fast_popup: str, full_popup: str) -> None:
+                self.fast_popup = fast_popup
+                self.full_popup = full_popup
+                self.full_calls = 0
+                self.taps: list[tuple[tuple[int, int], str]] = []
+                self.gold_seq = [5000000, 4650000]
+                self.ess_seq = ["1200/200", "1000/200"]
+                self.after_confirm = False
+
+            def verify_environment(self) -> None:
+                return None
+
+            def refresh_frame(self) -> str:
+                return "nemu_ram_0001"
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                self.taps.append((xy, label))
+                if xy == rf.REFORGE_COORDS["confirm_btn"]:
+                    self.after_confirm = True
+
+            def swipe(self, *_a, **_kw) -> None:
+                return None
+
+            def read_header_text(self) -> str:
+                return "钢铁工坊 重铸装备"
+
+            def read_preview_text(self) -> str:
+                return _FULL_PREVIEW_TEXT
+
+            def read_essence_text(self) -> str:
+                return self.ess_seq[1] if self.after_confirm else self.ess_seq[0]
+
+            def read_gold_text(self) -> str:
+                return str(self.gold_seq[1] if self.after_confirm else self.gold_seq[0])
+
+            def read_popup_text(self) -> str:
+                return "完成重铸" if self.after_confirm else self.fast_popup
+
+            def read_popup_text_full(self) -> str:
+                self.full_calls += 1
+                return self.full_popup
+
+            def get_active_slot_tab(self) -> str:
+                return "Weapon"
+
+        # B1: fast 漏 1 条副属，但 full 完整 -> 经 full 兜底通过
+        drv_ok = _PopupFallbackDriver(incomplete_popup, _FULL_POPUP_TEXT)
+        rep_ok = rf.ReforgeStateMachine([target], drv_ok, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(rep_ok["executed_count"], 1)
+        self.assertEqual(drv_ok.full_calls, 1)
+
+        # B2: fast 与 full 均缺 1 条副属（仅 3/4）-> 绝不放宽，点取消并抛 CONFIRM_POPUP_MISMATCH
+        drv_bad = _PopupFallbackDriver(incomplete_popup, incomplete_popup)
+        with self.assertRaises(rf.ReforgeSafetyError) as ctx_bad:
+            rf.ReforgeStateMachine([target], drv_bad, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(ctx_bad.exception.code, "CONFIRM_POPUP_MISMATCH")
+        self.assertIn(rf.REFORGE_COORDS["cancel_btn"], [xy for xy, _ in drv_bad.taps])
+        self.assertNotIn(rf.REFORGE_COORDS["confirm_btn"], [xy for xy, _ in drv_bad.taps])
+
+        # B3: 弹窗出现禁词「天空石」 -> 必须取消拦截
+        drv_forbid = _PopupFallbackDriver(f"{_FULL_POPUP_TEXT} 天空石", f"{_FULL_POPUP_TEXT} 天空石")
+        with self.assertRaises(rf.ReforgeSafetyError) as ctx_fb:
+            rf.ReforgeStateMachine([target], drv_forbid, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(ctx_fb.exception.code, "CONFIRM_POPUP_MISMATCH")
+        self.assertNotIn(rf.REFORGE_COORDS["confirm_btn"], [xy for xy, _ in drv_forbid.taps])
+
+    def test_adb_cleaner_batch_enhancer_and_equip_runner_use_fast_driver(self) -> None:
+        # 1) equip_runner 公共符号复用自 e7_fast_driver
+        self.assertIs(er.PersistentAdbShell, fd.PersistentAdbShell)
+        self.assertIs(er.FastOcrAdapter, fd.FastOcrEngine)
+        self.assertIs(er.has_gold_coin_pixels, fd.has_gold_coin_pixels)
+        self.assertIs(er._resolve_nemu_folder, fd.resolve_nemu_folder)
+        self.assertIs(ac.NemuIpcCapture, fd.NemuIpcCapture)
+        self.assertIs(ac.resolve_nemu_dll, fd.resolve_nemu_dll)
+
+        # 2) adb_cleaner._tap 走共享 PersistentAdbShell
+        tapped: list[tuple[tuple[int, int], float]] = []
+
+        class _StubSharedShell:
+            def tap(self, xy, wait_s=0.6):
+                tapped.append((xy, wait_s))
+
+        with mock.patch.object(fd, "get_shared_adb_shell", return_value=_StubSharedShell()):
+            ac._tap("adb", "127.0.0.1:16384", (640, 360), 0.1)
+        self.assertEqual(tapped, [((640, 360), 0.1)])
+
+        # 3) batch_enhancer.AdbBatchEnhanceDriver 走 FastScreenCapture + PersistentAdbShell + FastOcrEngine
+        img = _make_1280x720_bgr_with_bands([])
+
+        class _StubCap:
+            last_path = ""
+            last_backend = "nemu_ipc"
+
+            def snap(self, **_kw):
+                return img
+
+        be_taps: list[tuple[int, int]] = []
+
+        class _StubShell:
+            def tap(self, xy, wait_s=0.5):
+                be_taps.append(xy)
+
+            def close(self):
+                return None
+
+        ts_be = _FakeOcrBackend(single_fn=lambda _c: ("+3", 0.99))
+        drv_be = be.AdbBatchEnhanceDriver(
+            serial="127.0.0.1:16384",
+            capturer=_StubCap(),
+            shell=_StubShell(),
+            ocr_engine=fd.FastOcrEngine(ts_be),
+        )
+        frame = drv_be.refresh_frame()
+        self.assertTrue(frame.startswith("nemu_ram_"))
+        self.assertEqual(drv_be.read_card_enhance_text(0), "+3")
+        self.assertEqual(ts_be.single_calls, 1)
+        drv_be.tap((106, 673), wait_s=0.0)
+        self.assertEqual(be_taps, [(106, 673)])
+        drv_be.close()
+
+
+class TestCapturePktmonDefaultsAndCodeQuality(unittest.TestCase):
+    def test_capture_pktmon_default_waits_and_force_stop_3s(self) -> None:
+        self.assertEqual(cp.DEFAULT_BOOT_WAIT_S, 18)
+        self.assertEqual(cp.DEFAULT_LOBBY_WAIT_S, 22)
+        self.assertEqual(cp.FORCE_STOP_WAIT_S, 3)
+
+        parser = e7_cli.build_parser()
+        ns_def = parser.parse_args(["capture", "--out", "out.json"])
+        self.assertEqual(ns_def.boot_wait, 18)
+        self.assertEqual(ns_def.lobby_wait, 22)
+
+        ns_ovr = parser.parse_args(["capture", "--out", "out.json", "--boot-wait", "20", "--lobby-wait", "25"])
+        self.assertEqual(ns_ovr.boot_wait, 20)
+        self.assertEqual(ns_ovr.lobby_wait, 25)
+
+        sleeps: list[float] = []
+        cmds: list[list[str]] = []
+
+        def _fake_run(cmd, **_kw):
+            cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        args = argparse.Namespace(
+            list_nics=False,
+            out="out.json",
+            pcap="",
+            comp_id="7",
+            relaunch_adb=True,
+            adb="adb",
+            serial="127.0.0.1:16384",
+            package="com.stove.epic7.google",
+            boot_wait=18,
+            lobby_wait=22,
+            manual_wait=30,
+            fribbels_dir="",
+            api_url="",
+            min_heroes=1,
+            expect_lv90_ids="",
+        )
+        with mock.patch.object(cp.subprocess, "run", side_effect=_fake_run), \
+             mock.patch.object(cp.time, "sleep", side_effect=sleeps.append), \
+             mock.patch.object(cp, "decode_pcap_to_json", return_value=0):
+            rc = cp.run_capture(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(sleeps, [3, 18, 22])
+        self.assertTrue(any("force-stop" in c for c in cmds))
+
+    def test_code_quality_and_hygiene_v170(self) -> None:
+        forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
+        for fname in (
+            "e7_fast_driver.py",
+            "test_fast_driver.py",
+            "adb_cleaner.py",
+            "capture_pktmon.py",
+            "e7_cli.py",
+        ):
+            fpath = os.path.join(SCRIPT_DIR, fname)
+            with open(fpath, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            for lineno, line in enumerate(src.splitlines(), start=1):
+                self.assertLessEqual(len(line), 140, f"{fname}:{lineno} 超过 140 字符 ({len(line)})")
+            semis = [
+                tok.start[0]
+                for tok in tokenize.generate_tokens(io.StringIO(src).readline)
+                if tok.type == tokenize.OP and tok.string == ";"
+            ]
+            self.assertEqual(semis, [], f"{fname} 存在分号拼句: {semis}")
+            tree = ast.parse(src, filename=fname)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+                    if node.body[0].lineno == node.lineno:
+                        self.fail(f"{fname}:{node.lineno} 存在单行 def: {node.name}")
+            if not fname.startswith("test_"):
+                self.assertIsNone(forbidden_path_re.search(src), f"{fname} 含硬编码个人路径")
+
+
+if __name__ == "__main__":
+    unittest.main()

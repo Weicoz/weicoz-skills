@@ -24,7 +24,18 @@ if SCRIPT_DIR not in sys.path:
 
 import adb_cleaner as ac
 import bag_finder as bf
+import e7_fast_driver as fd
 import gear_eval as ge
+
+try:
+    import cv2  # type: ignore
+except ImportError:
+    cv2 = None  # type: ignore
+
+try:
+    import numpy as np  # type: ignore
+except ImportError:
+    np = None  # type: ignore
 
 STAGES: tuple[int, ...] = (3, 6, 9, 12, 15)
 MIN_ICON_SCORE_FLOOR: float = 0.85
@@ -855,18 +866,20 @@ class BatchEnhanceDriver(Protocol):
         ...
 
 
-def _crop_2d(img: list[list[Any]], roi: tuple[int, int, int, int]) -> list[list[Any]]:
+def _crop_2d(img: Any, roi: tuple[int, int, int, int]) -> list[list[Any]]:
     x0, y0, x1, y1 = roi
+    if np is not None and isinstance(img, np.ndarray):
+        return img[y0:y1, x0:x1].tolist()
     return [row[x0:x1] for row in img[y0:y1]]
 
 
 class AdbBatchEnhanceDriver:
-    """基于 MuMu 12 nemu_ipc / 纯 ADB 的真实批量强化驱动。
+    """基于公共高速驱动 e7_fast_driver 的真实批量强化驱动（11ms 内存抓帧 + 持久 adb + 统一 OCR）。
 
     特性：
-    1) 单帧多卡批读：refresh_frame() 抓 1 帧并缓存 RGB/灰度，同帧内完成全批卡片读数与图标匹配；
-    2) 单进程惰性 CPU OCR 单例复用（不抢 GPU 显存，不每阶段起子进程）；
-    3) 纯数字 ROI（避开左侧 17x17 图标）2x 放大灰阶增强留白单行重扫兜底。
+    1) 单帧多卡批读：refresh_frame() 抓 1 帧并缓存 BGR/RGB/灰度，同帧内完成全批卡片读数与图标匹配；
+    2) 持久 adb shell 管道替代单次 adb 进程启动；
+    3) 复用 e7_fast_driver 分级 CPU OCR 句柄，纯数字 ROI（避开左侧 17x17 图标）2x 留白单行重扫兜底。
     """
 
     def __init__(
@@ -874,24 +887,63 @@ class AdbBatchEnhanceDriver:
         *,
         adb: str = "",
         serial: str = "",
+        nemu_folder: str = "",
+        nemu_instance_id: int | None = None,
         out_dir: str = "",
         ocr_fn: Callable[[str, tuple[int, int, int, int]], str] | None = None,
         ocr_roi_fn: Callable[[list[list[int]]], str] | None = None,
         popup_ocr_fn: Callable[[str, tuple[int, int, int, int]], str] | None = None,
         ocr_factory: Callable[[], CpuOcrEngine] | None = None,
+        ocr_engine: fd.FastOcrEngine | None = None,
+        capturer: fd.FastScreenCapture | None = None,
+        shell: fd.PersistentAdbShell | None = None,
     ) -> None:
         self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
         self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
+        self.nemu_folder = fd.resolve_nemu_folder(nemu_folder, self.adb)
+        self.nemu_instance_id = nemu_instance_id
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self._ocr_fn = ocr_fn
         self._ocr_roi_fn = ocr_roi_fn
         self._popup_ocr_fn = popup_ocr_fn or ocr_fn
         self._ocr_factory = ocr_factory
+        self._fast_ocr = ocr_engine
+        self._capturer = capturer or fd.FastScreenCapture(
+            adb=self.adb,
+            serial=self.serial,
+            nemu_folder=self.nemu_folder,
+            nemu_instance_id=self.nemu_instance_id,
+            out_dir=self.out_dir,
+            fallback_name="batch_enh_fallback.png",
+        )
+        self._shell: fd.PersistentAdbShell | None = shell
         self._frame_path = ""
-        self._rgb_cache: list[list[tuple[int, int, int]]] | None = None
-        self._gray_cache: list[list[int]] | None = None
+        self._bgr_cache: Any = None
+        self._rgb_cache: Any = None
+        self._gray_cache: Any = None
         self._frame_seq = 0
         self.capture_count = 0
+
+    def _get_shell(self) -> fd.PersistentAdbShell:
+        if self._shell is None:
+            self._shell = fd.PersistentAdbShell(self.adb, self.serial)
+        return self._shell
+
+    def _get_fast_ocr(self) -> fd.FastOcrEngine:
+        if self._fast_ocr is None:
+            self._fast_ocr = fd.get_shared_fast_ocr()
+        return self._fast_ocr
+
+    def close(self) -> None:
+        if self._shell is not None:
+            self._shell.close()
+            self._shell = None
+
+    def __enter__(self) -> AdbBatchEnhanceDriver:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
 
     def verify_environment(self) -> None:
         if not self.serial:
@@ -906,11 +958,42 @@ class AdbBatchEnhanceDriver:
             raise BatchEnhanceSafetyError("ENVIRONMENT_ERROR", f"分辨率为 {res}，非 1280x720，已中止")
 
     def refresh_frame(self) -> str:
-        os.makedirs(self.out_dir, exist_ok=True)
         self._frame_seq += 1
         self.capture_count += 1
         shot = os.path.join(self.out_dir, f"batch_enh_{self._frame_seq:04d}.png")
-        shot_path, _ = ac.capture_screen(self.adb, self.serial, shot)
+        use_legacy_hook = ac.capture_screen is not ac._ORIG_CAPTURE_SCREEN
+        if not use_legacy_hook:
+            bgr = self._capturer.snap(save_fallback_path=shot)
+            if bgr is not None:
+                w, h = fd.frame_size(bgr)
+                if (w, h) != ac.EXPECTED_RESOLUTION:
+                    raise BatchEnhanceSafetyError(
+                        "ENVIRONMENT_ERROR",
+                        f"截屏实际尺寸为 {w}x{h}，非 1280x720，已中止",
+                        {"width": w, "height": h, "path": self._capturer.last_path},
+                    )
+                self._bgr_cache = bgr
+                if np is not None and isinstance(bgr, np.ndarray):
+                    self._rgb_cache = bgr[:, :, ::-1]
+                    if cv2 is not None:
+                        self._gray_cache = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                    else:
+                        self._gray_cache = (
+                            0.114 * bgr[:, :, 0] + 0.587 * bgr[:, :, 1] + 0.299 * bgr[:, :, 2]
+                        ).round().astype(np.uint8)
+                else:
+                    self._rgb_cache = [[(px[2], px[1], px[0]) for px in row] for row in bgr]
+                    self._gray_cache = [
+                        [int(round(0.299 * px[2] + 0.587 * px[1] + 0.114 * px[0])) for px in row]
+                        for row in bgr
+                    ]
+                self._frame_path = self._capturer.last_path or f"nemu_ram_{self._frame_seq:04d}"
+                return self._frame_path
+            shot_path = self._capturer.last_path
+        else:
+            os.makedirs(self.out_dir, exist_ok=True)
+            shot_path, _ = ac.capture_screen(self.adb, self.serial, shot)
+
         rgb = decode_png_rgb(shot_path)
         h = len(rgb)
         w = len(rgb[0]) if h else 0
@@ -921,6 +1004,7 @@ class AdbBatchEnhanceDriver:
                 {"width": w, "height": h, "path": shot_path},
             )
         self._frame_path = shot_path
+        self._bgr_cache = None
         self._rgb_cache = rgb
         self._gray_cache = [
             [int(round(0.299 * r + 0.587 * g + 0.114 * b)) for r, g, b in row]
@@ -929,25 +1013,33 @@ class AdbBatchEnhanceDriver:
         return shot_path
 
     def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
-        ac._tap(self.adb, self.serial, xy, wait_s)
+        self._get_shell().tap(xy, wait_s=wait_s)
 
     def _ocr_roi(self, roi: tuple[int, int, int, int]) -> str:
         assert self._gray_cache is not None
         if self._ocr_fn is not None:
             return str(self._ocr_fn(self._frame_path, roi) or "").strip()
-        cropped = _crop_2d(self._gray_cache, roi)
         if self._ocr_roi_fn is not None:
-            return str(self._ocr_roi_fn(cropped) or "").strip()
-        engine = get_shared_cpu_ocr(factory=self._ocr_factory)
-        return engine.recognize_gray_roi(cropped, work_dir=self.out_dir)
+            return str(self._ocr_roi_fn(_crop_2d(self._gray_cache, roi)) or "").strip()
+        if self._ocr_factory is not None:
+            engine = get_shared_cpu_ocr(factory=self._ocr_factory)
+            return engine.recognize_gray_roi(_crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
+        if self._bgr_cache is not None:
+            ocr = self._get_fast_ocr()
+            txt = ocr.ocr_line(self._bgr_cache, roi)
+            if txt:
+                return txt
+            return ocr.ocr_full(self._bgr_cache, roi)
+        engine = get_shared_cpu_ocr()
+        return engine.recognize_gray_roi(_crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
 
     def _ocr_gray_2d(self, gray_2d: list[list[int]]) -> str:
         if self._ocr_roi_fn is not None:
             return str(self._ocr_roi_fn(gray_2d) or "").strip()
         if self._ocr_fn is not None:
             os.makedirs(self.out_dir, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(prefix="e7_rescan2x_", suffix=".png", dir=self.out_dir)
-            os.close(fd)
+            fd_num, tmp_path = tempfile.mkstemp(prefix="e7_rescan2x_", suffix=".png", dir=self.out_dir)
+            os.close(fd_num)
             try:
                 write_gray_png(tmp_path, gray_2d)
                 h = len(gray_2d)
@@ -958,7 +1050,18 @@ class AdbBatchEnhanceDriver:
                     os.remove(tmp_path)
                 except OSError:
                     pass
-        engine = get_shared_cpu_ocr(factory=self._ocr_factory)
+        if self._ocr_factory is not None:
+            engine = get_shared_cpu_ocr(factory=self._ocr_factory)
+            return engine.recognize_gray_roi(gray_2d, work_dir=self.out_dir)
+        if np is not None and (self._bgr_cache is not None or self._fast_ocr is not None):
+            arr = np.asarray(gray_2d, dtype=np.uint8)
+            bgr_crop = np.stack([arr, arr, arr], axis=-1)
+            ocr = self._get_fast_ocr()
+            txt = ocr.ocr_line(bgr_crop)
+            if txt:
+                return txt
+            return ocr.ocr_full(bgr_crop)
+        engine = get_shared_cpu_ocr()
         return engine.recognize_gray_roi(gray_2d, work_dir=self.out_dir)
 
     def has_refund_popup(self) -> bool:
@@ -2109,23 +2212,29 @@ def run_batch_enhance(args: Any) -> int:
     explicit_stop_yellow = bool(getattr(args, "stop_on_yellow", False))
     stop_on_yellow = True if explicit_stop_yellow else (not allow_yellow)
     sm: BatchEnhanceStateMachine | None = None
+    driver: BatchEnhanceDriver | None = None
     t0 = time.monotonic()
     try:
         registry = load_registry(registry_path)
         rules_path = str(getattr(args, "rules", "") or "").strip() or None
         rules = ge.load_gear_rules(rules_path) if rules_path else ge.load_gear_rules()
-        driver: BatchEnhanceDriver | None = None
         serial = str(getattr(args, "serial", "") or "").strip() or os.environ.get("E7_ADB_SERIAL", "").strip()
+        inst_raw = getattr(args, "nemu_instance_id", None)
+        inst_id = int(inst_raw) if inst_raw is not None and str(inst_raw).strip() != "" else None
         if not dry_run:
             driver = AdbBatchEnhanceDriver(
                 adb=str(getattr(args, "adb", "") or ""),
                 serial=serial,
+                nemu_folder=str(getattr(args, "nemu_folder", "") or ""),
+                nemu_instance_id=inst_id,
                 out_dir=out_dir,
             )
         elif serial and any(not c.get("substats") for c in registry):
             driver = AdbBatchEnhanceDriver(
                 adb=str(getattr(args, "adb", "") or ""),
                 serial=serial,
+                nemu_folder=str(getattr(args, "nemu_folder", "") or ""),
+                nemu_instance_id=inst_id,
                 out_dir=out_dir,
             )
         sm = BatchEnhanceStateMachine(
@@ -2178,6 +2287,10 @@ def run_batch_enhance(args: Any) -> int:
     except (ValueError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
+    finally:
+        close_fn = getattr(driver, "close", None)
+        if callable(close_fn):
+            close_fn()
     if getattr(args, "json_out", False):
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0

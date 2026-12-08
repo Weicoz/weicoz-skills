@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""《第七史诗》1280x720 国际服简中高性能全自动换装确定性状态机（v1.6.0）。
+"""《第七史诗》1280x720 国际服简中高性能全自动换装确定性状态机（v1.7.0）。
 
 核心架构：
-1. 截屏与触控：优先 MuMu 12/15 nemu_ipc 共享内存零落盘截屏（~11ms，失败自动降级 adb）+ 持久 adb shell 管道（~36ms/tap）。
-2. 极速 OCR：固定单行区 ocr_single_line（~10ms）+ 左卡 0.2ms NumPy 亮带切行批量 ocr_lines（~150ms）+ 2x 重扫/full OCR 兜底。
+1. 截屏与触控：复用公共高速驱动 e7_fast_driver（MuMu 12/15 nemu_ipc 11ms 共享内存直读 + 持久 adb shell 36ms 触控）。
+2. 极速 OCR：固定单行区 ocr_line（~10ms）+ 左卡 0.2ms NumPy 亮带切行批量 ocr_lines（~150ms）+ 2x 重扫/full OCR 兜底。
 3. 零惯性选人：固定 8 行批量 ocr_lines + Tap-to-Advance 底部点卡居中翻 5 行 + <=3 字短名未识别槽位探针。
 4. 状态化六重筛选：套装不变直接跳过、主/副属性单选自动关闭+视觉关闭等待、最长公共前缀 k + 3->k 逆序清 All 防左移 + best_minimal_subs。
 5. 三重零风险硬门禁：默认 --dry-run、确认按钮 OCR+金币像素双锁、确认前后 0 金币实耗核对、单槽失败整人重置退出、双格式断点续跑。
@@ -15,7 +15,6 @@ import itertools
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -28,6 +27,7 @@ if SCRIPT_DIR not in sys.path:
 
 import adb_cleaner as ac
 import batch_enhancer as be
+import e7_fast_driver as fd
 import gear_eval as ge
 import reforge_runner as rf
 import regear_report as rr
@@ -42,7 +42,7 @@ try:
 except ImportError:
     np = None  # type: ignore
 
-EQUIP_SCHEMA_VERSION: str = "1.6.1"
+EQUIP_SCHEMA_VERSION: str = "1.7.0"
 CHECKPOINT_SCHEMA_VERSION: str = "1.6"
 CONFIRM_BUTTON_REQUIRED_KEYWORD: str = "更换装备"
 CONFIRM_BUTTON_FORBIDDEN_KEYWORDS: tuple[str, ...] = ("出售", "萃取", "删除", "天空石")
@@ -429,21 +429,7 @@ def _probe_fribbels_resource(fribbels_dir: str, rel_candidates: tuple[str, ...])
     return ""
 
 
-def _resolve_nemu_folder(nemu_folder: str = "", adb_path: str = "") -> str:
-    explicit = (nemu_folder or os.environ.get("E7_NEMU_FOLDER", "")).strip()
-    if explicit and ac.resolve_nemu_dll(explicit):
-        return explicit
-    adb_str = (adb_path or os.environ.get("E7_ADB_PATH", "")).strip()
-    if adb_str and os.path.sep in adb_str or ("/" in adb_str):
-        cur = os.path.dirname(os.path.abspath(adb_str))
-        for _ in range(3):
-            if cur and ac.resolve_nemu_dll(cur):
-                return cur
-            parent = os.path.dirname(cur)
-            if parent == cur:
-                break
-            cur = parent
-    return explicit
+_resolve_nemu_folder = fd.resolve_nemu_folder
 
 
 def load_herodata_index(herodata: dict[str, Any] | list[Any] | str | None) -> dict[str, dict[str, Any]]:
@@ -944,41 +930,17 @@ def _extract_value_tokens(text: str) -> list[str]:
 
 
 def find_card_rows(img: Any) -> list[tuple[int, int]]:
-    """0.2ms NumPy 亮带行切分器：在左卡 (x=45..350, y=242..545) 检测文字行纵坐标带。"""
-    if np is not None and isinstance(img, np.ndarray):
-        if img.ndim < 3 or img.shape[0] < _BAND_Y_END or img.shape[1] < _BAND_X_END:
-            return []
-        roi = img[_BAND_Y_START:_BAND_Y_END, _BAND_X_START:_BAND_X_END]
-        row_cnt = (roi.max(axis=2) > _BAND_MIN_BRIGHT).sum(axis=1)
-        counts = [int(c) for c in row_cnt]
-    else:
-        if not img or len(img) < _BAND_Y_END or len(img[0]) < _BAND_X_END:
-            return []
-        counts = []
-        for y in range(_BAND_Y_START, _BAND_Y_END):
-            row = img[y]
-            cnt = 0
-            for x in range(_BAND_X_START, _BAND_X_END):
-                px = row[x]
-                if max(px[0], px[1], px[2]) > _BAND_MIN_BRIGHT:
-                    cnt += 1
-            counts.append(cnt)
-
-    height = _BAND_Y_END - _BAND_Y_START
-    bands: list[tuple[int, int]] = []
-    in_b = False
-    start = 0
-    for y, c in enumerate(counts):
-        if c >= _BAND_MIN_COLS and not in_b:
-            in_b = True
-            start = y
-        elif c < _BAND_MIN_COLS and in_b:
-            in_b = False
-            if y - start >= _BAND_MIN_HEIGHT:
-                bands.append((_BAND_Y_START + max(0, start - 4), _BAND_Y_START + min(height, y + 4)))
-    if in_b and height - start >= _BAND_MIN_HEIGHT:
-        bands.append((_BAND_Y_START + max(0, start - 4), _BAND_Y_END))
-    return bands
+    """0.2ms NumPy 亮带行切分器：复用 e7_fast_driver 在左卡 (x=45..350, y=242..545) 检测文字行带。"""
+    return fd.find_bright_bands(
+        img,
+        _BAND_X_START,
+        _BAND_Y_START,
+        _BAND_X_END,
+        _BAND_Y_END,
+        min_bright=_BAND_MIN_BRIGHT,
+        min_cols=_BAND_MIN_COLS,
+        min_height=_BAND_MIN_HEIGHT,
+    )
 
 
 def _parse_band_kv_pairs(
@@ -1222,26 +1184,7 @@ def verify_gear_card(
     }
 
 
-def has_gold_coin_pixels(btn_crop: Any, *, min_pixels: int = GOLD_COIN_MIN_PIXELS) -> bool:
-    """非 OCR 视觉金币守卫：检测确认按钮 BGR 裁剪区内黄橙色金币图标像素（R>190, G>135, B<85）。"""
-    if btn_crop is None:
-        return False
-    if np is not None and isinstance(btn_crop, np.ndarray):
-        if btn_crop.ndim < 3 or btn_crop.size == 0:
-            return False
-        b = btn_crop[:, :, 0]
-        g = btn_crop[:, :, 1]
-        r = btn_crop[:, :, 2]
-        gold_px = int(((r > 190) & (g > 135) & (b < 85)).sum())
-        return gold_px >= min_pixels
-    gold_px = 0
-    for row in btn_crop:
-        for px in row:
-            if px[2] > 190 and px[1] > 135 and px[0] < 85:
-                gold_px += 1
-                if gold_px >= min_pixels:
-                    return True
-    return False
+has_gold_coin_pixels = fd.has_gold_coin_pixels
 
 
 def verify_confirm_equip_button(
@@ -1334,126 +1277,8 @@ def save_checkpoint(path: str, checkpoint: dict[str, Any]) -> str:
     return _atomic_write_json(path, payload)
 
 
-class PersistentAdbShell:
-    """持久 adb shell 管道（~36ms/tap，零 Windows 进程启动开销，0% 漏点）。"""
-
-    def __init__(self, adb: str, serial: str) -> None:
-        self.adb = adb
-        self.serial = serial
-        self._proc: subprocess.Popen[str] | None = None
-
-    def _ensure_proc(self) -> subprocess.Popen[str]:
-        if self._proc is None or self._proc.poll() is not None:
-            self._proc = subprocess.Popen(
-                [self.adb, "-s", self.serial, "shell"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
-            )
-        return self._proc
-
-    def exec_cmd(self, cmd: str) -> None:
-        proc = self._ensure_proc()
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(f"{cmd}; echo __E7DONE__\n")
-        proc.stdin.flush()
-        while True:
-            line = proc.stdout.readline()
-            if not line or "__E7DONE__" in line:
-                break
-
-    def tap(self, xy: tuple[int, int], wait_s: float = 0.08) -> None:
-        self.exec_cmd(f"input tap {int(xy[0])} {int(xy[1])}")
-        if wait_s > 0:
-            time.sleep(wait_s)
-
-    def swipe(
-        self,
-        start_xy: tuple[int, int],
-        end_xy: tuple[int, int],
-        duration_ms: int = 300,
-        wait_s: float = 0.25,
-    ) -> None:
-        self.exec_cmd(
-            f"input swipe {int(start_xy[0])} {int(start_xy[1])} "
-            f"{int(end_xy[0])} {int(end_xy[1])} {max(100, int(duration_ms))}"
-        )
-        if wait_s > 0:
-            time.sleep(wait_s)
-
-    def close(self) -> None:
-        if self._proc is not None:
-            try:
-                if self._proc.poll() is None:
-                    self._proc.terminate()
-            except OSError:
-                pass
-            self._proc = None
-
-
-class FastOcrAdapter:
-    """极速 CRNN 单行/批量 OCR 适配层（优先 pponnxcr TextSystem，自动降级 AES OCR 或 CPU 单例）。"""
-
-    def __init__(self, text_system: Any | None = None) -> None:
-        self._ts = text_system
-
-    def _get_ts(self) -> Any:
-        if self._ts is not None:
-            return self._ts
-        try:
-            from pponnxcr import TextSystem  # type: ignore
-
-            ts = TextSystem("zhs")
-            if hasattr(ts, "text_recognizer"):
-                ts.text_recognizer.rec_batch_num = 1
-            self._ts = ts
-            return self._ts
-        except ImportError:
-            pass
-        aes_root = os.environ.get("E7_AES_DIR", "").strip()
-        if not aes_root:
-            aes_ctl = os.environ.get("E7_AES_CTL", "").strip()
-            if aes_ctl:
-                aes_root = os.path.dirname(os.path.abspath(aes_ctl))
-        if aes_root and os.path.isdir(aes_root) and aes_root not in sys.path:
-            sys.path.insert(0, aes_root)
-            try:
-                from module.ocr.models import OCR_MODEL  # type: ignore
-
-                self._ts = OCR_MODEL.zhs
-                return self._ts
-            except Exception:
-                pass
-        raise EquipSafetyError(
-            "OCR_UNAVAILABLE",
-            "未检测到 pponnxcr（建议在含 pponnxcr 的 Python 环境运行，或配置 E7_AES_DIR / E7_AES_CTL）",
-        )
-
-    @staticmethod
-    def _unwrap_text(res: Any) -> str:
-        return (res[0] if isinstance(res, tuple) else str(res)).strip()
-
-    def ocr_single_line(self, crop: Any) -> str:
-        ts = self._get_ts()
-        return self._unwrap_text(ts.ocr_single_line(crop))
-
-    def ocr_lines(self, crops: list[Any]) -> list[str]:
-        if not crops:
-            return []
-        ts = self._get_ts()
-        return [self._unwrap_text(r) for r in ts.ocr_lines(crops)]
-
-    def ocr_full(self, img: Any, box: tuple[int, int, int, int] | None = None, scale: int = 1) -> str:
-        ts = self._get_ts()
-        crop = img[box[1]:box[3], box[0]:box[2]] if box else img
-        if scale > 1 and cv2 is not None and np is not None and isinstance(crop, np.ndarray):
-            crop = cv2.resize(crop, (crop.shape[1] * scale, crop.shape[0] * scale), interpolation=cv2.INTER_CUBIC)
-            crop = cv2.copyMakeBorder(crop, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=(20, 20, 20))
-        res = ts.detect_and_ocr(crop)
-        res_sorted = sorted(res, key=lambda z: (round(z.box[0][1] / (16 * scale)), z.box[0][0]))
-        return " | ".join(b.ocr_text for b in res_sorted)
+PersistentAdbShell = fd.PersistentAdbShell
+FastOcrAdapter = fd.FastOcrEngine
 
 
 class EquipDriver(Protocol):
@@ -1479,7 +1304,7 @@ class EquipDriver(Protocol):
 
 
 class AdbEquipDriver:
-    """高性能 1280x720 真实换装驱动：nemu_ipc 内存直读 (~11ms) + 持久 adb shell (~36ms) + 极速 CRNN OCR。"""
+    """高性能 1280x720 真实换装驱动：复用 e7_fast_driver（nemu_ipc 11ms + 持久 adb shell + 分级 OCR）。"""
 
     def __init__(
         self,
@@ -1490,25 +1315,34 @@ class AdbEquipDriver:
         nemu_instance_id: int | None = None,
         out_dir: str = "",
         ocr_fn: Callable[[str, tuple[int, int, int, int]], str] | None = None,
-        ocr_adapter: FastOcrAdapter | None = None,
+        ocr_adapter: fd.FastOcrEngine | None = None,
+        capturer: fd.FastScreenCapture | None = None,
+        shell: fd.PersistentAdbShell | None = None,
     ) -> None:
         self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
         self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
-        self.nemu_folder = _resolve_nemu_folder(nemu_folder, self.adb)
+        self.nemu_folder = fd.resolve_nemu_folder(nemu_folder, self.adb)
         self.nemu_instance_id = nemu_instance_id
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self._ocr_fn = ocr_fn
-        self._ocr = ocr_adapter or FastOcrAdapter()
-        self._shell: PersistentAdbShell | None = None
-        self._nemu_failed = False
+        self._ocr = ocr_adapter or fd.get_shared_fast_ocr()
+        self._capturer = capturer or fd.FastScreenCapture(
+            adb=self.adb,
+            serial=self.serial,
+            nemu_folder=self.nemu_folder,
+            nemu_instance_id=self.nemu_instance_id,
+            out_dir=self.out_dir,
+            fallback_name="equip_fallback.png",
+        )
+        self._shell: fd.PersistentAdbShell | None = shell
         self._frame_path = ""
         self._bgr_cache: Any = None
         self._gray_cache: list[list[int]] | None = None
         self._frame_seq = 0
 
-    def _get_shell(self) -> PersistentAdbShell:
+    def _get_shell(self) -> fd.PersistentAdbShell:
         if self._shell is None:
-            self._shell = PersistentAdbShell(self.adb, self.serial)
+            self._shell = fd.PersistentAdbShell(self.adb, self.serial)
         return self._shell
 
     def close(self) -> None:
@@ -1526,29 +1360,22 @@ class AdbEquipDriver:
             raise EquipSafetyError("ENVIRONMENT_ERROR", f"分辨率为 {res}，非 1280x720，已中止")
 
     def _capture_bgr_fast(self) -> Any:
-        if not self._nemu_failed and self.nemu_folder and cv2 is not None and np is not None:
-            try:
-                cap = ac._get_nemu_capture(nemu_folder=self.nemu_folder, instance_id=self.nemu_instance_id)
-                w, h, raw = cap.capture_rgba()
-                rgba = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 4))
-                bgr = cv2.flip(cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR), 0)
-                return bgr
-            except Exception:
-                self._nemu_failed = True
-        os.makedirs(self.out_dir, exist_ok=True)
-        shot = os.path.join(self.out_dir, "equip_fallback.png")
-        shot_path, _ = ac.capture_screen(
-            self.adb,
-            self.serial,
-            shot,
-            nemu_folder=self.nemu_folder,
-            instance_id=self.nemu_instance_id,
-        )
-        self._frame_path = shot_path
-        if cv2 is not None:
-            img = cv2.imread(shot_path)
-            if img is not None:
-                return img
+        bgr = self._capturer.snap()
+        self._frame_path = self._capturer.last_path
+        if bgr is not None:
+            return bgr
+        shot_path = self._frame_path
+        if not shot_path:
+            os.makedirs(self.out_dir, exist_ok=True)
+            shot = os.path.join(self.out_dir, "equip_fallback.png")
+            shot_path, _ = ac.capture_screen(
+                self.adb,
+                self.serial,
+                shot,
+                nemu_folder=self.nemu_folder,
+                instance_id=self.nemu_instance_id,
+            )
+            self._frame_path = shot_path
         rgb = be.decode_png_rgb(shot_path)
         self._gray_cache = [
             [int(round(0.299 * r + 0.587 * g + 0.114 * b)) for r, g, b in row]
@@ -1596,8 +1423,7 @@ class AdbEquipDriver:
         if self._ocr_fn is not None:
             return str(self._ocr_fn(self._frame_path, roi) or "").strip()
         if self._bgr_cache is not None:
-            x1, y1, x2, y2 = roi
-            return self._ocr.ocr_single_line(self._bgr_cache[y1:y2, x1:x2])
+            return self._ocr.ocr_line(self._bgr_cache, roi)
         assert self._gray_cache is not None
         engine = be.get_shared_cpu_ocr()
         return engine.recognize_gray_roi(be._crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
@@ -1777,20 +1603,16 @@ class EquipStateMachine:
 
     def _wait_until(self, pred: Callable[[], bool], *, timeout_s: float = 2.5, max_polls: int = 90) -> bool:
         assert self.driver is not None
-        deadline = time.time() + timeout_s
         eff_polls = max_polls
         if self.poll_interval_s > 0:
             eff_polls = max(max_polls, int(timeout_s / max(self.poll_interval_s, 0.02)) + 10)
-        for attempt in range(eff_polls):
-            self.driver.refresh_frame()
-            if pred():
-                return True
-            if self.poll_interval_s <= 0 or time.time() >= deadline:
-                if attempt >= 2 or self.poll_interval_s > 0:
-                    return False
-            else:
-                time.sleep(self.poll_interval_s)
-        return False
+        return fd.wait_until(
+            pred,
+            timeout=timeout_s,
+            interval=self.poll_interval_s,
+            on_poll=self.driver.refresh_frame,
+            max_polls=eff_polls,
+        )
 
     def _is_hero_completed(self, task: dict[str, Any]) -> bool:
         completed_dict = self.checkpoint.get("completed") or {}

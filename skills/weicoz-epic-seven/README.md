@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.6.1）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.7.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -32,6 +32,10 @@
 
 - **零耦合集成**：本 Skill 不硬编码任何下游仓库路径、私有 IP、凭据或账号 ID；所有外部工具均通过环境变量（`E7_AES_CTL`、`E7_AES_API_URL`、`E7_FRIBBELS_CTL`、`E7_FRIBBELS_DIR` 等）或 MCP 服务约定解耦协作。
 - **跨仓 0 漂移校验**：`references/gear_rules.json` 对外暴露标准 JSON Schema 与 `gear_eval.load_gear_rules()` 接口；`scripts/golden_cases.json` 供 `weicoz-skills` 与 `Fribbels-Epic-7-Optimizer` 共同执行回归校验。
+- **公共高速实机驱动底座（`scripts/e7_fast_driver.py`）**：将实机验证 100% 稳定的高速能力抽象为统一底座，统一赋能 `equip_runner.py`、`reforge_runner.py`、`batch_enhancer.py` 与 `adb_cleaner.py`：
+  - `FastScreenCapture`：优先 MuMu 12/15 `nemu_ipc` 共享内存直读（~11ms，OpenGL bottom-up 自动 `cv2.flip(0)` + `RGBA2BGR`，`snap()` 零落盘返回内存 BGR ndarray），异常或缺失 DLL 时平滑降级 `adb_stream` → `adb_pull`；
+  - `PersistentAdbShell`：持久 `adb shell` 管道（~36ms/tap、断线自动重连、0% 漏点，支持 `tap()`/`swipe()`/`exec()`，严禁默认走 MuMu 15 `nemu_ipc` 触控）；
+  - `FastOcrEngine` + `wait_until` + `has_gold_coin_pixels`：懒加载 `pponnxcr` / `OCR_MODEL.zhs`（强制 `CPUExecutionProvider`），提供 `ocr_line()`（~10ms 单行区）、`ocr_lines()`（批量识别）、`find_bright_bands()`（0.2ms NumPy 亮带切行）、`ocr_full()`（低置信/歧义兜底）、`wait_until()` 轻量内存轮询与非 OCR 视觉金币像素守卫。
 
 ---
 
@@ -116,6 +120,11 @@
     - **100% 召回小桶标题栏兜底与 `enter_s` 提速优化（v1.6.1）**：
       - **小桶单步标题栏兜底（根治暗色立绘短名/乱码漏选）**：快速 8 行 `ocr_lines` 未命中时不再直接报 `hero_not_found`，重套筛选回顶后循环单步点击 `(1100, 335)`（每次精确前进 1 名英雄、零跳人）并读 10ms 清晰左上角标题栏 `(60, 14, 290, 54)`（支持 `HERO_ZH_ALIASES` 通用别名与 `>=0.65` 单字容错，未果再放宽星级为 `All` 兜底 1 次），实机核实 14 名漏选角色官方简中名与 `zh/translation.json` 100% 一致；
       - **`enter_s` 7.5s 悬崖根治**：定位并修复 `_wait_until` 默认 `max_polls=40`（`~2.76s`）提前截断 2.8s 加载触发 7.5s 重试、切人轮盘动画吞首击、`manage_equip_btn` 移至死中心 `(575, 665)` 及入页 0.35s 淡入解锁与排序淡入等待跳过 3 次多余排序点击；实机 `--only "Belian,Yulha"` 2/2 选人命中、12/12 槽全通过且 `0` 金币（`Belian` `enter_s=2.67s`、`41.11s`；`Yulha` 经 `bucket_walk step=1` 命中 `62.21s`）。
+    - **公共高速驱动抽取与全实机流程统一提速重构（v1.7.0）**：
+      - **抽取公共高速驱动 `scripts/e7_fast_driver.py`**：基于 v1.6.1 实机 74/74 英雄、357 槽、0 金币、0 失败的稳定高速底座，统一抽取 `FastScreenCapture`（`nemu_ipc` 11ms 零落盘 BGR 直读 + 平滑降级 `adb_stream`/`adb_pull`）、`PersistentAdbShell`（36ms/tap 持久管道 + 断线自动重连，严禁默认走 MuMu 15 `nemu_ipc` 触控）、`FastOcrEngine`（`ocr_line`/`ocr_lines`/`find_bright_bands`/`ocr_full`）、`wait_until` 与 `has_gold_coin_pixels`；
+      - **四大实机脚本统一接入（100% 兼容接口与安全门禁）**：`equip_runner.py` 消重瘦身直接复用驱动与视觉金币守卫；`reforge_runner.py` 接入内存直读 + 持久 `adb` + 单行/亮带批量 OCR（单件提速目标 80s→12–18s），低置信/缺字段自动回退 `ocr_full` 且绝不放松确认弹窗 100% 核验红线（`只能重铸1次` + `Lv85→90` + 主属 + `4/4` 副属 + 精髓全称 + `200` + `0` 禁词）；`batch_enhancer.py` 替换单次 `adb` 进程为 `PersistentAdbShell` 并复用高速截屏与分级 CPU OCR 句柄（保持 `+3/+6/+9/+12` 必检止损不变）；`adb_cleaner.py` 复用共享内存截屏与持久 `adb` 触控（保持全部清包/保管箱红队安全参数与二次弹窗停驻不变）；
+      - **强化 `capture_pktmon.py` 默认登录等待**：依据 2026-12-08 实测（`22/12` 偶发早停丢登录包、`18/22` 稳定抓全 304 英雄 / 298KB），将 `--boot-wait` 默认调为 `18`、`--lobby-wait` 默认调为 `22`，并在 `am force-stop` 后固定等 `3s` 防 TCP 半开流干扰（保留命令行显式覆盖）；
+      - **固化「实机执行逐人/逐批实时汇报铁律」**：凡执行实机换装、打铁/重铸或批量强化，每完成 1 名角色或 1 批装备立即输出一条实时进度反馈（明细/耗时/金币消耗/累计进度），收尾统一输出最终汇总报告与耗时统计。
 
 ---
 
@@ -234,6 +243,9 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 4. **换装前强制透明 HTML 确认与独立子代理对抗式审查（硬红线）**
    - 任何全员/分波次换装与 Step 6 变换石精修，必须先跑 `e7_cli.py regear-report` 过 7 项确定性预审并经独立只读子代理（Antigravity / Claude Code，不用 Codex）完成 7 维度对抗式复审（P0/P1 必收敛）；
    - 必须向用户交付交互式 HTML 审核报告（逐角色配装思路、取舍、8 维全数据对比、6 部位逐件来源与原装对照、Step 6 清单与一键审批回执），拿到逐角色确认后方可实机拆穿装或消耗变换石，详见 [`references/regear-review-checklist.md`](./references/regear-review-checklist.md)。
+5. **实机执行逐人/逐批实时汇报铁律（硬红线）**
+   - 凡执行实机换装（`equip`）、打铁/重铸（`reforge`）或批量强化（`batch-enhance`），每完成 **1 名角色** 或 **1 批装备** 必须立即输出一条实时进度反馈（包含完成明细、本轮耗时、金币/精髓消耗与累计进度），不得长时间静默跑完全程后才统一回报；
+   - 全部批次结束后再统一输出最终汇总报告与总耗时统计（含分阶段耗时与审计文件落盘路径）。
 
 ---
 
@@ -241,7 +253,7 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 
 ```powershell
 # 1) 字节码编译检查
-python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/batch_selector.py skills/weicoz-epic-seven/scripts/reforge_runner.py skills/weicoz-epic-seven/scripts/vault_mover.py skills/weicoz-epic-seven/scripts/regear_report.py skills/weicoz-epic-seven/scripts/regear_pipeline.py skills/weicoz-epic-seven/scripts/equip_runner.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_batch_selector.py skills/weicoz-epic-seven/scripts/test_reforge_runner.py skills/weicoz-epic-seven/scripts/test_vault_mover.py skills/weicoz-epic-seven/scripts/test_regear_report.py skills/weicoz-epic-seven/scripts/test_regear_pipeline.py skills/weicoz-epic-seven/scripts/test_equip_runner.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
+python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/e7_fast_driver.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/batch_selector.py skills/weicoz-epic-seven/scripts/reforge_runner.py skills/weicoz-epic-seven/scripts/vault_mover.py skills/weicoz-epic-seven/scripts/regear_report.py skills/weicoz-epic-seven/scripts/regear_pipeline.py skills/weicoz-epic-seven/scripts/equip_runner.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_fast_driver.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_batch_selector.py skills/weicoz-epic-seven/scripts/test_reforge_runner.py skills/weicoz-epic-seven/scripts/test_vault_mover.py skills/weicoz-epic-seven/scripts/test_regear_report.py skills/weicoz-epic-seven/scripts/test_regear_pipeline.py skills/weicoz-epic-seven/scripts/test_equip_runner.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
 
 # 2) 全量单元测试 + 18 类历史 Bug 属性测试（纯标准库零依赖）
 python -m unittest discover -s skills/weicoz-epic-seven/scripts -p "test_*.py" -v
