@@ -925,7 +925,8 @@ class AdbBatchEnhanceDriver:
             text = str(self._popup_ocr_fn(self._frame_path, BATCH_GRID["refund_popup_roi"]) or "")
         else:
             text = self._ocr_roi(BATCH_GRID["refund_popup_roi"])
-        return ("获得奖励" in text) or ("点击关闭" in text)
+        compact = re.sub(r"\s+", "", text)
+        return ("获得奖励" in compact) or ("点击关闭" in compact)
 
     def read_card_selected(self, slot: int, *, refresh: bool = True) -> bool:
         if refresh or self._rgb_cache is None:
@@ -1125,15 +1126,30 @@ class BatchEnhanceStateMachine:
         obs: dict[str, Any],
         *,
         allow_rescan: bool = True,
+        allow_empty_plus0: bool = False,
     ) -> dict[str, Any]:
         """门禁 2：图标模板匹配 + 数值/增量/跳数解析 + 空行/解析失败 2x 单行重扫兜底（失败 Fail-Closed）。"""
         st = self.states[slot]
+        inferred_empty_plus0 = False
         if "enhance" in obs and obs["enhance"] is not None:
             enh = int(obs["enhance"])
             if not (0 <= enh <= 15):
                 raise BatchEnhanceSafetyError("PARSE_ERROR", f"槽位 {slot} 强化等级越界: +{enh}")
         elif "enhance_text" in obs:
-            enh = parse_enhance_level(str(obs["enhance_text"]))
+            raw_enh_text = str(obs["enhance_text"] or "").strip()
+            if not raw_enh_text:
+                if allow_empty_plus0 and self._last_executed_stage is None and st.meta["enhance"] == 0:
+                    enh = 0
+                    inferred_empty_plus0 = True
+                else:
+                    raise BatchEnhanceSafetyError(
+                        "PARSE_ERROR",
+                        f"槽位 {slot} 强化等级徽章为空且不满足阶段 0 +0 豁免条件"
+                        f"（allow_empty_plus0={allow_empty_plus0}, meta_enhance=+{st.meta['enhance']}）",
+                        {"slot": slot, "meta_enhance": st.meta["enhance"]},
+                    )
+            else:
+                enh = parse_enhance_level(raw_enh_text)
         else:
             raise BatchEnhanceSafetyError("PARSE_ERROR", f"槽位 {slot} 缺少强化等级读数")
 
@@ -1235,6 +1251,29 @@ class BatchEnhanceStateMachine:
                     f"槽位 {slot} 紫装 +{enh} 识别到 {len(parsed_subs)} 条副词条（异常）",
                     {"slot": slot, "enhance": enh, "count": len(parsed_subs)},
                 )
+        if inferred_empty_plus0:
+            expected_plus0 = self._expected_substat_count(rank, 0)
+            if len(parsed_subs) != expected_plus0:
+                raise BatchEnhanceSafetyError(
+                    "PARSE_ERROR",
+                    f"槽位 {slot} 阶段 0 空徽章判定 +0 失败：{rank} 需 {expected_plus0} 条副词条，"
+                    f"实读 {len(parsed_subs)} 条",
+                    {"slot": slot, "rank": rank, "count": len(parsed_subs)},
+                )
+            for sub in parsed_subs:
+                delta_val = sub.get("delta")
+                if sub.get("extra_rolls", 0) != 0 or (delta_val is not None and float(delta_val) != 0.0):
+                    raise BatchEnhanceSafetyError(
+                        "PARSE_ERROR",
+                        f"槽位 {slot} 徽章为空但副词条 {sub['type']} 含强化跳数/增量"
+                        f"（extra_rolls={sub.get('extra_rolls')}, delta={delta_val}），与 +0 矛盾",
+                        {
+                            "slot": slot,
+                            "stat_type": sub["type"],
+                            "extra_rolls": sub.get("extra_rolls"),
+                            "delta": delta_val,
+                        },
+                    )
         if st.meta["main"]["type"] in seen_types:
             raise BatchEnhanceSafetyError(
                 "REGISTRY_CONFLICT",
@@ -1286,6 +1325,8 @@ class BatchEnhanceStateMachine:
         self,
         st: CardRuntimeState,
         parsed: dict[str, Any],
+        *,
+        allow_empty_plus0: bool = False,
     ) -> dict[str, Any]:
         """门禁 3：跨阶段词条守恒/单调不减校验；违例时对异常行做 1 次 2x 放大留白重扫，仍违例 Fail-Closed。"""
         errs = self._check_transition_errors(st, parsed["enhance"], parsed["substats"])
@@ -1324,7 +1365,12 @@ class BatchEnhanceStateMachine:
                                 changed = True
                             break
             if changed:
-                reparsed = self._parse_observed_card(slot, raw_obs, allow_rescan=False)
+                reparsed = self._parse_observed_card(
+                    slot,
+                    raw_obs,
+                    allow_rescan=False,
+                    allow_empty_plus0=allow_empty_plus0,
+                )
                 retry_errs = self._check_transition_errors(st, reparsed["enhance"], reparsed["substats"])
                 if not retry_errs:
                     return reparsed
@@ -1583,10 +1629,10 @@ class BatchEnhanceStateMachine:
         self._dismiss_refund_popup_if_present()
         for slot in sorted(self.states):
             raw_obs = self.driver.read_card(slot)
-            parsed = self._parse_observed_card(slot, raw_obs, allow_rescan=True)
+            parsed = self._parse_observed_card(slot, raw_obs, allow_rescan=True, allow_empty_plus0=True)
             st = self.states[slot]
             if st.substats:
-                parsed = self._validate_transition_with_rescan(st, parsed)
+                parsed = self._validate_transition_with_rescan(st, parsed, allow_empty_plus0=True)
             st.enhance = parsed["enhance"]
             st.substats = parsed["substats"]
             st.official_score = parsed["official_score"]

@@ -193,8 +193,9 @@ class FakeBatchEnhanceDriver:
             return ""
         stg = self.current_stage[slot]
         if self.faults.get((slot, stg)) == "timeout":
-            return f"+{max(0, stg - 3)}"
-        return f"+{stg}"
+            prev_stg = max(0, stg - 3)
+            return "" if prev_stg == 0 else f"+{prev_stg}"
+        return "" if stg == 0 else f"+{stg}"
 
     def _build_sub_rows(self, slot: int, stg: int) -> list[dict[str, Any]]:
         snap = self.trajectories[slot][stg]
@@ -243,18 +244,27 @@ class FakeBatchEnhanceDriver:
                 rows.pop()
             elif fault == "regress_val":
                 rows[0]["text"] = "1%" if "%" in rows[0]["text"] else "1"
-            elif fault == "timeout":
+            elif fault == "empty_badge":
                 return {
                     "slot": slot,
                     "selected": self.selected[slot],
-                    "enhance_text": f"+{max(0, stg - 3)}",
+                    "enhance_text": "",
+                    "score_text": str(int(snap.get("official_score", 30 + stg * 3))),
+                    "sub_rows": rows,
+                }
+            elif fault == "timeout":
+                prev_stg = max(0, stg - 3)
+                return {
+                    "slot": slot,
+                    "selected": self.selected[slot],
+                    "enhance_text": "" if prev_stg == 0 else f"+{prev_stg}",
                     "score_text": "30",
                     "sub_rows": rows,
                 }
         return {
             "slot": slot,
             "selected": self.selected[slot],
-            "enhance_text": f"+{stg}",
+            "enhance_text": "" if stg == 0 else f"+{stg}",
             "score_text": str(int(snap.get("official_score", 30 + stg * 3))),
             "sub_rows": rows,
         }
@@ -761,6 +771,72 @@ class TestBatchEnhanceStateMachine(unittest.TestCase):
             with self.assertRaises(be.BatchEnhanceSafetyError) as ctx2:
                 be.BatchEnhanceStateMachine([bad], dry_run=True, templates=self.templates)
             self.assertEqual(ctx2.exception.code, "REGISTRY_CONFLICT")
+
+    def test_empty_badge_plus0_stage0_sync_and_fail_closed_counterexamples(self) -> None:
+        # a) 真实 +0 空徽章在阶段 0 同步通过并正常推进 +0 -> +3 -> +6
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        drv_ok = FakeBatchEnhanceDriver({0: t0}, templates=self.templates)
+        self.assertEqual(drv_ok.read_card(0)["enhance_text"], "")
+        rep = be.BatchEnhanceStateMachine(
+            [m0], drv_ok, max_stage=6, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(drv_ok.enhance_counts[0], [3, 6])
+
+        # b) 登记 +0 空徽章但副词条带 (+4) (1) -> 与 +0 矛盾，必抛 PARSE_ERROR
+        m_contradict, t_contradict = _make_good_epic_trajectory(0, drop_at=None)
+        t_contradict[0]["substats"][0]["value"] = 8
+        t_contradict[0]["substats"][0]["rolls"] = 2
+        drv_b = FakeBatchEnhanceDriver({0: t_contradict}, templates=self.templates)
+        # 手工构造 +0 阶段含 (+4) (1) 文本但徽章为空的观测帧
+        obs_b = drv_b.read_card(0)
+        obs_b["enhance_text"] = ""
+        obs_b["sub_rows"][0]["text"] = "8 (+4) (1)"
+        sm_b = be.BatchEnhanceStateMachine(
+            [m_contradict], drv_b, max_stage=6, dry_run=True, templates=self.templates, poll_interval_s=0.0,
+        )
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_b:
+            sm_b._parse_observed_card(0, obs_b, allow_rescan=False, allow_empty_plus0=True)
+        self.assertEqual(ctx_b.exception.code, "PARSE_ERROR")
+
+        # c) 登记 +6 但阶段 0 徽章为空 -> 必抛 PARSE_ERROR
+        m_p6, t_p6_full = _make_good_epic_trajectory(0, drop_at=None)
+        m_p6["enhance"] = 6
+        m_p6["substats"] = copy.deepcopy(t_p6_full[6]["substats"])
+        t_p6 = {k: v for k, v in t_p6_full.items() if k >= 6}
+        drv_c = FakeBatchEnhanceDriver({0: t_p6}, templates=self.templates, faults={(0, 6): "empty_badge"})
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_c:
+            be.BatchEnhanceStateMachine(
+                [m_p6], drv_c, max_stage=9, dry_run=True, templates=self.templates, poll_interval_s=0.0,
+            ).run()
+        self.assertEqual(ctx_c.exception.code, "PARSE_ERROR")
+
+        # d) 强化至 +3 后徽章为空 -> 必抛 PARSE_ERROR（绝不复用 +0 豁免）
+        m_p3, t_p3 = _make_good_epic_trajectory(0, drop_at=None)
+        drv_d = FakeBatchEnhanceDriver({0: t_p3}, templates=self.templates, faults={(0, 3): "empty_badge"})
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_d:
+            be.BatchEnhanceStateMachine(
+                [m_p3], drv_d, max_stage=6, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+            ).run()
+        self.assertEqual(ctx_d.exception.code, "PARSE_ERROR")
+        self.assertEqual(drv_d.enhance_counts[0], [3])
+
+    def test_refund_popup_whitespace_split_ocr_detection(self) -> None:
+        for spaced_text in ("获得 奖励", "获  得\t奖\n励", "点击 关闭", "点 击\u3000关 闭"):
+            drv = be.AdbBatchEnhanceDriver(
+                serial="127.0.0.1:16384",
+                popup_ocr_fn=lambda _path, _roi, txt=spaced_text: txt,
+            )
+            drv._frame_path = "dummy.png"
+            drv._gray_cache = [[0]]
+            self.assertTrue(drv.has_refund_popup(), f"未能识别带空白拆字弹窗: {spaced_text!r}")
+        drv_neg = be.AdbBatchEnhanceDriver(
+            serial="127.0.0.1:16384",
+            popup_ocr_fn=lambda _path, _roi: "批量 强化 进行中",
+        )
+        drv_neg._frame_path = "dummy.png"
+        drv_neg._gray_cache = [[0]]
+        self.assertFalse(drv_neg.has_refund_popup())
 
 
 class TestEngineeringRefinements(unittest.TestCase):
