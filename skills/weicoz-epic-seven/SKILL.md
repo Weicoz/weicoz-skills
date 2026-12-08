@@ -1,6 +1,6 @@
 ---
 name: weicoz-epic-seven
-version: 1.2.2
+version: 1.2.3
 description: >-
   《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包与 AES/Fribbels 统一驱动入口：
   以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持 pktmon 代理兼容抓包、
@@ -9,7 +9,7 @@ description: >-
   用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸与配装协作。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.2.2）
+# 《第七史诗》统一操作与配装决策 SOP（v1.2.3）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 
@@ -27,6 +27,7 @@ description: >-
 | 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 区分已穿戴旧 `+15`（零占格衣架默认保留不拆卖）与背包无主低分 `+15`（优先梯次下放，溢出才可选出售）、Lv90 重铸预估、K8 `+15` 保底、`<=Lv84` 旧装全覆盖、`locked`/`l` 锁保护、UI 碰撞告警、未知新套装兜底与 `herodata.json` 时效提醒 |
 | 背包 / 装备保管箱安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 支持 MuMu 12 `nemu_ipc` 共享内存截屏（自动降级 `adb_stream` → `adb_pull`）+ `mCurrentFocus`/`mFocusedApp` 前台校验 + `1280x720` 校验 + 蓝光页签/保管箱视觉熔断 + 复选框二次回读 + `--confirm-xy` 范围校验 + `--stage` 动态读真源，默认 `--dry-run`；清包前须先锁紫+0 绿灯/稀缺边缘/未知新套（详见 `references/invariants-proof-report.md` I8） |
 | 背包内置筛选与详细视图找装 | `scripts/e7_cli.py find-bag` + `scripts/bag_finder.py` | 导出 1280×720 实机标定筛选坐标、详细视图 4×4 网格几何与 `references/stat_icons/*.png` 8 大属性 `17×17` 灰度模板（OpenCV/NumPy/纯标准库 ZNCC，不达阈值 Fail-Closed 返回 `UNKNOWN` 回读右侧中文卡），默认 `--dry-run` |
+| 原生「批量强化」确定性状态机 | `scripts/e7_cli.py batch-enhance` + `scripts/batch_enhancer.py` | 5 重硬代码安全门禁（强制 `+3→+6→+9→+12→+15` 单步推进、单帧多卡 8 图标+避图标纯数字 ROI 批读、单进程惰性 CPU OCR 单例、`validate_enhance_ocr_transition`+`2×` 放大留白重扫兜底、`v2.2` 自动止损取消勾选+像素回读确认、绝不触碰出售/萃取），默认 `--dry-run` |
 | 基准、属性测试与形式化证明 | `scripts/bench_e7.py` / `test_properties.py` / `verify_invariants.py` | 1,897 件实盘与截屏基准；18 类历史 Bug 属性测试（纯标准库确定性 RNG+缩减器）；I1–I14 隐式不变量形式化验证，报告见 `references/invariants-proof-report.md` |
 | 挂机刷本 / 全员原生配装 | MCP `autoepicseven` / `fribbels`（或 `E7_AES_CTL` / `E7_FRIBBELS_CTL`） | 长时间无人值守刷本走 AutoEpicSeven；原生 `backend.jar` 全员零冲突重配走 Fribbels |
 | 版本、卡池、副本与资源攻略 | `weicoz-game-guide` + 账号实况交叉分析 | 须经官方主源 + 1–2 个活跃权威攻略站交叉核实并结合当前账号实况输出结论 |
@@ -36,7 +37,7 @@ description: >-
 > 开刷前先用 `sync-aes` 同步安全自动整理参数；整理前打开一次保管箱 `capture` 抓包并跑 `audit`/`eval`。
 
 1. **先清 `+0` 废胚**：列明细获用户授权，单件金丝雀通过后再放量；仅清真正占格的 `+0` 废胚与已确认失败半成品，**绝不拆卖旧 `+15` 成品**。
-2. **全量强化库存高优胚**：集中强化库存神胚、赌速胚与绿灯半成品，每段用 `eval --single` 实时执行 v2.2 止损（10–20 件批强可用游戏原生「批量强化」波次提速 20–40x，且严守 `adb-ops-templates.md` 零容错四重锁与入池前五元组 OCR 核对，禁凭批量页图形图标盲判）。
+2. **全量强化库存高优胚**：集中强化库存神胚、赌速胚与绿灯半成品，每段用 `eval --single` 或确定性状态机 `e7_cli.py batch-enhance`（原生「批量强化」波次提速 20–40x，5 重硬代码安全门禁：单步推进、单帧多卡图标+避图标数字解析、`2×` 留白重扫、v2.2 止损自动取消勾选+像素回读确认与 Fail-Closed 熔断，严禁凭肉眼或模型自由发挥连点）。
 3. **按强化后新缺口敲铁与炼制**：针对强化后暴露的稀缺套装与部位短板集中敲铁/炼制并连续强化。
 4. **集中无损重铸 `Lv85+15`**：统一进钢铁工坊无损重铸 `recommend_reforge` 达标 `Lv85+15` 成品。
 5. **终版抓包 → 一括最优配装**：游戏内打开一次保管箱抓 1 次终版全量包，用 Fribbels 原生优化器一括最优零冲突配装（T0/T1 换下的二档 `+15` 梯次下放给 PvE/2 线/仓管作「零占格衣架」）。
@@ -64,6 +65,7 @@ python "$CLI" audit --json "<export.json>"
 python "$CLI" clean-bag --dry-run
 python "$CLI" clean-vault --dry-run
 python "$CLI" find-bag --set 速度套 --main 速度 --sub 暴击率% --view detail --dry-run
+python "$CLI" batch-enhance --registry "<batch_registry.json>" --stage mid_late --max-stage 15 --dry-run
 ```
 
 ## 4. 核心红线（不可违背）

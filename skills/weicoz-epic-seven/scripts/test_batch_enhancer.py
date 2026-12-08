@@ -1,0 +1,869 @@
+#!/usr/bin/env python3
+"""batch_enhancer.py 单元测试、工程细化验收与属性测试（纯标准库，确定性随机种子）。"""
+from __future__ import annotations
+
+import ast
+import copy
+import io
+import json
+import os
+import random
+import subprocess
+import sys
+import tempfile
+import tokenize
+import unittest
+from typing import Any
+from unittest import mock
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import bag_finder as bf
+import batch_enhancer as be
+import e7_cli
+import gear_eval as ge
+
+STAT_TO_ICON = {
+    "AttackPercent": "Attack",
+    "Attack": "Attack",
+    "HealthPercent": "Health",
+    "Health": "Health",
+    "DefensePercent": "Defense",
+    "Defense": "Defense",
+    "Speed": "Speed",
+    "CriticalHitChancePercent": "CritChance",
+    "CriticalHitDamagePercent": "CritDamage",
+    "EffectivenessPercent": "Effectiveness",
+    "EffectResistancePercent": "EffectResistance",
+}
+PCT_STATS = frozenset({
+    "AttackPercent",
+    "HealthPercent",
+    "DefensePercent",
+    "CriticalHitChancePercent",
+    "CriticalHitDamagePercent",
+    "EffectivenessPercent",
+    "EffectResistancePercent",
+})
+ROLL_RANGES = {
+    "Speed": (2, 4),
+    "AttackPercent": (4, 8),
+    "HealthPercent": (4, 8),
+    "DefensePercent": (4, 8),
+    "CriticalHitChancePercent": (3, 5),
+    "CriticalHitDamagePercent": (4, 7),
+    "EffectivenessPercent": (4, 8),
+    "EffectResistancePercent": (4, 8),
+    "Attack": (33, 46),
+    "Health": (157, 202),
+    "Defense": (28, 35),
+}
+
+
+def _format_sub_text(stat_type: str, value: float, base_value: float, extra_rolls: int) -> str:
+    pct = "%" if stat_type in PCT_STATS else ""
+    iv = int(round(value))
+    if extra_rolls <= 0:
+        return f"{iv}{pct}"
+    delta = max(1, int(round(value - base_value)))
+    return f"{iv}{pct} (+{delta}{pct}) ({extra_rolls})"
+
+
+def _make_icon_roi(templates: dict[str, Any], stat_type: str, *, pad: int = 0) -> list[list[int]]:
+    icon_name = STAT_TO_ICON[stat_type]
+    tpl = templates[icon_name]
+    if pad <= 0:
+        return [list(row) for row in tpl]
+    roi = [[10] * (17 + 2 * pad) for _ in range(17 + 2 * pad)]
+    for y in range(17):
+        for x in range(17):
+            roi[y + pad][x + pad] = tpl[y][x]
+    return roi
+
+
+class FakeBatchEnhanceDriver:
+    """确定性批量强化模拟驱动，支持按阶段脚本演进、弹窗、粘滞勾选与故障注入。"""
+
+    def __init__(
+        self,
+        card_trajectories: dict[int, dict[int, dict[str, Any]]],
+        *,
+        templates: dict[str, Any],
+        initial_selected: dict[int, bool] | None = None,
+        refund_popup_stages: set[int] | None = None,
+        sticky_deselect_failures: dict[int, int] | None = None,
+        settle_delay_polls: dict[int, int] | None = None,
+        faults: dict[tuple[int, int], str] | None = None,
+        rescan_recover_faults: set[tuple[int, int]] | None = None,
+        use_real_icon_rois: bool = True,
+    ) -> None:
+        self.trajectories = copy.deepcopy(card_trajectories)
+        self.templates = templates
+        self.selected: dict[int, bool] = {
+            slot: (initial_selected[slot] if initial_selected and slot in initial_selected else True)
+            for slot in card_trajectories
+        }
+        self.current_stage: dict[int, int] = {
+            slot: min(stages.keys())
+            for slot, stages in card_trajectories.items()
+        }
+        self.refund_popup_stages = set(refund_popup_stages or set())
+        self.sticky_deselect_failures = dict(sticky_deselect_failures or {})
+        self.settle_delay_polls = dict(settle_delay_polls or {})
+        self.faults = dict(faults or {})
+        self.rescan_recover_faults = set(rescan_recover_faults or set())
+        self.use_real_icon_rois = use_real_icon_rois
+
+        self.taps: list[tuple[tuple[int, int], str]] = []
+        self.refresh_count = 0
+        self.pending_stage: int | None = None
+        self.popup_active = False
+        self.enhance_counts: dict[int, list[int]] = {slot: [] for slot in card_trajectories}
+        self._polls_left = 0
+        self._pending_target_stage: int | None = None
+        self._fault_applied: set[tuple[int, int]] = set()
+        self.rescan_calls: list[tuple[int, int]] = []
+        self._toggle_to_slot = {
+            be.get_slot_geometry(slot)["toggle_xy"]: slot
+            for slot in card_trajectories
+        }
+        self._stage_xy_to_stage = {
+            xy: stg for stg, xy in be.BATCH_COORDS["stage_buttons"].items()
+        }
+
+    def verify_environment(self) -> None:
+        return None
+
+    def refresh_frame(self) -> str:
+        self.refresh_count += 1
+        if self._pending_target_stage is not None:
+            if self._polls_left > 0:
+                self._polls_left -= 1
+            else:
+                tgt = self._pending_target_stage
+                for slot, is_sel in self.selected.items():
+                    if is_sel and self.current_stage[slot] < tgt:
+                        self.current_stage[slot] = tgt
+                        self.enhance_counts[slot].append(tgt)
+                if tgt in self.refund_popup_stages:
+                    self.popup_active = True
+                    self.refund_popup_stages.discard(tgt)
+                self._pending_target_stage = None
+        return f"fake_frame_{self.refresh_count:04d}.png"
+
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+        self.taps.append((xy, label))
+        if xy == be.BATCH_COORDS["refund_popup_close"]:
+            self.popup_active = False
+            return
+        if xy in self._stage_xy_to_stage:
+            self.pending_stage = self._stage_xy_to_stage[xy]
+            return
+        if xy == be.BATCH_COORDS["enhance_btn"]:
+            if self.pending_stage is None:
+                raise AssertionError("未选阶段按钮直接点击了强化")
+            tgt = self.pending_stage
+            self._pending_target_stage = tgt
+            self._polls_left = self.settle_delay_polls.get(tgt, 0)
+            return
+        if xy in self._toggle_to_slot:
+            slot = self._toggle_to_slot[xy]
+            rem = self.sticky_deselect_failures.get(slot, 0)
+            if rem > 0:
+                self.sticky_deselect_failures[slot] = rem - 1
+                return
+            self.selected[slot] = not self.selected[slot]
+            return
+        raise AssertionError(f"点击了未授权坐标: {xy} ({label})")
+
+    def has_refund_popup(self) -> bool:
+        return self.popup_active
+
+    def read_card_selected(self, slot: int, *, refresh: bool = True) -> bool:
+        if refresh:
+            self.refresh_frame()
+        return bool(self.selected[slot])
+
+    def _build_sub_rows(self, slot: int, stg: int) -> list[dict[str, Any]]:
+        snap = self.trajectories[slot][stg]
+        base_subs = {s["type"]: float(s["value"]) for s in self.trajectories[slot][min(self.trajectories[slot])]["substats"]}
+        rows: list[dict[str, Any]] = []
+        for idx, sub in enumerate(snap["substats"]):
+            st_type = sub["type"]
+            extra = max(0, int(sub.get("rolls", 1)) - 1)
+            txt = _format_sub_text(st_type, float(sub["value"]), base_subs.get(st_type, float(sub["value"])), extra)
+            row: dict[str, Any] = {"row_index": idx, "text": txt}
+            if self.use_real_icon_rois:
+                row["icon_roi"] = _make_icon_roi(self.templates, st_type)
+            else:
+                row["icon_base"] = STAT_TO_ICON[st_type]
+            rows.append(row)
+        return rows
+
+    def read_card(self, slot: int) -> dict[str, Any]:
+        stg = self.current_stage[slot]
+        snap = self.trajectories[slot][stg]
+        rows = self._build_sub_rows(slot, stg)
+        fault = self.faults.get((slot, stg))
+        if fault and (slot, stg) not in self._fault_applied:
+            self._fault_applied.add((slot, stg))
+            if fault == "unknown_icon":
+                if self.use_real_icon_rois:
+                    rows[0]["icon_roi"] = [[20] * 17 for _ in range(17)]
+                else:
+                    rows[0]["icon_base"] = "UNKNOWN"
+            elif fault == "bad_text":
+                rows[0]["text"] = "???%"
+            elif fault == "empty_digit":
+                rows[-1]["text"] = ""
+            elif fault == "vanish_sub":
+                rows.pop()
+            elif fault == "regress_val":
+                rows[0]["text"] = "1%" if "%" in rows[0]["text"] else "1"
+            elif fault == "timeout":
+                return {
+                    "slot": slot,
+                    "selected": self.selected[slot],
+                    "enhance_text": f"+{max(0, stg - 3)}",
+                    "score_text": "30",
+                    "sub_rows": rows,
+                }
+        return {
+            "slot": slot,
+            "selected": self.selected[slot],
+            "enhance_text": f"+{stg}",
+            "score_text": str(int(snap.get("official_score", 30 + stg * 3))),
+            "sub_rows": rows,
+        }
+
+    def rescan_substat_row_2x(self, slot: int, row_index: int) -> str:
+        self.rescan_calls.append((slot, row_index))
+        stg = self.current_stage[slot]
+        if (slot, stg) in self.rescan_recover_faults:
+            true_rows = self._build_sub_rows(slot, stg)
+            if 0 <= row_index < len(true_rows):
+                return true_rows[row_index]["text"]
+        # 未配置恢复时模拟重扫仍读出原坏值（触发 Fail-Closed）
+        fault = self.faults.get((slot, stg))
+        if fault == "empty_digit":
+            return ""
+        if fault == "bad_text":
+            return "???%"
+        if fault == "regress_val":
+            true_rows = self._build_sub_rows(slot, stg)
+            return "1%" if "%" in true_rows[row_index]["text"] else "1"
+        return ""
+
+
+def _make_good_epic_trajectory(slot: int, *, drop_at: int | None = None) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
+    """构造 1 张 Lv85 红装速度套武器轨迹；若指定 drop_at (3/6/9/12)，该阶段起跳歪触发 ❌ 止损。"""
+    if drop_at is None:
+        base_subs = [
+            {"type": "Speed", "value": 4, "rolls": 1},
+            {"type": "AttackPercent", "value": 8, "rolls": 1},
+            {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+            {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+        ]
+    else:
+        # 纯轨道 A 高分单固胚：未跳固定值前稳过绿线，一旦在 drop_at 跳入固定防立刻触发 ❌ 止损
+        base_subs = [
+            {"type": "AttackPercent", "value": 8, "rolls": 1},
+            {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+            {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+            {"type": "Defense", "value": 30, "rolls": 1},
+        ]
+
+    meta = {
+        "slot": slot,
+        "id": f"eq-{slot}",
+        "name": f"测试武器{slot}",
+        "set": "SpeedSet",
+        "gear": "Weapon",
+        "level": 85,
+        "rank": "Epic",
+        "enhance": 0,
+        "main": {"type": "Attack", "value": 100},
+        "substats": copy.deepcopy(base_subs),
+    }
+
+    traj: dict[int, dict[str, Any]] = {0: {"substats": copy.deepcopy(base_subs), "official_score": 32}}
+    cur = copy.deepcopy(base_subs)
+    for stg in be.STAGES:
+        if drop_at is not None and stg >= drop_at:
+            # 跳入固定防（单固定吸收跳点 rolls>=2，v2.2 必判 ❌ 止损）
+            cur[3]["value"] += 30
+            cur[3]["rolls"] += 1
+        else:
+            # 稳步高跳核心输出词条（绿灯直通）
+            idx = 0 if stg in (3, 9) else (1 if stg in (6, 12) else 2)
+            st_t = cur[idx]["type"]
+            inc = 4 if st_t == "Speed" else (8 if st_t == "AttackPercent" else (5 if st_t == "CriticalHitChancePercent" else 7))
+            cur[idx]["value"] += inc
+            cur[idx]["rolls"] += 1
+        traj[stg] = {"substats": copy.deepcopy(cur), "official_score": 32 + stg * 4}
+    return meta, traj
+
+
+def _make_blank_1280x720_rgb() -> list[list[tuple[int, int, int]]]:
+    img = [[(8, 10, 16) for _ in range(1280)] for _ in range(720)]
+    for slot in range(16):
+        geo = be.get_slot_geometry(slot)
+        xl, yt, xr, yb = geo["bbox"]
+        for x in range(xl, xr + 1):
+            img[yt][x] = (48, 50, 56)
+            img[yb][x] = (52, 53, 59)
+        for y in range(yt, yb + 1):
+            img[y][xl] = (49, 51, 57)
+            img[y][xr] = (26, 27, 33)
+        # 绘制右上角白色锁按钮（绝不可导致误判为选中态）
+        lx0, ly0, lx1, ly1 = geo["lock_btn_bbox"]
+        for y in range(ly0, ly1):
+            for x in range(lx0, lx1):
+                img[y][x] = (245, 245, 245)
+    return img
+
+
+class TestBatchGeometryAndSelection(unittest.TestCase):
+    def test_geometry_16_slots_and_icon_free_numeric_roi(self) -> None:
+        self.assertNotIn("sell_btn", be.BATCH_COORDS)
+        self.assertNotIn("extract_btn", be.BATCH_COORDS)
+        for slot in range(16):
+            geo = be.get_slot_geometry(slot)
+            xl, yt, xr, yb = geo["bbox"]
+            tx, ty = geo["toggle_xy"]
+            lx0, ly0, lx1, ly1 = geo["lock_btn_bbox"]
+            # toggle_xy 必须在卡片内部且远离右上锁按钮
+            self.assertTrue(xl < tx < xr and yt < ty < yb)
+            self.assertFalse(lx0 <= tx <= lx1 and ly0 <= ty <= ly1)
+            self.assertGreaterEqual(lx0 - tx, 140)
+            # 纯数字 ROI 左边界必须严格避开 17x17 图标右边界
+            for iroi, troi in zip(geo["sub_icon_rois"], geo["sub_text_rois"]):
+                self.assertEqual(troi[0], xl + 117)
+                self.assertGreater(troi[0], iroi[0] + 17)
+
+    def test_selection_pixel_detector(self) -> None:
+        base = _make_blank_1280x720_rgb()
+        for slot in range(16):
+            self.assertFalse(be.is_card_selected(base, slot), f"未选中槽位 {slot} 误判为选中")
+
+        # 绿色高亮边框 -> True
+        img_green = copy.deepcopy(base)
+        xl, yt, xr, yb = be.get_slot_geometry(1)["bbox"]
+        for x in range(xl, xr + 1):
+            img_green[yt][x] = (40, 210, 60)
+            img_green[yb][x] = (40, 210, 60)
+        self.assertTrue(be.is_card_selected(img_green, 1))
+        self.assertFalse(be.is_card_selected(img_green, 0))
+
+        # 卡片内绿色对勾 -> True
+        img_chk = copy.deepcopy(base)
+        xl2, yt2, _, _ = be.get_slot_geometry(5)["bbox"]
+        for dy in range(12, 34):
+            for dx in range(12, 34):
+                img_chk[yt2 + dy][xl2 + dx] = (45, 200, 65)
+        self.assertTrue(be.is_card_selected(img_chk, 5))
+
+        # 金色高亮边框 -> True
+        img_gold = copy.deepcopy(base)
+        xl3, yt3, xr3, yb3 = be.get_slot_geometry(2)["bbox"]
+        for x in range(xl3, xr3 + 1):
+            img_gold[yt3][x] = (230, 185, 50)
+            img_gold[yb3][x] = (230, 185, 50)
+        self.assertTrue(be.is_card_selected(img_gold, 2))
+
+    def test_parse_substat_line_and_edge_cases(self) -> None:
+        r1 = be.parse_substat_line("16 (+11) (3)")
+        self.assertEqual(r1, {"value": 16.0, "is_percent": False, "delta": 11.0, "extra_rolls": 3, "rolls": 4})
+        r2 = be.parse_substat_line("23% (+16%) (2)")
+        self.assertEqual(r2, {"value": 23.0, "is_percent": True, "delta": 16.0, "extra_rolls": 2, "rolls": 3})
+        r3 = be.parse_substat_line("7%")
+        self.assertEqual(r3, {"value": 7.0, "is_percent": True, "delta": 0.0, "extra_rolls": 0, "rolls": 1})
+        r4 = be.parse_substat_line("15％（+7％）（1）")
+        self.assertEqual(r4["rolls"], 2)
+        self.assertTrue(r4["is_percent"])
+
+        for bad in ("", "abc", "0%", "15% (+7) (1)", "10 (+12) (1)", "10 (+2) (9)", ">12 (+7) (2)"):
+            with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+                be.parse_substat_line(bad)
+            self.assertEqual(ctx.exception.code, "PARSE_ERROR")
+
+
+class TestBatchEnhanceStateMachine(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.templates = bf.load_stat_icons()
+
+    def test_normal_single_step_progression_to_15(self) -> None:
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        m1, t1 = _make_good_epic_trajectory(1, drop_at=None)
+        drv = FakeBatchEnhanceDriver({0: t0, 1: t1}, templates=self.templates)
+        sm = be.BatchEnhanceStateMachine([m0, m1], drv, dry_run=False, templates=self.templates, poll_interval_s=0.0)
+        report = sm.run()
+
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["active_remaining"], 2)
+        self.assertEqual(drv.enhance_counts[0], [3, 6, 9, 12, 15])
+        self.assertEqual(drv.enhance_counts[1], [3, 6, 9, 12, 15])
+        stage_taps = [lbl for _, lbl in drv.taps if lbl.startswith("select_stage:")]
+        self.assertEqual(stage_taps, [
+            "select_stage:+3", "select_stage:+6", "select_stage:+9",
+            "select_stage:+12", "select_stage:+15",
+        ])
+
+    def test_stop_loss_at_every_checkpoint_auto_deselects_and_never_re_enhances(self) -> None:
+        for drop_stage in (3, 6, 9, 12):
+            m_keep, t_keep = _make_good_epic_trajectory(0, drop_at=None)
+            m_drop, t_drop = _make_good_epic_trajectory(1, drop_at=drop_stage)
+            drv = FakeBatchEnhanceDriver({0: t_keep, 1: t_drop}, templates=self.templates)
+            sm = be.BatchEnhanceStateMachine(
+                [m_keep, m_drop], drv, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+            )
+            report = sm.run()
+            self.assertEqual(report["status"], "completed")
+            self.assertEqual(drv.enhance_counts[0], [3, 6, 9, 12, 15])
+            expected_drop_enh = [s for s in be.STAGES if s <= drop_stage]
+            self.assertEqual(drv.enhance_counts[1], expected_drop_enh, f"drop_stage=+{drop_stage} 违背止损不变量")
+            self.assertFalse(drv.selected[1])
+            card1 = [c for c in report["cards"] if c["slot"] == 1][0]
+            self.assertEqual(card1["stopped_at_stage"], drop_stage)
+            self.assertFalse(card1["active"])
+
+    def test_deselect_retry_once_succeeds_and_double_fail_aborts_fail_closed(self) -> None:
+        # 重试 1 次成功
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        m1, t1 = _make_good_epic_trajectory(1, drop_at=3)
+        drv_ok = FakeBatchEnhanceDriver(
+            {0: t0, 1: t1}, templates=self.templates, sticky_deselect_failures={1: 1},
+        )
+        sm_ok = be.BatchEnhanceStateMachine([m0, m1], drv_ok, dry_run=False, templates=self.templates, poll_interval_s=0.0)
+        rep = sm_ok.run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(drv_ok.enhance_counts[1], [3])
+
+        # 连续 2 次仍选中 -> 必须 Fail-Closed 熔断，后续 +6 绝不点击强化
+        drv_fail = FakeBatchEnhanceDriver(
+            {0: t0, 1: t1}, templates=self.templates, sticky_deselect_failures={1: 5},
+        )
+        sm_fail = be.BatchEnhanceStateMachine(
+            [m0, m1], drv_fail, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+        )
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+            sm_fail.run()
+        self.assertEqual(ctx.exception.code, "DESELECT_VERIFY_FAILED")
+        self.assertEqual(drv_fail.enhance_counts[0], [3])
+        self.assertEqual(drv_fail.enhance_counts[1], [3])
+
+    def test_unknown_icon_fail_closed(self) -> None:
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        drv = FakeBatchEnhanceDriver({0: t0}, templates=self.templates, faults={(0, 3): "unknown_icon"})
+        sm = be.BatchEnhanceStateMachine([m0], drv, dry_run=False, templates=self.templates, poll_interval_s=0.0)
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+            sm.run()
+        self.assertEqual(ctx.exception.code, "ICON_RECOGNITION_FAILED")
+        self.assertEqual(drv.enhance_counts[0], [3])
+
+    def test_vanished_substat_and_regressed_value_fail_closed(self) -> None:
+        for fault_kind in ("vanish_sub", "regress_val"):
+            m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+            drv = FakeBatchEnhanceDriver({0: t0}, templates=self.templates, faults={(0, 6): fault_kind})
+            sm = be.BatchEnhanceStateMachine([m0], drv, dry_run=False, templates=self.templates, poll_interval_s=0.0)
+            with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+                sm.run()
+            self.assertIn(ctx.exception.code, ("OCR_INVARIANT_VIOLATION", "PARSE_ERROR"))
+            self.assertEqual(drv.enhance_counts[0], [3, 6])
+
+    def test_stop_on_yellow_flag(self) -> None:
+        # 构造在 +3 触发 ⚠️ 黄灯（而非 ❌ 红叉）的 Lv85 红装速度套武器
+        base_subs = [
+            {"type": "AttackPercent", "value": 5, "rolls": 1},
+            {"type": "CriticalHitChancePercent", "value": 4, "rolls": 1},
+            {"type": "CriticalHitDamagePercent", "value": 6, "rolls": 1},
+            {"type": "EffectivenessPercent", "value": 6, "rolls": 1},
+        ]
+        meta = {
+            "slot": 0, "id": "yel-0", "name": "黄灯件", "set": "SpeedSet", "gear": "Weapon",
+            "level": 85, "rank": "Epic", "enhance": 0, "main": {"type": "Attack", "value": 100},
+            "substats": copy.deepcopy(base_subs),
+        }
+        # +3 跳低 4% 效果命中 -> ES 约 36.2（处于 +3 黄灯区间 35..38）
+        s3 = copy.deepcopy(base_subs)
+        s3[3]["value"] = 10
+        s3[3]["rolls"] = 2
+        ev3 = ge.evaluate_piece({**meta, "enhance": 3, "substats": s3})
+        self.assertTrue(ev3["verdict"].startswith("⚠️"), f"预期黄灯，实际: {ev3['verdict']}")
+        s6 = copy.deepcopy(s3)
+        s6[0]["value"] = 16
+        s6[0]["rolls"] = 2
+        traj = {
+            0: {"substats": base_subs, "official_score": 31},
+            3: {"substats": s3, "official_score": 36},
+            6: {"substats": s6, "official_score": 48},
+        }
+        drv_stop = FakeBatchEnhanceDriver({0: traj}, templates=self.templates)
+        rep_stop = be.BatchEnhanceStateMachine(
+            [meta], drv_stop, max_stage=6, stop_on_yellow=True, dry_run=False,
+            templates=self.templates, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_stop["status"], "completed_all_stopped")
+        self.assertEqual(drv_stop.enhance_counts[0], [3])
+        self.assertFalse(drv_stop.selected[0])
+
+        drv_go = FakeBatchEnhanceDriver({0: traj}, templates=self.templates)
+        rep_go = be.BatchEnhanceStateMachine(
+            [meta], drv_go, max_stage=6, stop_on_yellow=False, dry_run=False,
+            templates=self.templates, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_go["status"], "completed")
+        self.assertEqual(drv_go.enhance_counts[0], [3, 6])
+
+    def test_refund_popup_auto_dismiss_and_timeout_fail_closed(self) -> None:
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        drv = FakeBatchEnhanceDriver(
+            {0: t0}, templates=self.templates, refund_popup_stages={3, 9, 15}, settle_delay_polls={6: 2},
+        )
+        rep = be.BatchEnhanceStateMachine(
+            [m0], drv, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(rep["refund_popups_closed"], 3)
+        close_taps = [xy for xy, lbl in drv.taps if lbl == "close_refund_popup"]
+        self.assertEqual(close_taps, [be.BATCH_COORDS["refund_popup_close"]] * 3)
+
+        # 超时必须 Fail-Closed
+        drv_to = FakeBatchEnhanceDriver({0: t0}, templates=self.templates, settle_delay_polls={3: 5})
+        sm_to = be.BatchEnhanceStateMachine(
+            [m0], drv_to, dry_run=False, templates=self.templates, max_settle_polls=2, poll_interval_s=0.0,
+        )
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+            sm_to.run()
+        self.assertEqual(ctx.exception.code, "STAGE_SETTLE_TIMEOUT")
+
+    def test_dry_run_zero_taps_and_cli_smoke(self) -> None:
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        m1, t1 = _make_good_epic_trajectory(1, drop_at=3)
+        drv = FakeBatchEnhanceDriver({0: t0, 1: t1}, templates=self.templates)
+        rep = be.BatchEnhanceStateMachine(
+            [m0, m1], drv, max_stage=9, dry_run=True, templates=self.templates,
+        ).run()
+        self.assertEqual(rep["mode"], "dry-run")
+        self.assertEqual(rep["status"], "dry_run_planned")
+        self.assertEqual(drv.taps, [])
+        summary = be.format_audit_summary(rep)
+        self.assertIn("--dry-run", summary)
+
+        # e7_cli.py batch-enhance --dry-run 子进程烟测
+        cli_path = os.path.join(SCRIPT_DIR, "e7_cli.py")
+        with tempfile.TemporaryDirectory() as td:
+            reg_path = os.path.join(td, "batch_reg.json")
+            with open(reg_path, "w", encoding="utf-8") as f:
+                json.dump({"cards": [m0, m1]}, f, ensure_ascii=False)
+            proc = subprocess.run(
+                [
+                    sys.executable, cli_path, "batch-enhance",
+                    "--registry", reg_path, "--stage", "mid_late",
+                    "--max-stage", "9", "--dry-run", "--json-out",
+                ],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["mode"], "dry-run")
+            self.assertEqual(payload["max_stage"], 9)
+            self.assertEqual(len(payload["cards"]), 2)
+
+        ns = e7_cli.build_parser().parse_args([
+            "batch-enhance", "--registry", "reg.json", "--max-stage", "12", "--stop-on-yellow", "--dry-run",
+        ])
+        self.assertEqual(ns.cmd, "batch-enhance")
+        self.assertEqual(ns.max_stage, 12)
+        self.assertTrue(ns.stop_on_yellow)
+
+
+class TestEngineeringRefinements(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.templates = bf.load_stat_icons()
+
+    def test_single_frame_batch_read_and_cpu_ocr_singleton_reuse(self) -> None:
+        be.reset_shared_cpu_ocr()
+        created = 0
+
+        def _fake_factory() -> be.CpuOcrEngine:
+            nonlocal created
+            created += 1
+            return be.CpuOcrEngine("fake-cpu", lambda _p: "8%")
+
+        with tempfile.TemporaryDirectory() as td:
+            # 写入 1280x720 灰度 PNG 模拟截屏
+            shot_path = os.path.join(td, "frame.png")
+            gray = [[15] * 1280 for _ in range(720)]
+            be.write_gray_png(shot_path, gray)
+
+            with mock.patch("adb_cleaner.capture_screen", return_value=(shot_path, "nemu_ipc")) as m_cap:
+                drv = be.AdbBatchEnhanceDriver(
+                    adb="adb", serial="127.0.0.1:16384", out_dir=td, ocr_factory=_fake_factory,
+                )
+                drv.refresh_frame()
+                for slot in range(4):
+                    card = drv.read_card(slot)
+                    self.assertEqual(len(card["sub_rows"]), 4)
+                    # 验证同帧读取 4 张卡只抓了 1 帧
+                    self.assertEqual(m_cap.call_count, 1)
+                    self.assertEqual(drv.capture_count, 1)
+
+                # 再执行 2x 重扫：仍不重新抓帧，且全局 CPU OCR 单例只初始化过 1 次
+                res = drv.rescan_substat_row_2x(0, 2)
+                self.assertEqual(res, "8%")
+                self.assertEqual(m_cap.call_count, 1)
+                self.assertEqual(created, 1)
+                self.assertEqual(be.get_shared_cpu_ocr_init_count(), 1)
+        be.reset_shared_cpu_ocr()
+
+    def test_preprocess_numeric_roi_2x_geometry_and_contrast(self) -> None:
+        raw_roi = [[12] * 30 for _ in range(21)]
+        for y in range(6, 15):
+            for x in range(10, 16):
+                raw_roi[y][x] = 160
+        out = be.preprocess_numeric_roi_2x(raw_roi, scale=2, pad=12, bg_value=0)
+        self.assertEqual(len(out), 21 * 2 + 24)
+        self.assertEqual(len(out[0]), 30 * 2 + 24)
+        # 四周留白为 0
+        self.assertEqual(out[0][0], 0)
+        self.assertEqual(out[-1][-1], 0)
+        # 中心数字区对比度被拉伸到接近 255
+        self.assertGreaterEqual(max(v for row in out for v in row), 240)
+
+    def test_2x_rescan_recovers_empty_digit_and_regressed_value_or_fails_closed(self) -> None:
+        # 场景 A：个位数初次读空 -> 2x 单行重扫救回 -> 正常完成
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        drv_a = FakeBatchEnhanceDriver(
+            {0: t0}, templates=self.templates,
+            faults={(0, 3): "empty_digit"}, rescan_recover_faults={(0, 3)},
+        )
+        rep_a = be.BatchEnhanceStateMachine(
+            [m0], drv_a, max_stage=6, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_a["status"], "completed")
+        self.assertEqual(len(rep_a["rescans"]), 1)
+        self.assertEqual(rep_a["rescans"][0]["reason"], "empty_text")
+
+        # 场景 B：数值倒退触发 validate_enhance_ocr_transition -> 2x 单行重扫救回 -> 正常完成
+        drv_b = FakeBatchEnhanceDriver(
+            {0: t0}, templates=self.templates,
+            faults={(0, 6): "regress_val"}, rescan_recover_faults={(0, 6)},
+        )
+        rep_b = be.BatchEnhanceStateMachine(
+            [m0], drv_b, max_stage=6, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_b["status"], "completed")
+        self.assertGreaterEqual(len(rep_b["rescans"]), 1)
+        self.assertEqual(rep_b["rescans"][0]["reason"], "transition_violation")
+
+        # 场景 C：2x 重扫后仍然为空/失败 -> 严格 Fail-Closed 熔断停机
+        drv_c = FakeBatchEnhanceDriver(
+            {0: t0}, templates=self.templates, faults={(0, 3): "empty_digit"},
+        )
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_c:
+            be.BatchEnhanceStateMachine(
+                [m0], drv_c, max_stage=6, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+            ).run()
+        self.assertEqual(ctx_c.exception.code, "PARSE_ERROR")
+        self.assertEqual(len(drv_c.rescan_calls), 1)
+        self.assertEqual(drv_c.enhance_counts[0], [3])
+
+
+class TestBatchEnhancerProperties(unittest.TestCase):
+    """确定性属性测试：250 组随机正常批次 + 120 组随机故障注入。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.templates = bf.load_stat_icons()
+        cls.rules = ge.load_gear_rules()
+
+    def _random_batch(
+        self,
+        rng: random.Random,
+        n_cards: int,
+    ) -> tuple[list[dict[str, Any]], dict[int, dict[int, dict[str, Any]]]]:
+        sets = ("SpeedSet", "CriticalSet", "DestructionSet", "HealthSet", "CounterSet", "ImmunitySet")
+        gears_mains = [
+            ("Weapon", "Attack"),
+            ("Helmet", "Health"),
+            ("Armor", "Defense"),
+            ("Necklace", "CriticalHitDamagePercent"),
+            ("Ring", "AttackPercent"),
+            ("Boots", "Speed"),
+        ]
+        all_subs = list(ROLL_RANGES.keys())
+        slots = sorted(rng.sample(range(16), n_cards))
+        registry: list[dict[str, Any]] = []
+        trajectories: dict[int, dict[int, dict[str, Any]]] = {}
+        for slot in slots:
+            gear, main_t = rng.choice(gears_mains)
+            rank = rng.choice(["Epic", "Epic", "Heroic"])
+            level = rng.choice([85, 85, 88])
+            pool = [s for s in all_subs if s != main_t]
+            if gear == "Weapon":
+                pool = [s for s in pool if s not in ("Defense", "DefensePercent")]
+            elif gear == "Armor":
+                pool = [s for s in pool if s not in ("Attack", "AttackPercent")]
+            init_n = 4 if rank == "Epic" else 3
+            chosen = rng.sample(pool, init_n)
+            subs = [
+                {"type": st, "value": rng.randint(*ROLL_RANGES[st]), "rolls": 1}
+                for st in chosen
+            ]
+            meta = {
+                "slot": slot,
+                "id": f"rnd-{slot}",
+                "name": f"随机装{slot}",
+                "set": rng.choice(sets),
+                "gear": gear,
+                "level": level,
+                "rank": rank,
+                "enhance": 0,
+                "main": {"type": main_t, "value": 50},
+                "substats": copy.deepcopy(subs),
+            }
+            registry.append(meta)
+
+            traj: dict[int, dict[str, Any]] = {0: {"substats": copy.deepcopy(subs), "official_score": 28}}
+            cur = copy.deepcopy(subs)
+            used = {s["type"] for s in cur}
+            for stg in be.STAGES:
+                if rank == "Heroic" and stg == 12 and len(cur) == 3:
+                    rem = [s for s in pool if s not in used]
+                    new_st = rng.choice(rem)
+                    cur.append({"type": new_st, "value": rng.randint(*ROLL_RANGES[new_st]), "rolls": 1})
+                    used.add(new_st)
+                else:
+                    pick = rng.randrange(len(cur))
+                    st_t = cur[pick]["type"]
+                    cur[pick]["value"] += rng.randint(*ROLL_RANGES[st_t])
+                    cur[pick]["rolls"] += 1
+                traj[stg] = {"substats": copy.deepcopy(cur), "official_score": 28 + stg * 4}
+            trajectories[slot] = traj
+        return registry, trajectories
+
+    def test_property_250_random_batches_zero_post_stop_enhancements(self) -> None:
+        rng = random.Random(20261208)
+        allowed_static_xy = set(be.BATCH_COORDS["stage_buttons"].values()) | {
+            be.BATCH_COORDS["enhance_btn"],
+            be.BATCH_COORDS["refund_popup_close"],
+        }
+        for trial in range(250):
+            n_cards = rng.randint(1, 8)
+            registry, trajectories = self._random_batch(rng, n_cards)
+            max_stage = rng.choice(be.STAGES)
+            stop_on_yellow = rng.choice([False, True])
+            acct_stage = rng.choice(["early", "mid_late", "endgame"])
+            refund_stages = {s for s in be.STAGES if rng.random() < 0.25}
+            sticky_ok = {c["slot"]: (1 if rng.random() < 0.15 else 0) for c in registry}
+
+            drv = FakeBatchEnhanceDriver(
+                trajectories,
+                templates=self.templates,
+                refund_popup_stages=refund_stages,
+                sticky_deselect_failures=sticky_ok,
+                use_real_icon_rois=False,
+            )
+            sm = be.BatchEnhanceStateMachine(
+                registry, drv, stage=acct_stage, max_stage=max_stage,
+                stop_on_yellow=stop_on_yellow, dry_run=False,
+                templates=self.templates, rules=self.rules, poll_interval_s=0.0,
+            )
+            rep = sm.run()
+
+            # 不变量 P1：任一卡在阶段 S 判止损，其在阶段 >S 的强化次数恒为 0
+            for card in rep["cards"]:
+                slot = card["slot"]
+                stopped = card["stopped_at_stage"]
+                if stopped is not None:
+                    post_enh = [s for s in drv.enhance_counts[slot] if s > stopped]
+                    self.assertEqual(
+                        post_enh, [],
+                        f"trial={trial} slot={slot} 在 +{stopped} 止损后仍被强化: {post_enh}",
+                    )
+                    self.assertLessEqual(card["final_enhance"], stopped)
+                    if stopped < 15:
+                        self.assertFalse(drv.selected[slot])
+                self.assertLessEqual(card["final_enhance"], max_stage)
+
+            # 不变量 P2：阶段按钮点击序列必须严格单步递增，绝无跳段或超 max_stage
+            executed_stages = [
+                int(lbl.split("+")[1]) for _, lbl in drv.taps if lbl.startswith("select_stage:+")
+            ]
+            self.assertEqual(executed_stages, list(be.STAGES[:len(executed_stages)]))
+            if executed_stages:
+                self.assertLessEqual(executed_stages[-1], max_stage)
+
+            # 不变量 P3：绝不触碰任何锁按钮或未授权/删装坐标
+            toggle_xys = {be.get_slot_geometry(c["slot"])["toggle_xy"] for c in registry}
+            lock_boxes = [be.get_slot_geometry(s)["lock_btn_bbox"] for s in range(16)]
+            for xy, _ in drv.taps:
+                self.assertIn(xy, allowed_static_xy | toggle_xys)
+                for lx0, ly0, lx1, ly1 in lock_boxes:
+                    self.assertFalse(lx0 <= xy[0] <= lx1 and ly0 <= xy[1] <= ly1)
+
+    def test_property_120_random_fault_injections_always_fail_closed(self) -> None:
+        rng = random.Random(20261209)
+        fault_kinds = ("unknown_icon", "bad_text", "empty_digit", "vanish_sub", "regress_val", "timeout")
+        for trial in range(120):
+            n_cards = rng.randint(1, 6)
+            # 用稳通轨迹确保目标槽位一定会走到故障注入阶段
+            slots = sorted(rng.sample(range(16), n_cards))
+            registry = []
+            trajectories = {}
+            for slot in slots:
+                m, t = _make_good_epic_trajectory(slot, drop_at=None)
+                registry.append(m)
+                trajectories[slot] = t
+            victim = rng.choice(slots)
+            fault_stage = rng.choice((3, 6, 9, 12))
+            fault_kind = rng.choice(fault_kinds)
+
+            drv = FakeBatchEnhanceDriver(
+                trajectories,
+                templates=self.templates,
+                faults={(victim, fault_stage): fault_kind},
+                settle_delay_polls=({fault_stage: 5} if fault_kind == "timeout" else None),
+                use_real_icon_rois=(fault_kind == "unknown_icon"),
+            )
+            sm = be.BatchEnhanceStateMachine(
+                registry, drv, max_stage=15, dry_run=False,
+                templates=self.templates, rules=self.rules,
+                max_settle_polls=2, poll_interval_s=0.0,
+            )
+            with self.assertRaises(be.BatchEnhanceSafetyError, msg=f"trial={trial} fault={fault_kind} 未熔断"):
+                sm.run()
+            # 熔断后绝不允许继续点下一阶段的强化按钮
+            for slot in slots:
+                beyond = [s for s in drv.enhance_counts[slot] if s > fault_stage]
+                self.assertEqual(beyond, [], f"trial={trial} 故障 @{fault_stage} 后仍强化至 {beyond}")
+
+
+class TestBatchEnhancerCodeQuality(unittest.TestCase):
+    def test_zero_semicolons_no_oneline_def_and_line_length(self) -> None:
+        files = ("batch_enhancer.py", "e7_cli.py", "test_batch_enhancer.py")
+        for fname in files:
+            path = os.path.join(SCRIPT_DIR, fname)
+            with open(path, encoding="utf-8") as f:
+                src = f.read()
+            semis = [
+                tok.start[0]
+                for tok in tokenize.generate_tokens(io.StringIO(src).readline)
+                if tok.type == tokenize.OP and tok.string == ";"
+            ]
+            self.assertEqual(semis, [], f"{fname} 存在分号拼句: {semis}")
+            tree = ast.parse(src, filename=fname)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+                    if node.body[0].lineno == node.lineno:
+                        self.fail(f"{fname}:{node.lineno} 存在单行 def: {node.name}")
+            for lineno, line in enumerate(src.splitlines(), 1):
+                self.assertLessEqual(len(line), 140, f"{fname}:{lineno} 超过 140 字符 ({len(line)})")
+
+
+if __name__ == "__main__":
+    unittest.main()

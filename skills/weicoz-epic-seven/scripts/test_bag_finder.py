@@ -207,8 +207,8 @@ class TestVerifyInvariantsExitCodeAndStyle(unittest.TestCase):
 
     def test_zero_semicolons_in_production_scripts(self) -> None:
         prod_files = (
-            "adb_cleaner.py", "bag_finder.py", "capture_pktmon.py",
-            "e7_cli.py", "gear_eval.py", "unified_driver.py",
+            "adb_cleaner.py", "bag_finder.py", "batch_enhancer.py",
+            "capture_pktmon.py", "e7_cli.py", "gear_eval.py", "unified_driver.py",
         )
         for fname in prod_files:
             with open(os.path.join(SCRIPT_DIR, fname), encoding="utf-8") as f:

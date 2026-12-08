@@ -1,0 +1,1611 @@
+#!/usr/bin/env python3
+"""《第七史诗》1280x720 原生「批量强化」确定性逐阶段状态机（5 重硬代码安全门禁，Fail-Closed）。"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import struct
+import sys
+import tempfile
+import time
+import zlib
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import adb_cleaner as ac
+import bag_finder as bf
+import gear_eval as ge
+
+STAGES: tuple[int, ...] = (3, 6, 9, 12, 15)
+
+# 1280x720 国际服简体中文原生「批量强化」实机标定坐标（严禁包含出售/萃取坐标）
+BATCH_COORDS: dict[str, Any] = {
+    "stage_buttons": {
+        3: (106, 673),
+        6: (302, 673),
+        9: (500, 673),
+        12: (696, 673),
+        15: (893, 673),
+    },
+    "enhance_btn": (1208, 665),
+    "refund_popup_close": (641, 529),
+    "select_all_toggle": (735, 96),
+    "arrange_btn": (922, 96),
+}
+
+# 1280x720 批量强化页 4x4 卡片网格几何（实机帧精确标定：dx=244, dy=129, 卡片 238x123）
+BATCH_GRID: dict[str, Any] = {
+    "cols": 4,
+    "rows": 4,
+    "max_slots": 16,
+    "col_left": (15, 259, 503, 747),
+    "col_right": (253, 497, 741, 985),
+    "dx": 244,
+    "card_width": 238,
+    "row_top": (128, 257, 386, 515),
+    "row_bottom": (251, 380, 509, 638),
+    "dy": 129,
+    "card_height": 123,
+    "score_x": (61, 305, 549, 793),
+    "sub_y_rel": (44, 66, 87, 109),
+    "icon_x_offset_from_score": (50, 90),
+    "icon_y_half_height": 10,
+    # 实机 16/16 行标定：图标右缘恒 <= col_left+115，数字左缘恒 >= col_left+119；
+    # col_left+117 起裁剪彻底避开 17x17 图标，杜绝 OCR 粘连出 '>12'/'深8%' 等噪声前缀
+    "value_x_rel": (117, 237),
+    "enhance_badge_rel": (58, 3, 95, 26),
+    "score_roi_rel": (20, 90, 74, 120),
+    "main_roi_rel": (95, 7, 196, 34),
+    # 卡片勾选/取消勾选安全热区（装备缩略图中心，距右上角锁按钮 >165px，绝不误触加锁）
+    "toggle_rel": (46, 60),
+    # 右上角白色锁按钮禁触区域（相对卡片左上角）
+    "lock_btn_rel": (197, 6, 235, 35),
+    # 经验溢出返还弹窗标题/关闭区域
+    "refund_popup_roi": (440, 180, 840, 560),
+}
+
+_SUBSTAT_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*([%％])?"
+    r"(?:\s*[（(]\s*\+\s*(\d+(?:\.\d+)?)\s*([%％])?\s*[）)]"
+    r"\s*[（(]\s*(\d+)\s*[）)])?\s*$"
+)
+_ENHANCE_RE = re.compile(r"\+?\s*(\d{1,2})")
+_SCORE_RE = re.compile(r"(\d+(?:\.\d+)?)")
+
+_RANK_ALIASES = {
+    "红": "Epic",
+    "传说": "Epic",
+    "epic": "Epic",
+    "紫": "Heroic",
+    "英雄": "Heroic",
+    "heroic": "Heroic",
+    "蓝": "Rare",
+    "稀有": "Rare",
+    "rare": "Rare",
+}
+_GEAR_ALIASES = {
+    **{v: k for k, v in ge.GEAR_ZH.items()},
+    "铠甲": "Armor",
+}
+_SET_ALIASES = {
+    **{v: k for k, v in ge.SET_ZH.items()},
+    "破灭套": "DestructionSet",
+    "破灭套装": "DestructionSet",
+    "贯通套": "PenetrationSet",
+    "保护套": "ProtectionSet",
+    "逆袭套": "ReversalSet",
+    "回击套": "RiposteSet",
+    "速度套装": "SpeedSet",
+    "暴击套装": "CriticalSet",
+    "攻击套装": "AttackSet",
+    "生命值套装": "HealthSet",
+    "防御套装": "DefenseSet",
+    "命中套装": "HitSet",
+    "抵抗套装": "ResistSet",
+    "吸血套装": "LifestealSet",
+    "反击套装": "CounterSet",
+    "免疫套装": "ImmunitySet",
+    "愤怒套装": "RageSet",
+    "穿透套装": "PenetrationSet",
+    "复仇套装": "RevengeSet",
+    "伤口套装": "InjurySet",
+    "守护套装": "ProtectionSet",
+    "激流套装": "TorrentSet",
+}
+_STAT_ALIASES = {
+    "攻击%": "AttackPercent",
+    "攻%": "AttackPercent",
+    "生命%": "HealthPercent",
+    "血%": "HealthPercent",
+    "防御%": "DefensePercent",
+    "防%": "DefensePercent",
+    "固定攻": "Attack",
+    "固攻": "Attack",
+    "攻击力": "Attack",
+    "固定血": "Health",
+    "固血": "Health",
+    "生命值": "Health",
+    "固定防": "Defense",
+    "固防": "Defense",
+    "防御力": "Defense",
+    "速度": "Speed",
+    "速": "Speed",
+    "暴击率%": "CriticalHitChancePercent",
+    "暴击率": "CriticalHitChancePercent",
+    "暴击%": "CriticalHitChancePercent",
+    "暴击伤害%": "CriticalHitDamagePercent",
+    "暴击伤害": "CriticalHitDamagePercent",
+    "爆伤%": "CriticalHitDamagePercent",
+    "效果命中%": "EffectivenessPercent",
+    "效果命中": "EffectivenessPercent",
+    "命中%": "EffectivenessPercent",
+    "效果抗性%": "EffectResistancePercent",
+    "效果抗性": "EffectResistancePercent",
+    "抗性%": "EffectResistancePercent",
+}
+
+
+class BatchEnhanceSafetyError(RuntimeError):
+    """批量强化安全门禁 Fail-Closed 熔断异常。"""
+
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
+        self.details = dict(details or {})
+
+
+def get_slot_geometry(slot: int) -> dict[str, Any]:
+    """返回批量强化页第 slot (0..15) 张卡的 1280x720 精确坐标与 ROI。"""
+    if not isinstance(slot, int) or isinstance(slot, bool) or not (0 <= slot < BATCH_GRID["max_slots"]):
+        raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"槽位索引越界: {slot}（仅支持 0..15）")
+    row = slot // BATCH_GRID["cols"]
+    col = slot % BATCH_GRID["cols"]
+    xl = BATCH_GRID["col_left"][col]
+    xr = BATCH_GRID["col_right"][col]
+    yt = BATCH_GRID["row_top"][row]
+    yb = BATCH_GRID["row_bottom"][row]
+    sx = BATCH_GRID["score_x"][col]
+    ix0, ix1 = BATCH_GRID["icon_x_offset_from_score"]
+    iy_half = BATCH_GRID["icon_y_half_height"]
+    vx0, vx1 = BATCH_GRID["value_x_rel"]
+    tx, ty = BATCH_GRID["toggle_rel"]
+    lx0, ly0, lx1, ly1 = BATCH_GRID["lock_btn_rel"]
+    ex0, ey0, ex1, ey1 = BATCH_GRID["enhance_badge_rel"]
+    scx0, scy0, scx1, scy1 = BATCH_GRID["score_roi_rel"]
+    mx0, my0, mx1, my1 = BATCH_GRID["main_roi_rel"]
+    sub_ys = tuple(yt + dy for dy in BATCH_GRID["sub_y_rel"])
+    sub_icon_rois = tuple((sx + ix0, sy - iy_half, sx + ix1, sy + iy_half + 1) for sy in sub_ys)
+    sub_text_rois = tuple((xl + vx0, sy - iy_half, xl + vx1, sy + iy_half + 1) for sy in sub_ys)
+    return {
+        "slot": slot,
+        "row": row,
+        "col": col,
+        "bbox": (xl, yt, xr, yb),
+        "score_x": sx,
+        "sub_ys": sub_ys,
+        "toggle_xy": (xl + tx, yt + ty),
+        "lock_btn_bbox": (xl + lx0, yt + ly0, xl + lx1, yt + ly1),
+        "enhance_badge_roi": (xl + ex0, yt + ey0, xl + ex1, yt + ey1),
+        "score_roi": (xl + scx0, yt + scy0, xl + scx1, yt + scy1),
+        "main_roi": (xl + mx0, yt + my0, xl + mx1, yt + my1),
+        "sub_icon_rois": sub_icon_rois,
+        "sub_text_rois": sub_text_rois,
+    }
+
+
+def decode_png_rgb(path: str) -> list[list[tuple[int, int, int]]]:
+    """纯标准库 PNG RGB 解码（支持 8-bit 灰度/RGB/LA/RGBA 及全部 5 种行滤波）。"""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"非有效 PNG 文件: {path}")
+    pos, w, h, bit_d, ctype, idat = 8, 0, 0, 0, 0, bytearray()
+    while pos + 8 <= len(raw):
+        clen = struct.unpack("!I", raw[pos:pos + 4])[0]
+        tag = raw[pos + 4:pos + 8]
+        chunk = raw[pos + 8:pos + 8 + clen]
+        pos += 12 + clen
+        if tag == b"IHDR":
+            w, h, bit_d, ctype = struct.unpack("!IIBB", chunk[:10])
+        elif tag == b"IDAT":
+            idat.extend(chunk)
+        elif tag == b"IEND":
+            break
+    if bit_d != 8 or ctype not in (0, 2, 4, 6) or w <= 0 or h <= 0:
+        raise ValueError(f"不支持的 PNG 格式 ({w}x{h}, depth={bit_d}, type={ctype}): {path}")
+    bpp = {0: 1, 2: 3, 4: 2, 6: 4}[ctype]
+    data = zlib.decompress(bytes(idat))
+    stride = w * bpp
+    prev = bytearray(stride)
+    rows: list[list[tuple[int, int, int]]] = []
+    idx = 0
+    for _ in range(h):
+        ftype = data[idx]
+        cur = bytearray(data[idx + 1:idx + 1 + stride])
+        idx += 1 + stride
+        if ftype == 1:
+            for x in range(bpp, stride):
+                cur[x] = (cur[x] + cur[x - bpp]) & 0xFF
+        elif ftype == 2:
+            for x in range(stride):
+                cur[x] = (cur[x] + prev[x]) & 0xFF
+        elif ftype == 3:
+            for x in range(stride):
+                left = cur[x - bpp] if x >= bpp else 0
+                cur[x] = (cur[x] + ((left + prev[x]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for x in range(stride):
+                a = cur[x - bpp] if x >= bpp else 0
+                c = prev[x - bpp] if x >= bpp else 0
+                cur[x] = (cur[x] + bf._paeth(a, prev[x], c)) & 0xFF
+        elif ftype != 0:
+            raise ValueError(f"未知 PNG 行滤波类型 {ftype}: {path}")
+        if ctype == 0:
+            rows.append([(v, v, v) for v in cur])
+        elif ctype == 4:
+            rows.append([(cur[x], cur[x], cur[x]) for x in range(0, stride, 2)])
+        else:
+            rows.append([(cur[x], cur[x + 1], cur[x + 2]) for x in range(0, stride, bpp)])
+        prev = cur
+    return rows
+
+
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+    return struct.pack("!I", len(payload)) + tag + payload + struct.pack("!I", crc)
+
+
+def write_gray_png(path: str, gray_2d: list[list[int]]) -> str:
+    """纯标准库写入 8-bit 灰度 PNG（供 2x 放大重扫 ROI 投喂本地 OCR）。"""
+    h = len(gray_2d)
+    w = len(gray_2d[0]) if h else 0
+    if h <= 0 or w <= 0:
+        raise ValueError("空灰度图无法写入 PNG")
+    raw = bytearray()
+    for row in gray_2d:
+        raw.append(0)
+        raw.extend(max(0, min(255, int(v))) for v in row)
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 0, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png_bytes)
+    return path
+
+
+def preprocess_numeric_roi_2x(
+    gray_roi: list[list[int]],
+    *,
+    scale: int = 2,
+    pad: int = 12,
+    bg_value: int = 0,
+) -> list[list[int]]:
+    """纯数字 ROI 的 2x 放大 + 灰阶对比度增强 + 四周留白预处理（专防个位数 OCR 漏读）。"""
+    h = len(gray_roi)
+    w = len(gray_roi[0]) if h else 0
+    if h <= 0 or w <= 0:
+        raise BatchEnhanceSafetyError("PARSE_ERROR", "待重扫纯数字 ROI 为空")
+    if scale < 1 or pad < 0:
+        raise ValueError(f"非法预处理参数: scale={scale}, pad={pad}")
+
+    # 1) 灰阶对比度拉伸（压暗深色底噪、拉亮白/橙数字笔画）
+    flat = [max(0, min(255, int(v))) for row in gray_roi for v in row]
+    lo = min(flat)
+    hi = max(flat)
+    floor = max(lo, 28)
+    span = max(1, hi - floor)
+    if hi <= floor + 15:
+        enhanced = [[max(0, min(255, int(v))) for v in row] for row in gray_roi]
+    else:
+        enhanced = [
+            [
+                0 if int(v) <= floor else min(255, int(round((int(v) - floor) * 255.0 / span)))
+                for v in row
+            ]
+            for row in gray_roi
+        ]
+
+    # 2) scale x 双线性插值放大
+    nh = h * scale
+    nw = w * scale
+    scaled: list[list[int]] = []
+    for ny in range(nh):
+        sy = (ny + 0.5) / scale - 0.5
+        y0 = max(0, min(h - 1, int(sy)))
+        y1 = min(h - 1, y0 + 1)
+        wy = max(0.0, sy - y0)
+        row_out: list[int] = []
+        for nx in range(nw):
+            sx = (nx + 0.5) / scale - 0.5
+            x0 = max(0, min(w - 1, int(sx)))
+            x1 = min(w - 1, x0 + 1)
+            wx = max(0.0, sx - x0)
+            v00 = enhanced[y0][x0]
+            v01 = enhanced[y0][x1]
+            v10 = enhanced[y1][x0]
+            v11 = enhanced[y1][x1]
+            top = v00 * (1.0 - wx) + v01 * wx
+            bot = v10 * (1.0 - wx) + v11 * wx
+            val = int(round(top * (1.0 - wy) + bot * wy))
+            row_out.append(max(0, min(255, val)))
+        scaled.append(row_out)
+
+    # 3) 四周均匀留白（避免 OCR 检测框裁切首尾个位数字）
+    if pad == 0:
+        return scaled
+    fill = max(0, min(255, int(bg_value)))
+    full_w = nw + 2 * pad
+    top_bot = [[fill] * full_w for _ in range(pad)]
+    mid = [([fill] * pad) + row + ([fill] * pad) for row in scaled]
+    return top_bot + mid + [list(r) for r in top_bot]
+
+
+class CpuOcrEngine:
+    """单进程惰性单例 CPU OCR 引擎包装器（绝不每阶段起子进程，绝不抢占 GPU 显存）。"""
+
+    def __init__(self, backend_name: str, runner: Callable[[str], str]) -> None:
+        self.backend_name = backend_name
+        self._runner = runner
+        self.call_count = 0
+
+    def recognize_path(self, image_path: str) -> str:
+        self.call_count += 1
+        return str(self._runner(image_path) or "").strip()
+
+    def recognize_gray_roi(self, gray_2d: list[list[int]], work_dir: str = "") -> str:
+        base_dir = work_dir or tempfile.gettempdir()
+        os.makedirs(base_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix="e7_roi_", suffix=".png", dir=base_dir)
+        os.close(fd)
+        try:
+            write_gray_png(tmp_path, gray_2d)
+            return self.recognize_path(tmp_path)
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+_SHARED_CPU_OCR: CpuOcrEngine | None = None
+_SHARED_CPU_OCR_INIT_COUNT: int = 0
+
+
+def _build_default_cpu_ocr() -> CpuOcrEngine:
+    """惰性构建纯 CPU 本地 OCR（优先 RapidOCR CPUExecutionProvider，其次 PaddleOCR CPU）。"""
+    # 强制屏蔽 CUDA 设备可见性初始化逻辑仅在加载 CPU OCR 时生效，不抢 GPU 显存
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+        try:
+            engine = RapidOCR(det_use_cuda=False, cls_use_cuda=False, rec_use_cuda=False)
+        except TypeError:
+            engine = RapidOCR()
+
+        def _run_rapid(path: str) -> str:
+            res, _ = engine(path)
+            if not res:
+                return ""
+            return " ".join(str(item[1]).strip() for item in res if len(item) >= 2 and str(item[1]).strip())
+
+        return CpuOcrEngine("rapidocr-cpu", _run_rapid)
+    except ImportError:
+        pass
+
+    try:
+        from paddleocr import PaddleOCR  # type: ignore
+
+        engine = PaddleOCR(use_angle_cls=False, lang="ch", use_gpu=False, show_log=False)
+
+        def _run_paddle(path: str) -> str:
+            res = engine.ocr(path, cls=False)
+            parts: list[str] = []
+            for block in res or ():
+                for line in block or ():
+                    if len(line) >= 2 and line[1] and str(line[1][0]).strip():
+                        parts.append(str(line[1][0]).strip())
+            return " ".join(parts)
+
+        return CpuOcrEngine("paddleocr-cpu", _run_paddle)
+    except ImportError:
+        pass
+
+    raise BatchEnhanceSafetyError(
+        "ENVIRONMENT_ERROR",
+        "未检测到可用本地 CPU OCR 后端（rapidocr_onnxruntime / paddleocr），请安装或注入 ocr_fn",
+    )
+
+
+def get_shared_cpu_ocr(factory: Callable[[], CpuOcrEngine] | None = None) -> CpuOcrEngine:
+    """获取单进程全局复用的惰性 CPU OCR 单例（全会话仅初始化一次）。"""
+    global _SHARED_CPU_OCR, _SHARED_CPU_OCR_INIT_COUNT
+    if _SHARED_CPU_OCR is None:
+        _SHARED_CPU_OCR = factory() if factory is not None else _build_default_cpu_ocr()
+        _SHARED_CPU_OCR_INIT_COUNT += 1
+    return _SHARED_CPU_OCR
+
+
+def get_shared_cpu_ocr_init_count() -> int:
+    """返回本进程 CPU OCR 单例累计初始化次数（供单测校验零重复冷启动）。"""
+    return _SHARED_CPU_OCR_INIT_COUNT
+
+
+def reset_shared_cpu_ocr() -> None:
+    """重置进程内 CPU OCR 单例（仅用于单元测试隔离）。"""
+    global _SHARED_CPU_OCR, _SHARED_CPU_OCR_INIT_COUNT
+    _SHARED_CPU_OCR = None
+    _SHARED_CPU_OCR_INIT_COUNT = 0
+
+
+def _pixel_at(rgb_img: Any, x: int, y: int) -> tuple[int, int, int]:
+    px = rgb_img[y][x]
+    return int(px[0]), int(px[1]), int(px[2])
+
+
+def _is_green_check_pixel(r: int, g: int, b: int) -> bool:
+    return g > 140 and (g - r) > 30 and (g - b) > 35
+
+
+def _is_highlighted_border_pixel(r: int, g: int, b: int) -> bool:
+    is_green = g > 130 and (g - r) > 25 and (g - b) > 25
+    is_gold = r > 170 and g > 140 and b < 100
+    is_bright = r > 140 and g > 140 and b > 140
+    return is_green or is_gold or is_bright
+
+
+def is_card_selected(rgb_img: Any, slot: int) -> bool:
+    """基于 1280x720 实机边框与勾选标记特征，判断批量强化卡片是否处于选中（勾选）态。
+
+    未选中实测基线：边框均值 RGB≈(48,50,56)、峰值<=67、无绿勾像素；
+    选中态特征：卡片四边高亮框（绿/金/白亮边）或复选框/角标出现绿色对勾像素。
+    """
+    geo = get_slot_geometry(slot)
+    xl, yt, xr, yb = geo["bbox"]
+    lx0, ly0, lx1, ly1 = geo["lock_btn_bbox"]
+    h = len(rgb_img)
+    w = len(rgb_img[0]) if h else 0
+    if h <= yb or w <= xr:
+        raise BatchEnhanceSafetyError(
+            "ENVIRONMENT_ERROR",
+            f"图像尺寸 {w}x{h} 小于槽位 {slot} 边界 ({xr},{yb})",
+        )
+
+    border_samples: list[tuple[int, int, int]] = []
+    for x in range(xl + 16, xr - 15, 4):
+        for y in (yt, max(0, yt - 1), min(h - 1, yt + 1)):
+            if not (lx0 - 2 <= x <= lx1 + 2 and ly0 - 2 <= y <= ly1 + 2):
+                border_samples.append(_pixel_at(rgb_img, x, y))
+        for y in (yb, max(0, yb - 1), min(h - 1, yb + 1)):
+            border_samples.append(_pixel_at(rgb_img, x, y))
+    for y in range(yt + 16, yb - 15, 4):
+        for x in (xl, max(0, xl - 1), min(w - 1, xl + 1)):
+            border_samples.append(_pixel_at(rgb_img, x, y))
+        for x in (xr, max(0, xr - 1), min(w - 1, xr + 1)):
+            if not (lx0 - 2 <= x <= lx1 + 2 and ly0 - 2 <= y <= ly1 + 2):
+                border_samples.append(_pixel_at(rgb_img, x, y))
+
+    if border_samples:
+        hi_count = sum(1 for r, g, b in border_samples if _is_highlighted_border_pixel(r, g, b))
+        mean_lum = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in border_samples) / len(border_samples)
+        if mean_lum >= 105.0 or (hi_count / len(border_samples)) >= 0.15:
+            return True
+
+    green_hits = 0
+    for y in range(yt + 4, yb - 3, 3):
+        for x in range(xl + 4, xr - 3, 4):
+            if lx0 - 2 <= x <= lx1 + 2 and ly0 - 2 <= y <= ly1 + 2:
+                continue
+            r, g, b = _pixel_at(rgb_img, x, y)
+            if _is_green_check_pixel(r, g, b):
+                green_hits += 1
+                if green_hits >= 12:
+                    return True
+    return False
+
+
+def parse_substat_line(text: str) -> dict[str, Any]:
+    """解析批量强化页单行副词条纯数字文本，如 '16 (+11) (3)'、'23% (+16%) (2)'、'7%'。"""
+    raw = str(text or "").strip()
+    m = _SUBSTAT_RE.match(raw)
+    if not m:
+        raise BatchEnhanceSafetyError("PARSE_ERROR", f"副词条数值文本格式无法解析: '{raw}'")
+    val = float(m.group(1))
+    pct_main = bool(m.group(2))
+    delta_s = m.group(3)
+    pct_delta = bool(m.group(4))
+    extra_s = m.group(5)
+    if val <= 0:
+        raise BatchEnhanceSafetyError("PARSE_ERROR", f"副词条数值必须为正数: '{raw}'")
+    if delta_s is None:
+        return {
+            "value": val,
+            "is_percent": pct_main,
+            "delta": 0.0,
+            "extra_rolls": 0,
+            "rolls": 1,
+        }
+    delta = float(delta_s)
+    extra_rolls = int(extra_s)
+    if pct_main != pct_delta:
+        raise BatchEnhanceSafetyError("PARSE_ERROR", f"副词条数值与增量百分号不一致: '{raw}'")
+    if delta < 0 or delta >= val:
+        raise BatchEnhanceSafetyError("PARSE_ERROR", f"副词条增量异常 (delta={delta}, value={val}): '{raw}'")
+    if extra_rolls < 0 or extra_rolls > 5:
+        raise BatchEnhanceSafetyError("PARSE_ERROR", f"副词条跳数越界 ({extra_rolls}): '{raw}'")
+    if extra_rolls > 0 and delta <= 0:
+        raise BatchEnhanceSafetyError("PARSE_ERROR", f"跳数>0但增量为0: '{raw}'")
+    return {
+        "value": val,
+        "is_percent": pct_main,
+        "delta": delta,
+        "extra_rolls": extra_rolls,
+        "rolls": 1 + extra_rolls,
+    }
+
+
+def parse_enhance_level(text: str) -> int:
+    """解析卡片强化等级徽章文本（'+0'..'+15' 或 'MAX'/'最大强化'）。"""
+    raw = str(text or "").strip()
+    if raw.upper() in ("MAX", "最大强化"):
+        return 15
+    m = _ENHANCE_RE.search(raw)
+    if not m:
+        raise BatchEnhanceSafetyError("PARSE_ERROR", f"无法解析卡片强化等级: '{raw}'")
+    lv = int(m.group(1))
+    if not (0 <= lv <= 15):
+        raise BatchEnhanceSafetyError("PARSE_ERROR", f"卡片强化等级越界: +{lv}")
+    return lv
+
+
+def parse_official_score(text: str) -> float:
+    """解析卡片左下官方装备分数（ES）。"""
+    raw = str(text or "").strip()
+    m = _SCORE_RE.search(raw)
+    if not m:
+        raise BatchEnhanceSafetyError("PARSE_ERROR", f"无法解析官方 ES 分数: '{raw}'")
+    sc = float(m.group(1))
+    if not (0.0 < sc <= 200.0):
+        raise BatchEnhanceSafetyError("PARSE_ERROR", f"官方 ES 分数越界: {sc}")
+    return sc
+
+
+def _normalize_rank(raw: str) -> str:
+    s = str(raw or "").strip()
+    if s in ("Epic", "Heroic", "Rare"):
+        return s
+    out = _RANK_ALIASES.get(s) or _RANK_ALIASES.get(s.lower())
+    if not out:
+        raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"不支持的装备品质: '{raw}'")
+    return out
+
+
+def _normalize_gear(raw: str) -> str:
+    s = str(raw or "").strip()
+    if s in ge.GEAR_ZH:
+        return s
+    out = _GEAR_ALIASES.get(s)
+    if not out:
+        raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"不支持的装备部位: '{raw}'")
+    return out
+
+
+def _normalize_set(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", "登记项缺少套装名 set")
+    return _SET_ALIASES.get(s, s)
+
+
+def _normalize_stat_type(raw: str) -> str:
+    s = str(raw or "").strip()
+    if s in ge.STAT_ZH:
+        return s
+    out = _STAT_ALIASES.get(s)
+    if not out:
+        raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"不支持的属性类型: '{raw}'")
+    return out
+
+
+def normalize_registry_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """标准化单张入池装备登记元数据并严格校验必填字段。"""
+    if not isinstance(entry, dict):
+        raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", "登记项必须为对象")
+    slot = entry.get("slot")
+    get_slot_geometry(slot)
+    level = int(entry.get("level", 85))
+    if level <= 0 or level > 95:
+        raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"槽位 {slot} 等级越界: {level}")
+    rank = _normalize_rank(str(entry.get("rank", "")))
+    gear = _normalize_gear(str(entry.get("gear", "")))
+    set_name = _normalize_set(str(entry.get("set", "")))
+    main_raw = entry.get("main")
+    if isinstance(main_raw, dict):
+        main_type = _normalize_stat_type(str(main_raw.get("type", "")))
+        main_val = float(main_raw.get("value", 0) or 0)
+    else:
+        main_type = _normalize_stat_type(str(main_raw or ""))
+        main_val = 0.0
+    enhance = int(entry.get("enhance", 0))
+    if not (0 <= enhance <= 15):
+        raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"槽位 {slot} 初始强化等级越界: +{enhance}")
+    norm_subs: list[dict[str, Any]] | None = None
+    if "substats" in entry and entry["substats"] is not None:
+        norm_subs = []
+        for s in entry["substats"]:
+            st = _normalize_stat_type(str(s.get("type", "")))
+            sv = float(s.get("value", 0) or 0)
+            sr = int(s.get("rolls", 1) or 1)
+            if sv <= 0 or sr < 1 or sr > 6:
+                raise BatchEnhanceSafetyError(
+                    "REGISTRY_CONFLICT",
+                    f"槽位 {slot} 初始副词条非法: {s}",
+                )
+            norm_subs.append({"type": st, "value": sv, "rolls": sr})
+        if rank == "Epic" and len(norm_subs) != 4:
+            raise BatchEnhanceSafetyError(
+                "REGISTRY_CONFLICT",
+                f"槽位 {slot} 红装初始副词条数必须为 4，实际 {len(norm_subs)}",
+            )
+    return {
+        "slot": slot,
+        "id": str(entry.get("id", f"slot-{slot}")),
+        "name": str(entry.get("name", f"槽位{slot}")),
+        "set": set_name,
+        "gear": gear,
+        "level": level,
+        "rank": rank,
+        "enhance": enhance,
+        "main": {"type": main_type, "value": main_val},
+        "locked": bool(entry.get("locked", False)),
+        "substats": norm_subs,
+    }
+
+
+def load_registry(path: str) -> list[dict[str, Any]]:
+    """加载并校验批量强化入池登记表 JSON（支持数组或 {'cards': [...]}）。"""
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    cards = raw.get("cards") if isinstance(raw, dict) else raw
+    if not isinstance(cards, list) or not cards:
+        raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", "登记表不能为空，须提供至少 1 张卡片元数据")
+    seen: set[int] = set()
+    out: list[dict[str, Any]] = []
+    for item in cards:
+        norm = normalize_registry_entry(item)
+        if norm["slot"] in seen:
+            raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"登记表存在重复槽位: {norm['slot']}")
+        seen.add(norm["slot"])
+        out.append(norm)
+    out.sort(key=lambda c: c["slot"])
+    return out
+
+
+class BatchEnhanceDriver(Protocol):
+    """批量强化屏幕交互与读屏驱动协议（实机 ADB 与单测 Fake 共用同一契约）。"""
+
+    def verify_environment(self) -> None:
+        ...
+
+    def refresh_frame(self) -> str:
+        ...
+
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+        ...
+
+    def has_refund_popup(self) -> bool:
+        ...
+
+    def read_card_selected(self, slot: int, *, refresh: bool = True) -> bool:
+        ...
+
+    def read_card(self, slot: int) -> dict[str, Any]:
+        ...
+
+    def rescan_substat_row_2x(self, slot: int, row_index: int) -> str:
+        ...
+
+
+def _crop_2d(img: list[list[Any]], roi: tuple[int, int, int, int]) -> list[list[Any]]:
+    x0, y0, x1, y1 = roi
+    return [row[x0:x1] for row in img[y0:y1]]
+
+
+class AdbBatchEnhanceDriver:
+    """基于 MuMu 12 nemu_ipc / 纯 ADB 的真实批量强化驱动。
+
+    特性：
+    1) 单帧多卡批读：refresh_frame() 抓 1 帧并缓存 RGB/灰度，同帧内完成全批卡片读数与图标匹配；
+    2) 单进程惰性 CPU OCR 单例复用（不抢 GPU 显存，不每阶段起子进程）；
+    3) 纯数字 ROI（避开左侧 17x17 图标）2x 放大灰阶增强留白单行重扫兜底。
+    """
+
+    def __init__(
+        self,
+        *,
+        adb: str = "",
+        serial: str = "",
+        out_dir: str = "",
+        ocr_fn: Callable[[str, tuple[int, int, int, int]], str] | None = None,
+        ocr_roi_fn: Callable[[list[list[int]]], str] | None = None,
+        popup_ocr_fn: Callable[[str, tuple[int, int, int, int]], str] | None = None,
+        ocr_factory: Callable[[], CpuOcrEngine] | None = None,
+    ) -> None:
+        self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
+        self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
+        self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
+        self._ocr_fn = ocr_fn
+        self._ocr_roi_fn = ocr_roi_fn
+        self._popup_ocr_fn = popup_ocr_fn or ocr_fn
+        self._ocr_factory = ocr_factory
+        self._frame_path = ""
+        self._rgb_cache: list[list[tuple[int, int, int]]] | None = None
+        self._gray_cache: list[list[int]] | None = None
+        self._frame_seq = 0
+        self.capture_count = 0
+
+    def verify_environment(self) -> None:
+        if not self.serial:
+            raise BatchEnhanceSafetyError(
+                "ENVIRONMENT_ERROR",
+                "未指定 ADB 设备序列号（请传 --serial 或设置 E7_ADB_SERIAL）",
+            )
+        if not ac._is_game_in_foreground(ac._run_adb(self.adb, self.serial, "shell", "dumpsys", "window")):
+            raise BatchEnhanceSafetyError("ENVIRONMENT_ERROR", "前台焦点非《第七史诗》，已中止")
+        ok, res = ac._verify_resolution_1280x720(self.adb, self.serial)
+        if not ok:
+            raise BatchEnhanceSafetyError("ENVIRONMENT_ERROR", f"分辨率为 {res}，非 1280x720，已中止")
+
+    def refresh_frame(self) -> str:
+        os.makedirs(self.out_dir, exist_ok=True)
+        self._frame_seq += 1
+        self.capture_count += 1
+        shot = os.path.join(self.out_dir, f"batch_enh_{self._frame_seq:04d}.png")
+        shot_path, _ = ac.capture_screen(self.adb, self.serial, shot)
+        self._frame_path = shot_path
+        self._rgb_cache = decode_png_rgb(shot_path)
+        self._gray_cache = [
+            [int(round(0.299 * r + 0.587 * g + 0.114 * b)) for r, g, b in row]
+            for row in self._rgb_cache
+        ]
+        return shot_path
+
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+        ac._tap(self.adb, self.serial, xy, wait_s)
+
+    def _ocr_roi(self, roi: tuple[int, int, int, int]) -> str:
+        assert self._gray_cache is not None
+        if self._ocr_fn is not None:
+            return str(self._ocr_fn(self._frame_path, roi) or "").strip()
+        cropped = _crop_2d(self._gray_cache, roi)
+        if self._ocr_roi_fn is not None:
+            return str(self._ocr_roi_fn(cropped) or "").strip()
+        engine = get_shared_cpu_ocr(factory=self._ocr_factory)
+        return engine.recognize_gray_roi(cropped, work_dir=self.out_dir)
+
+    def _ocr_gray_2d(self, gray_2d: list[list[int]]) -> str:
+        if self._ocr_roi_fn is not None:
+            return str(self._ocr_roi_fn(gray_2d) or "").strip()
+        if self._ocr_fn is not None:
+            os.makedirs(self.out_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix="e7_rescan2x_", suffix=".png", dir=self.out_dir)
+            os.close(fd)
+            try:
+                write_gray_png(tmp_path, gray_2d)
+                h = len(gray_2d)
+                w = len(gray_2d[0]) if h else 0
+                return str(self._ocr_fn(tmp_path, (0, 0, w, h)) or "").strip()
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        engine = get_shared_cpu_ocr(factory=self._ocr_factory)
+        return engine.recognize_gray_roi(gray_2d, work_dir=self.out_dir)
+
+    def has_refund_popup(self) -> bool:
+        if not self._frame_path or self._gray_cache is None:
+            return False
+        if self._popup_ocr_fn is not None:
+            text = str(self._popup_ocr_fn(self._frame_path, BATCH_GRID["refund_popup_roi"]) or "")
+        else:
+            text = self._ocr_roi(BATCH_GRID["refund_popup_roi"])
+        return ("获得奖励" in text) or ("点击关闭" in text)
+
+    def read_card_selected(self, slot: int, *, refresh: bool = True) -> bool:
+        if refresh or self._rgb_cache is None:
+            self.refresh_frame()
+        assert self._rgb_cache is not None
+        return is_card_selected(self._rgb_cache, slot)
+
+    def read_card(self, slot: int) -> dict[str, Any]:
+        """从当前已缓存单帧读取指定槽位卡片（不重复抓帧），并保留纯数字 ROI 避开 17x17 图标。"""
+        if not self._frame_path or self._rgb_cache is None or self._gray_cache is None:
+            self.refresh_frame()
+        assert self._rgb_cache is not None and self._gray_cache is not None
+        geo = get_slot_geometry(slot)
+        enh_text = self._ocr_roi(geo["enhance_badge_roi"])
+        score_text = self._ocr_roi(geo["score_roi"])
+        sub_rows = []
+        for idx, (icon_roi, text_roi) in enumerate(zip(geo["sub_icon_rois"], geo["sub_text_rois"])):
+            txt = self._ocr_roi(text_roi)
+            sub_rows.append({
+                "row_index": idx,
+                "icon_roi": _crop_2d(self._gray_cache, icon_roi),
+                "text": txt,
+            })
+        return {
+            "slot": slot,
+            "selected": is_card_selected(self._rgb_cache, slot),
+            "enhance_text": enh_text,
+            "score_text": score_text,
+            "sub_rows": sub_rows,
+        }
+
+    def rescan_substat_row_2x(self, slot: int, row_index: int) -> str:
+        """从当前缓存帧裁剪单行纯数字 ROI，做 2x 放大 + 灰阶增强 + 四周留白后复用 CPU OCR 重扫 1 次。"""
+        if self._gray_cache is None:
+            self.refresh_frame()
+        assert self._gray_cache is not None
+        geo = get_slot_geometry(slot)
+        if not (0 <= row_index < len(geo["sub_text_rois"])):
+            raise BatchEnhanceSafetyError("PARSE_ERROR", f"重扫行索引越界: slot={slot}, row={row_index}")
+        raw_roi = _crop_2d(self._gray_cache, geo["sub_text_rois"][row_index])
+        upscaled = preprocess_numeric_roi_2x(raw_roi, scale=2, pad=12, bg_value=0)
+        return self._ocr_gray_2d(upscaled)
+
+
+@dataclass
+class CardRuntimeState:
+    meta: dict[str, Any]
+    enhance: int
+    substats: list[dict[str, Any]] = field(default_factory=list)
+    official_score: float | None = None
+    active: bool = True
+    stopped_at_stage: int | None = None
+    last_verdict: str = ""
+    last_reason: str = ""
+    evaluated_stage: int = -1
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+
+class BatchEnhanceStateMachine:
+    """完全确定性「批量强化」逐阶段状态机（强制 +3→+6→+9→+12→+15 单步推进与 5 重安全门禁）。"""
+
+    def __init__(
+        self,
+        registry: list[dict[str, Any]],
+        driver: BatchEnhanceDriver | None = None,
+        *,
+        stage: str = "mid_late",
+        max_stage: int = 15,
+        stop_on_yellow: bool = False,
+        dry_run: bool = True,
+        min_icon_score: float = 0.85,
+        min_icon_margin: float = 0.15,
+        max_settle_polls: int = 20,
+        poll_interval_s: float = 0.25,
+        templates: dict[str, Any] | None = None,
+        rules: dict[str, Any] | None = None,
+        profile: ge.AccountProfile | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if max_stage not in STAGES:
+            raise BatchEnhanceSafetyError(
+                "STAGE_TRANSITION_ERROR",
+                f"非法目标阶段 max_stage={max_stage}（仅允许 {STAGES}）",
+            )
+        if not registry:
+            raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", "入池登记表不能为空")
+        seen: set[int] = set()
+        self.states: dict[int, CardRuntimeState] = {}
+        for entry in registry:
+            norm = normalize_registry_entry(entry)
+            slot = norm["slot"]
+            if slot in seen:
+                raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"登记表存在重复槽位: {slot}")
+            seen.add(slot)
+            self.states[slot] = CardRuntimeState(
+                meta=norm,
+                enhance=norm["enhance"],
+                substats=list(norm["substats"] or []),
+            )
+        self.driver = driver
+        self.stage = stage
+        self.max_stage = max_stage
+        self.stop_on_yellow = stop_on_yellow
+        self.dry_run = dry_run
+        self.min_icon_score = min_icon_score
+        self.min_icon_margin = min_icon_margin
+        self.max_settle_polls = max(1, int(max_settle_polls))
+        self.poll_interval_s = max(0.0, float(poll_interval_s))
+        self.rules = rules if rules is not None else ge.load_gear_rules()
+        self.profile = profile if profile is not None else ge.AccountProfile.for_stage(stage, rules=self.rules)
+        self.templates = templates if templates is not None else bf.load_stat_icons()
+        self.sleep_fn = sleep_fn
+        self.audit_steps: list[dict[str, Any]] = []
+        self.refund_popups_closed: int = 0
+        self.rescans: list[dict[str, Any]] = []
+        self._last_executed_stage: int | None = None
+
+    def _is_stop_verdict(self, verdict: str) -> bool:
+        if verdict.startswith("❌"):
+            return True
+        return self.stop_on_yellow and verdict.startswith("⚠️")
+
+    def _expected_substat_count(self, rank: str, enh: int) -> int:
+        if rank == "Epic":
+            return 4
+        if rank == "Heroic":
+            return 4 if enh >= 12 else 3
+        return 2
+
+    def _try_rescan_row(self, slot: int, row_index: int, reason: str) -> str | None:
+        """触发单行纯数字 ROI 2x 放大留白重扫（单行至多 1 次），无能力时返回 None。"""
+        if self.driver is None:
+            return None
+        rescan_fn = getattr(self.driver, "rescan_substat_row_2x", None)
+        if not callable(rescan_fn):
+            return None
+        rescanned = str(rescan_fn(slot, row_index) or "").strip()
+        self.rescans.append({
+            "slot": slot,
+            "row_index": row_index,
+            "reason": reason,
+            "result": rescanned,
+        })
+        return rescanned
+
+    def _match_row_icon(self, slot: int, row_index: int, row: dict[str, Any]) -> tuple[str, float, float]:
+        if "icon_roi" in row and row["icon_roi"] is not None:
+            icon_base, sc, mg = bf.match_stat_icon(
+                row["icon_roi"],
+                self.templates,
+                min_score=self.min_icon_score,
+                min_margin=self.min_icon_margin,
+            )
+            return icon_base, sc, mg
+        if "icon_base" in row:
+            icon_base = str(row["icon_base"] or "UNKNOWN").strip()
+            sc = float(row.get("icon_score", 1.0))
+            mg = float(row.get("icon_margin", 1.0))
+            if icon_base == "UNKNOWN" or sc < self.min_icon_score or mg < self.min_icon_margin:
+                return "UNKNOWN", sc, mg
+            return icon_base, sc, mg
+        raise BatchEnhanceSafetyError(
+            "ICON_RECOGNITION_FAILED",
+            f"槽位 {slot} 第 {row_index + 1} 行缺少图标 ROI 或 icon_base",
+            {"slot": slot, "row": row_index},
+        )
+
+    def _parse_observed_card(
+        self,
+        slot: int,
+        obs: dict[str, Any],
+        *,
+        allow_rescan: bool = True,
+    ) -> dict[str, Any]:
+        """门禁 2：图标模板匹配 + 数值/增量/跳数解析 + 空行/解析失败 2x 单行重扫兜底（失败 Fail-Closed）。"""
+        st = self.states[slot]
+        if "enhance" in obs and obs["enhance"] is not None:
+            enh = int(obs["enhance"])
+            if not (0 <= enh <= 15):
+                raise BatchEnhanceSafetyError("PARSE_ERROR", f"槽位 {slot} 强化等级越界: +{enh}")
+        elif "enhance_text" in obs:
+            enh = parse_enhance_level(str(obs["enhance_text"]))
+        else:
+            raise BatchEnhanceSafetyError("PARSE_ERROR", f"槽位 {slot} 缺少强化等级读数")
+
+        official_score: float | None = None
+        if obs.get("official_score") is not None:
+            official_score = float(obs["official_score"])
+        elif str(obs.get("score_text", "")).strip():
+            official_score = parse_official_score(str(obs["score_text"]))
+
+        sub_rows = obs.get("sub_rows")
+        if not isinstance(sub_rows, list) or not sub_rows:
+            raise BatchEnhanceSafetyError("PARSE_ERROR", f"槽位 {slot} 副词条读数为空")
+
+        expected_min = self._expected_substat_count(st.meta["rank"], enh)
+        parsed_subs: list[dict[str, Any]] = []
+        seen_types: set[str] = set()
+        rescanned_rows: set[int] = set()
+
+        for idx, row in enumerate(sub_rows):
+            row_index = int(row.get("row_index", idx))
+            text = str(row.get("text", "")).strip()
+
+            # 对预期必存在行（如红装 0..3、紫装 <+12 为 0..2 / >=+12 为 0..3），空文本先触发 2x 重扫
+            if not text:
+                if row_index >= expected_min:
+                    continue
+                if allow_rescan and row_index not in rescanned_rows:
+                    rescanned_rows.add(row_index)
+                    retry_txt = self._try_rescan_row(slot, row_index, "empty_text")
+                    if retry_txt:
+                        text = retry_txt
+                        row["text"] = text
+                if not text:
+                    raise BatchEnhanceSafetyError(
+                        "PARSE_ERROR",
+                        f"槽位 {slot} 第 {row_index + 1} 行右侧数字区为空（2x 重扫后仍为空）",
+                        {"slot": slot, "row": row_index},
+                    )
+
+            icon_base, sc, mg = self._match_row_icon(slot, row_index, row)
+            if icon_base == "UNKNOWN":
+                raise BatchEnhanceSafetyError(
+                    "ICON_RECOGNITION_FAILED",
+                    f"槽位 {slot} 第 {row_index + 1} 行属性图标识别为 UNKNOWN（score={sc}, margin={mg}）",
+                    {"slot": slot, "row": row_index, "score": sc, "margin": mg},
+                )
+
+            try:
+                parsed = parse_substat_line(text)
+            except BatchEnhanceSafetyError:
+                if allow_rescan and row_index not in rescanned_rows:
+                    rescanned_rows.add(row_index)
+                    retry_txt = self._try_rescan_row(slot, row_index, "parse_error")
+                    if retry_txt:
+                        text = retry_txt
+                        row["text"] = text
+                        parsed = parse_substat_line(text)
+                    else:
+                        raise
+                else:
+                    raise
+
+            stat_type = bf.resolve_stat_type(icon_base, text)
+            if stat_type == "UNKNOWN":
+                raise BatchEnhanceSafetyError(
+                    "ICON_RECOGNITION_FAILED",
+                    f"槽位 {slot} 第 {row_index + 1} 行图标 '{icon_base}' 与文本 '{text}' 无法映射为合法属性",
+                    {"slot": slot, "row": row_index, "icon_base": icon_base, "text": text},
+                )
+            if stat_type in seen_types:
+                raise BatchEnhanceSafetyError(
+                    "OCR_INVARIANT_VIOLATION",
+                    f"槽位 {slot} 出现重复副词条类型: {stat_type}",
+                    {"slot": slot, "stat_type": stat_type},
+                )
+            seen_types.add(stat_type)
+            parsed_subs.append({
+                "row_index": row_index,
+                "type": stat_type,
+                "value": parsed["value"],
+                "rolls": parsed["rolls"],
+                "delta": parsed["delta"],
+                "extra_rolls": parsed["extra_rolls"],
+                "icon_score": sc,
+                "icon_margin": mg,
+            })
+
+        rank = st.meta["rank"]
+        if rank == "Epic" and len(parsed_subs) != 4:
+            raise BatchEnhanceSafetyError(
+                "PARSE_ERROR",
+                f"槽位 {slot} 红装识别到 {len(parsed_subs)} 条副词条（必须为 4 条）",
+                {"slot": slot, "count": len(parsed_subs)},
+            )
+        if rank == "Heroic":
+            if not (expected_min <= len(parsed_subs) <= 4):
+                raise BatchEnhanceSafetyError(
+                    "PARSE_ERROR",
+                    f"槽位 {slot} 紫装 +{enh} 识别到 {len(parsed_subs)} 条副词条（异常）",
+                    {"slot": slot, "enhance": enh, "count": len(parsed_subs)},
+                )
+        if st.meta["main"]["type"] in seen_types:
+            raise BatchEnhanceSafetyError(
+                "REGISTRY_CONFLICT",
+                f"槽位 {slot} 副词条包含与登记主属性相同的词条 {st.meta['main']['type']}（与初始元数据冲突）",
+                {"slot": slot, "main_type": st.meta["main"]["type"]},
+            )
+        if st.meta.get("substats") and enh == st.meta["enhance"] and not st.history:
+            reg_types = {s["type"] for s in st.meta["substats"]}
+            if reg_types != seen_types:
+                raise BatchEnhanceSafetyError(
+                    "REGISTRY_CONFLICT",
+                    f"槽位 {slot} 初始实屏词条 {sorted(seen_types)} 与登记元数据 {sorted(reg_types)} 冲突",
+                    {"slot": slot},
+                )
+        return {
+            "slot": slot,
+            "selected": bool(obs.get("selected", False)),
+            "enhance": enh,
+            "official_score": official_score,
+            "substats": parsed_subs,
+            "_raw_obs": obs,
+        }
+
+    def _check_transition_errors(
+        self,
+        st: CardRuntimeState,
+        cur_enh: int,
+        cur_subs: list[dict[str, Any]],
+    ) -> list[str]:
+        if not st.substats:
+            return []
+        ok, errs = ge.validate_enhance_ocr_transition(
+            st.substats,
+            cur_subs,
+            rank=st.meta["rank"],
+            before_enhance=st.enhance,
+            after_enhance=cur_enh,
+        )
+        all_errs = list(errs) if not ok else []
+        cur_rolls = {s["type"]: int(s.get("rolls", 1)) for s in cur_subs}
+        for prev in st.substats:
+            ptype = prev["type"]
+            prolls = int(prev.get("rolls", 1))
+            if cur_rolls.get(ptype, 0) < prolls:
+                all_errs.append(f"词条跳数倒退: {ptype} ({prolls} -> {cur_rolls.get(ptype, 0)})")
+        return all_errs
+
+    def _validate_transition_with_rescan(
+        self,
+        st: CardRuntimeState,
+        parsed: dict[str, Any],
+    ) -> dict[str, Any]:
+        """门禁 3：跨阶段词条守恒/单调不减校验；违例时对异常行做 1 次 2x 放大留白重扫，仍违例 Fail-Closed。"""
+        errs = self._check_transition_errors(st, parsed["enhance"], parsed["substats"])
+        if not errs:
+            return parsed
+
+        raw_obs = parsed.get("_raw_obs")
+        slot = st.meta["slot"]
+        if isinstance(raw_obs, dict) and isinstance(raw_obs.get("sub_rows"), list):
+            prev_map = {s["type"]: float(s.get("value", 0) or 0) for s in st.substats}
+            prev_rolls = {s["type"]: int(s.get("rolls", 1)) for s in st.substats}
+            cur_by_row = {int(s.get("row_index", i)): s for i, s in enumerate(parsed["substats"])}
+            suspect_rows: list[int] = []
+            for idx, row in enumerate(raw_obs["sub_rows"]):
+                ridx = int(row.get("row_index", idx))
+                cur_s = cur_by_row.get(ridx)
+                if cur_s is None:
+                    suspect_rows.append(ridx)
+                    continue
+                st_type = cur_s["type"]
+                if st_type in prev_map and (
+                    cur_s["value"] < prev_map[st_type] or cur_s["rolls"] < prev_rolls[st_type]
+                ):
+                    suspect_rows.append(ridx)
+            if not suspect_rows:
+                suspect_rows = [int(r.get("row_index", i)) for i, r in enumerate(raw_obs["sub_rows"])]
+
+            changed = False
+            for ridx in suspect_rows:
+                retry_txt = self._try_rescan_row(slot, ridx, "transition_violation")
+                if retry_txt:
+                    for idx, row in enumerate(raw_obs["sub_rows"]):
+                        if int(row.get("row_index", idx)) == ridx:
+                            if row.get("text") != retry_txt:
+                                row["text"] = retry_txt
+                                changed = True
+                            break
+            if changed:
+                reparsed = self._parse_observed_card(slot, raw_obs, allow_rescan=False)
+                retry_errs = self._check_transition_errors(st, reparsed["enhance"], reparsed["substats"])
+                if not retry_errs:
+                    return reparsed
+                errs = retry_errs
+
+        raise BatchEnhanceSafetyError(
+            "OCR_INVARIANT_VIOLATION",
+            f"槽位 {slot} 词条跃迁校验失败（2x 重扫后仍不通过）: {'; '.join(errs)}",
+            {"slot": slot, "errors": errs},
+        )
+
+    def _evaluate_card(self, st: CardRuntimeState) -> dict[str, Any]:
+        """调用 v2.2 gear_eval.evaluate_piece 评估当前卡片去留。"""
+        piece = {
+            "id": st.meta["id"],
+            "name": st.meta["name"],
+            "set": st.meta["set"],
+            "gear": st.meta["gear"],
+            "level": st.meta["level"],
+            "rank": st.meta["rank"],
+            "enhance": st.enhance,
+            "main": dict(st.meta["main"]),
+            "locked": st.meta["locked"],
+            "substats": [
+                {"type": s["type"], "value": s["value"], "rolls": s["rolls"]}
+                for s in st.substats
+            ],
+        }
+        return ge.evaluate_piece(piece, profile=self.profile, rules=self.rules)
+
+    def _read_selected_compat(self, slot: int, *, refresh: bool) -> bool:
+        assert self.driver is not None
+        try:
+            return self.driver.read_card_selected(slot, refresh=refresh)
+        except TypeError:
+            return self.driver.read_card_selected(slot)
+
+    def _deselect_and_verify(self, slot: int, stage_label: int) -> None:
+        """门禁 4：止损自动取消勾选 + 重新抓帧像素回读确认（最多重试 1 次，仍失败 Fail-Closed）。"""
+        assert self.driver is not None
+        if not self._read_selected_compat(slot, refresh=True):
+            return
+        geo = get_slot_geometry(slot)
+        for attempt in (1, 2):
+            self.driver.tap(geo["toggle_xy"], wait_s=0.45, label=f"deselect:slot={slot}:try={attempt}")
+            still_selected = self._read_selected_compat(slot, refresh=True)
+            if not still_selected:
+                return
+        raise BatchEnhanceSafetyError(
+            "DESELECT_VERIFY_FAILED",
+            f"槽位 {slot} 在 +{stage_label} 止损取消勾选后二次回读仍处于选中态（已重试 1 次），安全熔断中止",
+            {"slot": slot, "stage": stage_label, "toggle_xy": geo["toggle_xy"]},
+        )
+
+    def _verify_selection_before_enhance(self, to_enhance: list[int], target_stage: int) -> None:
+        """单帧硬校验：任何已止损卡必须未选中，且所有待强化激活卡均处于选中态。"""
+        assert self.driver is not None
+        self.driver.refresh_frame()
+        for slot, st in sorted(self.states.items()):
+            if not st.active and self._read_selected_compat(slot, refresh=False):
+                raise BatchEnhanceSafetyError(
+                    "DESELECT_VERIFY_FAILED",
+                    f"强化 +{target_stage} 前检测到已止损槽位 {slot} 仍处于勾选态，禁止点击强化",
+                    {"slot": slot, "target_stage": target_stage},
+                )
+        for slot in to_enhance:
+            if not self._read_selected_compat(slot, refresh=False):
+                raise BatchEnhanceSafetyError(
+                    "DESELECT_VERIFY_FAILED",
+                    f"强化 +{target_stage} 前发现激活槽位 {slot} 未勾选，拒绝盲点强化",
+                    {"slot": slot, "target_stage": target_stage},
+                )
+
+    def _dismiss_refund_popup_if_present(self) -> bool:
+        assert self.driver is not None
+        if self.driver.has_refund_popup():
+            self.driver.tap(BATCH_COORDS["refund_popup_close"], wait_s=0.4, label="close_refund_popup")
+            self.refund_popups_closed += 1
+            self.driver.refresh_frame()
+            return True
+        return False
+
+    def _wait_for_stage_settle(self, active_slots: list[int], target_stage: int) -> dict[int, dict[str, Any]]:
+        """门禁 2：单帧批读轮询确认所有激活卡落定到 +target_stage，自动关返还弹窗，超时 Fail-Closed。"""
+        assert self.driver is not None
+        last_seen: dict[int, int] = {}
+        for poll in range(1, self.max_settle_polls + 1):
+            # 每轮仅抓 1 帧，同帧内完成所有激活卡读取与 8 图标模板匹配
+            self.driver.refresh_frame()
+            self._dismiss_refund_popup_if_present()
+            parsed_map: dict[int, dict[str, Any]] = {}
+            all_settled = True
+            for slot in active_slots:
+                raw_obs = self.driver.read_card(slot)
+                parsed = self._parse_observed_card(slot, raw_obs, allow_rescan=True)
+                parsed_map[slot] = parsed
+                last_seen[slot] = parsed["enhance"]
+                if parsed["enhance"] < target_stage:
+                    all_settled = False
+                elif parsed["enhance"] > target_stage:
+                    raise BatchEnhanceSafetyError(
+                        "STAGE_TRANSITION_ERROR",
+                        f"槽位 {slot} 强化等级越过目标 +{target_stage}（实读 +{parsed['enhance']}），中止",
+                        {"slot": slot, "expected": target_stage, "actual": parsed["enhance"]},
+                    )
+            if all_settled:
+                return parsed_map
+            if poll < self.max_settle_polls and self.poll_interval_s > 0:
+                self.sleep_fn(self.poll_interval_s)
+        raise BatchEnhanceSafetyError(
+            "STAGE_SETTLE_TIMEOUT",
+            f"轮询 {self.max_settle_polls} 次后仍有激活卡未落定到 +{target_stage}: {last_seen}",
+            {"target_stage": target_stage, "last_seen": last_seen},
+        )
+
+    def _assert_single_step_transition(self, target_stage: int) -> None:
+        """门禁 1：硬性单步状态机守卫，严禁跳段或倒退。"""
+        if target_stage not in STAGES or target_stage > self.max_stage:
+            raise BatchEnhanceSafetyError(
+                "STAGE_TRANSITION_ERROR",
+                f"禁止跳转到阶段 +{target_stage}（max_stage=+{self.max_stage}）",
+            )
+        if self._last_executed_stage is not None:
+            prev_idx = STAGES.index(self._last_executed_stage)
+            cur_idx = STAGES.index(target_stage)
+            if cur_idx != prev_idx + 1:
+                raise BatchEnhanceSafetyError(
+                    "STAGE_TRANSITION_ERROR",
+                    f"禁止跳段推进：上次 +{self._last_executed_stage} -> 本次 +{target_stage}",
+                )
+        for slot, st in self.states.items():
+            if not st.active:
+                continue
+            if st.enhance < target_stage:
+                next_valid = next((s for s in STAGES if s > st.enhance), None)
+                if next_valid != target_stage:
+                    raise BatchEnhanceSafetyError(
+                        "STAGE_TRANSITION_ERROR",
+                        f"槽位 {slot} 当前 +{st.enhance}，下一步必须为 +{next_valid}，严禁直跳 +{target_stage}",
+                    )
+
+    def _record_card_eval(
+        self,
+        slot: int,
+        stage_tag: int,
+        ev: dict[str, Any],
+        action: str,
+    ) -> dict[str, Any]:
+        st = self.states[slot]
+        verdict = str(ev.get("verdict", ""))
+        reason = str(ev.get("reason") or verdict)
+        st.last_verdict = verdict
+        st.last_reason = reason
+        st.evaluated_stage = stage_tag
+        entry = {
+            "slot": slot,
+            "id": st.meta["id"],
+            "name": st.meta["name"],
+            "set": st.meta["set"],
+            "set_zh": ge.SET_ZH.get(st.meta["set"], st.meta["set"]),
+            "gear": st.meta["gear"],
+            "gear_zh": ge.GEAR_ZH.get(st.meta["gear"], st.meta["gear"]),
+            "rank": st.meta["rank"],
+            "level": st.meta["level"],
+            "enhance": st.enhance,
+            "es": ev["es"],
+            "gs": ev["gs"],
+            "spd": ev.get("spd", 0),
+            "official_score": st.official_score,
+            "verdict": verdict,
+            "reason": reason,
+            "action": action,
+            "substats": [
+                {"type": s["type"], "value": s["value"], "rolls": s["rolls"]}
+                for s in st.substats
+            ],
+        }
+        st.history.append(entry)
+        return entry
+
+    def _sync_initial_state(self) -> None:
+        if self.driver is None:
+            for slot, st in self.states.items():
+                if not st.substats:
+                    raise BatchEnhanceSafetyError(
+                        "PARSE_ERROR",
+                        f"离线模式槽位 {slot} 缺少初始 substats（无驱动可读屏）",
+                    )
+            return
+        self.driver.refresh_frame()
+        self._dismiss_refund_popup_if_present()
+        for slot in sorted(self.states):
+            raw_obs = self.driver.read_card(slot)
+            parsed = self._parse_observed_card(slot, raw_obs, allow_rescan=True)
+            st = self.states[slot]
+            if st.substats:
+                parsed = self._validate_transition_with_rescan(st, parsed)
+            st.enhance = parsed["enhance"]
+            st.substats = parsed["substats"]
+            st.official_score = parsed["official_score"]
+
+    def _build_report(self, status: str) -> dict[str, Any]:
+        cards_summary = []
+        for slot in sorted(self.states):
+            st = self.states[slot]
+            cards_summary.append({
+                "slot": slot,
+                "id": st.meta["id"],
+                "name": st.meta["name"],
+                "set": st.meta["set"],
+                "set_zh": ge.SET_ZH.get(st.meta["set"], st.meta["set"]),
+                "gear": st.meta["gear"],
+                "gear_zh": ge.GEAR_ZH.get(st.meta["gear"], st.meta["gear"]),
+                "level": st.meta["level"],
+                "rank": st.meta["rank"],
+                "final_enhance": st.enhance,
+                "active": st.active,
+                "stopped_at_stage": st.stopped_at_stage,
+                "last_verdict": st.last_verdict,
+                "last_reason": st.last_reason,
+                "official_score": st.official_score,
+                "substats": [
+                    {"type": s["type"], "value": s["value"], "rolls": s["rolls"]}
+                    for s in st.substats
+                ],
+            })
+        return {
+            "mode": "dry-run" if self.dry_run else "execute",
+            "status": status,
+            "account_stage": self.profile.stage,
+            "max_stage": self.max_stage,
+            "stop_on_yellow": self.stop_on_yellow,
+            "refund_popups_closed": self.refund_popups_closed,
+            "rescans": list(self.rescans),
+            "active_remaining": sum(1 for st in self.states.values() if st.active),
+            "stopped_count": sum(1 for st in self.states.values() if not st.active),
+            "steps": self.audit_steps,
+            "cards": cards_summary,
+        }
+
+    def run(self) -> dict[str, Any]:
+        """执行完整逐阶段批量强化状态机；dry_run=True 时严格 0 点击。"""
+        if not self.dry_run:
+            if self.driver is None:
+                raise BatchEnhanceSafetyError("ENVIRONMENT_ERROR", "execute 模式必须提供 BatchEnhanceDriver")
+            self.driver.verify_environment()
+
+        self._sync_initial_state()
+
+        # 阶段 0：入池初审（检查是否已有应止损卡）
+        init_records = []
+        for slot in sorted(self.states):
+            st = self.states[slot]
+            ev = self._evaluate_card(st)
+            stop_now = self._is_stop_verdict(ev["verdict"])
+            if stop_now:
+                action = "would_deselect" if self.dry_run else "deselected"
+                st.active = False
+                st.stopped_at_stage = st.enhance
+                if not self.dry_run and st.enhance < 15:
+                    self._deselect_and_verify(slot, st.enhance)
+            else:
+                action = "would_keep" if self.dry_run else "keep"
+            init_records.append(self._record_card_eval(slot, st.enhance, ev, action))
+
+        planned_stages = [
+            s for s in STAGES
+            if s <= self.max_stage and any(st.active and st.enhance < s for st in self.states.values())
+        ]
+        self.audit_steps.append({
+            "phase": "initial_eval",
+            "stage": min(st.enhance for st in self.states.values()),
+            "planned_stages": planned_stages,
+            "cards": init_records,
+        })
+
+        if self.dry_run:
+            return self._build_report("dry_run_planned")
+
+        if not any(st.active for st in self.states.values()):
+            return self._build_report("completed_all_stopped")
+
+        # 单步严格推进 +3 -> +6 -> +9 -> +12 -> +15
+        for target_stage in STAGES:
+            if target_stage > self.max_stage:
+                break
+            to_enhance = [
+                slot for slot, st in sorted(self.states.items())
+                if st.active and st.enhance < target_stage
+            ]
+            if not to_enhance:
+                continue
+
+            self._assert_single_step_transition(target_stage)
+            self._verify_selection_before_enhance(to_enhance, target_stage)
+
+            assert self.driver is not None
+            self.driver.tap(
+                BATCH_COORDS["stage_buttons"][target_stage],
+                wait_s=0.4,
+                label=f"select_stage:+{target_stage}",
+            )
+            self.driver.tap(
+                BATCH_COORDS["enhance_btn"],
+                wait_s=0.8,
+                label=f"confirm_enhance:+{target_stage}",
+            )
+            self._last_executed_stage = target_stage
+
+            # 单帧批读轮询等待所有激活卡落定 +target_stage
+            settled = self._wait_for_stage_settle(to_enhance, target_stage)
+
+            step_records = []
+            for slot in to_enhance:
+                st = self.states[slot]
+                # 门禁 3：词条守恒与单调不减校验（异常时 2x 单行重扫兜底，仍失败 Fail-Closed）
+                cur = self._validate_transition_with_rescan(st, settled[slot])
+                st.enhance = cur["enhance"]
+                st.substats = cur["substats"]
+                st.official_score = cur["official_score"]
+
+                # 门禁 4：v2.2 强制止损评估
+                ev = self._evaluate_card(st)
+                if self._is_stop_verdict(ev["verdict"]):
+                    st.active = False
+                    st.stopped_at_stage = target_stage
+                    if target_stage < 15:
+                        self._deselect_and_verify(slot, target_stage)
+                    action = "deselected" if target_stage < 15 else "stopped_at_15"
+                elif target_stage == 15:
+                    action = "completed_15"
+                else:
+                    action = "keep"
+                step_records.append(self._record_card_eval(slot, target_stage, ev, action))
+
+            self.audit_steps.append({
+                "phase": "enhance_stage",
+                "stage": target_stage,
+                "enhanced_slots": to_enhance,
+                "active_after": sum(1 for st in self.states.values() if st.active),
+                "cards": step_records,
+            })
+
+            if not any(st.active for st in self.states.values()):
+                return self._build_report("completed_all_stopped")
+
+        return self._build_report("completed")
+
+
+def format_audit_summary(report: dict[str, Any]) -> str:
+    """将状态机审计报告格式化为简明中文汇总表。"""
+    lines = [
+        f"=== 原生「批量强化」逐阶段状态机报告 [{report['mode'].upper()}] ===",
+        (
+            f"状态: {report['status']} | 账号阶段: {report['account_stage']} | "
+            f"目标上限: +{report['max_stage']} | 黄灯停手: {report['stop_on_yellow']} | "
+            f"关闭返还弹窗: {report['refund_popups_closed']} 次 | 2x重扫: {len(report.get('rescans', []))} 次"
+        ),
+        f"剩余激活: {report['active_remaining']} 件 | 已止损剔除: {report['stopped_count']} 件",
+        "",
+        "| 槽位 | 装备 | 等级/品质 | 终态 | 状态 | 末次判定 |",
+        "| :---: | :--- | :---: | :---: | :---: | :--- |",
+    ]
+    for card in report.get("cards", []):
+        st_txt = "保留" if card["active"] else f"止损@+{card['stopped_at_stage']}"
+        gear_label = f"{card['set_zh']}·{card['gear_zh']}"
+        lines.append(
+            f"| {card['slot']} | {gear_label} | Lv{card['level']} {card['rank']} | "
+            f"+{card['final_enhance']} | {st_txt} | {card['last_verdict']} |"
+        )
+    if report["mode"] == "dry-run":
+        lines.append("")
+        lines.append("提示：当前为 --dry-run 预演模式，未向模拟器发送任何点击；加 --execute 才会执行实机强化。")
+    return "\n".join(lines)
+
+
+def run_batch_enhance(args: Any) -> int:
+    """e7_cli.py batch-enhance 子命令入口（默认 --dry-run，显式 --execute 才实际操作）。"""
+    ge._ensure_utf8_stdout()
+    dry_run = bool(getattr(args, "dry_run", False)) or not bool(getattr(args, "execute", False))
+    registry_path = str(getattr(args, "registry", "") or "").strip()
+    if not registry_path:
+        print("错误：必须通过 --registry <json> 提供批量强化入池登记表。", file=sys.stderr)
+        return 2
+    try:
+        registry = load_registry(registry_path)
+        rules_path = str(getattr(args, "rules", "") or "").strip() or None
+        rules = ge.load_gear_rules(rules_path) if rules_path else ge.load_gear_rules()
+        driver: BatchEnhanceDriver | None = None
+        serial = str(getattr(args, "serial", "") or "").strip() or os.environ.get("E7_ADB_SERIAL", "").strip()
+        if not dry_run:
+            driver = AdbBatchEnhanceDriver(
+                adb=str(getattr(args, "adb", "") or ""),
+                serial=serial,
+                out_dir=str(getattr(args, "out_dir", "") or ""),
+            )
+        elif serial and any(not c.get("substats") for c in registry):
+            driver = AdbBatchEnhanceDriver(
+                adb=str(getattr(args, "adb", "") or ""),
+                serial=serial,
+                out_dir=str(getattr(args, "out_dir", "") or ""),
+            )
+        sm = BatchEnhanceStateMachine(
+            registry,
+            driver=driver,
+            stage=str(getattr(args, "stage", "mid_late") or "mid_late"),
+            max_stage=int(getattr(args, "max_stage", 15)),
+            stop_on_yellow=bool(getattr(args, "stop_on_yellow", False)),
+            dry_run=dry_run,
+            rules=rules,
+        )
+        report = sm.run()
+    except (BatchEnhanceSafetyError, ValueError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json_out", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(format_audit_summary(report))
+    return 0

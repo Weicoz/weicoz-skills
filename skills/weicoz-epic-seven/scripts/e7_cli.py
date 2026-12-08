@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""weicoz-epic-seven 统一 CLI 总入口（capture / analyze / eval / mod / audit / clean-bag / clean-vault / find-bag / sync-aes / driver-status）。"""
+"""weicoz-epic-seven 统一 CLI 总入口。
+
+支持 capture / analyze / eval / mod / audit / clean-bag / clean-vault /
+find-bag / batch-enhance / sync-aes / driver-status。
+"""
 from __future__ import annotations
 
 import argparse
@@ -20,6 +24,7 @@ from adb_cleaner import (
     run_clean_vault,
 )
 from bag_finder import run_find_bag
+from batch_enhancer import run_batch_enhance
 from capture_pktmon import run_capture
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
 from unified_driver import run_driver_status, run_sync_aes
@@ -104,6 +109,17 @@ def build_parser() -> argparse.ArgumentParser:
     pfb.add_argument("--execute", action="store_true")
     pfb.add_argument("--json-out", action="store_true")
 
+    pbe = sub.add_parser("batch-enhance", help="原生「批量强化」确定性逐阶段状态机（5 重安全门禁）")
+    pbe.add_argument("--registry", default="", help="入池装备元数据登记表 JSON 路径")
+    pbe.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="mid_late")
+    pbe.add_argument("--max-stage", type=int, choices=[3, 6, 9, 12, 15], default=15)
+    pbe.add_argument("--stop-on-yellow", action="store_true")
+    for f in ("--adb", "--serial", "--out-dir", "--rules"):
+        pbe.add_argument(f, default="")
+    pbe.add_argument("--dry-run", action="store_true")
+    pbe.add_argument("--execute", action="store_true")
+    pbe.add_argument("--json-out", action="store_true")
+
     psa = sub.add_parser("sync-aes", help="按 gear_rules.json 同步 AutoEpicSeven 自动整理参数")
     for f in ("--json", "--rules", "--aes-ctl", "--aes-api-url", "--aes-config"):
         psa.add_argument(f, default="")
@@ -130,6 +146,7 @@ def main() -> int:
         "clean-bag": lambda: run_clean_bag(a),
         "clean-vault": lambda: run_clean_vault(a),
         "find-bag": lambda: run_find_bag(a),
+        "batch-enhance": lambda: run_batch_enhance(a),
         "sync-aes": lambda: run_sync_aes(a),
         "driver-status": lambda: run_driver_status(a),
     }
