@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""《第七史诗》全员配装 7 项确定性预审与交互式 HTML 审核报告生成器（零硬编码，Orca/浏览器双兼容）。"""
+"""《第七史诗》全员配装 14 项确定性机械硬门禁预审与交互式 HTML 审核报告生成器（零硬编码，Orca/浏览器双兼容）。"""
 from __future__ import annotations
 
 import datetime as dt
@@ -16,7 +16,7 @@ if SCRIPT_DIR not in sys.path:
 
 import gear_eval as ge
 
-REPORT_SCHEMA_VERSION: str = "1.0"
+REPORT_SCHEMA_VERSION: str = "1.5"
 DEFAULT_REPORT_TITLE: str = "《第七史诗》全员配装透明审核报告"
 MAX_HTML_BYTES: int = 512 * 1024
 
@@ -25,8 +25,18 @@ CRIT_SHORTFALL_MIN: float = 85.0
 CRIT_SHORTFALL_MAX: float = 99.0
 CORE_MIN_EFFECTIVE_LEVEL: int = 78
 UNUSED_GODROLL_MIN_GS: float = 74.0
+BENCH_GODROLL_MIN_GS: float = 72.0
+BENCH_GODROLL_MIN_SPD: float = 16.0
+DEFAULT_PURE_BAG_MAX_GS: float = 68.0
+DEFAULT_ZERO_CRIT_MAX_CR: float = 35.0
+DEFAULT_AUTO_CRIT_MAX_CR: float = 40.0
+ZIO_TARGET_CR_MAX: float = 58.0
+CONSTELLATION_DPS_MIN_CR: float = 85.0
+DEFAULT_BLESSING_SLOTS: int = 60
 ABYSSAL_YUFINE_MIN_DEF: float = 2000.0
 ZIO_BONUS_CRIT: float = 50.0
+CORE_EHP_REGRESSION_RATIO: float = 0.15
+CORE_DMG_REGRESSION_RATIO: float = 0.12
 
 CORE_STAT_KEYS: tuple[str, ...] = ("atk", "hp", "def", "spd", "cr", "cd", "eff", "res")
 STAT_LABELS_ZH: dict[str, str] = {
@@ -91,6 +101,71 @@ _OFFENSE_MOD_TARGETS: frozenset[str] = frozenset(
 )
 _OFFENSE_RIGHT_MAINS: frozenset[str] = frozenset(
     {"AttackPercent", "CriticalHitChancePercent", "CriticalHitDamagePercent"}
+)
+_BENCH_TIERS: frozenset[str] = frozenset({"T3", "BENCH", "BLESSING", "仓管", "衣架", "祝福"})
+_BENCH_ROLES: frozenset[str] = frozenset({"bench", "hanger", "blessing", "仓管", "衣架", "祝福"})
+
+# Check #8: 定位保护源词条表（防止变换石洗掉角色核心词条）
+KIT_PROTECTED_SOURCES: dict[str, frozenset[str]] = {
+    "atk_bruiser": frozenset({"AttackPercent", "Speed"}),
+    "atk_dps": frozenset({"AttackPercent", "CriticalHitChancePercent", "CriticalHitDamagePercent", "Speed"}),
+    "debuff_dps": frozenset({"EffectivenessPercent", "Speed"}),
+    "er_tank": frozenset({"EffectResistancePercent", "HealthPercent", "DefensePercent", "Speed"}),
+    "er_healer": frozenset({"EffectResistancePercent", "HealthPercent", "DefensePercent", "Speed"}),
+    "er_support": frozenset({"EffectResistancePercent", "Speed"}),
+    "high_res": frozenset({"EffectResistancePercent", "Speed"}),
+    "high_eff": frozenset({"EffectivenessPercent", "Speed"}),
+}
+
+# Check #10: 机制套装硬冲突默认表（可通过策略 JSON 外置覆盖/扩展）
+DEFAULT_AOE_NO_PENETRATION_HEROES: frozenset[str] = frozenset(
+    {
+        "straze",
+        "arbiter vildred",
+        "vivian",
+        "seaside bellona",
+        "blood blade karin",
+        "celestial mercedes",
+    }
+)
+DEFAULT_ZERO_CRIT_HEROES: frozenset[str] = frozenset(
+    {
+        "holiday yufine",
+        "achates",
+        "destina",
+        "roana",
+        "tamarinne",
+        "ruele of light",
+        "hwayoung",
+        "senya",
+        "beehoo",
+        "gunther",
+        "inferno khawazu",
+    }
+)
+_ELEMENT_ALIASES: dict[str, str] = {
+    "fire": "fire",
+    "火": "fire",
+    "火系": "fire",
+    "ice": "ice",
+    "water": "ice",
+    "水": "ice",
+    "水系": "ice",
+    "wind": "wind",
+    "earth": "wind",
+    "木": "wind",
+    "木系": "wind",
+    "自然": "wind",
+    "light": "light",
+    "光": "light",
+    "光系": "light",
+    "dark": "dark",
+    "暗": "dark",
+    "暗系": "dark",
+}
+_TOT_GS_TEXT_RE = re.compile(
+    r"(?:tot(?:al)?_?gs(?:_?delta)?|净总\s*GS|总\s*GS\s*差?)\s*[:=：]?\s*([+-]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
 )
 
 _BUILTIN_HERO_ZH: dict[str, str] = {
@@ -430,7 +505,7 @@ def _infer_hero_roles(
     for part in role_parts:
         if part in _TANK_SUPPORT_ROLES:
             tags.add("tank_support")
-        if part in _HIGH_RES_ROLES:
+        if part in _HIGH_RES_ROLES or part.startswith("er_"):
             tags.add("high_res")
         if part in _HIGH_EFF_ROLES:
             tags.add("high_eff")
@@ -438,6 +513,10 @@ def _infer_hero_roles(
             tags.add("auto_crit")
         if part in ("zio", "智武"):
             tags.add("zio")
+        if part in KIT_PROTECTED_SOURCES or part.startswith("er_"):
+            tags.add(part)
+        if part in _BENCH_ROLES:
+            tags.add("bench")
 
     name_l = _norm_token(hero.get("name"))
     zh_l = _norm_token(hero_zh)
@@ -496,13 +575,86 @@ def _check_stock_reserve(
     return True, None, min_res
 
 
+def parse_total_gs_delta(prop: dict[str, Any]) -> float:
+    """读取或从文本描述解析变换石真实 total_gs_delta（缺省为 0.0）。"""
+    for key in ("total_gs_delta", "net_total_gs_delta", "totGS", "tot_gs_delta"):
+        if key in prop and prop[key] is not None and not isinstance(prop[key], bool):
+            raw_v = prop[key]
+            if isinstance(raw_v, (int, float)):
+                return float(raw_v)
+            txt_v = str(raw_v).strip()
+            try:
+                return float(txt_v)
+            except ValueError:
+                m = _TOT_GS_TEXT_RE.search(txt_v)
+                if m:
+                    return float(m.group(1))
+    for text_key in ("note", "reason", "summary", "description", "text", "suggestion"):
+        val = str(prop.get(text_key) or "").strip()
+        if not val:
+            continue
+        m = _TOT_GS_TEXT_RE.search(val)
+        if m:
+            return float(m.group(1))
+    return 0.0
+
+
+def _protected_sources_for_roles(roles: set[str], hero_stats: dict[str, float] | None = None) -> set[str]:
+    protected: set[str] = {"Speed"}
+    for tag in roles:
+        tl = tag.lower()
+        if tl in KIT_PROTECTED_SOURCES:
+            protected.update(KIT_PROTECTED_SOURCES[tl])
+        if tl.startswith("er_"):
+            protected.add("EffectResistancePercent")
+    if hero_stats:
+        if _safe_float(hero_stats.get("res"), 0.0) >= 120.0:
+            protected.add("EffectResistancePercent")
+        if _safe_float(hero_stats.get("eff"), 0.0) >= 120.0 and "debuff_dps" in roles:
+            protected.add("EffectivenessPercent")
+    return protected
+
+
+def _check_mod_item_integrity(
+    item: dict[str, Any],
+    source_stat: str,
+    target_stat: str,
+) -> tuple[str, str]:
+    """Check #8 装备级变换石机械完整性：源词条存在、未 modified、目标不重复主/副词条。"""
+    main_type = str((item.get("main") or {}).get("type") or "")
+    subs = [s for s in (item.get("substats") or ()) if isinstance(s, dict)]
+    if not subs:
+        return "", ""
+    src_sub = next((s for s in subs if str(s.get("type") or "") == source_stat), None)
+    if src_sub is None:
+        src_zh = ge.STAT_ZH.get(source_stat, source_stat)
+        return "MOD_SOURCE_STAT_MISSING", f"源词条 {src_zh} 不存在于该装备副词条中"
+    if ge._as_bool(src_sub.get("modified", False)):
+        src_zh = ge.STAT_ZH.get(source_stat, source_stat)
+        return "MOD_SOURCE_ALREADY_MODIFIED", f"源词条 {src_zh} 已 modified，严禁重复盲洗"
+    other_modified = next(
+        (s for s in subs if str(s.get("type") or "") != source_stat and ge._as_bool(s.get("modified", False))),
+        None,
+    )
+    if other_modified is not None:
+        om_zh = ge.STAT_ZH.get(str(other_modified.get("type") or ""), str(other_modified.get("type") or ""))
+        return "MOD_ITEM_ALREADY_MODIFIED_OTHER_SLOT", f"该装备已改装其他词条（{om_zh}），无法再洗当前源词条"
+    other_types = {str(s.get("type") or "") for s in subs if str(s.get("type") or "") != source_stat}
+    if target_stat == main_type or target_stat in other_types:
+        tgt_zh = ge.STAT_ZH.get(target_stat, target_stat)
+        return "MOD_TARGET_STAT_DUPLICATE", f"目标词条 {tgt_zh} 与装备主属性或已有副词条重复"
+    return "", ""
+
+
 def filter_mod_gem_recommendations(
     proposals: list[dict[str, Any]],
     *,
     rules: dict[str, Any] | None = None,
     gem_inventory: dict[str, int] | None = None,
+    items_by_id: dict[str, dict[str, Any]] | None = None,
+    hero_stats_by_name: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """按角色定位、零负总 GS、禁洗速度与 min_reserve 底线过滤 Step 6 变换石建议。"""
+    """按角色定位、KIT_PROTECTED_SOURCES、源/改/重复校验、零负总 GS、禁洗速与 min_reserve 过滤 Step 6 变换石建议。"""
     approved: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
     rem_stock = dict(gem_inventory) if gem_inventory is not None else None
@@ -512,8 +664,24 @@ def filter_mod_gem_recommendations(
         src = str(rec.get("source_stat") or "")
         tgt = str(rec.get("target_stat") or "")
         set_name = str(rec.get("set") or "")
-        net_delta = _safe_float(rec.get("net_total_gs_delta"), 0.0)
-        roles = set(rec.get("role_tags") or ())
+        net_delta = parse_total_gs_delta(rec)
+        rec["net_total_gs_delta"] = round(net_delta, 2)
+        rec["total_gs_delta"] = round(net_delta, 2)
+        roles = {str(r).strip().lower() for r in (rec.get("role_tags") or ()) if str(r).strip()}
+        if rec.get("role"):
+            for part in re.split(r"[\s,/|+]+", str(rec["role"]).strip().lower()):
+                if part:
+                    roles.add(part)
+                    if part.startswith("er_"):
+                        roles.add("high_res")
+
+        hero_ref = _norm_token(rec.get("hero"))
+        h_stats = (hero_stats_by_name or {}).get(hero_ref)
+        protected_sources = _protected_sources_for_roles(roles, h_stats)
+
+        item_obj = rec.get("item") if isinstance(rec.get("item"), dict) else None
+        if item_obj is None and items_by_id is not None and rec.get("item_id"):
+            item_obj = items_by_id.get(str(rec["item_id"]))
 
         reason_code = ""
         reason_zh = ""
@@ -534,22 +702,30 @@ def filter_mod_gem_recommendations(
         elif "high_eff" in roles and src == "EffectivenessPercent":
             reason_code = "MOD_ROLE_MISMATCH_DROP_EFF_ON_HIGH_EFF"
             reason_zh = "高命中/先手控制定位禁止洗掉效果命中%"
+        elif src in protected_sources:
+            reason_code = "MOD_KIT_PROTECTED_SOURCE"
+            src_zh = ge.STAT_ZH.get(src, src)
+            reason_zh = f"角色定位受保护词条禁止洗掉（{src_zh}）"
         elif "auto_crit" in roles and tgt == "CriticalHitChancePercent":
             reason_code = "MOD_ROLE_MISMATCH_CR_ON_AUTOCRIT"
             reason_zh = "必暴/不可暴击角色禁止洗入暴击率%"
         else:
-            ok_stock, stock_val, min_res = _check_stock_reserve(set_name, tgt, rem_stock, rules=rules)
-            rec["stock_before"] = stock_val
-            rec["min_reserve"] = min_res
-            if not ok_stock:
-                reason_code = "MOD_BELOW_MIN_RESERVE"
-                reason_zh = f"变换石库存 {stock_val} 已触及预留底线 min_reserve={min_res}，禁止消耗"
+            if item_obj is not None:
+                reason_code, reason_zh = _check_mod_item_integrity(item_obj, src, tgt)
+            if not reason_code:
+                ok_stock, stock_val, min_res = _check_stock_reserve(set_name, tgt, rem_stock, rules=rules)
+                rec["stock_before"] = stock_val
+                rec["min_reserve"] = min_res
+                if not ok_stock:
+                    reason_code = "MOD_BELOW_MIN_RESERVE"
+                    reason_zh = f"变换石库存 {stock_val} 已触及预留底线 min_reserve={min_res}，禁止消耗"
 
         rec["source_stat_zh"] = ge.STAT_ZH.get(src, src)
         rec["target_stat_zh"] = ge.STAT_ZH.get(tgt, tgt)
         rec["set_zh"] = ge.set_display_name(set_name, rules=rules) if set_name else ""
         rec["slot_zh"] = ge.GEAR_ZH.get(str(rec.get("gear") or ""), str(rec.get("gear") or ""))
         rec["role_tags"] = sorted(roles)
+        rec.pop("item", None)
 
         if reason_code:
             rec["blocked"] = True
@@ -653,6 +829,200 @@ def _format_item_summary(it: dict[str, Any] | None, rules: dict[str, Any] | None
     }
 
 
+def _normalize_element(raw: Any) -> str:
+    tok = _norm_token(raw)
+    return _ELEMENT_ALIASES.get(tok, tok)
+
+
+def _extract_herodata_elements(herodata: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if isinstance(herodata, dict):
+        for name, meta in herodata.items():
+            if not isinstance(meta, dict):
+                continue
+            elem = _normalize_element(meta.get("attribute") or meta.get("element") or "")
+            if elem:
+                out[_norm_token(name)] = elem
+                if meta.get("name"):
+                    out[_norm_token(meta["name"])] = elem
+    elif isinstance(herodata, list):
+        for meta in herodata:
+            if not isinstance(meta, dict):
+                continue
+            name = str(meta.get("name") or meta.get("id") or "").strip()
+            elem = _normalize_element(meta.get("attribute") or meta.get("element") or "")
+            if name and elem:
+                out[_norm_token(name)] = elem
+    return out
+
+
+def _parse_exemptions(
+    exempt_heroes: Iterable[str] | dict[str, Any] | None,
+    rat_map: dict[str, dict[str, Any]],
+) -> tuple[set[str], dict[str, set[str]], set[str]]:
+    all_heroes: set[str] = set()
+    hero_slots: dict[str, set[str]] = {}
+    item_ids: set[str] = set()
+    if isinstance(exempt_heroes, dict):
+        for k, v in exempt_heroes.items():
+            hk = _norm_token(k)
+            if not hk:
+                continue
+            if isinstance(v, (list, tuple, set)):
+                hero_slots.setdefault(hk, set()).update(str(s) for s in v if str(s).strip())
+            elif v is True or v == "*":
+                all_heroes.add(hk)
+    elif exempt_heroes is not None:
+        for entry in exempt_heroes:
+            txt = str(entry or "").strip()
+            if not txt:
+                continue
+            if ":" in txt:
+                h_part, s_part = txt.split(":", 1)
+                hk = _norm_token(h_part)
+                if hk and s_part.strip():
+                    hero_slots.setdefault(hk, set()).add(s_part.strip())
+            else:
+                all_heroes.add(_norm_token(txt))
+    for hk, meta in rat_map.items():
+        if not isinstance(meta, dict):
+            continue
+        if meta.get("exempt_low_lv") or meta.get("exempt_lv85"):
+            all_heroes.add(hk)
+        if isinstance(meta.get("exempt_slots"), (list, tuple)):
+            hero_slots.setdefault(hk, set()).update(str(s) for s in meta["exempt_slots"] if str(s).strip())
+        if isinstance(meta.get("exempt_item_ids"), (list, tuple)):
+            item_ids.update(str(i) for i in meta["exempt_item_ids"] if str(i).strip())
+    return all_heroes, hero_slots, item_ids
+
+
+def _is_slot_exempt(
+    hero: dict[str, Any],
+    hero_zh: str,
+    slot: str,
+    item_id: str,
+    exempt_all: set[str],
+    exempt_slots: dict[str, set[str]],
+    exempt_item_ids: set[str],
+) -> bool:
+    if item_id and item_id in exempt_item_ids:
+        return True
+    for cand in (hero.get("id"), hero.get("name"), hero_zh):
+        tok = _norm_token(cand)
+        if not tok:
+            continue
+        if tok in exempt_all:
+            return True
+        if tok in exempt_slots and slot in exempt_slots[tok]:
+            return True
+    return False
+
+
+def _hero_active_set_keys(equipment: dict[str, dict[str, Any]]) -> set[str]:
+    counts: dict[str, int] = {}
+    for it in equipment.values():
+        sn = str(it.get("set") or "")
+        if sn:
+            counts[sn] = counts.get(sn, 0) + 1
+    return {sn for sn, cnt in counts.items() if cnt >= _SET_PIECE_REQ.get(sn, 2)}
+
+
+def _extract_constellation_teams(constellations_data: Any) -> dict[str, list[dict[str, Any]]]:
+    if not isinstance(constellations_data, dict):
+        return {}
+    raw_teams = constellations_data.get("teams") if isinstance(constellations_data.get("teams"), dict) else constellations_data
+    teams: dict[str, list[dict[str, Any]]] = {}
+    for elem_key, members in raw_teams.items():
+        norm_e = _normalize_element(elem_key)
+        if norm_e not in ("fire", "ice", "wind", "light", "dark") or not isinstance(members, list):
+            continue
+        parsed_members: list[dict[str, Any]] = []
+        for entry in members:
+            if isinstance(entry, str) and entry.strip():
+                parsed_members.append({"hero": entry.strip(), "role": "", "min_cr": None})
+            elif isinstance(entry, dict):
+                hname = str(entry.get("hero") or entry.get("name") or "").strip()
+                if hname:
+                    parsed_members.append(
+                        {
+                            "hero": hname,
+                            "role": str(entry.get("role") or "").strip().lower(),
+                            "is_dps": bool(entry.get("is_dps", False)),
+                            "min_cr": entry.get("min_cr"),
+                        }
+                    )
+        teams[norm_e] = parsed_members
+    return teams
+
+
+def _extract_blessing_slots(blessing_data: Any) -> tuple[list[dict[str, Any]], int, float | None]:
+    if not isinstance(blessing_data, dict):
+        return [], 0, None
+    expected_slots = _safe_int(blessing_data.get("expected_slots"), DEFAULT_BLESSING_SLOTS)
+    expected_total_es: float | None = None
+    for tk in ("expected_total_es", "total_es"):
+        if blessing_data.get(tk) is not None and not isinstance(blessing_data.get(tk), bool):
+            expected_total_es = _safe_float(blessing_data[tk], 0.0)
+            break
+    slots: list[dict[str, Any]] = []
+    if isinstance(blessing_data.get("slots"), list):
+        for entry in blessing_data["slots"]:
+            if isinstance(entry, str) and entry.strip():
+                slots.append({"constellation": "", "hero": entry.strip(), "expected_es": None})
+            elif isinstance(entry, dict):
+                h = str(entry.get("hero") or entry.get("name") or "").strip()
+                if h:
+                    exp_es = entry.get("expected_es")
+                    if exp_es is None:
+                        exp_es = entry.get("es")
+                    slots.append(
+                        {
+                            "constellation": str(entry.get("constellation") or ""),
+                            "hero": h,
+                            "expected_es": _safe_float(exp_es) if exp_es is not None else None,
+                        }
+                    )
+    elif isinstance(blessing_data.get("constellations"), list):
+        for c_entry in blessing_data["constellations"]:
+            if not isinstance(c_entry, dict):
+                continue
+            cname = str(c_entry.get("name") or c_entry.get("constellation") or "")
+            for h_entry in c_entry.get("heroes") or ():
+                if isinstance(h_entry, str) and h_entry.strip():
+                    slots.append({"constellation": cname, "hero": h_entry.strip(), "expected_es": None})
+                elif isinstance(h_entry, dict):
+                    h = str(h_entry.get("hero") or h_entry.get("name") or "").strip()
+                    if h:
+                        exp_es = h_entry.get("expected_es")
+                        if exp_es is None:
+                            exp_es = h_entry.get("es")
+                        slots.append(
+                            {
+                                "constellation": cname,
+                                "hero": h,
+                                "expected_es": _safe_float(exp_es) if exp_es is not None else None,
+                            }
+                        )
+    elif isinstance(blessing_data.get("heroes"), list):
+        for h_entry in blessing_data["heroes"]:
+            if isinstance(h_entry, str) and h_entry.strip():
+                slots.append({"constellation": "", "hero": h_entry.strip(), "expected_es": None})
+            elif isinstance(h_entry, dict):
+                h = str(h_entry.get("hero") or h_entry.get("name") or "").strip()
+                if h:
+                    exp_es = h_entry.get("expected_es")
+                    if exp_es is None:
+                        exp_es = h_entry.get("es")
+                    slots.append(
+                        {
+                            "constellation": str(h_entry.get("constellation") or ""),
+                            "hero": h,
+                            "expected_es": _safe_float(exp_es) if exp_es is not None else None,
+                        }
+                    )
+    return slots, expected_slots, expected_total_es
+
+
 def audit_regear_plan(
     base_data: dict[str, Any],
     plan_data: dict[str, Any],
@@ -664,15 +1034,45 @@ def audit_regear_plan(
     rules: dict[str, Any] | None = None,
     gem_inventory: dict[str, int] | None = None,
     fribbels_dir: str | None = None,
+    protected_heroes: Iterable[str] | None = None,
+    protected_item_ids: Iterable[str] | None = None,
+    pure_bag_heroes: Iterable[str] | None = None,
+    pure_bag_max_gs: float = DEFAULT_PURE_BAG_MAX_GS,
+    constellations_data: dict[str, Any] | None = None,
+    herodata: dict[str, Any] | list[dict[str, Any]] | None = None,
+    blessing_data: dict[str, Any] | None = None,
+    exempt_heroes: Iterable[str] | dict[str, Any] | None = None,
+    mechanic_rules: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """执行配装方案 7 项确定性结构预审，返回 {ok, p0, p1, p2, stats}。"""
+    """执行配装方案 14 项确定性机械硬门禁预审，返回 {ok, verdict, p0_count, p1_count, p2_count, p0, p1, p2, stats}。"""
     p0: list[dict[str, Any]] = []
     p1: list[dict[str, Any]] = []
     p2: list[dict[str, Any]] = []
 
-    _, zh_map = ge.load_fribbels_meta(fribbels_dir)
+    meta_hd, zh_map = ge.load_fribbels_meta(fribbels_dir)
+    effective_herodata = herodata if herodata is not None else (meta_hd if meta_hd else None)
     rat_map, rat_waves, explicit_mods, extra_pve = _normalize_rationales(rationales)
     protected_tokens = _build_protected_tokens(pve_protected, extra_pve, zh_map=zh_map)
+    extra_prot_hero_tokens = _build_protected_tokens(protected_heroes or (), [], zh_map=zh_map)
+    prot_item_id_set = {str(i).strip() for i in (protected_item_ids or ()) if str(i).strip()}
+    pure_bag_tokens = _build_protected_tokens(pure_bag_heroes or (), [], zh_map=zh_map)
+    exempt_all, exempt_slots, exempt_item_ids = _parse_exemptions(exempt_heroes, rat_map)
+
+    mech_cfg = dict(mechanic_rules or {})
+    if isinstance(rationales, dict) and isinstance(rationales.get("mechanic_rules"), dict):
+        mech_cfg = {**rationales["mechanic_rules"], **mech_cfg}
+    aoe_no_pen_tokens = {
+        _norm_token(x)
+        for x in (mech_cfg.get("aoe_no_penetration") or DEFAULT_AOE_NO_PENETRATION_HEROES)
+        if str(x).strip()
+    }
+    zero_crit_tokens = {
+        _norm_token(x)
+        for x in (mech_cfg.get("zero_crit_heroes") or DEFAULT_ZERO_CRIT_HEROES)
+        if str(x).strip()
+    }
+    zero_crit_max_cr = _safe_float(mech_cfg.get("zero_crit_max_cr"), DEFAULT_ZERO_CRIT_MAX_CR)
+    auto_crit_max_cr = _safe_float(mech_cfg.get("auto_crit_max_cr"), DEFAULT_AUTO_CRIT_MAX_CR)
 
     merged_waves: dict[str, Any] = {_norm_token(k): v for k, v in rat_waves.items()}
     if hero_waves:
@@ -1089,6 +1489,9 @@ def audit_regear_plan(
 
         if is_core:
             for slot, it in peq.items():
+                iid = str(it.get("id") or "")
+                if _is_slot_exempt(ph, pzh, slot, iid, exempt_all, exempt_slots, exempt_item_ids):
+                    continue
                 eff_lv = ge.effective_level(it)
                 if eff_lv < CORE_MIN_EFFECTIVE_LEVEL:
                     p1.append(
@@ -1100,7 +1503,7 @@ def audit_regear_plan(
                             hero_zh=pzh,
                             details={
                                 "slot": slot,
-                                "item_id": str(it.get("id") or ""),
+                                "item_id": iid,
                                 "level": _safe_int(it.get("level"), 0),
                                 "effective_level": eff_lv,
                             },
@@ -1225,15 +1628,23 @@ def audit_regear_plan(
                 "expected_value": _safe_float(raw_m.get("expected_value"), 0.0),
                 "expected_range": raw_m.get("expected_range"),
                 "effective_gs_gain": _safe_float(raw_m.get("effective_gs_gain"), 0.0),
-                "net_total_gs_delta": _safe_float(raw_m.get("net_total_gs_delta"), 0.0),
+                "net_total_gs_delta": parse_total_gs_delta(raw_m),
+                "total_gs_delta": parse_total_gs_delta(raw_m),
+                "note": str(raw_m.get("note") or raw_m.get("reason") or ""),
             }
         )
 
     all_mod_proposals = [*normalized_explicit, *mod_proposals]
+    plan_stats_by_name = {
+        _norm_token(ph.get("name")): plan_stats_by_hero.get(_norm_token(ph.get("id") or ph.get("name")), {})
+        for ph in plan_heroes
+    }
     mod_filtered = filter_mod_gem_recommendations(
         all_mod_proposals,
         rules=rules,
         gem_inventory=gem_inventory,
+        items_by_id=plan_items_idx,
+        hero_stats_by_name=plan_stats_by_name,
     )
     for blk in mod_filtered["blocked"]:
         sev = "P1" if blk.get("origin") == "explicit" else "P2"
@@ -1261,8 +1672,530 @@ def audit_regear_plan(
         else:
             p2.append(finding)
 
+    # Check 9: 保管箱 0 取出 / 护盾角色与受保护装备 0 借用 / 纯背包隔离校验
+    raw_items_all = _index_items(raw_data) if isinstance(raw_data, dict) else {}
+    raw_storage_ids = {
+        iid for iid, it in raw_items_all.items() if ge.is_in_storage(it)
+    }
+    raw_equipped_ids: set[str] = set()
+    if isinstance(raw_data, dict):
+        for rh in raw_data.get("heroes") or ():
+            if isinstance(rh, dict):
+                for it in _extract_hero_equipment(rh, raw_items_all).values():
+                    if it.get("id"):
+                        raw_equipped_ids.add(str(it["id"]))
+        for iid, it in raw_items_all.items():
+            if it.get("equippedById") or it.get("ingameEquippedId"):
+                raw_equipped_ids.add(iid)
+
+    storage_violation_count = 0
+    for iid, owners in plan_owners_by_item.items():
+        plan_it = plan_items_idx.get(iid)
+        in_storage = iid in raw_storage_ids or (plan_it is not None and ge.is_in_storage(plan_it))
+        if in_storage:
+            storage_violation_count += 1
+            for ow in owners:
+                p0.append(
+                    _make_finding(
+                        "P0",
+                        "STORAGE_ITEM_EQUIPPED",
+                        f"{ow['hero_zh']}({ge.GEAR_ZH.get(ow['slot'], ow['slot'])}) 穿戴了保管箱内装备 {iid}（storage=True），违反 0 保管箱取出红线",
+                        hero=ow["hero_name"],
+                        hero_zh=ow["hero_zh"],
+                        details={"item_id": iid, "slot": ow["slot"]},
+                    )
+                )
+
+    if extra_prot_hero_tokens:
+        for bh in base_heroes:
+            brat = _lookup_hero_entry(bh, rat_map)
+            bzh = _resolve_hero_zh(bh, brat, zh_map)
+            if not _is_hero_in_tokens(bh, bzh, extra_prot_hero_tokens):
+                continue
+            bkey = _norm_token(bh.get("id") or bh.get("name"))
+            beq = base_eq_by_hero.get(bkey, {})
+            for slot, it in beq.items():
+                iid = str(it.get("id") or "")
+                if not iid:
+                    continue
+                for ow in plan_owners_by_item.get(iid, []):
+                    same_h = (
+                        (str(bh.get("id") or "") and str(bh.get("id")) == ow["hero_id"])
+                        or (_norm_token(bh.get("name")) == _norm_token(ow["hero_name"]))
+                    )
+                    if not same_h:
+                        p0.append(
+                            _make_finding(
+                                "P0",
+                                "PROTECTED_HERO_ITEM_BORROWED",
+                                f"{ow['hero_zh']} 违规借用了受保护护盾角色 {bzh} 的装备 {iid}",
+                                hero=ow["hero_name"],
+                                hero_zh=ow["hero_zh"],
+                                details={"item_id": iid, "protected_hero": str(bh.get("name") or "")},
+                            )
+                        )
+
+    if prot_item_id_set:
+        for iid in sorted(prot_item_id_set):
+            b_own = base_owner_by_item.get(iid)
+            for ow in plan_owners_by_item.get(iid, []):
+                same_as_base = bool(
+                    b_own
+                    and (
+                        (b_own["hero_id"] and b_own["hero_id"] == ow["hero_id"])
+                        or (_norm_token(b_own["hero_name"]) == _norm_token(ow["hero_name"]))
+                    )
+                )
+                if not same_as_base:
+                    p0.append(
+                        _make_finding(
+                            "P0",
+                            "PROTECTED_ITEM_BORROWED",
+                            f"{ow['hero_zh']} 违规借用了受保护装备 ID {iid}",
+                            hero=ow["hero_name"],
+                            hero_zh=ow["hero_zh"],
+                            details={"item_id": iid},
+                        )
+                    )
+
+    if pure_bag_tokens:
+        for ph in plan_heroes:
+            pkey = _norm_token(ph.get("id") or ph.get("name"))
+            pzh = hero_zh_by_key.get(pkey, str(ph.get("name") or ""))
+            hname = str(ph.get("name") or "")
+            if not _is_hero_in_tokens(ph, pzh, pure_bag_tokens):
+                continue
+            peq = plan_eq_by_hero.get(pkey, {})
+            for slot, it in peq.items():
+                iid = str(it.get("id") or "")
+                b_own = base_owner_by_item.get(iid)
+                was_equipped_elsewhere = bool(
+                    b_own
+                    and _norm_token(b_own["hero_name"]) != _norm_token(hname)
+                ) or (iid in raw_equipped_ids and (not b_own or _norm_token(b_own["hero_name"]) != _norm_token(hname)))
+                if was_equipped_elsewhere:
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "PURE_BAG_BORROWED_EQUIPPED",
+                            f"纯背包角色 {pzh}({ge.GEAR_ZH.get(slot, slot)}) 违规穿戴了原已穿戴装备 {iid}",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={"item_id": iid, "slot": slot},
+                        )
+                    )
+                gs_val = ge.calc_gs(it, rules=rules)
+                if gs_val > float(pure_bag_max_gs):
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "PURE_BAG_GS_EXCEEDED",
+                            f"纯背包角色 {pzh}({ge.GEAR_ZH.get(slot, slot)}) 穿戴 GS={gs_val} 超过上限 {pure_bag_max_gs:.1f}",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={"item_id": iid, "slot": slot, "gs": gs_val, "max_gs": pure_bag_max_gs},
+                        )
+                    )
+
+    # Check 10: 机制套装硬冲突（AoE 禁穿透 / 零暴禁暴击套与 CR 上限 / 必暴与半暴废暴红线）
+    for ph in plan_heroes:
+        pkey = _norm_token(ph.get("id") or ph.get("name"))
+        pzh = hero_zh_by_key.get(pkey, str(ph.get("name") or ""))
+        hname = str(ph.get("name") or "")
+        peq = plan_eq_by_hero.get(pkey, {})
+        if not peq:
+            continue
+        pstats = plan_stats_by_hero.get(pkey, {})
+        roles = hero_roles_by_key.get(pkey, set())
+        active_sets = _hero_active_set_keys(peq)
+        prat = _lookup_hero_entry(ph, rat_map) or {}
+        cr = pstats.get("cr", 0.0)
+
+        if (_norm_token(hname) in aoe_no_pen_tokens or bool(prat.get("aoe_no_penetration"))) and "PenetrationSet" in active_sets:
+            p1.append(
+                _make_finding(
+                    "P1",
+                    "AOE_PENETRATION_CONFLICT",
+                    f"AoE 主技英雄 {pzh} 违规触发穿透套（PenetrationSet 对群体技无效）",
+                    hero=hname,
+                    hero_zh=pzh,
+                    details={"active_sets": sorted(active_sets)},
+                )
+            )
+
+        is_zero_crit = (
+            _norm_token(hname) in zero_crit_tokens
+            or bool(prat.get("zero_crit"))
+            or "zero_crit" in roles
+        )
+        if is_zero_crit:
+            hero_max_cr = _safe_float(prat.get("max_cr"), zero_crit_max_cr)
+            if "CriticalSet" in active_sets:
+                p1.append(
+                    _make_finding(
+                        "P1",
+                        "ZERO_CRIT_SET_CONFLICT",
+                        f"零暴英雄 {pzh} 违规触发暴击套（CriticalSet）",
+                        hero=hname,
+                        hero_zh=pzh,
+                        details={"active_sets": sorted(active_sets)},
+                    )
+                )
+            if cr > hero_max_cr:
+                p1.append(
+                    _make_finding(
+                        "P1",
+                        "ZERO_CRIT_CR_OVERFLOW",
+                        f"零暴英雄 {pzh} 暴击率 {cr:.0f}% 超过红线 {hero_max_cr:.0f}%",
+                        hero=hname,
+                        hero_zh=pzh,
+                        details={"cr": cr, "max_cr": hero_max_cr},
+                    )
+                )
+
+        if "zio" in roles and ZIO_TARGET_CR_MAX < cr < (CRIT_OVERFLOW_THRESHOLD - ZIO_BONUS_CRIT):
+            p2.append(
+                _make_finding(
+                    "P2",
+                    "ZIO_CRIT_EXCESS",
+                    f"{pzh} 面板暴击 {cr:.0f}% 高于建议区间 50–{ZIO_TARGET_CR_MAX:.0f}%，存在轻度废暴",
+                    hero=hname,
+                    hero_zh=pzh,
+                    details={"cr": cr},
+                )
+            )
+
+        if _norm_token(hname) in {"afternoon soak flan", "midnight gala lilias"}:
+            if "CriticalSet" in active_sets:
+                p1.append(
+                    _make_finding(
+                        "P1",
+                        "AUTO_CRIT_SET_CONFLICT",
+                        f"必暴英雄 {pzh} 违规触发暴击套（CriticalSet）",
+                        hero=hname,
+                        hero_zh=pzh,
+                        details={"active_sets": sorted(active_sets)},
+                    )
+                )
+            elif cr > auto_crit_max_cr and not bool(prat.get("ignore_auto_crit_waste")):
+                p2.append(
+                    _make_finding(
+                        "P2",
+                        "AUTO_CRIT_WASTED_CR",
+                        f"必暴英雄 {pzh} 面板暴击 {cr:.0f}% 偏高（建议 <= {auto_crit_max_cr:.0f}%），存在废暴词条",
+                        hero=hname,
+                        hero_zh=pzh,
+                        details={"cr": cr, "max_cr": auto_crit_max_cr},
+                    )
+                )
+
+    # Check 11: 5 系星座考验属性 0 错配、全员 6/6 实穿、克制输出位 CR>=85%
+    constellation_teams = _extract_constellation_teams(constellations_data)
+    constellation_hero_tokens: set[str] = set()
+    constellation_audit: dict[str, Any] = {"enabled": bool(constellation_teams), "teams_checked": len(constellation_teams)}
+    if constellation_teams:
+        elem_by_hero = _extract_herodata_elements(effective_herodata)
+        for elem_req, members in constellation_teams.items():
+            for mem in members:
+                h_ref = mem["hero"]
+                h_tok = _norm_token(h_ref)
+                constellation_hero_tokens.add(h_tok)
+                ph_obj = plan_hero_by_key.get(h_tok)
+                h_zh = _resolve_hero_zh(ph_obj or {"name": h_ref}, _lookup_hero_entry({"name": h_ref}, rat_map), zh_map)
+                if ph_obj:
+                    constellation_hero_tokens.add(_norm_token(ph_obj.get("id")))
+                    constellation_hero_tokens.add(_norm_token(ph_obj.get("name")))
+                if elem_by_hero:
+                    actual_elem = elem_by_hero.get(h_tok)
+                    if not actual_elem:
+                        p1.append(
+                            _make_finding(
+                                "P1",
+                                "CONSTELLATION_HERO_UNKNOWN_ELEMENT",
+                                f"星座 {elem_req} 队成员 {h_zh}({h_ref}) 未在 herodata 中查到属性，无法确认属性合法性",
+                                hero=h_ref,
+                                hero_zh=h_zh,
+                                details={"required_element": elem_req},
+                            )
+                        )
+                    elif actual_elem != elem_req:
+                        p0.append(
+                            _make_finding(
+                                "P0",
+                                "CONSTELLATION_ELEMENT_MISMATCH",
+                                f"星座 {elem_req} 队混入非同系英雄 {h_zh}({h_ref})：实际属性为 {actual_elem}",
+                                hero=h_ref,
+                                hero_zh=h_zh,
+                                details={"required_element": elem_req, "actual_element": actual_elem},
+                            )
+                        )
+                if ph_obj is None:
+                    p0.append(
+                        _make_finding(
+                            "P0",
+                            "CONSTELLATION_INCOMPLETE_GEAR",
+                            f"星座 {elem_req} 队作战英雄 {h_zh}({h_ref}) 缺失于方案中（未穿 6/6 装备）",
+                            hero=h_ref,
+                            hero_zh=h_zh,
+                            details={"required_element": elem_req, "equipped_count": 0},
+                        )
+                    )
+                    continue
+                pkey = _norm_token(ph_obj.get("id") or ph_obj.get("name"))
+                peq = plan_eq_by_hero.get(pkey, {})
+                if len(peq) < 6:
+                    p0.append(
+                        _make_finding(
+                            "P0",
+                            "CONSTELLATION_INCOMPLETE_GEAR",
+                            f"星座 {elem_req} 队作战英雄 {h_zh} 仅穿戴 {len(peq)}/6 件装备（须 6/6 实穿）",
+                            hero=str(ph_obj.get("name") or h_ref),
+                            hero_zh=h_zh,
+                            details={"required_element": elem_req, "equipped_count": len(peq)},
+                        )
+                    )
+                pstats = plan_stats_by_hero.get(pkey, {})
+                h_roles = hero_roles_by_key.get(pkey, set())
+                is_dps = (
+                    mem.get("is_dps")
+                    or mem.get("role") in ("dps", "carry", "atk_dps", "debuff_dps", "bruiser", "输出")
+                    or (
+                        not mem.get("role")
+                        and pstats.get("cd", 0.0) >= 220.0
+                        and "tank_support" not in h_roles
+                    )
+                )
+                if is_dps and "auto_crit" not in h_roles and "zio" not in h_roles:
+                    min_cr = _safe_float(mem.get("min_cr"), CONSTELLATION_DPS_MIN_CR)
+                    if pstats.get("cr", 0.0) < min_cr:
+                        p1.append(
+                            _make_finding(
+                                "P1",
+                                "CONSTELLATION_DPS_CR_SHORTFALL",
+                                f"星座 {elem_req} 队克制输出位 {h_zh} 暴击率 {pstats.get('cr', 0.0):.0f}% < {min_cr:.0f}% 满暴线",
+                                hero=str(ph_obj.get("name") or h_ref),
+                                hero_zh=h_zh,
+                                details={"element": elem_req, "cr": pstats.get("cr", 0.0), "min_cr": min_cr},
+                            )
+                        )
+
+    # Check 12: 12 星座祝福 60 槽机械校验（60/60 实穿 6/6、0 重复、0 与作战队冲突、逐槽重算 ES 0 偏差）
+    blessing_slots, expected_blessing_slots, expected_blessing_total_es = _extract_blessing_slots(blessing_data)
+    blessing_hero_tokens: set[str] = set()
+    blessing_audit: dict[str, Any] = {
+        "enabled": bool(blessing_data),
+        "slot_count": len(blessing_slots),
+        "expected_slots": expected_blessing_slots if blessing_data else 0,
+        "recalculated_total_es": 0.0,
+        "per_slot": [],
+    }
+    if isinstance(blessing_data, dict):
+        if len(blessing_slots) != expected_blessing_slots:
+            p0.append(
+                _make_finding(
+                    "P0",
+                    "BLESSING_SLOT_COUNT_MISMATCH",
+                    f"12 星座祝福槽位数为 {len(blessing_slots)}/{expected_blessing_slots}，未满编",
+                    details={"slot_count": len(blessing_slots), "expected_slots": expected_blessing_slots},
+                )
+            )
+        seen_blessing_heroes: set[str] = set()
+        recalc_total = 0.0
+        for bslot in blessing_slots:
+            h_ref = bslot["hero"]
+            h_tok = _norm_token(h_ref)
+            cname = bslot["constellation"]
+            ph_obj = plan_hero_by_key.get(h_tok)
+            h_zh = _resolve_hero_zh(ph_obj or {"name": h_ref}, _lookup_hero_entry({"name": h_ref}, rat_map), zh_map)
+            canon_tok = _norm_token(ph_obj.get("id") or ph_obj.get("name")) if ph_obj else h_tok
+            blessing_hero_tokens.add(h_tok)
+            blessing_hero_tokens.add(canon_tok)
+
+            if canon_tok in seen_blessing_heroes:
+                p0.append(
+                    _make_finding(
+                        "P0",
+                        "BLESSING_DUPLICATE_HERO",
+                        f"12 星座祝福槽出现重复英雄 {h_zh}({h_ref})",
+                        hero=h_ref,
+                        hero_zh=h_zh,
+                        details={"constellation": cname},
+                    )
+                )
+            seen_blessing_heroes.add(canon_tok)
+
+            if constellation_hero_tokens and (h_tok in constellation_hero_tokens or canon_tok in constellation_hero_tokens):
+                p0.append(
+                    _make_finding(
+                        "P0",
+                        "BLESSING_CONSTELLATION_CONFLICT",
+                        f"12 星座祝福英雄 {h_zh}({h_ref}) 与 5 系星座作战队冲突",
+                        hero=h_ref,
+                        hero_zh=h_zh,
+                        details={"constellation": cname},
+                    )
+                )
+
+            if ph_obj is None:
+                p0.append(
+                    _make_finding(
+                        "P0",
+                        "BLESSING_HERO_INCOMPLETE_GEAR",
+                        f"12 星座祝福英雄 {h_zh}({h_ref}) 缺失于方案中（未穿 6/6）",
+                        hero=h_ref,
+                        hero_zh=h_zh,
+                        details={"constellation": cname, "equipped_count": 0},
+                    )
+                )
+                continue
+            pkey = _norm_token(ph_obj.get("id") or ph_obj.get("name"))
+            peq = plan_eq_by_hero.get(pkey, {})
+            if len(peq) < 6:
+                p0.append(
+                    _make_finding(
+                        "P0",
+                        "BLESSING_HERO_INCOMPLETE_GEAR",
+                        f"12 星座祝福英雄 {h_zh} 仅穿戴 {len(peq)}/6 件装备（须 6/6 实穿）",
+                        hero=str(ph_obj.get("name") or h_ref),
+                        hero_zh=h_zh,
+                        details={"constellation": cname, "equipped_count": len(peq)},
+                    )
+                )
+            slot_es = round(sum(ge.est_ingame_es(it, rules=rules) for it in peq.values()), 1)
+            recalc_total = round(recalc_total + slot_es, 1)
+            blessing_audit["per_slot"].append(
+                {"constellation": cname, "hero": str(ph_obj.get("name") or h_ref), "hero_zh": h_zh, "es": slot_es}
+            )
+            if bslot["expected_es"] is not None and abs(slot_es - bslot["expected_es"]) > 0.5:
+                p1.append(
+                    _make_finding(
+                        "P1",
+                        "BLESSING_ES_DRIFT",
+                        f"祝福槽 {cname}/{h_zh} 实算 ES={slot_es:.1f} 与声明 ES={bslot['expected_es']:.1f} 存在偏差",
+                        hero=str(ph_obj.get("name") or h_ref),
+                        hero_zh=h_zh,
+                        details={"actual_es": slot_es, "expected_es": bslot["expected_es"]},
+                    )
+                )
+        blessing_audit["recalculated_total_es"] = recalc_total
+        if expected_blessing_total_es is not None and abs(recalc_total - expected_blessing_total_es) > 0.5:
+            p1.append(
+                _make_finding(
+                    "P1",
+                    "BLESSING_ES_DRIFT",
+                    f"12 星座祝福总分实算 {recalc_total:.1f} 与声明总分 {expected_blessing_total_es:.1f} 存在偏差",
+                    details={"actual_total_es": recalc_total, "expected_total_es": expected_blessing_total_es},
+                )
+            )
+
+    # Check 13: 高分极品流向仓管/祝福告警、核心主力反降级检测、Wave 1-3 主力残留 Lv85 可重铸件告警
+    for ph in plan_heroes:
+        pkey = _norm_token(ph.get("id") or ph.get("name"))
+        pzh = hero_zh_by_key.get(pkey, str(ph.get("name") or ""))
+        hname = str(ph.get("name") or "")
+        peq = plan_eq_by_hero.get(pkey, {})
+        if not peq:
+            continue
+        prat = _lookup_hero_entry(ph, rat_map) or {}
+        tier_raw = str(prat.get("tier") or ph.get("tier") or "").strip().upper()
+        roles = hero_roles_by_key.get(pkey, set())
+        w_num, _ = _hero_wave_num(ph)
+        pstats = plan_stats_by_hero.get(pkey, {})
+
+        is_bench_or_blessing = (
+            tier_raw in _BENCH_TIERS
+            or "bench" in roles
+            or pkey in blessing_hero_tokens
+            or _norm_token(hname) in blessing_hero_tokens
+            or (w_num is not None and w_num >= 5)
+        )
+        if is_bench_or_blessing:
+            for slot, it in peq.items():
+                gs_v = ge.calc_gs(it, rules=rules)
+                spd_v = ge.spd_sub(it)
+                if gs_v >= BENCH_GODROLL_MIN_GS or spd_v >= BENCH_GODROLL_MIN_SPD:
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "GODROLL_ON_BENCH_OR_BLESSING",
+                            f"非核心/祝福仓管 {pzh}({ge.GEAR_ZH.get(slot, slot)}) 占用了高分/高速极品 {it.get('id')}（GS={gs_v}, 速={int(round(spd_v))}）",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={"item_id": str(it.get("id") or ""), "slot": slot, "gs": gs_v, "spd": spd_v},
+                        )
+                    )
+
+        is_wave_core = (w_num in (1, 2, 3)) or (tier_raw in _CORE_TIERS)
+        bh = base_hero_by_key.get(_norm_token(ph.get("id"))) or base_hero_by_key.get(_norm_token(hname))
+        if is_wave_core and bh is not None:
+            beq = base_eq_by_hero.get(_norm_token(bh.get("id") or bh.get("name")), {})
+            changed = any(
+                str((beq.get(s) or {}).get("id") or "") != str((peq.get(s) or {}).get("id") or "")
+                for s in ge.ALL_SLOTS
+            )
+            if changed and beq:
+                bstats = _extract_hero_stats(bh, beq, rules=rules)
+                b_ehp, p_ehp = bstats.get("ehp", 0.0), pstats.get("ehp", 0.0)
+                spd_gain = pstats.get("spd", 0.0) - bstats.get("spd", 0.0)
+                if b_ehp > 0 and (b_ehp - p_ehp) / b_ehp >= CORE_EHP_REGRESSION_RATIO and spd_gain < 12.0:
+                    drop_pct = round((b_ehp - p_ehp) / b_ehp * 100.0, 1)
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "CORE_STAT_REGRESSION",
+                            f"核心主力 {pzh} EHP 显著倒退 -{drop_pct}%（{b_ehp:.0f}→{p_ehp:.0f}，且速度仅 {spd_gain:+.0f}）",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={"metric": "ehp", "before": b_ehp, "after": p_ehp, "drop_pct": drop_pct},
+                        )
+                    )
+                if bstats.get("atk", 0.0) >= 2600.0 and bstats.get("cd", 0.0) >= 200.0:
+                    b_dmg = bstats["atk"] * (1.0 + (min(bstats.get("cr", 100.0), 100.0) / 100.0) * max(bstats["cd"] - 100.0, 0.0) / 100.0)
+                    p_dmg = pstats.get("atk", 0.0) * (1.0 + (min(pstats.get("cr", 100.0), 100.0) / 100.0) * max(pstats.get("cd", 150.0) - 100.0, 0.0) / 100.0)
+                    ehp_gain_ratio = ((p_ehp - b_ehp) / b_ehp) if b_ehp > 0 else 0.0
+                    if b_dmg > 0 and (b_dmg - p_dmg) / b_dmg >= CORE_DMG_REGRESSION_RATIO and spd_gain < 12.0 and ehp_gain_ratio < 0.20:
+                        drop_pct = round((b_dmg - p_dmg) / b_dmg * 100.0, 1)
+                        p1.append(
+                            _make_finding(
+                                "P1",
+                                "CORE_STAT_REGRESSION",
+                                f"核心主力 {pzh} 综合输出显著倒退 -{drop_pct}%（速度 {spd_gain:+.0f}）",
+                                hero=hname,
+                                hero_zh=pzh,
+                                details={"metric": "dmg_proxy", "drop_pct": drop_pct},
+                            )
+                        )
+
+        if is_wave_core:
+            for slot, it in peq.items():
+                iid = str(it.get("id") or "")
+                if _is_slot_exempt(ph, pzh, slot, iid, exempt_all, exempt_slots, exempt_item_ids):
+                    continue
+                code_str = str(it.get("code") or "").strip().lower()
+                if code_str.startswith("eus"):
+                    continue
+                lv_eff = ge.effective_level(it)
+                enh = _safe_int(it.get("enhance"), 0)
+                if ge.is_reforgeable_now(it, lv_eff, enh):
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "CORE_UNREFORGED_LV85",
+                            f"核心主力 {pzh}({ge.GEAR_ZH.get(slot, slot)}) 仍残留未重铸 Lv85+15 装备 {iid}",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={"item_id": iid, "slot": slot, "level": lv_eff},
+                        )
+                    )
+
+    is_ok = len(p0) == 0 and len(p1) == 0
     return {
-        "ok": len(p0) == 0 and len(p1) == 0,
+        "ok": is_ok,
+        "verdict": "PASS" if is_ok else "NEEDS_FIX",
+        "p0_count": len(p0),
+        "p1_count": len(p1),
+        "p2_count": len(p2),
+        "checks_executed": 14,
         "p0": p0,
         "p1": p1,
         "p2": p2,
@@ -1272,10 +2205,13 @@ def audit_regear_plan(
             "total_slot_changes": total_slot_changes,
             "pve_protected_count": pve_protected_found,
             "global_conflict_count": conflict_count,
+            "storage_violation_count": storage_violation_count,
             "unused_godroll_count": len(unused_godrolls),
             "unused_godrolls": unused_godrolls,
             "mod_gem_approved": mod_filtered["approved"],
             "mod_gem_blocked": mod_filtered["blocked"],
+            "constellation_audit": constellation_audit,
+            "blessing_audit": blessing_audit,
         },
     }
 
@@ -1292,6 +2228,15 @@ def build_regear_report_data(
     gem_inventory: dict[str, int] | None = None,
     fribbels_dir: str | None = None,
     title: str = "",
+    protected_heroes: Iterable[str] | None = None,
+    protected_item_ids: Iterable[str] | None = None,
+    pure_bag_heroes: Iterable[str] | None = None,
+    pure_bag_max_gs: float = DEFAULT_PURE_BAG_MAX_GS,
+    constellations_data: dict[str, Any] | None = None,
+    herodata: dict[str, Any] | list[dict[str, Any]] | None = None,
+    blessing_data: dict[str, Any] | None = None,
+    exempt_heroes: Iterable[str] | dict[str, Any] | None = None,
+    mechanic_rules: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构建全员配装审核报告结构化数据（供 HTML 渲染与 JSON 归档复用）。"""
     audit = audit_regear_plan(
@@ -1304,6 +2249,15 @@ def build_regear_report_data(
         rules=rules,
         gem_inventory=gem_inventory,
         fribbels_dir=fribbels_dir,
+        protected_heroes=protected_heroes,
+        protected_item_ids=protected_item_ids,
+        pure_bag_heroes=pure_bag_heroes,
+        pure_bag_max_gs=pure_bag_max_gs,
+        constellations_data=constellations_data,
+        herodata=herodata,
+        blessing_data=blessing_data,
+        exempt_heroes=exempt_heroes,
+        mechanic_rules=mechanic_rules,
     )
     _, zh_map = ge.load_fribbels_meta(fribbels_dir)
     rat_map, rat_waves, _, extra_pve = _normalize_rationales(rationales)
@@ -1476,15 +2430,23 @@ def build_regear_report_data(
             "p1_count": len(audit["p1"]),
             "p2_count": len(audit["p2"]),
             "audit_ok": audit["ok"],
+            "verdict": audit["verdict"],
+            "checks_executed": audit.get("checks_executed", 14),
             "pve_protected_count": stats["pve_protected_count"],
             "pve_protected_intact": pve_intact,
             "global_zero_conflicts": stats["global_conflict_count"] == 0,
+            "storage_zero_violations": stats.get("storage_violation_count", 0) == 0,
             "unused_godroll_count": stats["unused_godroll_count"],
             "mod_gem_approved_count": len(stats["mod_gem_approved"]),
             "mod_gem_blocked_count": len(stats["mod_gem_blocked"]),
         },
         "audit": {
             "ok": audit["ok"],
+            "verdict": audit["verdict"],
+            "p0_count": len(audit["p0"]),
+            "p1_count": len(audit["p1"]),
+            "p2_count": len(audit["p2"]),
+            "checks_executed": audit.get("checks_executed", 14),
             "p0": audit["p0"],
             "p1": audit["p1"],
             "p2": audit["p2"],
@@ -1881,7 +2843,7 @@ def _render_findings_html(audit: dict[str, Any]) -> str:
             msg = html.escape(str(fd.get("message") or ""), quote=True)
             items.append(f'<div class="rg-finding {cls}"><strong>[{label} · {code}]</strong> {msg}</div>')
     if not items:
-        return '<div class="rg-finding">全部 7 项确定性预审均零告警（P0=0 / P1=0 / P2=0）。</div>'
+        return '<div class="rg-finding">全部 14 项确定性机械硬门禁均零告警（verdict=PASS，P0=0 / P1=0 / P2=0）。</div>'
     return "\n".join(items)
 
 
@@ -2050,7 +3012,7 @@ def render_regear_html(report_data: dict[str, Any], *, title: str = "") -> str:
         f'    <div class="rg-kpi"><div class="rg-kpi-label">拦截错配变换石</div><div class="rg-kpi-val">{blk_cnt}</div></div>\n'
         "  </section>\n"
         '  <section class="rg-panel">\n'
-        "    <h2>7 项确定性预审摘要（P0/P1 必收敛并经独立只读子代理复审通过）</h2>\n"
+        "    <h2>14 项确定性机械预审摘要（P0/P1 必收敛并经独立只读子代理复审通过）</h2>\n"
         f"    {_render_findings_html(audit)}\n"
         "  </section>\n"
         '  <section class="rg-controls">\n'
@@ -2080,14 +3042,29 @@ def _load_json_file(path: str, label: str) -> Any:
         return json.load(fh)
 
 
-def _parse_pve_protected_arg(raw_arg: str) -> list[str] | None:
+def _parse_list_or_json_arg(raw_arg: str, label: str = "list") -> list[str] | None:
     text = str(raw_arg or "").strip()
     if not text:
         return None
     if os.path.isfile(text):
-        loaded = _load_json_file(text, "pve-protected")
+        loaded = _load_json_file(text, label)
         if isinstance(loaded, list):
             return [str(x).strip() for x in loaded if str(x).strip()]
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def _parse_pve_protected_arg(raw_arg: str) -> list[str] | None:
+    return _parse_list_or_json_arg(raw_arg, "pve-protected")
+
+
+def _parse_exempt_arg(raw_arg: str) -> list[str] | dict[str, Any] | None:
+    text = str(raw_arg or "").strip()
+    if not text:
+        return None
+    if os.path.isfile(text):
+        loaded = _load_json_file(text, "exempt-heroes")
+        if isinstance(loaded, (list, dict)):
+            return loaded
     return [part.strip() for part in text.split(",") if part.strip()]
 
 
@@ -2102,7 +3079,7 @@ def _write_text_file(path: str, content: str) -> str:
 
 
 def run_regear_report(args: Any) -> int:
-    """e7_cli.py regear-report CLI 入口。"""
+    """e7_cli.py regear-report CLI 入口（支持 14 项确定性硬门禁与 --strict-exit）。"""
     ge._ensure_utf8_stdout()
     base_path = str(getattr(args, "base", "") or os.environ.get("E7_EXPORT_JSON", "")).strip()
     plan_path = str(getattr(args, "plan", "") or "").strip()
@@ -2118,6 +3095,17 @@ def run_regear_report(args: Any) -> int:
         rat_path = str(getattr(args, "rationales", "") or "").strip()
         rationales = _load_json_file(rat_path, "rationales") if rat_path else None
         pve_protected = _parse_pve_protected_arg(getattr(args, "pve_protected", ""))
+        protected_heroes = _parse_list_or_json_arg(getattr(args, "protected_heroes", ""), "protected-heroes")
+        protected_item_ids = _parse_list_or_json_arg(getattr(args, "protected_item_ids", ""), "protected-item-ids")
+        pure_bag_heroes = _parse_list_or_json_arg(getattr(args, "pure_bag_heroes", ""), "pure-bag-heroes")
+        pure_bag_max_gs = _safe_float(getattr(args, "pure_bag_max_gs", DEFAULT_PURE_BAG_MAX_GS), DEFAULT_PURE_BAG_MAX_GS)
+        const_path = str(getattr(args, "constellations_json", "") or "").strip()
+        constellations_data = _load_json_file(const_path, "constellations") if const_path else None
+        hd_path = str(getattr(args, "herodata", "") or "").strip()
+        herodata = _load_json_file(hd_path, "herodata") if hd_path else None
+        bless_path = str(getattr(args, "blessing_json", "") or "").strip()
+        blessing_data = _load_json_file(bless_path, "blessing") if bless_path else None
+        exempt_heroes = _parse_exempt_arg(getattr(args, "exempt_heroes", ""))
     except (OSError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
@@ -2133,6 +3121,14 @@ def run_regear_report(args: Any) -> int:
         pve_protected=pve_protected,
         fribbels_dir=fribbels_dir,
         title=title,
+        protected_heroes=protected_heroes,
+        protected_item_ids=protected_item_ids,
+        pure_bag_heroes=pure_bag_heroes,
+        pure_bag_max_gs=pure_bag_max_gs,
+        constellations_data=constellations_data,
+        herodata=herodata,
+        blessing_data=blessing_data,
+        exempt_heroes=exempt_heroes,
     )
 
     out_audit_path = str(getattr(args, "out_audit_json", "") or "").strip()
@@ -2153,6 +3149,10 @@ def run_regear_report(args: Any) -> int:
 
     summary_out = {
         "ok": report_data["audit"]["ok"],
+        "verdict": report_data["audit"]["verdict"],
+        "p0_count": report_data["audit"]["p0_count"],
+        "p1_count": report_data["audit"]["p1_count"],
+        "p2_count": report_data["audit"]["p2_count"],
         "summary": report_data["summary"],
         "out_html": written_html,
         "html_bytes": html_bytes,
@@ -2162,9 +3162,8 @@ def run_regear_report(args: Any) -> int:
         print(json.dumps(summary_out, ensure_ascii=False, indent=2))
     else:
         s = report_data["summary"]
-        status_txt = "PASS" if s["audit_ok"] else "BLOCKED"
         print(
-            f"[regear-report] 预审门禁={status_txt} | "
+            f"[regear-report] 14项机械预审={s['verdict']} | "
             f"换装角色={s['changed_heroes']}/{s['total_heroes']} | "
             f"换件={s['total_slot_changes']} | "
             f"P0={s['p0_count']} P1={s['p1_count']} P2={s['p2_count']} | "
@@ -2175,4 +3174,6 @@ def run_regear_report(args: Any) -> int:
             print(f"审计 JSON：{written_audit}")
         if written_html:
             print(f"审核 HTML：{written_html} ({html_bytes} bytes)")
+    if getattr(args, "strict_exit", False) and not report_data["audit"]["ok"]:
+        return 1
     return 0

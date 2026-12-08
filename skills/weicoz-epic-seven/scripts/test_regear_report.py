@@ -498,7 +498,320 @@ class TestRegearReportAudit(unittest.TestCase):
             with open(audit_p, encoding="utf-8") as f:
                 audit_loaded = json.load(f)
             self.assertTrue(audit_loaded["ok"])
+            self.assertEqual(audit_loaded["verdict"], "PASS")
+            self.assertEqual(audit_loaded["p0_count"], 0)
+            self.assertEqual(audit_loaded["p1_count"], 0)
             self.assertEqual(audit_loaded["summary"]["changed_heroes"], 1)
+
+    def test_check8_mod_gem_truth_kit_protected_and_item_integrity(self) -> None:
+        item_ok = _make_item(
+            "it-mod-ok",
+            gear="Ring",
+            set_name="SpeedSet",
+            main_type="AttackPercent",
+            main_val=65,
+            substats=[
+                {"type": "Speed", "value": 14, "rolls": 3},
+                {"type": "CriticalHitChancePercent", "value": 12, "rolls": 2},
+                {"type": "CriticalHitDamagePercent", "value": 15, "rolls": 2},
+                {"type": "EffectResistancePercent", "value": 8, "rolls": 1, "modified": False},
+            ],
+        )
+        item_already_mod = _make_item(
+            "it-mod-used",
+            gear="Weapon",
+            substats=[
+                {"type": "Speed", "value": 12, "rolls": 3},
+                {"type": "AttackPercent", "value": 16, "rolls": 2, "modified": True},
+                {"type": "CriticalHitChancePercent", "value": 10, "rolls": 2},
+                {"type": "EffectResistancePercent", "value": 8, "rolls": 1},
+            ],
+        )
+        items_idx = {"it-mod-ok": item_ok, "it-mod-used": item_already_mod}
+        proposals = [
+            # 1) 文本中解析出负 totGS (-1.8) -> 拦截
+            {
+                "hero": "Landy",
+                "hero_zh": "兰蒂",
+                "item_id": "it-mod-ok",
+                "gear": "Ring",
+                "set": "SpeedSet",
+                "source_stat": "EffectResistancePercent",
+                "target_stat": "HealthPercent",
+                "note": "估算 totGS=-1.8 亏总分",
+            },
+            # 2) atk_bruiser 保护 AttackPercent -> 拦截
+            {
+                "hero": "Abyssal Yufine",
+                "hero_zh": "深渊优芬妮",
+                "role": "atk_bruiser",
+                "item_id": "it-mod-ok",
+                "gear": "Ring",
+                "set": "SpeedSet",
+                "source_stat": "AttackPercent",
+                "target_stat": "DefensePercent",
+                "total_gs_delta": 1.2,
+            },
+            # 3) 源词条不存在于装备 -> 拦截
+            {
+                "hero": "Landy",
+                "hero_zh": "兰蒂",
+                "item_id": "it-mod-ok",
+                "gear": "Ring",
+                "set": "SpeedSet",
+                "source_stat": "EffectivenessPercent",
+                "target_stat": "HealthPercent",
+                "total_gs_delta": 1.0,
+            },
+            # 4) 装备已有其他词条 modified=True -> 拦截
+            {
+                "hero": "Landy",
+                "hero_zh": "兰蒂",
+                "item_id": "it-mod-used",
+                "gear": "Weapon",
+                "set": "SpeedSet",
+                "source_stat": "EffectResistancePercent",
+                "target_stat": "CriticalHitDamagePercent",
+                "total_gs_delta": 1.5,
+            },
+            # 5) 目标词条与主属/已有副属重复 -> 拦截
+            {
+                "hero": "Landy",
+                "hero_zh": "兰蒂",
+                "item_id": "it-mod-ok",
+                "gear": "Ring",
+                "set": "SpeedSet",
+                "source_stat": "EffectResistancePercent",
+                "target_stat": "AttackPercent",
+                "total_gs_delta": 1.5,
+            },
+            # 6) 合法零负总 GS + 源词条存在未改 + 目标不重复 -> 放行
+            {
+                "hero": "Landy",
+                "hero_zh": "兰蒂",
+                "item_id": "it-mod-ok",
+                "gear": "Ring",
+                "set": "SpeedSet",
+                "source_stat": "EffectResistancePercent",
+                "target_stat": "HealthPercent",
+                "note": "预期 totGS=+1.4 稳赚",
+            },
+        ]
+        res = rr.filter_mod_gem_recommendations(proposals, items_by_id=items_idx)
+        self.assertEqual(len(res["approved"]), 1)
+        self.assertEqual(res["approved"][0]["target_stat"], "HealthPercent")
+        self.assertAlmostEqual(res["approved"][0]["total_gs_delta"], 1.4, places=1)
+        reasons = [b["reason_code"] for b in res["blocked"]]
+        self.assertIn("MOD_NEGATIVE_TOTAL_GS", reasons)
+        self.assertIn("MOD_KIT_PROTECTED_SOURCE", reasons)
+        self.assertIn("MOD_SOURCE_STAT_MISSING", reasons)
+        self.assertIn("MOD_ITEM_ALREADY_MODIFIED_OTHER_SLOT", reasons)
+        self.assertIn("MOD_TARGET_STAT_DUPLICATE", reasons)
+
+    def test_check9_storage_shield_and_pure_bag_isolation(self) -> None:
+        vault_wp = _make_item("vault-wp", gear="Weapon", storage=True)
+        shield_arm = _make_item("shield-arm", gear="Armor")
+        prot_ring = _make_item("prot-ring", gear="Ring")
+        high_gs_helm = _make_item(
+            "high-gs-helm",
+            gear="Helmet",
+            substats=[
+                {"type": "Speed", "value": 18, "rolls": 4},
+                {"type": "CriticalHitChancePercent", "value": 12, "rolls": 2},
+                {"type": "CriticalHitDamagePercent", "value": 15, "rolls": 2},
+                {"type": "AttackPercent", "value": 12, "rolls": 1},
+            ],
+        )
+        base = {
+            "heroes": [
+                _make_hero("h-shield", "Roana", {"Armor": shield_arm}),
+                _make_hero("h-a", "Landy", {"Ring": prot_ring}),
+                _make_hero("h-bag", "Cerise", {}),
+            ],
+            "items": [vault_wp, shield_arm, prot_ring, high_gs_helm],
+        }
+        plan = {
+            "heroes": [
+                _make_hero("h-shield", "Roana", {}),
+                _make_hero("h-a", "Landy", {"Weapon": vault_wp}),
+                _make_hero("h-bag", "Cerise", {"Armor": shield_arm, "Ring": prot_ring, "Helmet": high_gs_helm}),
+            ],
+            "items": [vault_wp, shield_arm, prot_ring, high_gs_helm],
+        }
+        res = rr.audit_regear_plan(
+            base,
+            plan,
+            raw_data=base,
+            pve_protected=[],
+            protected_heroes=["Roana"],
+            protected_item_ids=["prot-ring"],
+            pure_bag_heroes=["Cerise"],
+            pure_bag_max_gs=68.0,
+        )
+        self.assertEqual(res["verdict"], "NEEDS_FIX")
+        p0_codes = {f["code"] for f in res["p0"]}
+        p1_codes = {f["code"] for f in res["p1"]}
+        self.assertIn("STORAGE_ITEM_EQUIPPED", p0_codes)
+        self.assertIn("PROTECTED_HERO_ITEM_BORROWED", p0_codes)
+        self.assertIn("PROTECTED_ITEM_BORROWED", p0_codes)
+        self.assertIn("PURE_BAG_BORROWED_EQUIPPED", p1_codes)
+        self.assertIn("PURE_BAG_GS_EXCEEDED", p1_codes)
+
+    def test_check10_mechanic_set_conflicts(self) -> None:
+        pen1 = _make_item("pen-1", gear="Weapon", set_name="PenetrationSet")
+        pen2 = _make_item("pen-2", gear="Helmet", set_name="PenetrationSet")
+        cri1 = _make_item("cri-1", gear="Weapon", set_name="CriticalSet")
+        cri2 = _make_item("cri-2", gear="Helmet", set_name="CriticalSet")
+        plan = {
+            "heroes": [
+                _make_hero("h-str", "Straze", {"Weapon": pen1, "Helmet": pen2}, cr=100),
+                _make_hero("h-hy", "Holiday Yufine", {"Weapon": cri1, "Helmet": cri2}, cr=52),
+            ],
+            "items": [pen1, pen2, cri1, cri2],
+        }
+        res = rr.audit_regear_plan(plan, plan, pve_protected=[])
+        p1_pairs = {(f["hero"], f["code"]) for f in res["p1"]}
+        self.assertIn(("Straze", "AOE_PENETRATION_CONFLICT"), p1_pairs)
+        self.assertIn(("Holiday Yufine", "ZERO_CRIT_SET_CONFLICT"), p1_pairs)
+        self.assertIn(("Holiday Yufine", "ZERO_CRIT_CR_OVERFLOW"), p1_pairs)
+
+    def test_check11_constellations_check12_blessing_check13_regression_and_strict_exit(self) -> None:
+        def _full_6(prefix: str, *, level: int = 90, gs_high: bool = False) -> dict[str, dict]:
+            subs = (
+                [
+                    {"type": "Speed", "value": 18, "rolls": 4},
+                    {"type": "CriticalHitChancePercent", "value": 12, "rolls": 2},
+                    {"type": "CriticalHitDamagePercent", "value": 16, "rolls": 2},
+                    {"type": "AttackPercent", "value": 12, "rolls": 1},
+                ]
+                if gs_high
+                else [
+                    {"type": "HealthPercent", "value": 12, "rolls": 2},
+                    {"type": "DefensePercent", "value": 10, "rolls": 2},
+                    {"type": "Speed", "value": 6, "rolls": 1},
+                    {"type": "EffectivenessPercent", "value": 8, "rolls": 1},
+                ]
+            )
+            return {
+                slot: _make_item(f"{prefix}-{slot}", gear=slot, level=level, enhance=15, substats=subs)
+                for slot in ("Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots")
+            }
+
+        eq_adin = _full_6("adin")
+        eq_fire_dps = _full_6("cermia")
+        eq_bless_1 = _full_6("b1", gs_high=True)
+        eq_core_old = _full_6("core-old", level=90)
+        eq_core_new = _full_6("core-new", level=85)
+        eq_harsetti = _full_6("harsetti", level=90)
+        eq_harsetti["Boots"] = _make_item("harsetti-lv56-boots", gear="Boots", level=56, enhance=15)
+
+        all_items = (
+            list(eq_adin.values())
+            + list(eq_fire_dps.values())
+            + list(eq_bless_1.values())
+            + list(eq_core_old.values())
+            + list(eq_core_new.values())
+            + list(eq_harsetti.values())
+        )
+        base = {
+            "heroes": [
+                _make_hero("h-adin", "New Kid Adin", eq_adin, cr=90),
+                _make_hero("h-cermia", "Cermia", eq_fire_dps, cr=75, cd=280),
+                _make_hero("h-b1", "BenchHero", eq_bless_1, cr=100),
+                _make_hero("h-core", "Landy", eq_core_old, atk=3600, hp=15000, df=1200, spd=230, cr=100, cd=280),
+                _make_hero("h-har", "Harsetti", eq_harsetti, cr=100),
+            ],
+            "items": all_items,
+        }
+        plan = {
+            "heroes": [
+                _make_hero("h-adin", "New Kid Adin", eq_adin, cr=90),
+                _make_hero("h-cermia", "Cermia", eq_fire_dps, cr=75, cd=280),
+                _make_hero("h-b1", "BenchHero", eq_bless_1, cr=100),
+                # EHP 大幅倒退且残留 Lv85 可重铸件
+                _make_hero("h-core", "Landy", eq_core_new, atk=3000, hp=10000, df=900, spd=232, cr=100, cd=250),
+                _make_hero("h-har", "Harsetti", eq_harsetti, cr=100),
+            ],
+            "items": all_items,
+        }
+        herodata = {
+            "New Kid Adin": {"attribute": "dark"},
+            "Cermia": {"attribute": "fire"},
+        }
+        constellations = {
+            "light": [{"hero": "New Kid Adin", "role": "dps"}],
+            "fire": [{"hero": "Cermia", "role": "dps"}],
+        }
+        blessing = {
+            "expected_slots": 2,
+            "total_es": 999.0,
+            "slots": [
+                {"constellation": "Aries", "hero": "BenchHero", "expected_es": 100.0},
+                {"constellation": "Taurus", "hero": "New Kid Adin", "expected_es": 100.0},
+            ],
+        }
+        rationales = {
+            "Landy": {"wave": 1, "tier": "T0"},
+            "Harsetti": {"wave": 1, "tier": "T0"},
+            "BenchHero": {"tier": "BENCH"},
+        }
+        res = rr.audit_regear_plan(
+            base,
+            plan,
+            rationales=rationales,
+            pve_protected=[],
+            constellations_data=constellations,
+            herodata=herodata,
+            blessing_data=blessing,
+            exempt_heroes={"Harsetti": ["Boots"]},
+        )
+        self.assertEqual(res["verdict"], "NEEDS_FIX")
+        p0_codes = {f["code"] for f in res["p0"]}
+        p1_codes = {f["code"] for f in res["p1"]}
+        self.assertIn("CONSTELLATION_ELEMENT_MISMATCH", p0_codes)
+        self.assertIn("BLESSING_CONSTELLATION_CONFLICT", p0_codes)
+        self.assertIn("CONSTELLATION_DPS_CR_SHORTFALL", p1_codes)
+        self.assertIn("BLESSING_ES_DRIFT", p1_codes)
+        self.assertIn("GODROLL_ON_BENCH_OR_BLESSING", p1_codes)
+        self.assertIn("CORE_STAT_REGRESSION", p1_codes)
+        self.assertIn("CORE_UNREFORGED_LV85", p1_codes)
+        # Harsetti Lv56 鞋已豁免，不得触发 LOW_LEVEL_GEAR_ON_CORE
+        self.assertNotIn(("Harsetti", "LOW_LEVEL_GEAR_ON_CORE"), {(f["hero"], f["code"]) for f in res["p1"]})
+
+        # CLI --strict-exit 存在 P0/P1 时返回非零退出码 1
+        with tempfile.TemporaryDirectory() as td:
+            bp = os.path.join(td, "b.json")
+            pp = os.path.join(td, "p.json")
+            cp = os.path.join(td, "c.json")
+            hp = os.path.join(td, "hd.json")
+            for path_i, obj in ((bp, base), (pp, plan), (cp, constellations), (hp, herodata)):
+                with open(path_i, "w", encoding="utf-8") as fh:
+                    json.dump(obj, fh, ensure_ascii=False)
+            cli_path = os.path.join(SCRIPT_DIR, "e7_cli.py")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    cli_path,
+                    "regear-report",
+                    "--base",
+                    bp,
+                    "--plan",
+                    pp,
+                    "--constellations-json",
+                    cp,
+                    "--herodata",
+                    hp,
+                    "--strict-exit",
+                    "--json-out",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["verdict"], "NEEDS_FIX")
+            self.assertGreater(payload["p0_count"], 0)
 
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("regear_report.py", "test_regear_report.py"):

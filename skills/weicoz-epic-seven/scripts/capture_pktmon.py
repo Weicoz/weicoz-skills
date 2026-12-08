@@ -2,7 +2,14 @@
 """Windows pktmon 直连网卡抓包并经 Fribbels 公开接口还原全量英雄与装备 JSON（兼容 TUN 代理、零 Npcap）。"""
 from __future__ import annotations
 from collections import defaultdict
-import json, os, subprocess, sys, tempfile, time, urllib.request
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from typing import Any, Iterable
 
 DEFAULT_FRIBBELS_API = "https://krivpfvxi0.execute-api.us-west-2.amazonaws.com/dev/getItems"
 STAT_MAP = {
@@ -84,7 +91,117 @@ def _load_scapy(fribbels_dir: str | None = None):
         raise SystemExit(2)
 
 
-def decode_pcap_to_json(pcap_path: str, out_json: str, fribbels_dir: str | None = None, api_url: str | None = None) -> int:
+def parse_expect_lv90_ids(raw_arg: str | Iterable[str] | None) -> list[str]:
+    """解析期望已重铸为 Lv90 的装备 ID 列表（支持逗号/换行分隔字符串、纯文本或 JSON 路径、可迭代对象）。"""
+    if raw_arg is None:
+        return []
+    if not isinstance(raw_arg, str):
+        return [str(x).strip() for x in raw_arg if str(x).strip()]
+    text = raw_arg.strip()
+    if not text:
+        return []
+    if os.path.isfile(text):
+        with open(text, encoding="utf-8") as fh:
+            content = fh.read().strip()
+        if not content:
+            return []
+        try:
+            loaded = json.loads(content)
+        except json.JSONDecodeError:
+            return [tok.strip() for line in content.splitlines() for tok in line.split(",") if tok.strip()]
+        if isinstance(loaded, list):
+            out: list[str] = []
+            for entry in loaded:
+                if isinstance(entry, dict) and entry.get("id"):
+                    out.append(str(entry["id"]).strip())
+                elif str(entry).strip():
+                    out.append(str(entry).strip())
+            return out
+        if isinstance(loaded, dict):
+            entries = loaded.get("executed") or loaded.get("ids") or loaded.get("items") or []
+            if isinstance(entries, list):
+                out = []
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("id"):
+                        out.append(str(entry["id"]).strip())
+                    elif str(entry).strip():
+                        out.append(str(entry).strip())
+                return out
+        return []
+    return [tok.strip() for line in text.splitlines() for tok in line.split(",") if tok.strip()]
+
+
+def validate_capture_integrity(
+    export_data: dict[str, Any],
+    *,
+    min_heroes: int = 1,
+    expect_lv90_ids: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """抓包导出机械完整性门禁：防登录段 TCP 丢包解出残包（0 英雄）及漏验重铸 Lv90 结果。"""
+    heroes = export_data.get("heroes") if isinstance(export_data, dict) else []
+    items = export_data.get("items") if isinstance(export_data, dict) else []
+    hero_count = len(heroes) if isinstance(heroes, list) else 0
+    item_list = items if isinstance(items, list) else []
+    min_h = max(0, int(min_heroes))
+
+    errors: list[str] = []
+    if hero_count < min_h:
+        errors.append(
+            f"英雄完整性门禁未通过：实际解出 {hero_count} 名英雄 < 阈值 --min-heroes={min_h}（疑似登录段 TCP 丢包，请重登再抓）"
+        )
+
+    expected_ids = parse_expect_lv90_ids(expect_lv90_ids)
+    item_by_id: dict[str, dict[str, Any]] = {}
+    for it in item_list:
+        if not isinstance(it, dict):
+            continue
+        for k in ("id", "ingameId"):
+            val = it.get(k)
+            if val is not None and str(val).strip():
+                item_by_id[str(val).strip()] = it
+
+    missing_lv90_ids: list[str] = []
+    not_lv90_items: list[dict[str, Any]] = []
+    for eid in expected_ids:
+        it = item_by_id.get(eid)
+        if it is None:
+            missing_lv90_ids.append(eid)
+            continue
+        lv = int(it.get("level") or 0)
+        if lv != 90:
+            not_lv90_items.append({"id": eid, "level": lv})
+
+    if missing_lv90_ids:
+        errors.append(
+            f"重铸 Lv90 校验未通过：导出包缺失 {len(missing_lv90_ids)} 件期望装备 ID：{', '.join(missing_lv90_ids[:10])}"
+        )
+    if not_lv90_items:
+        desc = "、".join(f"{x['id']}(Lv{x['level']})" for x in not_lv90_items[:10])
+        errors.append(
+            f"重铸 Lv90 校验未通过：{len(not_lv90_items)} 件期望装备未达 Lv90：{desc}"
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "hero_count": hero_count,
+        "min_heroes": min_h,
+        "item_count": len(item_list),
+        "expected_lv90_count": len(expected_ids),
+        "missing_lv90_ids": missing_lv90_ids,
+        "not_lv90_items": not_lv90_items,
+        "errors": errors,
+    }
+
+
+def decode_pcap_to_json(
+    pcap_path: str,
+    out_json: str,
+    fribbels_dir: str | None = None,
+    api_url: str | None = None,
+    *,
+    min_heroes: int = 1,
+    expect_lv90_ids: Iterable[str] | None = None,
+) -> int:
     rdpcap, IP, TCP, Raw = _load_scapy(fribbels_dir)
     acks, seen = defaultdict(list), set()
     for p in rdpcap(pcap_path):
@@ -122,10 +239,20 @@ def decode_pcap_to_json(pcap_path: str, out_json: str, fribbels_dir: str | None 
     items = [_convert_item(x) for x in (res.get("data") or []) if x.get("f")]
     ul = res.get("units") or []
     units = [{**u, "stars": u.get("g"), "awaken": u.get("z")} for u in (max(ul, key=len) if ul else []) if u.get("name") and u.get("id")]
+    export_payload = {"heroes": units, "items": items, "inventory": res.get("inventory") or {}}
     os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
     with open(out_json, "w", encoding="utf-8") as f:
-        json.dump({"heroes": units, "items": items, "inventory": res.get("inventory") or {}}, f, ensure_ascii=False)
+        json.dump(export_payload, f, ensure_ascii=False)
     print(f"解码成功！已保存: {out_json}（英雄 {len(units)} 名，装备 {len(items)} 件）")
+    integrity = validate_capture_integrity(
+        export_payload,
+        min_heroes=min_heroes,
+        expect_lv90_ids=expect_lv90_ids,
+    )
+    if not integrity["ok"]:
+        for err_msg in integrity["errors"]:
+            print(f"错误：{err_msg}", file=sys.stderr)
+        return 5
     return 0
 
 
@@ -135,8 +262,17 @@ def run_capture(args) -> int:
     if not (out_json := (args.out or os.environ.get("E7_EXPORT_JSON", "")).strip()):
         print("错误：请传 --out 或设 E7_EXPORT_JSON。")
         return 2
+    min_heroes = int(getattr(args, "min_heroes", 1))
+    expect_lv90_ids = parse_expect_lv90_ids(getattr(args, "expect_lv90_ids", ""))
     if args.pcap:
-        return decode_pcap_to_json(args.pcap, out_json, args.fribbels_dir, args.api_url)
+        return decode_pcap_to_json(
+            args.pcap,
+            out_json,
+            args.fribbels_dir,
+            args.api_url,
+            min_heroes=min_heroes,
+            expect_lv90_ids=expect_lv90_ids,
+        )
     if not (comp_id := (args.comp_id or os.environ.get("E7_PKTMON_COMP_ID", "")).strip()):
         print("错误：未指定 pktmon 网卡组件 ID（传 --comp-id 或设 E7_PKTMON_COMP_ID）。")
         return 2
@@ -168,4 +304,11 @@ def run_capture(args) -> int:
             time.sleep(args.manual_wait)
         subprocess.run(["pktmon", "stop"], check=False)
         subprocess.run(["pktmon", "etl2pcap", etl, "--out", pcap], check=True)
-        return decode_pcap_to_json(pcap, out_json, args.fribbels_dir, args.api_url)
+        return decode_pcap_to_json(
+            pcap,
+            out_json,
+            args.fribbels_dir,
+            args.api_url,
+            min_heroes=min_heroes,
+            expect_lv90_ids=expect_lv90_ids,
+        )

@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.4.1）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.5.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -22,7 +22,8 @@
 │  e7_cli.py (本 Skill)     │ │  AutoEpicSeven (AES)     │ │  Fribbels Optimizer      │
 │  - capture (pktmon抓包)   │ │  - sync-aes 自动整理推送  │ │  - 原生 backend.jar 优化  │
 │  - analyze / eval / audit│ │  - 无人值守刷本/日常调度   │ │  - MCP 零冲突穿装/回滚    │
-│  - regear-report 透明审核│ │  - MCP: autoepicseven    │ │  - MCP: fribbels         │
+│  - regear-report 14项审核│ │  - MCP: autoepicseven    │ │  - MCP: fribbels         │
+│  - regear-plan 多波编排  │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 │  - clean-bag/clean-vault │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 │  - driver-status 体检     │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 └──────────────────────────┘ └──────────────────────────┘ └──────────────────────────┘
@@ -92,6 +93,10 @@
       - **顶栏顺位修正与 `code` 确定性路由**：实机逐格标定并修正 `otherworld=(615,110)` 邪念碎片 / `manifest=(700,110)` 显现之石；新增 `route_hunt_by_code()` 覆盖 `eal85*` / `ecp6*` / `_chaos` / `ecw6*` / `edw6*` / `ecg6*` / `edg6*` / `ecb6*` / `edb6*` / `ecq6*` / `edq6*` / `ecd6*` / `edd6*`，并自动过滤 `eus*` 深渊/特殊不可重铸装；
       - **部位蓝光幂等检测 + 内置精准筛选直达（禁止盲翻）**：检测部位图标底部蓝光条（`y=172..180, x±20` Blue 均值 `> 85.0`）避免重复点击反选关闭；复用 `bag_finder` 套装与属性坐标执行精准筛选与副属性降序直达第 1 格（默认仅校前 8 格，仅降级回退允许最多 4 页翻页去重），全批次结束自动重置回 `All` 并恢复按装备分数排序 `(1055, 445)`；
       - **在页守卫 + 最终确认弹窗 `4/4` 全量识图核验 + 动态轮询**：每件前及批次重置前校验顶栏同时含「钢铁工坊」与「重铸装备」（防 18:00 跨日重置签到切回大厅盲点）；精髓读取后移至点选网格有预览之后；预览页强校 `85→90 + 主属 + 4/4 副属`，最终确认弹窗先截屏强校 `只能重铸1次 + 200 + 对应精髓全称 + 零禁词（出售/萃取/删除/天空石）+ 主属名值 + 4/4 全副词条`（消除 85/90 图标角标漏读误拦）；确认后以 `0.65s × 6` 动态轮询「完成重铸」。
+    - **全链路机械化硬门禁与声明式多波次配装编排（v1.5.0）**：
+      - `scripts/regear_report.py` 扩展至 **14 项确定性机械硬门禁**（0 Token 秒级拦截历史 P0/P1）：新增 Check #8 变换石真实 `total_gs_delta>=0` + `KIT_PROTECTED_SOURCES` + 源存在/未改/目标不重复校验、Check #9 保管箱 0 取出/护盾 0 借用/纯背包隔离（`GS<=68`）、Check #10 机制套装硬冲突（AoE 禁穿透/零暴禁暴击套与 CR 上限/必暴半暴红线）、Check #11 5 系星座属性 `herodata` 0 错配与 6/6 实穿及克制输出 `CR>=85%`、Check #12 12 星座 60 槽祝福满编/0 重复/0 冲突/逐槽 ES 0 偏差重算、Check #13 高分极品（`GS>=72`/`SPD>=16`）流向仓管告警 + 核心主力 EHP/输出反降级 + Wave 1–3 残留 Lv85 可重铸件告警（支持显式豁免如 `Harsetti:Boots`），输出结构化 `verdict=PASS|NEEDS_FIX` 并支持 `--strict-exit`；
+      - `scripts/regear_pipeline.py` + `references/regear-policy-template.json` + `e7_cli.py regear-plan`（默认 `--dry-run`）：声明式策略驱动的多波次配装编排器，严禁覆盖 `autosave.json`，支持 `prefer_original_if_untouched` / `keep_if_worse` / `exclude_sets` / `pure_bag_only` / `max_item_gs` / 0 保管箱过滤 / PvE 零改动硬断言 / Phase B 严格后置 12 星座 60 槽祝福填槽 / Step 6 严格 `totGS>=0` 变换石筛出 / 自动 14 项机械自检；
+      - `scripts/capture_pktmon.py` + `e7_cli.py capture` 新增 `--min-heroes`（默认 1，全量推荐 100）与 `--expect-lv90-ids` 机械完整性门禁，防止登录段 TCP 丢包解出 0 英雄残包或漏验重铸结果。
 
 ---
 
@@ -173,14 +178,15 @@ python "$CLI" sync-aes --json "<export.json>" --apply
 
 # 2) 抓包导出 / 体检 / 强化止损 / 结构审计
 python "$CLI" capture --list-nics
-python "$CLI" capture --comp-id <ID> --out "<export.json>"
+python "$CLI" capture --comp-id <ID> --out "<export.json>" --min-heroes 100 --expect-lv90-ids "<reforge_audit.json>"
 python "$CLI" analyze --json "<export.json>"
 python "$CLI" eval --json "<export.json>"
 python "$CLI" eval --single "lv=85 rank=紫 enh=9 set=暴击套 gear=项链 main=暴击伤害% subs=速度:12:4,攻击%:7:1,生命%:6:1"
 python "$CLI" mod --json "<export.json>"
 python "$CLI" mod --single "lv=90 rank=红 enh=15 set=速度套 gear=头盔 main=固定血 subs=攻击%:24:3,暴击率%:12:2,速度:12:3,固定攻:45:1"
 python "$CLI" audit --json "<export.json>"
-python "$CLI" regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --rationales "<rationales.json>" --out-html "<review.html>" --out-audit-json "<audit.json>"
+python "$CLI" regear-plan --policy "<policy.json>" --base "<base.json>" --raw "<raw.json>" --dry-run
+python "$CLI" regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --rationales "<rationales.json>" --out-html "<review.html>" --out-audit-json "<audit.json>" --strict-exit
 
 # 3) 安全清仓与背包内置筛选（默认 --dry-run，必须先列明细表获授权 + 单件垃圾装金丝雀验证后才可执行）
 python "$CLI" clean-bag --dry-run
@@ -215,7 +221,7 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 
 ```powershell
 # 1) 字节码编译检查
-python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/batch_selector.py skills/weicoz-epic-seven/scripts/reforge_runner.py skills/weicoz-epic-seven/scripts/vault_mover.py skills/weicoz-epic-seven/scripts/regear_report.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_batch_selector.py skills/weicoz-epic-seven/scripts/test_reforge_runner.py skills/weicoz-epic-seven/scripts/test_vault_mover.py skills/weicoz-epic-seven/scripts/test_regear_report.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
+python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/batch_selector.py skills/weicoz-epic-seven/scripts/reforge_runner.py skills/weicoz-epic-seven/scripts/vault_mover.py skills/weicoz-epic-seven/scripts/regear_report.py skills/weicoz-epic-seven/scripts/regear_pipeline.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_batch_selector.py skills/weicoz-epic-seven/scripts/test_reforge_runner.py skills/weicoz-epic-seven/scripts/test_vault_mover.py skills/weicoz-epic-seven/scripts/test_regear_report.py skills/weicoz-epic-seven/scripts/test_regear_pipeline.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
 
 # 2) 全量单元测试 + 18 类历史 Bug 属性测试（纯标准库零依赖）
 python -m unittest discover -s skills/weicoz-epic-seven/scripts -p "test_*.py" -v

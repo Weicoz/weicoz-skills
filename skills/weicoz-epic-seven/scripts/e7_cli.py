@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """weicoz-epic-seven 统一 CLI 总入口。
 
-支持 capture / analyze / eval / mod / audit / regear-report / clean-bag / clean-vault /
+支持 capture / analyze / eval / mod / audit / regear-report / regear-plan / clean-bag / clean-vault /
 find-bag / select-batch / batch-enhance / reforge / vault-move / sync-aes / driver-status。
 """
 from __future__ import annotations
@@ -29,7 +29,8 @@ from batch_selector import run_select_batch
 from capture_pktmon import run_capture
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
 from reforge_runner import DEFAULT_MIN_ESSENCE_RESERVE, DEFAULT_MIN_REFORGED_ES, DEFAULT_MIN_REFORGED_SPD, run_reforge
-from regear_report import run_regear_report
+from regear_pipeline import run_regear_plan_cli
+from regear_report import DEFAULT_PURE_BAG_MAX_GS, run_regear_report
 from unified_driver import run_driver_status, run_sync_aes
 from vault_mover import MAX_VAULT_MOVE_BATCH, run_vault_move
 
@@ -75,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
         pc.add_argument(f, default="")
     for f, d in (("--boot-wait", 14), ("--lobby-wait", 15), ("--manual-wait", 30)):
         pc.add_argument(f, type=int, default=d)
+    pc.add_argument("--min-heroes", type=int, default=1, help="最小英雄数完整性门禁（默认 1，全量导出推荐 100）")
+    pc.add_argument("--expect-lv90-ids", default="", help="期望已重铸为 Lv90 的装备 ID 列表（逗号分隔或文件/JSON 路径）")
 
     pa = sub.add_parser("analyze", help="全简体中文账号体检与重铸清单")
     pa.add_argument("--json", default="")
@@ -97,17 +100,40 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--top", type=int, default=15)
     pm.add_argument("--min-enhance", type=int, default=15)
 
-    prr = sub.add_parser("regear-report", help="配装 7 项确定性预审与交互式 HTML 审核报告生成")
+    prr = sub.add_parser("regear-report", help="配装 14 项确定性机械硬门禁预审与交互式 HTML 审核报告生成")
     prr.add_argument("--base", default="", help="改前基准 Fribbels JSON 路径（留空读 E7_EXPORT_JSON）")
     prr.add_argument("--plan", default="", help="改后目标配装方案 Fribbels JSON 路径")
-    prr.add_argument("--raw", default="", help="可选未过滤原始导出 JSON（用于 3★/4★ 已穿装保护校验）")
+    prr.add_argument("--raw", default="", help="可选未过滤原始导出 JSON（用于保管箱 0 取出与 3★/4★ 已穿装保护校验）")
     prr.add_argument("--rationales", default="", help="可选角色配装思路/波次/取舍/变换石提案 JSON")
     prr.add_argument("--pve-protected", default="", help="可选 PvE 保护角色列表（逗号分隔或 JSON 路径）")
+    prr.add_argument("--protected-heroes", default="", help="可选护盾保护角色列表（0 借用，逗号分隔或 JSON 路径）")
+    prr.add_argument("--protected-item-ids", default="", help="可选受保护装备 ID 列表（0 借用，逗号分隔或 JSON 路径）")
+    prr.add_argument("--pure-bag-heroes", default="", help="可选纯背包隔离角色列表（0 原已穿戴且 GS<=上限）")
+    prr.add_argument("--pure-bag-max-gs", type=float, default=DEFAULT_PURE_BAG_MAX_GS, help="纯背包角色单件 GS 上限（默认 68）")
+    prr.add_argument("--constellations-json", default="", help="可选 5 系星座考验配队 JSON（校验属性/6件/克制暴击）")
+    prr.add_argument("--herodata", default="", help="可选 Fribbels herodata.json 路径（用于 5 系属性校验）")
+    prr.add_argument("--blessing-json", default="", help="可选 12 星座 60 槽祝福 JSON（校验满编/0冲突/ES 0 偏差）")
+    prr.add_argument("--exempt-heroes", default="", help="可选低级装/Lv85 豁免名单（如 'Harsetti:Boots' 或 JSON 路径）")
     prr.add_argument("--out-html", default="", help="输出自包含交互式 HTML 审核报告路径")
-    prr.add_argument("--out-audit-json", default="", help="输出 7 项确定性预审结构化 JSON 路径")
+    prr.add_argument("--out-audit-json", default="", help="输出 14 项确定性预审结构化 JSON 路径")
     prr.add_argument("--title", default="", help="可选审核报告标题")
     prr.add_argument("--fribbels-dir", default="", help="可选 Fribbels 安装目录（用于自动简体中文译名）")
+    prr.add_argument("--strict-exit", action="store_true", help="存在 P0/P1 时返回非零退出码（1）")
     prr.add_argument("--json-out", action="store_true")
+
+    prp = sub.add_parser("regear-plan", help="声明式策略 JSON 驱动的多波次配装编排与 14 项机械自检（默认 --dry-run）")
+    prp.add_argument("--policy", default="", help="声明式配装策略 JSON 路径（参考 references/regear-policy-template.json）")
+    prp.add_argument("--base", default="", help="改前基准 Fribbels JSON 路径（留空读 E7_EXPORT_JSON）")
+    prp.add_argument("--raw", default="", help="可选未过滤原始导出 JSON（用于 0 保管箱与 3★/4★ 保护）")
+    prp.add_argument("--herodata", default="", help="可选 Fribbels herodata.json 路径")
+    prp.add_argument("--fribbels-dir", default="", help="可选 Fribbels 安装目录")
+    prp.add_argument("--out-plan", default="", help="输出目标配装方案 JSON 路径（严禁指向 autosave.json）")
+    prp.add_argument("--out-audit-json", default="", help="输出 14 项机械自检 JSON 路径")
+    prp.add_argument("--out-html", default="", help="输出交互式 HTML 审核报告路径")
+    prp.add_argument("--dry-run", action="store_true")
+    prp.add_argument("--execute", action="store_true")
+    prp.add_argument("--strict-exit", action="store_true", help="执行模式下自检存在 P0/P1 返回非零退出码（1）")
+    prp.add_argument("--json-out", action="store_true")
 
     _add_clean_args(sub.add_parser("clean-bag", help="纯 ADB 安全清理装备背包"), with_already=True)
     _add_clean_args(sub.add_parser("clean-vault", help="纯 ADB 安全清理装备保管箱"))
@@ -214,6 +240,7 @@ def main() -> int:
         "audit": lambda: run_audit(a.json, a.fribbels_dir),
         "mod": lambda: run_mod(a.json, a.single, a.fribbels_dir, a.top, a.min_enhance),
         "regear-report": lambda: run_regear_report(a),
+        "regear-plan": lambda: run_regear_plan_cli(a),
         "clean-bag": lambda: run_clean_bag(a),
         "clean-vault": lambda: run_clean_vault(a),
         "find-bag": lambda: run_find_bag(a),
