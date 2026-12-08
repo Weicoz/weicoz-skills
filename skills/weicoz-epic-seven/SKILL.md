@@ -1,6 +1,6 @@
 ---
 name: weicoz-epic-seven
-version: 1.2.3
+version: 1.3.0
 description: >-
   《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包与 AES/Fribbels 统一驱动入口：
   以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持 pktmon 代理兼容抓包、
@@ -9,7 +9,7 @@ description: >-
   用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸与配装协作。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.2.3）
+# 《第七史诗》统一操作与配装决策 SOP（v1.3.0）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 
@@ -27,7 +27,10 @@ description: >-
 | 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 区分已穿戴旧 `+15`（零占格衣架默认保留不拆卖）与背包无主低分 `+15`（优先梯次下放，溢出才可选出售）、Lv90 重铸预估、K8 `+15` 保底、`<=Lv84` 旧装全覆盖、`locked`/`l` 锁保护、UI 碰撞告警、未知新套装兜底与 `herodata.json` 时效提醒 |
 | 背包 / 装备保管箱安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 支持 MuMu 12 `nemu_ipc` 共享内存截屏（自动降级 `adb_stream` → `adb_pull`）+ `mCurrentFocus`/`mFocusedApp` 前台校验 + `1280x720` 校验 + 蓝光页签/保管箱视觉熔断 + 复选框二次回读 + `--confirm-xy` 范围校验 + `--stage` 动态读真源，默认 `--dry-run`；清包前须先锁紫+0 绿灯/稀缺边缘/未知新套（详见 `references/invariants-proof-report.md` I8） |
 | 背包内置筛选与详细视图找装 | `scripts/e7_cli.py find-bag` + `scripts/bag_finder.py` | 导出 1280×720 实机标定筛选坐标、详细视图 4×4 网格几何与 `references/stat_icons/*.png` 8 大属性 `17×17` 灰度模板（OpenCV/NumPy/纯标准库 ZNCC，不达阈值 Fail-Closed 返回 `UNKNOWN` 回读右侧中文卡），默认 `--dry-run` |
-| 原生「批量强化」确定性状态机 | `scripts/e7_cli.py batch-enhance` + `scripts/batch_enhancer.py` | 5 重硬代码安全门禁（强制 `+3→+6→+9→+12→+15` 单步推进、单帧多卡 8 图标+避图标纯数字 ROI 批读、单进程惰性 CPU OCR 单例、`validate_enhance_ocr_transition`+`2×` 放大留白重扫兜底、`v2.2` 自动止损取消勾选+像素回读确认、绝不触碰出售/萃取），默认 `--dry-run` 且默认黄灯停手（需显式 `--allow-yellow` 才放行黄灯） |
+| 原生「批量强化」确定性状态机 | `scripts/e7_cli.py batch-enhance` + `scripts/batch_enhancer.py` | 5 重硬代码安全门禁（强制 `+3→+6→+9→+12→+15` 单步推进、单帧多卡 8 图标+避图标纯数字 ROI 批读、单进程惰性 CPU OCR 单例、`validate_enhance_ocr_transition`+`2×` 放大留白重扫兜底、`v2.2` 自动止损取消勾选+像素回读确认、绝不触碰出售/萃取），默认 `--dry-run`、默认黄灯停手（需 `--allow-yellow` 放行）并支持 `--audit-log`/`--out-dir`/`--wave-label` 全量基准落盘 |
+| 批量强化智能选装与五元组核验 | `scripts/e7_cli.py select-batch` + `scripts/batch_selector.py` | 离线从 Fribbels 导数按优先级筛出高优胚一键生成 `registry.json`；`--execute` 逐格点选后 OCR 右侧详情卡做五元组核验，不匹配立刻反选绝不误选错装，默认 `--dry-run` |
+| 钢铁工坊无损重铸状态机 | `scripts/e7_cli.py reforge` + `scripts/reforge_runner.py` | 5 重硬门禁（`85→90` 与重铸 ES/速下限硬锁、精髓 `min_reserve=400` 防花空、预览+`只能重铸1次`弹窗双锁、`-350k` 金币/`-200` 精髓账实核对、全量审计与熔断保底落盘），默认 `--dry-run` |
+| 装备保管箱批量取出规划与转移 | `scripts/e7_cli.py vault-move` + `scripts/vault_mover.py` | 自动筛保管箱高优待强化（单批硬上限 `<=20` 件）；`--execute` 严格核对 `N/20` 与确认弹窗 `已选择N个装备` 一致才点确认，不一致点取消熔断，默认 `--dry-run` |
 | 基准、属性测试与形式化证明 | `scripts/bench_e7.py` / `test_properties.py` / `verify_invariants.py` | 1,897 件实盘与截屏基准；18 类历史 Bug 属性测试（纯标准库确定性 RNG+缩减器）；I1–I14 隐式不变量形式化验证，报告见 `references/invariants-proof-report.md` |
 | 挂机刷本 / 全员原生配装 | MCP `autoepicseven` / `fribbels`（或 `E7_AES_CTL` / `E7_FRIBBELS_CTL`） | 长时间无人值守刷本走 AutoEpicSeven；原生 `backend.jar` 全员零冲突重配走 Fribbels |
 | 版本、卡池、副本与资源攻略 | `weicoz-game-guide` + 账号实况交叉分析 | 须经官方主源 + 1–2 个活跃权威攻略站交叉核实并结合当前账号实况输出结论 |
@@ -65,7 +68,10 @@ python "$CLI" audit --json "<export.json>"
 python "$CLI" clean-bag --dry-run
 python "$CLI" clean-vault --dry-run
 python "$CLI" find-bag --set 速度套 --main 速度 --sub 暴击率% --view detail --dry-run
-python "$CLI" batch-enhance --registry "<batch_registry.json>" --stage mid_late --max-stage 15 --dry-run
+python "$CLI" vault-move --export "<export.json>" --limit 20 --dry-run
+python "$CLI" select-batch --export "<export.json>" --location bag --out-registry "<batch_registry.json>" --dry-run
+python "$CLI" batch-enhance --registry "<batch_registry.json>" --stage mid_late --max-stage 15 --out-dir "<logs>" --wave-label "wave1" --dry-run
+python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 ```
 
 ## 4. 核心红线（不可违背）

@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""reforge_runner.py 单元测试：5 重安全门禁、精髓预留、弹窗取消、账实核对与审计落盘。"""
+from __future__ import annotations
+
+import ast
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tokenize
+import unittest
+from typing import Any
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import e7_cli
+import reforge_runner as rr
+
+
+class FakeReforgeDriver:
+    """确定性钢铁工坊模拟驱动。"""
+
+    def __init__(
+        self,
+        *,
+        cards_by_hunt_slot: dict[tuple[str, str], list[str]],
+        essence_by_hunt: dict[str, int],
+        gold: int = 5000000,
+        popup_override: str | None = None,
+        done_text: str = "完成重铸",
+        gold_delta: int = rr.REFORGE_GOLD_COST,
+        essence_delta: int = rr.REFORGE_ESSENCE_COST,
+    ) -> None:
+        self.cards_by_hunt_slot = cards_by_hunt_slot
+        self.essence_by_hunt = dict(essence_by_hunt)
+        self.gold = gold
+        self.popup_override = popup_override
+        self.done_text = done_text
+        self.gold_delta = gold_delta
+        self.essence_delta = essence_delta
+        self.current_hunt = "wyvern"
+        self.current_slot = "Weapon"
+        self.current_grid_idx = 0
+        self.stage = "idle"
+        self.taps: list[tuple[tuple[int, int], str]] = []
+        self._hunt_by_xy = {xy: k for k, xy in rr.REFORGE_COORDS["hunt_tabs"].items()}
+        self._slot_by_xy = {xy: k for k, xy in rr.REFORGE_COORDS["slot_tabs"].items()}
+        self._grid_xys = [
+            (gx, gy) for gy in rr.REFORGE_COORDS["grid_ys"] for gx in rr.REFORGE_COORDS["grid_xs"]
+        ]
+
+    def verify_environment(self) -> None:
+        return None
+
+    def refresh_frame(self) -> str:
+        return "fake_reforge.png"
+
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+        self.taps.append((xy, label))
+        if xy in self._hunt_by_xy:
+            self.current_hunt = self._hunt_by_xy[xy]
+            self.current_grid_idx = 0
+            return
+        if xy in self._slot_by_xy:
+            self.current_slot = self._slot_by_xy[xy]
+            self.current_grid_idx = 0
+            return
+        if xy in self._grid_xys:
+            self.current_grid_idx = self._grid_xys.index(xy)
+            return
+        if xy == rr.REFORGE_COORDS["reforge_btn"]:
+            self.stage = "confirm"
+            return
+        if xy == rr.REFORGE_COORDS["confirm_btn"]:
+            self.stage = "done"
+            self.gold -= self.gold_delta
+            self.essence_by_hunt[self.current_hunt] = self.essence_by_hunt.get(self.current_hunt, 0) - self.essence_delta
+            return
+        if xy in (rr.REFORGE_COORDS["cancel_btn"], rr.REFORGE_COORDS["done_dismiss"]):
+            self.stage = "idle"
+            return
+
+    def read_preview_text(self) -> str:
+        cards = self.cards_by_hunt_slot.get((self.current_hunt, self.current_slot), [])
+        if 0 <= self.current_grid_idx < len(cards):
+            return cards[self.current_grid_idx]
+        return ""
+
+    def read_essence_text(self) -> str:
+        return f"{self.essence_by_hunt.get(self.current_hunt, 0)} / 200"
+
+    def read_gold_text(self) -> str:
+        return f"{self.gold:,}"
+
+    def read_popup_text(self) -> str:
+        if self.stage == "confirm":
+            if self.popup_override is not None:
+                return self.popup_override
+            return f"只能重铸1次 {self.read_preview_text()}"
+        if self.stage == "done":
+            return self.done_text
+        return ""
+
+
+class TestReforgeRunner(unittest.TestCase):
+    def _sample_target(self, tid: str = "rf-1", hunt: str = "wyvern") -> dict[str, Any]:
+        return {
+            "id": tid,
+            "hunt": hunt,
+            "fallback_hunt": "manifest",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "main": "Attack",
+            "es_before": 86.0,
+            "reforged_es": 96.0,
+            "spd_before": 14,
+            "reforged_spd": 17,
+            "must_tokens": ["速度套", "攻击力"],
+        }
+
+    def test_thresholds_and_parsers(self) -> None:
+        for bad_es, bad_spd in ((84.9, 15), (93.0, 11), (True, 15), (93.0, False)):
+            with self.assertRaises(rr.ReforgeSafetyError) as ctx:
+                rr.validate_reforge_thresholds(bad_es, bad_spd)
+            self.assertEqual(ctx.exception.code, "THRESHOLD_VIOLATION")
+        self.assertEqual(rr.parse_essence_stock("1,240 / 200"), (1240, 200))
+        self.assertEqual(rr.parse_gold_amount("金币 12,345,678"), 12345678)
+        prev = rr.parse_reforge_preview("Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17")
+        self.assertEqual(prev["level_before"], 85)
+        self.assertEqual(prev["level_after"], 90)
+        self.assertEqual(prev["es_after"], 96.0)
+        self.assertEqual(prev["spd_after"], 17)
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_lv:
+            rr.parse_reforge_preview("Lv.88 -> Lv.90 装备分数 90->96")
+        self.assertEqual(ctx_lv.exception.code, "VALUE_GATE_REJECTED")
+
+    def test_manifest_fallback_reserve_skip_and_audit_persistence(self) -> None:
+        t1 = self._sample_target("rf-manifest", "wyvern")
+        t2 = self._sample_target("rf-reserve", "caides")
+        t2["set"] = "PenetrationSet"
+        t2["must_tokens"] = ["穿透套"]
+        preview_t1 = "Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"
+        drv = FakeReforgeDriver(
+            cards_by_hunt_slot={
+                ("wyvern", "Weapon"): ["Lv.85 -> Lv.90 暴击套 装备分数 72->80 速度 6->7"],
+                ("manifest", "Weapon"): [preview_t1],
+                ("caides", "Weapon"): ["Lv.85 -> Lv.90 穿透套 装备分数 85->95 速度 12->15"],
+            },
+            essence_by_hunt={"wyvern": 1000, "manifest": 900, "caides": 500},
+            gold=2000000,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            audit_json = os.path.join(td, "reforge_ok.json")
+            sm = rr.ReforgeStateMachine(
+                [t1, t2],
+                drv,
+                min_essence_reserve=400,
+                dry_run=False,
+                wave_label="rf-wave1",
+                audit_log=audit_json,
+                poll_interval_s=0.0,
+            )
+            rep = sm.run()
+            self.assertEqual(rep["status"], "completed")
+            self.assertEqual(rep["executed_count"], 1)
+            self.assertEqual(rep["executed"][0]["hunt"], "manifest")
+            self.assertEqual(rep["executed"][0]["essence_after"], 700)
+            self.assertEqual(rep["executed"][0]["gold_after"], 1650000)
+            self.assertEqual(rep["skipped_reserve_count"], 1)
+            self.assertEqual(rep["skipped_reserve"][0]["hunt"], "caides")
+            self.assertTrue(os.path.isfile(audit_json))
+            self.assertTrue(os.path.isfile(os.path.join(td, "reforge_ok.md")))
+
+    def test_popup_mismatch_cancels_and_persists_aborted_audit(self) -> None:
+        t1 = self._sample_target("rf-bad-popup", "wyvern")
+        drv = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): ["Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"]},
+            essence_by_hunt={"wyvern": 1000},
+            popup_override="未知提示文本 80->85",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            abort_json = os.path.join(td, "reforge_abort.json")
+            sm = rr.ReforgeStateMachine(
+                [t1], drv, dry_run=False, audit_log=abort_json, poll_interval_s=0.0,
+            )
+            with self.assertRaises(rr.ReforgeSafetyError) as ctx:
+                sm.run()
+            self.assertEqual(ctx.exception.code, "CONFIRM_POPUP_MISMATCH")
+            tap_xys = [xy for xy, _ in drv.taps]
+            self.assertIn(rr.REFORGE_COORDS["cancel_btn"], tap_xys)
+            self.assertNotIn(rr.REFORGE_COORDS["confirm_btn"], tap_xys)
+            with open(abort_json, encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["status"], "aborted")
+            self.assertEqual(saved["error"]["code"], "CONFIRM_POPUP_MISMATCH")
+
+    def test_accounting_mismatch_and_dry_run_zero_taps_and_cli(self) -> None:
+        t1 = self._sample_target("rf-acct", "wyvern")
+        drv_dry = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): ["Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"]},
+            essence_by_hunt={"wyvern": 1000},
+        )
+        rep_dry = rr.ReforgeStateMachine([t1], drv_dry, dry_run=True).run()
+        self.assertEqual(rep_dry["status"], "dry_run_planned")
+        self.assertEqual(drv_dry.taps, [])
+
+        drv_bad_acct = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): ["Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"]},
+            essence_by_hunt={"wyvern": 1000},
+            gold_delta=100000,
+        )
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx:
+            rr.ReforgeStateMachine([t1], drv_bad_acct, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(ctx.exception.code, "ACCOUNTING_MISMATCH")
+
+        # export 生成计划 + CLI dry-run 烟测
+        with tempfile.TemporaryDirectory() as td:
+            export_path = os.path.join(td, "export.json")
+            item = {
+                "id": "i-1",
+                "set": "SpeedSet",
+                "gear": "Weapon",
+                "rank": "Epic",
+                "level": 85,
+                "enhance": 15,
+                "main": {"type": "Attack", "value": 500},
+                "substats": [
+                    {"type": "Speed", "value": 16, "rolls": 4},
+                    {"type": "CriticalHitChancePercent", "value": 10, "rolls": 2},
+                    {"type": "CriticalHitDamagePercent", "value": 14, "rolls": 2},
+                    {"type": "AttackPercent", "value": 8, "rolls": 1},
+                ],
+            }
+            with open(export_path, "w", encoding="utf-8") as f:
+                json.dump({"heroes": [], "items": [item]}, f, ensure_ascii=False)
+            cli_path = os.path.join(SCRIPT_DIR, "e7_cli.py")
+            proc = subprocess.run(
+                [sys.executable, cli_path, "reforge", "--export", export_path, "--dry-run", "--json-out"],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["mode"], "dry-run")
+            self.assertEqual(payload["planned_count"], 1)
+
+        ns = e7_cli.build_parser().parse_args(["reforge", "--export", "x.json", "--min-es", "94", "--dry-run"])
+        self.assertEqual(ns.cmd, "reforge")
+        self.assertEqual(ns.min_es, 94.0)
+
+    def test_code_quality_and_hygiene(self) -> None:
+        for fname in ("reforge_runner.py", "test_reforge_runner.py"):
+            path = os.path.join(SCRIPT_DIR, fname)
+            with open(path, encoding="utf-8") as f:
+                src = f.read()
+            semis = [
+                tok.start[0]
+                for tok in tokenize.generate_tokens(io.StringIO(src).readline)
+                if tok.type == tokenize.OP and tok.string == ";"
+            ]
+            self.assertEqual(semis, [], f"{fname} 存在分号: {semis}")
+            tree = ast.parse(src, filename=fname)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+                    self.assertNotEqual(node.body[0].lineno, node.lineno, f"{fname}:{node.lineno} 单行 def")
+            for lineno, line in enumerate(src.splitlines(), 1):
+                self.assertLessEqual(len(line), 140, f"{fname}:{lineno} 超过 140 字符")
+            if not fname.startswith("test_"):
+                self.assertIsNone(re.search(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/", src))
+
+
+if __name__ == "__main__":
+    unittest.main()

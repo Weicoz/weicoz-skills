@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.2.3）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.3.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -79,7 +79,11 @@
     - **形式化验证与修复闭环**：修复 I11 紫装 `+9→+12` 满跳暴伤舍入断崖（`heroic.yellow["12"]`: `66.0→65.5`）、I13/I8-1 `+0` 稀缺套 Step 11 低分无协同倒挂、以及 `audit_inventory` 在 `ref_spd==12` 时的静默漏桶；详见 [`references/invariants-proof-report.md`](./references/invariants-proof-report.md)。
     - **旧 `+15` 梯次下放与零占格衣架原则**：穿在角色身上的装备占 0 背包/保管箱格；已穿戴旧 `+15` 默认原样保留不拆卖，主力换下的二档 `+15` 优先梯次下放给 PvE 工具人/远征/2 线/仓管角色，绝不轻易出售满级 `+15`（详见 [`references/pve-safety.md`](./references/pve-safety.md)）。
     - **2026-12-08 实机金丝雀校准与详细视图图标模板沉淀（v1.2.1–v1.2.2）**：沉淀背包内置筛选全量 1280×720 坐标、`4×4` 详细视图几何与 8 张官方 `17×17` 属性灰度模板（`references/stat_icons/*.png` + `scripts/bag_finder.py` + `e7_cli.py find-bag`，实机交叉验证 20/20 = 100%，支持 OpenCV/NumPy/纯标准库 ZNCC 且 Fail-Closed 拒判）、逐段强化零容错四重锁与原生「批量强化」波次提速；并清理生产代码分号拼行与超长单行、`verify_invariants.py` 默认对仅剩 `fixable=False` 的原生 UI 限制返回退出码 `0`（支持 `--strict-ui` 严查），详见 [`references/adb-ops-templates.md`](./references/adb-ops-templates.md)。
-    - **原生「批量强化」确定性逐阶段状态机（v1.2.3）**：新增 `scripts/batch_enhancer.py` 与 `e7_cli.py batch-enhance`（默认 `--dry-run`，显式 `--execute` 执行；默认黄灯停手 `stop_on_yellow=True`，需显式 `--allow-yellow` 才放行黄灯），固化 `4×4` 卡片精确边框（`dx=244, dy=129`）、安全勾选热区（距右上锁按钮 `>165px`）与避开左侧 `17×17` 图标的纯数字 ROI（`col_left+117` 起），实现 **5 重硬代码安全门禁**（强制 `+3→+6→+9→+12→+15` 单步推进、单帧多卡批读 + `bag_finder` 8 图标模板匹配、`validate_enhance_ocr_transition` 守恒与单调性校验、`v2.2` 止损自动取消勾选 + 像素回读确认且绝不删装、单进程惰性 CPU OCR 单例复用 + 防个位数漏读 `2×` 放大留白重扫兜底，任何异常严格 Fail-Closed），并配套 `scripts/test_batch_enhancer.py`（全量单测 + 250 组随机批次与 120 组随机故障注入属性测试）。
+    - **原生「批量强化」与全链路装备操作正式自动化（v1.2.3–v1.3.0）**：
+      - `scripts/batch_enhancer.py` + `e7_cli.py batch-enhance`（默认 `--dry-run`、默认黄灯停手 `stop_on_yellow=True`，需 `--allow-yellow` 放行）：固化 5 重硬代码门禁、四边青蓝窄带外框 + 大成功紫白闪光三态守卫、`pponnxcr` 纯 CPU 单例 OCR、徽章与副词条 `2×` 留白重扫、成功/大成功自然跨级与 `--audit-log`/`--out-dir`/`--wave-label` 正常/熔断双保底审计落盘；
+      - `scripts/batch_selector.py` + `e7_cli.py select-batch`：离线从 Fribbels 导数按优先级生成标准 `registry.json`，`--execute` 实机五元组核验不匹配自动反选；
+      - `scripts/reforge_runner.py` + `e7_cli.py reforge`：钢铁工坊无损重铸 5 重门禁（`85→90` 与重铸 ES/速下限硬锁、精髓 `min_reserve=400` 保护、`只能重铸1次` 弹窗双锁、金币/精髓账实核对与审计落盘）；
+      - `scripts/vault_mover.py` + `e7_cli.py vault-move`：装备保管箱高优待强化批量取出规划（硬上限 `<=20` 件）与确认弹窗件数一致硬校验。
 
 ---
 
@@ -170,7 +174,10 @@ python "$CLI" audit --json "<export.json>"
 python "$CLI" clean-bag --dry-run
 python "$CLI" clean-vault --dry-run
 python "$CLI" find-bag --set 速度套 --main 速度 --sub 暴击率% --view detail --dry-run
-python "$CLI" batch-enhance --registry "<batch_registry.json>" --stage mid_late --max-stage 15 --dry-run
+python "$CLI" vault-move --export "<export.json>" --limit 20 --dry-run
+python "$CLI" select-batch --export "<export.json>" --location bag --out-registry "<batch_registry.json>" --dry-run
+python "$CLI" batch-enhance --registry "<batch_registry.json>" --stage mid_late --max-stage 15 --out-dir "<logs>" --wave-label "wave1" --dry-run
+python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 ```
 
 ---
@@ -193,7 +200,7 @@ python "$CLI" batch-enhance --registry "<batch_registry.json>" --stage mid_late 
 
 ```powershell
 # 1) 字节码编译检查
-python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
+python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/batch_selector.py skills/weicoz-epic-seven/scripts/reforge_runner.py skills/weicoz-epic-seven/scripts/vault_mover.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_batch_selector.py skills/weicoz-epic-seven/scripts/test_reforge_runner.py skills/weicoz-epic-seven/scripts/test_vault_mover.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
 
 # 2) 全量单元测试 + 18 类历史 Bug 属性测试（纯标准库零依赖）
 python -m unittest discover -s skills/weicoz-epic-seven/scripts -p "test_*.py" -v

@@ -2,7 +2,7 @@
 """weicoz-epic-seven 统一 CLI 总入口。
 
 支持 capture / analyze / eval / mod / audit / clean-bag / clean-vault /
-find-bag / batch-enhance / sync-aes / driver-status。
+find-bag / select-batch / batch-enhance / reforge / vault-move / sync-aes / driver-status。
 """
 from __future__ import annotations
 
@@ -25,9 +25,12 @@ from adb_cleaner import (
 )
 from bag_finder import run_find_bag
 from batch_enhancer import run_batch_enhance
+from batch_selector import run_select_batch
 from capture_pktmon import run_capture
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
+from reforge_runner import DEFAULT_MIN_ESSENCE_RESERVE, DEFAULT_MIN_REFORGED_ES, DEFAULT_MIN_REFORGED_SPD, run_reforge
 from unified_driver import run_driver_status, run_sync_aes
+from vault_mover import MAX_VAULT_MOVE_BATCH, run_vault_move
 
 
 class _TrackExplicit(argparse.Action):
@@ -123,6 +126,57 @@ def build_parser() -> argparse.ArgumentParser:
     pbe.add_argument("--execute", action="store_true")
     pbe.add_argument("--json-out", action="store_true")
 
+    psb = sub.add_parser("select-batch", help="批量强化智能选装规划 + 五元组核验 + 生成 registry.json")
+    psb.add_argument("--export", default="", help="Fribbels 导出 JSON 路径（留空读 E7_EXPORT_JSON）")
+    psb.add_argument("--json", default="", help="--export 别名")
+    psb.add_argument("--location", choices=["bag", "vault", "all"], default="bag")
+    psb.add_argument("--sets", default="", help="逗号分隔套装过滤（中英文均可）")
+    psb.add_argument("--min-level", type=int, default=85)
+    psb.add_argument("--max-enhance", type=int, default=14)
+    psb.add_argument("--mode", choices=["godroll", "speedcheck", "semi", "all"], default="all")
+    psb.add_argument("--limit", type=int, default=16)
+    psb.add_argument("--include-yellow", action="store_true")
+    psb.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="")
+    psb.add_argument("--out-registry", default="", help="输出 batch_enhancer 兼容登记表 JSON 路径")
+    psb.add_argument("--enter-batch", action="store_true", help="--execute 选完后点击 批量强化(N)")
+    for f in ("--adb", "--serial", "--out-dir", "--rules", "--audit-log", "--wave-label"):
+        psb.add_argument(f, default="")
+    psb.add_argument("--dry-run", action="store_true")
+    psb.add_argument("--execute", action="store_true")
+    psb.add_argument("--json-out", action="store_true")
+
+    prf = sub.add_parser("reforge", help="钢铁工坊无损重铸 5 重门禁确定性状态机")
+    prf.add_argument("--export", default="", help="Fribbels 导出 JSON 路径（自动生成高价值重铸计划）")
+    prf.add_argument("--json", default="", help="--export 别名")
+    prf.add_argument("--plan", default="", help="显式白名单重铸计划 JSON 路径")
+    prf.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="")
+    prf.add_argument("--min-es", type=float, default=DEFAULT_MIN_REFORGED_ES)
+    prf.add_argument("--min-spd", type=int, default=DEFAULT_MIN_REFORGED_SPD)
+    prf.add_argument("--min-reserve", type=int, default=DEFAULT_MIN_ESSENCE_RESERVE)
+    prf.add_argument("--limit", type=int, default=20)
+    for f in ("--adb", "--serial", "--out-dir", "--rules", "--audit-log", "--wave-label"):
+        prf.add_argument(f, default="")
+    prf.add_argument("--dry-run", action="store_true")
+    prf.add_argument("--execute", action="store_true")
+    prf.add_argument("--json-out", action="store_true")
+
+    pvm = sub.add_parser("vault-move", help="装备保管箱高优待强化批量取出规划与安全转移")
+    pvm.add_argument("--export", default="", help="Fribbels 导出 JSON 路径（自动筛保管箱 storage=True）")
+    pvm.add_argument("--json", default="", help="--export 别名")
+    pvm.add_argument("--sets", default="", help="逗号分隔套装过滤（中英文均可）")
+    pvm.add_argument("--min-level", type=int, default=85)
+    pvm.add_argument("--max-enhance", type=int, default=14)
+    pvm.add_argument("--mode", choices=["godroll", "speedcheck", "semi", "all"], default="all")
+    pvm.add_argument("--limit", type=int, default=MAX_VAULT_MOVE_BATCH)
+    pvm.add_argument("--include-yellow", action="store_true")
+    pvm.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="")
+    pvm.add_argument("--coords", default="", help="实机待点选坐标列表（如 '186,220;377,220'）")
+    for f in ("--adb", "--serial", "--out-dir", "--rules", "--audit-log", "--wave-label"):
+        pvm.add_argument(f, default="")
+    pvm.add_argument("--dry-run", action="store_true")
+    pvm.add_argument("--execute", action="store_true")
+    pvm.add_argument("--json-out", action="store_true")
+
     psa = sub.add_parser("sync-aes", help="按 gear_rules.json 同步 AutoEpicSeven 自动整理参数")
     for f in ("--json", "--rules", "--aes-ctl", "--aes-api-url", "--aes-config"):
         psa.add_argument(f, default="")
@@ -149,7 +203,10 @@ def main() -> int:
         "clean-bag": lambda: run_clean_bag(a),
         "clean-vault": lambda: run_clean_vault(a),
         "find-bag": lambda: run_find_bag(a),
+        "select-batch": lambda: run_select_batch(a),
         "batch-enhance": lambda: run_batch_enhance(a),
+        "reforge": lambda: run_reforge(a),
+        "vault-move": lambda: run_vault_move(a),
         "sync-aes": lambda: run_sync_aes(a),
         "driver-status": lambda: run_driver_status(a),
     }

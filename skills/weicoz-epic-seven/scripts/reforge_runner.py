@@ -1,0 +1,829 @@
+#!/usr/bin/env python3
+"""《第七史诗》1280x720 钢铁工坊无损重铸确定性状态机（5 重硬代码安全门禁，Fail-Closed）。"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+from typing import Any, Callable, Protocol
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import adb_cleaner as ac
+import batch_enhancer as be
+import gear_eval as ge
+
+AUDIT_SCHEMA_VERSION: str = "1.0"
+MIN_REFORGED_ES_FLOOR: float = 85.0
+DEFAULT_MIN_REFORGED_ES: float = 93.0
+MIN_REFORGED_SPD_FLOOR: int = 12
+DEFAULT_MIN_REFORGED_SPD: int = 15
+DEFAULT_MIN_ESSENCE_RESERVE: int = 400
+REFORGE_ESSENCE_COST: int = 200
+REFORGE_GOLD_COST: int = 350000
+CONFIRM_POPUP_KEYWORD: str = "只能重铸1次"
+DONE_POPUP_KEYWORD: str = "完成重铸"
+
+# 1280x720 国际服简体中文钢铁工坊无损重铸实机标定坐标
+REFORGE_COORDS: dict[str, Any] = {
+    "quick_menu": (1240, 33),
+    "steel_workshop": (1190, 380),
+    "reforge_tab": (50, 180),
+    "hunt_tabs": {
+        "wyvern": (190, 110),
+        "golem": (275, 110),
+        "banshee": (360, 110),
+        "azimanak": (445, 110),
+        "caides": (530, 110),
+        "manifest": (615, 110),
+        "otherworld": (700, 110),
+    },
+    "slot_tabs": {
+        "Weapon": (950, 158),
+        "Helmet": (1005, 158),
+        "Armor": (1062, 158),
+        "Necklace": (1120, 158),
+        "Ring": (1178, 158),
+        "Boots": (1235, 158),
+    },
+    "filter_btn": (1145, 92),
+    "substat_filter_btn": (650, 450),
+    "substat_speed": (1035, 425),
+    "sort_by_substat": (1035, 297),
+    "grid_xs": (950, 1040, 1130, 1220),
+    "grid_ys": (230, 355),
+    "preview_roi": (240, 420, 800, 670),
+    "essence_roi": (950, 570, 1220, 630),
+    "gold_roi": (680, 10, 960, 50),
+    "popup_roi": (300, 140, 980, 640),
+    "reforge_btn": (1145, 657),
+    "confirm_btn": (797, 611),
+    "cancel_btn": (408, 611),
+    "done_dismiss": (640, 680),
+}
+
+HUNT_ZH: dict[str, str] = {
+    "wyvern": "龙讨伐",
+    "golem": "木讨伐",
+    "banshee": "水讨伐",
+    "azimanak": "暗讨伐",
+    "caides": "光讨伐",
+    "manifest": "转换显现石",
+    "otherworld": "异界精髓",
+}
+
+SET_TO_HUNT: dict[str, str] = {
+    "SpeedSet": "wyvern",
+    "CriticalSet": "wyvern",
+    "HitSet": "wyvern",
+    "AttackSet": "golem",
+    "HealthSet": "golem",
+    "DefenseSet": "golem",
+    "ProtectionSet": "golem",
+    "DestructionSet": "banshee",
+    "LifestealSet": "banshee",
+    "CounterSet": "banshee",
+    "ResistSet": "banshee",
+    "ImmunitySet": "azimanak",
+    "UnitySet": "azimanak",
+    "RageSet": "azimanak",
+    "PenetrationSet": "caides",
+    "RevengeSet": "caides",
+    "InjurySet": "caides",
+    "TorrentSet": "caides",
+    "ReversalSet": "otherworld",
+    "RiposteSet": "otherworld",
+    "FervorSet": "otherworld",
+    "WeakeningSet": "otherworld",
+    "WarfareSet": "otherworld",
+    "PursuitSet": "otherworld",
+}
+
+_ESSENCE_RE = re.compile(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)")
+_GOLD_RE = re.compile(r"(\d[\d,]{3,})")
+_LEVEL_ARROW_RE = re.compile(r"(?:Lv\.?\s*)?(\d{2})\s*(?:->|→|▶|>)\s*(?:Lv\.?\s*)?(\d{2})", re.IGNORECASE)
+_SCORE_ARROW_RE = re.compile(r"(?:装备分数|分数|ES)\s*[:：]?\s*(\d{2,3})\s*(?:->|→|▶|>)\s*(\d{2,3})", re.IGNORECASE)
+_SPD_ARROW_RE = re.compile(r"速度\s*(\d{1,2})\s*(?:->|→|▶|>)\s*(\d{1,2})")
+
+
+class ReforgeSafetyError(RuntimeError):
+    """钢铁工坊无损重铸安全门禁 Fail-Closed 熔断异常。"""
+
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
+        self.details = dict(details or {})
+
+
+def validate_reforge_thresholds(min_reforged_es: float, min_reforged_spd: int) -> tuple[float, int]:
+    """硬锁重铸价值准入下限，严禁放宽至低价值垃圾装。"""
+    if isinstance(min_reforged_es, bool) or isinstance(min_reforged_spd, bool):
+        raise ReforgeSafetyError("THRESHOLD_VIOLATION", "重铸价值阈值禁止传入布尔值")
+    es_val = float(min_reforged_es)
+    spd_val = int(min_reforged_spd)
+    if es_val < MIN_REFORGED_ES_FLOOR:
+        raise ReforgeSafetyError(
+            "THRESHOLD_VIOLATION",
+            f"禁止放宽重铸 ES 下限: min_reforged_es={es_val} < {MIN_REFORGED_ES_FLOOR}",
+            {"min_reforged_es": es_val, "floor": MIN_REFORGED_ES_FLOOR},
+        )
+    if spd_val < MIN_REFORGED_SPD_FLOOR:
+        raise ReforgeSafetyError(
+            "THRESHOLD_VIOLATION",
+            f"禁止放宽重铸速度下限: min_reforged_spd={spd_val} < {MIN_REFORGED_SPD_FLOOR}",
+            {"min_reforged_spd": spd_val, "floor": MIN_REFORGED_SPD_FLOOR},
+        )
+    return es_val, spd_val
+
+
+def _compact_text(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or ""))
+
+
+def parse_essence_stock(text: str) -> tuple[int, int]:
+    """解析钢铁工坊精髓库存（如 '1280/200' 或 '1,280 / 200'），返回 (available, cost)。"""
+    raw = str(text or "").strip()
+    m = _ESSENCE_RE.search(raw)
+    if not m:
+        raise ReforgeSafetyError("PARSE_ERROR", f"无法解析重铸精髓库存: '{raw}'")
+    avail = int(m.group(1).replace(",", ""))
+    cost = int(m.group(2).replace(",", ""))
+    if cost <= 0:
+        raise ReforgeSafetyError("PARSE_ERROR", f"重铸精髓消耗异常: '{raw}'")
+    return avail, cost
+
+
+def parse_gold_amount(text: str) -> int | None:
+    """解析顶部金币余量（允许含逗号或噪声前缀，无法解析时返回 None）。"""
+    raw = str(text or "").strip()
+    matches = _GOLD_RE.findall(raw)
+    if not matches:
+        return None
+    nums = [int(tok.replace(",", "")) for tok in matches]
+    return max(nums) if nums else None
+
+
+def parse_reforge_preview(text: str) -> dict[str, Any]:
+    """解析重铸预览区文本：核对 85 -> 90 等级、重铸前后官分与速度。"""
+    raw = str(text or "").strip()
+    if not raw:
+        raise ReforgeSafetyError("PARSE_ERROR", "重铸预览区 OCR 为空")
+    compact = _compact_text(raw)
+    m_lv = _LEVEL_ARROW_RE.search(raw) or _LEVEL_ARROW_RE.search(compact)
+    if m_lv:
+        lv_before, lv_after = int(m_lv.group(1)), int(m_lv.group(2))
+    elif "85" in compact and "90" in compact:
+        lv_before, lv_after = 85, 90
+    else:
+        raise ReforgeSafetyError("PARSE_ERROR", f"无法从预览区确认 85->90 重铸等级: '{raw}'")
+    if lv_before != 85 or lv_after != 90:
+        raise ReforgeSafetyError(
+            "VALUE_GATE_REJECTED",
+            f"非法重铸等级跃迁 {lv_before}->{lv_after}（仅允许 85->90）",
+            {"level_before": lv_before, "level_after": lv_after},
+        )
+    es_before: float | None = None
+    es_after: float | None = None
+    m_es = _SCORE_ARROW_RE.search(raw) or _SCORE_ARROW_RE.search(compact)
+    if m_es:
+        es_before, es_after = float(m_es.group(1)), float(m_es.group(2))
+    spd_before: int | None = None
+    spd_after: int | None = None
+    m_spd = _SPD_ARROW_RE.search(raw) or _SPD_ARROW_RE.search(compact)
+    if m_spd:
+        spd_before, spd_after = int(m_spd.group(1)), int(m_spd.group(2))
+    return {
+        "level_before": lv_before,
+        "level_after": lv_after,
+        "es_before": es_before,
+        "es_after": es_after,
+        "spd_before": spd_before,
+        "spd_after": spd_after,
+        "raw_text": raw,
+        "compact_text": compact,
+    }
+
+
+def _normalize_hunt(raw: str, set_name: str = "") -> str:
+    s = str(raw or "").strip().lower()
+    if s in REFORGE_COORDS["hunt_tabs"]:
+        return s
+    zh_rev = {v: k for k, v in HUNT_ZH.items()}
+    if str(raw or "").strip() in zh_rev:
+        return zh_rev[str(raw).strip()]
+    if set_name and set_name in SET_TO_HUNT:
+        return SET_TO_HUNT[set_name]
+    raise ReforgeSafetyError("PLAN_ERROR", f"无法识别重铸精髓类别: hunt='{raw}', set='{set_name}'")
+
+
+def _normalize_plan_target(entry: dict[str, Any], idx: int) -> dict[str, Any]:
+    if not isinstance(entry, dict):
+        raise ReforgeSafetyError("PLAN_ERROR", f"第 {idx} 项重铸计划必须为对象")
+    set_raw = str(entry.get("set", "") or "").strip()
+    set_name = be._normalize_set(set_raw) if set_raw else ""
+    gear_raw = str(entry.get("gear", "") or entry.get("slot", "") or "").strip()
+    gear = be._normalize_gear(gear_raw)
+    hunt = _normalize_hunt(str(entry.get("hunt", "") or ""), set_name)
+    fallback_hunt = str(entry.get("fallback_hunt", "manifest") or "manifest").strip().lower()
+    if fallback_hunt not in REFORGE_COORDS["hunt_tabs"]:
+        fallback_hunt = "manifest"
+    must_tokens = [str(t).strip() for t in (entry.get("must_tokens") or []) if str(t).strip()]
+    return {
+        "id": str(entry.get("id", f"reforge-{idx}")),
+        "hunt": hunt,
+        "fallback_hunt": fallback_hunt,
+        "set": set_name,
+        "set_zh": ge.SET_ZH.get(set_name, set_name or "未知套"),
+        "gear": gear,
+        "gear_zh": ge.GEAR_ZH.get(gear, gear),
+        "main": str(entry.get("main", "") or ""),
+        "es_before": float(entry.get("es_before", 0.0) or 0.0),
+        "reforged_es": float(entry.get("reforged_es", 0.0) or 0.0),
+        "spd_before": int(entry.get("spd_before", 0) or 0),
+        "reforged_spd": int(entry.get("reforged_spd", 0) or 0),
+        "must_tokens": must_tokens,
+        "substats": list(entry.get("substats") or []),
+    }
+
+
+def load_reforge_plan(plan_path: str) -> list[dict[str, Any]]:
+    """加载并校验白名单重铸计划 JSON（支持 list、{'targets': [...]} 或 {'items': [...]}）。"""
+    with open(plan_path, encoding="utf-8") as f:
+        raw = json.load(f)
+    if isinstance(raw, dict):
+        entries = raw.get("targets") if "targets" in raw else raw.get("items")
+    else:
+        entries = raw
+    if not isinstance(entries, list) or not entries:
+        raise ReforgeSafetyError("PLAN_ERROR", "重铸计划为空，请提供至少 1 件目标装备")
+    return [_normalize_plan_target(e, idx) for idx, e in enumerate(entries)]
+
+
+def build_reforge_plan_from_export(
+    export_path: str,
+    *,
+    min_reforged_es: float = DEFAULT_MIN_REFORGED_ES,
+    min_reforged_spd: int = DEFAULT_MIN_REFORGED_SPD,
+    limit: int = 20,
+    stage: str = "",
+    rules: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """从 Fribbels 导出 JSON 自动生成高价值 Lv85+15 -> Lv90 无损重铸白名单计划。"""
+    es_min, spd_min = validate_reforge_thresholds(min_reforged_es, min_reforged_spd)
+    with open(export_path, encoding="utf-8") as f:
+        data = json.load(f)
+    items = data.get("items", data) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ReforgeSafetyError("PLAN_ERROR", "导出 JSON 缺少合法 items 列表")
+    rules_obj = rules if rules is not None else ge.load_gear_rules()
+    if stage:
+        prof = ge.AccountProfile.for_stage(stage, rules=rules_obj)
+    else:
+        prof = ge.AccountProfile.from_items(items, rules=rules_obj)
+    rec = ge.recommend_reforge(items, profile=prof, rules=rules_obj)
+    plan: list[dict[str, Any]] = []
+    for idx, it in enumerate(rec):
+        _, r_es, r_spd = ge.estimate_reforged_lv90(it, rules=rules_obj)
+        if r_es < es_min and r_spd < spd_min:
+            continue
+        sn = str(it.get("set", "") or "")
+        gear = str(it.get("gear", "") or "")
+        if gear not in REFORGE_COORDS["slot_tabs"]:
+            continue
+        hunt = SET_TO_HUNT.get(sn, "manifest")
+        cur_spd = int(ge.spd_sub(it))
+        cur_es = float(ge.est_ingame_es(it, rules=rules_obj))
+        mt = str((it.get("main") or {}).get("type", "") or "")
+        must_tokens = [ge.SET_ZH.get(sn, sn)] if sn in ge.SET_ZH else []
+        if mt in ge.STAT_ZH:
+            must_tokens.append(ge.STAT_ZH[mt])
+        plan.append({
+            "id": str(it.get("id", f"export-{idx}")),
+            "hunt": hunt,
+            "fallback_hunt": "manifest",
+            "set": sn,
+            "set_zh": ge.SET_ZH.get(sn, sn),
+            "gear": gear,
+            "gear_zh": ge.GEAR_ZH.get(gear, gear),
+            "main": mt,
+            "es_before": round(cur_es, 1),
+            "reforged_es": round(r_es, 1),
+            "spd_before": cur_spd,
+            "reforged_spd": int(r_spd),
+            "must_tokens": must_tokens,
+            "substats": [
+                {"type": s["type"], "value": s["value"], "rolls": int(s.get("rolls", 1))}
+                for s in it.get("substats", ())
+            ],
+        })
+        if len(plan) >= max(1, int(limit)):
+            break
+    return plan
+
+
+class ReforgeDriver(Protocol):
+    """钢铁工坊无损重铸驱动协议（实机 ADB 与离线 FakeDriver 共用同一契约）。"""
+
+    def verify_environment(self) -> None:
+        ...
+
+    def refresh_frame(self) -> str:
+        ...
+
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+        ...
+
+    def read_preview_text(self) -> str:
+        ...
+
+    def read_essence_text(self) -> str:
+        ...
+
+    def read_gold_text(self) -> str:
+        ...
+
+    def read_popup_text(self) -> str:
+        ...
+
+
+class AdbReforgeDriver:
+    """复用 adb_cleaner 与 batch_enhancer CPU OCR 单例的真实钢铁工坊重铸驱动。"""
+
+    def __init__(
+        self,
+        *,
+        adb: str = "",
+        serial: str = "",
+        out_dir: str = "",
+        ocr_fn: Callable[[str, tuple[int, int, int, int]], str] | None = None,
+    ) -> None:
+        self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
+        self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
+        self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
+        self._ocr_fn = ocr_fn
+        self._frame_path = ""
+        self._gray_cache: list[list[int]] | None = None
+        self._frame_seq = 0
+
+    def verify_environment(self) -> None:
+        if not self.serial:
+            raise ReforgeSafetyError("ENVIRONMENT_ERROR", "未指定 ADB 设备序列号（请传 --serial 或设置 E7_ADB_SERIAL）")
+        if not ac._is_game_in_foreground(ac._run_adb(self.adb, self.serial, "shell", "dumpsys", "window")):
+            raise ReforgeSafetyError("ENVIRONMENT_ERROR", "前台焦点非《第七史诗》，已中止")
+        ok, res = ac._verify_resolution_1280x720(self.adb, self.serial)
+        if not ok:
+            raise ReforgeSafetyError("ENVIRONMENT_ERROR", f"分辨率为 {res}，非 1280x720，已中止")
+
+    def refresh_frame(self) -> str:
+        os.makedirs(self.out_dir, exist_ok=True)
+        self._frame_seq += 1
+        shot = os.path.join(self.out_dir, f"reforge_{self._frame_seq:04d}.png")
+        shot_path, _ = ac.capture_screen(self.adb, self.serial, shot)
+        rgb = be.decode_png_rgb(shot_path)
+        h = len(rgb)
+        w = len(rgb[0]) if h else 0
+        if (w, h) != ac.EXPECTED_RESOLUTION:
+            raise ReforgeSafetyError("ENVIRONMENT_ERROR", f"截屏实际尺寸为 {w}x{h}，非 1280x720，已中止")
+        self._frame_path = shot_path
+        self._gray_cache = [
+            [int(round(0.299 * r + 0.587 * g + 0.114 * b)) for r, g, b in row]
+            for row in rgb
+        ]
+        return shot_path
+
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+        ac._tap(self.adb, self.serial, xy, wait_s)
+
+    def _ocr_roi(self, roi: tuple[int, int, int, int]) -> str:
+        if not self._frame_path or self._gray_cache is None:
+            self.refresh_frame()
+        assert self._gray_cache is not None
+        if self._ocr_fn is not None:
+            return str(self._ocr_fn(self._frame_path, roi) or "").strip()
+        engine = be.get_shared_cpu_ocr()
+        return engine.recognize_gray_roi(be._crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
+
+    def read_preview_text(self) -> str:
+        return self._ocr_roi(REFORGE_COORDS["preview_roi"])
+
+    def read_essence_text(self) -> str:
+        return self._ocr_roi(REFORGE_COORDS["essence_roi"])
+
+    def read_gold_text(self) -> str:
+        return self._ocr_roi(REFORGE_COORDS["gold_roi"])
+
+    def read_popup_text(self) -> str:
+        return self._ocr_roi(REFORGE_COORDS["popup_roi"])
+
+
+class ReforgeStateMachine:
+    """钢铁工坊无损重铸 5 重门禁状态机（默认 dry_run=True，0 不可逆点击）。"""
+
+    def __init__(
+        self,
+        targets: list[dict[str, Any]],
+        driver: ReforgeDriver | None = None,
+        *,
+        min_reforged_es: float = DEFAULT_MIN_REFORGED_ES,
+        min_reforged_spd: int = DEFAULT_MIN_REFORGED_SPD,
+        min_essence_reserve: int = DEFAULT_MIN_ESSENCE_RESERVE,
+        dry_run: bool = True,
+        wave_label: str = "",
+        audit_log: str = "",
+        out_dir: str = "",
+        max_done_polls: int = 8,
+        poll_interval_s: float = 0.3,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        es_min, spd_min = validate_reforge_thresholds(min_reforged_es, min_reforged_spd)
+        if int(min_essence_reserve) < 0:
+            raise ReforgeSafetyError("THRESHOLD_VIOLATION", f"精髓预留线不得为负: {min_essence_reserve}")
+        self.targets = [_normalize_plan_target(t, i) for i, t in enumerate(targets)]
+        self.driver = driver
+        self.min_reforged_es = es_min
+        self.min_reforged_spd = spd_min
+        self.min_essence_reserve = int(min_essence_reserve)
+        self.dry_run = bool(dry_run)
+        self.wave_label = str(wave_label or "").strip()
+        self.audit_log = str(audit_log or "").strip()
+        self.out_dir = str(out_dir or "").strip()
+        self.max_done_polls = max(1, int(max_done_polls))
+        self.poll_interval_s = max(0.0, float(poll_interval_s))
+        self.sleep_fn = sleep_fn
+        self.executed: list[dict[str, Any]] = []
+        self.skipped_reserve: list[dict[str, Any]] = []
+        self.skipped_not_found: list[dict[str, Any]] = []
+        self.skipped_value: list[dict[str, Any]] = []
+        self.warnings: list[str] = []
+        self.last_audit_files: tuple[str, str] | None = None
+        self._started_mono: float | None = None
+
+    def _safe_tap(self, xy: tuple[int, int], *, wait_s: float = 0.5, label: str = "") -> None:
+        if self.dry_run:
+            raise ReforgeSafetyError(
+                "DRY_RUN_VIOLATION",
+                f"dry_run 模式下禁止点击: xy={xy}, label={label}",
+                {"xy": xy, "label": label},
+            )
+        assert self.driver is not None
+        self.driver.tap(xy, wait_s=wait_s, label=label)
+
+    def _passes_value_gate(self, es_after: float | None, spd_after: int | None) -> bool:
+        es_ok = es_after is not None and es_after >= self.min_reforged_es
+        spd_ok = spd_after is not None and spd_after >= self.min_reforged_spd
+        return es_ok or spd_ok
+
+    def _matches_target(self, target: dict[str, Any], preview: dict[str, Any]) -> bool:
+        compact = preview["compact_text"]
+        for tok in target.get("must_tokens", []):
+            if _compact_text(tok) not in compact:
+                return False
+        if not self._passes_value_gate(preview.get("es_after"), preview.get("spd_after")):
+            return False
+        return True
+
+    def _scan_hunt_tab_for_target(
+        self,
+        hunt: str,
+        target: dict[str, Any],
+    ) -> tuple[str, int, dict[str, Any] | None]:
+        """切到指定精髓页签 + 部位页签，先查精髓预留线，再扫网格匹配目标卡片。"""
+        assert self.driver is not None
+        self._safe_tap(REFORGE_COORDS["hunt_tabs"][hunt], wait_s=0.5, label=f"hunt_tab:{hunt}")
+        self._safe_tap(REFORGE_COORDS["slot_tabs"][target["gear"]], wait_s=0.4, label=f"slot_tab:{target['gear']}")
+        self.driver.refresh_frame()
+        avail, cost = parse_essence_stock(self.driver.read_essence_text())
+        if avail - cost < self.min_essence_reserve:
+            return "reserve_low", avail, None
+        for gy in REFORGE_COORDS["grid_ys"]:
+            for gx in REFORGE_COORDS["grid_xs"]:
+                self._safe_tap((gx, gy), wait_s=0.35, label=f"select_grid:{gx},{gy}")
+                self.driver.refresh_frame()
+                raw_prev = self.driver.read_preview_text()
+                if not raw_prev.strip():
+                    continue
+                try:
+                    prev = parse_reforge_preview(raw_prev)
+                except ReforgeSafetyError:
+                    continue
+                if self._matches_target(target, prev):
+                    return "matched", avail, prev
+        return "not_found", avail, None
+
+    def _execute_single_reforge(
+        self,
+        target: dict[str, Any],
+        hunt_used: str,
+        essence_before: int,
+        preview: dict[str, Any],
+    ) -> dict[str, Any]:
+        """门禁 3：预览 + 二次确认弹窗双锁 + 账实核对（-350,000 金币 / -200 精髓）。"""
+        assert self.driver is not None
+        gold_before = parse_gold_amount(self.driver.read_gold_text())
+        self._safe_tap(REFORGE_COORDS["reforge_btn"], wait_s=0.6, label=f"reforge:{target['id']}")
+        self.driver.refresh_frame()
+        popup_raw = self.driver.read_popup_text()
+        popup_compact = _compact_text(popup_raw)
+        ok_kw = CONFIRM_POPUP_KEYWORD in popup_compact
+        ok_tokens = all(_compact_text(tok) in popup_compact for tok in target.get("must_tokens", []))
+        ok_es = (
+            preview["es_after"] is None
+            or str(int(round(preview["es_after"]))) in popup_compact
+        )
+        ok_spd = (
+            preview["spd_after"] is None
+            or str(int(preview["spd_after"])) in popup_compact
+        )
+        if not (ok_kw and ok_tokens and ok_es and ok_spd):
+            self._safe_tap(REFORGE_COORDS["cancel_btn"], wait_s=0.4, label=f"cancel_mismatch:{target['id']}")
+            raise ReforgeSafetyError(
+                "CONFIRM_POPUP_MISMATCH",
+                f"目标 {target['id']} 重铸二次确认弹窗与预览不一致，已点击取消中止",
+                {
+                    "id": target["id"],
+                    "has_keyword": ok_kw,
+                    "ok_tokens": ok_tokens,
+                    "ok_es": ok_es,
+                    "ok_spd": ok_spd,
+                    "popup_text": popup_raw,
+                },
+            )
+        self._safe_tap(REFORGE_COORDS["confirm_btn"], wait_s=0.8, label=f"confirm:{target['id']}")
+        done_ok = False
+        for poll in range(self.max_done_polls):
+            self.driver.refresh_frame()
+            done_text = _compact_text(self.driver.read_popup_text())
+            if DONE_POPUP_KEYWORD in done_text:
+                done_ok = True
+                break
+            if poll + 1 < self.max_done_polls and self.poll_interval_s > 0:
+                self.sleep_fn(self.poll_interval_s)
+        if not done_ok:
+            raise ReforgeSafetyError(
+                "DONE_TIMEOUT",
+                f"目标 {target['id']} 点击确认后未检测到 '{DONE_POPUP_KEYWORD}' 结算提示",
+                {"id": target["id"]},
+            )
+        self._safe_tap(REFORGE_COORDS["done_dismiss"], wait_s=0.5, label=f"dismiss_done:{target['id']}")
+        self.driver.refresh_frame()
+        essence_after, _ = parse_essence_stock(self.driver.read_essence_text())
+        gold_after = parse_gold_amount(self.driver.read_gold_text())
+        if essence_before - essence_after != REFORGE_ESSENCE_COST:
+            raise ReforgeSafetyError(
+                "ACCOUNTING_MISMATCH",
+                f"重铸后精髓扣减异常: {essence_before} -> {essence_after}（预期 -{REFORGE_ESSENCE_COST}）",
+                {"essence_before": essence_before, "essence_after": essence_after},
+            )
+        if gold_before is not None and gold_after is not None:
+            if gold_before - gold_after != REFORGE_GOLD_COST:
+                raise ReforgeSafetyError(
+                    "ACCOUNTING_MISMATCH",
+                    f"重铸后金币扣减异常: {gold_before} -> {gold_after}（预期 -{REFORGE_GOLD_COST}）",
+                    {"gold_before": gold_before, "gold_after": gold_after},
+                )
+        return {
+            "id": target["id"],
+            "hunt": hunt_used,
+            "set": target["set"],
+            "set_zh": target["set_zh"],
+            "gear": target["gear"],
+            "gear_zh": target["gear_zh"],
+            "level_before": preview["level_before"],
+            "level_after": preview["level_after"],
+            "es_before": preview["es_before"],
+            "es_after": preview["es_after"],
+            "spd_before": preview["spd_before"],
+            "spd_after": preview["spd_after"],
+            "essence_before": essence_before,
+            "essence_after": essence_after,
+            "gold_before": gold_before,
+            "gold_after": gold_after,
+        }
+
+    def _build_report(self, status: str, *, error: dict[str, Any] | None = None) -> dict[str, Any]:
+        elapsed = (
+            round(max(0.0, time.monotonic() - self._started_mono), 2)
+            if self._started_mono is not None
+            else 0.0
+        )
+        rep: dict[str, Any] = {
+            "schema_version": AUDIT_SCHEMA_VERSION,
+            "rule_version": ge.RULE_VERSION,
+            "timestamp_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "duration_s": elapsed,
+            "wave_label": self.wave_label,
+            "mode": "dry-run" if self.dry_run else "execute",
+            "status": status,
+            "min_reforged_es": self.min_reforged_es,
+            "min_reforged_spd": self.min_reforged_spd,
+            "min_essence_reserve": self.min_essence_reserve,
+            "planned_count": len(self.targets),
+            "executed_count": len(self.executed),
+            "skipped_reserve_count": len(self.skipped_reserve),
+            "targets": list(self.targets),
+            "executed": list(self.executed),
+            "skipped_reserve": list(self.skipped_reserve),
+            "skipped_not_found": list(self.skipped_not_found),
+            "skipped_value": list(self.skipped_value),
+            "warnings": list(self.warnings),
+        }
+        if error is not None:
+            rep["error"] = dict(error)
+        return rep
+
+    def persist_audit(self, report: dict[str, Any]) -> tuple[str, str] | None:
+        paths = be.resolve_audit_paths(audit_log=self.audit_log, out_dir=self.out_dir)
+        if paths is None:
+            return None
+        written = write_reforge_audit_report(report, paths[0], paths[1])
+        self.last_audit_files = written
+        return written
+
+    def run(self) -> dict[str, Any]:
+        """执行重铸规划或实机 5 重门禁重铸，正常/异常均自动落盘审计。"""
+        self._started_mono = time.monotonic()
+        self.last_audit_files = None
+        try:
+            return self._run_inner()
+        except ReforgeSafetyError as exc:
+            aborted = self._build_report(
+                "aborted",
+                error={"code": exc.code, "message": str(exc), "details": dict(exc.details)},
+            )
+            self.persist_audit(aborted)
+            raise
+
+    def _run_inner(self) -> dict[str, Any]:
+        if self.dry_run:
+            for t in self.targets:
+                if (t["reforged_es"] > 0 or t["reforged_spd"] > 0) and not self._passes_value_gate(
+                    t["reforged_es"], t["reforged_spd"]
+                ):
+                    self.skipped_value.append(t)
+            rep = self._build_report("dry_run_planned")
+            self.persist_audit(rep)
+            return rep
+
+        if self.driver is None:
+            raise ReforgeSafetyError("ENVIRONMENT_ERROR", "execute 模式必须提供 ReforgeDriver")
+        self.driver.verify_environment()
+
+        for target in self.targets:
+            if (target["reforged_es"] > 0 or target["reforged_spd"] > 0) and not self._passes_value_gate(
+                target["reforged_es"], target["reforged_spd"]
+            ):
+                self.skipped_value.append(target)
+                continue
+            hunts_to_try = [target["hunt"]]
+            if target["fallback_hunt"] and target["fallback_hunt"] not in hunts_to_try:
+                hunts_to_try.append(target["fallback_hunt"])
+            matched = False
+            for hunt in hunts_to_try:
+                outcome, avail, prev = self._scan_hunt_tab_for_target(hunt, target)
+                if outcome == "reserve_low":
+                    self.skipped_reserve.append({
+                        "id": target["id"],
+                        "hunt": hunt,
+                        "hunt_zh": HUNT_ZH.get(hunt, hunt),
+                        "available": avail,
+                        "min_reserve": self.min_essence_reserve,
+                    })
+                    self.warnings.append(
+                        f"精髓余量不足预留线：跳过 {target['id']} ({HUNT_ZH.get(hunt, hunt)} {avail}/200 < 预留 {self.min_essence_reserve})"
+                    )
+                    matched = True
+                    break
+                if outcome == "matched" and prev is not None:
+                    rec = self._execute_single_reforge(target, hunt, avail, prev)
+                    self.executed.append(rec)
+                    matched = True
+                    break
+            if not matched:
+                self.skipped_not_found.append({"id": target["id"], "hunts_tried": hunts_to_try})
+
+        rep = self._build_report("completed")
+        self.persist_audit(rep)
+        return rep
+
+
+def format_reforge_summary(report: dict[str, Any]) -> str:
+    """将重铸审计报告格式化为简明中文汇总表。"""
+    wave_seg = f" | 波次: {report['wave_label']}" if report.get("wave_label") else ""
+    lines = [
+        f"=== 钢铁工坊无损重铸报告 [{report['mode'].upper()}] ===",
+        (
+            f"状态: {report['status']} | 规则: v{report.get('rule_version', ge.RULE_VERSION)} | "
+            f"门槛: 重铸ES>={report['min_reforged_es']} 或 重铸速>={report['min_reforged_spd']} | "
+            f"精髓预留>={report['min_essence_reserve']}{wave_seg}"
+        ),
+        (
+            f"计划: {report['planned_count']} 件 | 已重铸: {report['executed_count']} 件 | "
+            f"精髓预留跳过: {report['skipped_reserve_count']} 件 | 耗时: {report['duration_s']}s"
+        ),
+    ]
+    if report.get("error"):
+        err = report["error"]
+        lines.append(f"熔断异常: [{err.get('code', 'ERROR')}] {err.get('message', '')}")
+    lines.extend([
+        "",
+        "| ID | 精髓类别 | 套装·部位 | 重铸前ES→后ES | 重铸前速→后速 |",
+        "| :--- | :---: | :--- | :---: | :---: |",
+    ])
+    rows = report["executed"] if report["executed"] else report["targets"]
+    for item in rows:
+        hunt_zh = HUNT_ZH.get(item.get("hunt", ""), item.get("hunt", ""))
+        es_b = item.get("es_before", 0)
+        es_a = item.get("es_after", item.get("reforged_es", 0))
+        sp_b = item.get("spd_before", 0)
+        sp_a = item.get("spd_after", item.get("reforged_spd", 0))
+        lines.append(
+            f"| {item['id']} | {hunt_zh} | {item['set_zh']}·{item['gear_zh']} | "
+            f"{es_b}→{es_a} | {sp_b}→{sp_a} |"
+        )
+    if report["mode"] == "dry-run":
+        lines.append("")
+        lines.append("提示：当前为 --dry-run 预演模式，未执行任何重铸点击；加 --execute 才操作实机。")
+    return "\n".join(lines)
+
+
+def write_reforge_audit_report(report: dict[str, Any], json_path: str, md_path: str = "") -> tuple[str, str]:
+    jdir = os.path.dirname(os.path.abspath(json_path))
+    if jdir:
+        os.makedirs(jdir, exist_ok=True)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+    if not md_path:
+        stem, ext = os.path.splitext(json_path)
+        md_path = f"{stem}.md" if ext.lower() == ".json" else f"{json_path}.md"
+    mdir = os.path.dirname(os.path.abspath(md_path))
+    if mdir:
+        os.makedirs(mdir, exist_ok=True)
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(format_reforge_summary(report) + "\n")
+    return json_path, md_path
+
+
+def run_reforge(args: Any) -> int:
+    """e7_cli.py reforge 子命令入口（默认 --dry-run，显式 --execute 才实机重铸）。"""
+    ge._ensure_utf8_stdout()
+    dry_run = bool(getattr(args, "dry_run", False)) or not bool(getattr(args, "execute", False))
+    export_path = str(getattr(args, "export", "") or getattr(args, "json", "") or "").strip()
+    plan_path = str(getattr(args, "plan", "") or "").strip()
+    if not export_path and not plan_path:
+        export_path = os.environ.get("E7_EXPORT_JSON", "").strip()
+    if not export_path and not plan_path:
+        print("错误：必须通过 --export <fribbels.json> 或 --plan <plan.json> 提供重铸来源。", file=sys.stderr)
+        return 2
+    out_dir = str(getattr(args, "out_dir", "") or "").strip()
+    audit_log = str(getattr(args, "audit_log", "") or "").strip()
+    wave_label = str(getattr(args, "wave_label", "") or "").strip()
+    min_es = float(getattr(args, "min_es", DEFAULT_MIN_REFORGED_ES))
+    min_spd = int(getattr(args, "min_spd", DEFAULT_MIN_REFORGED_SPD))
+    min_reserve = int(getattr(args, "min_reserve", DEFAULT_MIN_ESSENCE_RESERVE))
+    try:
+        rules_path = str(getattr(args, "rules", "") or "").strip() or None
+        rules = ge.load_gear_rules(rules_path) if rules_path else ge.load_gear_rules()
+        if plan_path:
+            targets = load_reforge_plan(plan_path)
+        else:
+            targets = build_reforge_plan_from_export(
+                export_path,
+                min_reforged_es=min_es,
+                min_reforged_spd=min_spd,
+                limit=int(getattr(args, "limit", 20)),
+                stage=str(getattr(args, "stage", "") or ""),
+                rules=rules,
+            )
+        driver: ReforgeDriver | None = None
+        if not dry_run:
+            driver = AdbReforgeDriver(
+                adb=str(getattr(args, "adb", "") or ""),
+                serial=str(getattr(args, "serial", "") or ""),
+                out_dir=out_dir,
+            )
+        sm = ReforgeStateMachine(
+            targets,
+            driver=driver,
+            min_reforged_es=min_es,
+            min_reforged_spd=min_spd,
+            min_essence_reserve=min_reserve,
+            dry_run=dry_run,
+            wave_label=wave_label,
+            audit_log=audit_log,
+            out_dir=out_dir,
+        )
+        report = sm.run()
+    except (ReforgeSafetyError, ValueError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json_out", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(format_reforge_summary(report))
+    return 0
