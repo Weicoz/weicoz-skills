@@ -877,11 +877,20 @@ class AdbBatchEnhanceDriver:
         self.capture_count += 1
         shot = os.path.join(self.out_dir, f"batch_enh_{self._frame_seq:04d}.png")
         shot_path, _ = ac.capture_screen(self.adb, self.serial, shot)
+        rgb = decode_png_rgb(shot_path)
+        h = len(rgb)
+        w = len(rgb[0]) if h else 0
+        if (w, h) != ac.EXPECTED_RESOLUTION:
+            raise BatchEnhanceSafetyError(
+                "ENVIRONMENT_ERROR",
+                f"截屏实际尺寸为 {w}x{h}，非 1280x720，已中止",
+                {"width": w, "height": h, "path": shot_path},
+            )
         self._frame_path = shot_path
-        self._rgb_cache = decode_png_rgb(shot_path)
+        self._rgb_cache = rgb
         self._gray_cache = [
             [int(round(0.299 * r + 0.587 * g + 0.114 * b)) for r, g, b in row]
-            for row in self._rgb_cache
+            for row in rgb
         ]
         return shot_path
 

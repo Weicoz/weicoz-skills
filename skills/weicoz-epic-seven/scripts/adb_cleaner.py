@@ -228,9 +228,38 @@ def _parse_wm_size(output: str) -> tuple[int, int] | None:
     return None
 
 
+def _is_landscape_1280x720_display(dumpsys_display: str, dumpsys_input: str = "") -> bool:
+    text = dumpsys_display or ""
+    for ln in text.splitlines():
+        has_dim = bool(re.search(r"\b(?:real|app)\s+1280\s*x\s*720\b", ln, re.IGNORECASE))
+        has_rot = bool(re.search(r"\brotation\s+[13]\b", ln, re.IGNORECASE))
+        if has_dim and has_rot:
+            return True
+    has_dim_all = bool(re.search(r"\b(?:real|app)\s+1280\s*x\s*720\b", text, re.IGNORECASE))
+    has_rot_all = bool(re.search(r"\brotation\s+[13]\b", text, re.IGNORECASE))
+    if has_dim_all and has_rot_all:
+        return True
+    for src in (text, dumpsys_input or ""):
+        if re.search(r"\bSurfaceOrientation\s*:\s*[13]\b", src, re.IGNORECASE):
+            return True
+    return False
+
+
 def _verify_resolution_1280x720(adb: str, serial: str) -> tuple[bool, str]:
-    sz = _parse_wm_size(out := _run_adb(adb, serial, "shell", "wm", "size"))
-    return (True, "1280x720") if sz == EXPECTED_RESOLUTION else (False, f"{sz[0]}x{sz[1]}" if sz else f"未知({out or '空'})")
+    out = _run_adb(adb, serial, "shell", "wm", "size")
+    sz = _parse_wm_size(out)
+    if sz == EXPECTED_RESOLUTION:
+        return True, "1280x720"
+    if sz == (EXPECTED_RESOLUTION[1], EXPECTED_RESOLUTION[0]):
+        disp = _run_adb(adb, serial, "shell", "dumpsys", "display")
+        if _is_landscape_1280x720_display(disp):
+            return True, "1280x720 (rotated from 720x1280)"
+        if not disp.strip() or not re.search(r"\brotation\s+[02]\b", disp, re.IGNORECASE):
+            inp = _run_adb(adb, serial, "shell", "dumpsys", "input")
+            if _is_landscape_1280x720_display(disp, inp):
+                return True, "1280x720 (rotated from 720x1280)"
+        return False, "720x1280 (portrait)"
+    return False, f"{sz[0]}x{sz[1]}" if sz else f"未知({out or '空'})"
 
 
 def _is_game_in_foreground(dumpsys_output: str, package_prefix: str = "") -> bool:

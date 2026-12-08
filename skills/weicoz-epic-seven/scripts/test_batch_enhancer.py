@@ -1053,6 +1053,42 @@ class TestEngineeringRefinements(unittest.TestCase):
         finally:
             be.reset_shared_cpu_ocr()
 
+    def test_verify_resolution_rotated_landscape_and_refresh_frame_bounds(self) -> None:
+        import adb_cleaner as ac
+
+        # 1) wm size 720x1280 + dumpsys display 横屏 real 1280 x 720 & rotation 1 -> 通过
+        disp_land = (
+            "mBaseDisplayInfo=DisplayInfo{real 720 x 1280, rotation 0}\n"
+            "mOverrideDisplayInfo=DisplayInfo{real 1280 x 720, app 1280 x 720, rotation 1}\n"
+        )
+        with mock.patch("adb_cleaner._run_adb", side_effect=["Physical size: 720x1280", disp_land]):
+            ok, msg = ac._verify_resolution_1280x720("adb", "127.0.0.1:16384")
+        self.assertTrue(ok)
+        self.assertEqual(msg, "1280x720 (rotated from 720x1280)")
+
+        # 2) wm size 720x1280 + dumpsys display 竖屏 rotation 0 -> 拒绝
+        disp_port = "mOverrideDisplayInfo=DisplayInfo{real 720 x 1280, app 720 x 1280, rotation 0}\n"
+        with mock.patch("adb_cleaner._run_adb", side_effect=["Physical size: 720x1280", disp_port]):
+            ok2, msg2 = ac._verify_resolution_1280x720("adb", "127.0.0.1:16384")
+        self.assertFalse(ok2)
+        self.assertEqual(msg2, "720x1280 (portrait)")
+
+        # 3) wm size 1920x1080 -> 拒绝
+        with mock.patch("adb_cleaner._run_adb", return_value="Physical size: 1920x1080"):
+            ok3, msg3 = ac._verify_resolution_1280x720("adb", "127.0.0.1:16384")
+        self.assertFalse(ok3)
+        self.assertEqual(msg3, "1920x1080")
+
+        # 4) refresh_frame 收到非 1280x720 帧 -> 抛 ENVIRONMENT_ERROR
+        with tempfile.TemporaryDirectory() as td:
+            bad_shot = os.path.join(td, "portrait.png")
+            be.write_gray_png(bad_shot, [[10] * 720 for _ in range(1280)])
+            with mock.patch("adb_cleaner.capture_screen", return_value=(bad_shot, "nemu_ipc")):
+                drv = be.AdbBatchEnhanceDriver(adb="adb", serial="127.0.0.1:16384", out_dir=td)
+                with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+                    drv.refresh_frame()
+                self.assertEqual(ctx.exception.code, "ENVIRONMENT_ERROR")
+
 
 class TestBatchEnhancerProperties(unittest.TestCase):
     """确定性属性测试：250 组随机正常批次 + 120 组随机故障注入。"""
