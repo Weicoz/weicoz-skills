@@ -1137,16 +1137,20 @@ class BatchEnhanceStateMachine:
                 raise BatchEnhanceSafetyError("PARSE_ERROR", f"槽位 {slot} 强化等级越界: +{enh}")
         elif "enhance_text" in obs:
             raw_enh_text = str(obs["enhance_text"] or "").strip()
-            if not raw_enh_text:
+            is_badge_absent = (
+                raw_enh_text.upper() not in ("MAX", "最大强化")
+                and not re.search(r"[+\d]", raw_enh_text)
+            )
+            if is_badge_absent:
                 if allow_empty_plus0 and self._last_executed_stage is None and st.meta["enhance"] == 0:
                     enh = 0
                     inferred_empty_plus0 = True
                 else:
                     raise BatchEnhanceSafetyError(
                         "PARSE_ERROR",
-                        f"槽位 {slot} 强化等级徽章为空且不满足阶段 0 +0 豁免条件"
+                        f"槽位 {slot} 强化等级徽章缺失/无效 ('{raw_enh_text}') 且不满足阶段 0 +0 豁免条件"
                         f"（allow_empty_plus0={allow_empty_plus0}, meta_enhance=+{st.meta['enhance']}）",
-                        {"slot": slot, "meta_enhance": st.meta["enhance"]},
+                        {"slot": slot, "raw_enhance_text": raw_enh_text, "meta_enhance": st.meta["enhance"]},
                     )
             else:
                 enh = parse_enhance_level(raw_enh_text)

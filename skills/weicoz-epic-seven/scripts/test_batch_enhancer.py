@@ -821,6 +821,53 @@ class TestBatchEnhanceStateMachine(unittest.TestCase):
         self.assertEqual(ctx_d.exception.code, "PARSE_ERROR")
         self.assertEqual(drv_d.enhance_counts[0], [3])
 
+    def test_plus0_texture_noise_badge_strict_guard(self) -> None:
+        # 1) +0 阶段 0 收到无数字且无 '+' 的装备纹理噪字（如 '刀'）且满足四重条件 -> 正常解析为 0
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        drv0 = FakeBatchEnhanceDriver({0: t0}, templates=self.templates)
+        obs_noise = drv0.read_card(0)
+        obs_noise["enhance_text"] = "刀"
+        sm0 = be.BatchEnhanceStateMachine(
+            [m0], drv0, max_stage=6, dry_run=True, templates=self.templates, poll_interval_s=0.0,
+        )
+        parsed_noise = sm0._parse_observed_card(0, obs_noise, allow_rescan=False, allow_empty_plus0=True)
+        self.assertEqual(parsed_noise["enhance"], 0)
+
+        # 2) +0 阶段 0 收到 '+'、'3'、'+3' 等含 '+' 或数字文本 -> 绝不误判为 0
+        obs_plus_only = copy.deepcopy(obs_noise)
+        obs_plus_only["enhance_text"] = "+"
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_plus:
+            sm0._parse_observed_card(0, obs_plus_only, allow_rescan=False, allow_empty_plus0=True)
+        self.assertEqual(ctx_plus.exception.code, "PARSE_ERROR")
+
+        for badge_txt in ("3", "+3"):
+            obs_num = copy.deepcopy(obs_noise)
+            obs_num["enhance_text"] = badge_txt
+            parsed_num = sm0._parse_observed_card(0, obs_num, allow_rescan=False, allow_empty_plus0=True)
+            self.assertEqual(parsed_num["enhance"], 3)
+
+        # 3) 登记 +9 或强化后 +3 收到 '刀' -> 必抛 PARSE_ERROR
+        m_p9, t_p9_full = _make_good_epic_trajectory(0, drop_at=None)
+        m_p9["enhance"] = 9
+        m_p9["substats"] = copy.deepcopy(t_p9_full[9]["substats"])
+        t_p9 = {k: v for k, v in t_p9_full.items() if k >= 9}
+        drv_p9 = FakeBatchEnhanceDriver({0: t_p9}, templates=self.templates)
+        obs_p9 = drv_p9.read_card(0)
+        obs_p9["enhance_text"] = "刀"
+        sm_p9 = be.BatchEnhanceStateMachine(
+            [m_p9], drv_p9, max_stage=12, dry_run=True, templates=self.templates, poll_interval_s=0.0,
+        )
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_p9:
+            sm_p9._parse_observed_card(0, obs_p9, allow_rescan=False, allow_empty_plus0=True)
+        self.assertEqual(ctx_p9.exception.code, "PARSE_ERROR")
+
+        # 强化后 +3（allow_empty_plus0=False）收到 '刀' -> 必抛 PARSE_ERROR
+        obs_after3 = copy.deepcopy(obs_noise)
+        obs_after3["enhance_text"] = "刀"
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_after3:
+            sm0._parse_observed_card(0, obs_after3, allow_rescan=False, allow_empty_plus0=False)
+        self.assertEqual(ctx_after3.exception.code, "PARSE_ERROR")
+
     def test_refund_popup_whitespace_split_ocr_detection(self) -> None:
         for spaced_text in ("获得 奖励", "获  得\t奖\n励", "点击 关闭", "点 击\u3000关 闭"):
             drv = be.AdbBatchEnhanceDriver(
