@@ -41,6 +41,8 @@ class FakeReforgeDriver:
         remove_on_confirm: bool = False,
         page_step: int = 8,
         initial_active_slot: str | None = None,
+        header_text: str = "钢铁工坊 重铸装备",
+        header_sequence: list[str] | None = None,
     ) -> None:
         self.cards_by_hunt_slot = {k: list(v) for k, v in cards_by_hunt_slot.items()}
         self.essence_by_hunt = dict(essence_by_hunt)
@@ -53,6 +55,9 @@ class FakeReforgeDriver:
         self.require_selection_for_essence = require_selection_for_essence
         self.remove_on_confirm = remove_on_confirm
         self.page_step = max(1, int(page_step))
+        self.header_text = header_text
+        self.header_sequence = list(header_sequence) if header_sequence is not None else None
+        self._header_reads = 0
         self.current_hunt = "wyvern"
         self.current_slot = initial_active_slot or "Weapon"
         self.active_slot: str | None = initial_active_slot
@@ -143,6 +148,13 @@ class FakeReforgeDriver:
         max_offset = max(0, len(cards) - grid_cap)
         self.scroll_offset = min(max_offset, self.scroll_offset + self.page_step)
 
+    def read_header_text(self) -> str:
+        if self.header_sequence is not None:
+            idx = min(self._header_reads, len(self.header_sequence) - 1)
+            self._header_reads += 1
+            return self.header_sequence[idx]
+        return self.header_text
+
     def read_preview_text(self) -> str:
         cards = self._current_cards()
         idx = self._abs_idx()
@@ -173,6 +185,12 @@ class FakeReforgeDriver:
         return self.active_slot
 
 
+_SAMPLE_WEAPON_CARD = (
+    "Lv.85 -> Lv.90 速度套 攻击力 500 525 速度 14->17 暴击率 10% 12% "
+    "暴击伤害 14% 17% 攻击力 8% 9% 装备分数 86->96"
+)
+
+
 class TestReforgeRunner(unittest.TestCase):
     def _sample_target(self, tid: str = "rf-1", hunt: str = "wyvern") -> dict[str, Any]:
         return {
@@ -182,11 +200,18 @@ class TestReforgeRunner(unittest.TestCase):
             "set": "SpeedSet",
             "gear": "Weapon",
             "main": "Attack",
+            "main_value": 500,
             "es_before": 86.0,
             "reforged_es": 96.0,
             "spd_before": 14,
             "reforged_spd": 17,
             "must_tokens": ["速度套", "攻击力"],
+            "substats": [
+                {"type": "Speed", "value": 14, "rolls": 4},
+                {"type": "CriticalHitChancePercent", "value": 10, "rolls": 2},
+                {"type": "CriticalHitDamagePercent", "value": 14, "rolls": 2},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+            ],
         }
 
     def test_thresholds_and_parsers(self) -> None:
@@ -210,12 +235,12 @@ class TestReforgeRunner(unittest.TestCase):
         t2 = self._sample_target("rf-reserve", "caides")
         t2["set"] = "PenetrationSet"
         t2["must_tokens"] = ["穿透套", "攻击力"]
-        preview_t1 = "Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"
+        preview_t1 = _SAMPLE_WEAPON_CARD
         drv = FakeReforgeDriver(
             cards_by_hunt_slot={
                 ("wyvern", "Weapon"): ["Lv.85 -> Lv.90 暴击套 装备分数 72->80 速度 6->7"],
                 ("manifest", "Weapon"): [preview_t1],
-                ("caides", "Weapon"): ["Lv.85 -> Lv.90 穿透套 攻击力 装备分数 85->95 速度 12->15"],
+                ("caides", "Weapon"): ["Lv.85 -> Lv.90 穿透套 攻击力 500 525 装备分数 85->95 速度 12->15"],
             },
             essence_by_hunt={"wyvern": 1000, "manifest": 900, "caides": 500},
             gold=2000000,
@@ -276,7 +301,7 @@ class TestReforgeRunner(unittest.TestCase):
         self.assertEqual(drv_dry.taps, [])
 
         drv_bad_acct = FakeReforgeDriver(
-            cards_by_hunt_slot={("wyvern", "Weapon"): ["Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"]},
+            cards_by_hunt_slot={("wyvern", "Weapon"): [_SAMPLE_WEAPON_CARD]},
             essence_by_hunt={"wyvern": 1000},
             gold_delta=100000,
         )
@@ -370,7 +395,7 @@ class TestReforgeRunner(unittest.TestCase):
         drv_p22 = FakeReforgeDriver(
             cards_by_hunt_slot={
                 ("wyvern", "Weapon"): [],
-                ("manifest", "Weapon"): ["Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"],
+                ("manifest", "Weapon"): [_SAMPLE_WEAPON_CARD],
             },
             essence_by_hunt={"wyvern": 500, "manifest": 900},
         )
@@ -551,7 +576,7 @@ class TestReforgeRunner(unittest.TestCase):
 
     def test_real_ui_essence_requires_selection_and_post_done_reselect(self) -> None:
         t1 = self._sample_target("rf-sel-timing", "wyvern")
-        target_card = "Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"
+        target_card = _SAMPLE_WEAPON_CARD
         other_card = "Lv.85 -> Lv.90 暴击套 生命值 装备分数 76->85 速度 8->10"
 
         # 1) 未点选网格前 read_essence_text 返回“请选择要重铸的装备”，点选后才显示 avail/200，不得误报 PARSE_ERROR
@@ -632,7 +657,7 @@ class TestReforgeRunner(unittest.TestCase):
             f"Lv.85 -> Lv.90 暴击套 攻击力 装备分数 75->{82 + (i % 6)} 速度 {5 + (i % 4)}->{6 + (i % 4)} 编号{i}"
             for i in range(13)
         ]
-        target_card = "Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"
+        target_card = _SAMPLE_WEAPON_CARD
 
         # 1) 降级回退模式（use_builtin_filter=False）：每次下滑步进 4 格，第 3 页命中目标且去重不重复解析
         drv_p3 = FakeReforgeDriver(
@@ -765,19 +790,28 @@ class TestReforgeRunner(unittest.TestCase):
         t_wp1 = self._sample_target("rf-w1", "wyvern")
         t_wp2 = self._sample_target("rf-w2", "wyvern")
         t_wp2["must_tokens"] = ["速度套", "18"]
+        t_wp2["substats"][0]["value"] = 15
         t_helm = self._sample_target("rf-h1", "wyvern")
         t_helm["gear"] = "Helmet"
         t_helm["main"] = "Health"
+        t_helm["main_value"] = 2700
         t_helm["must_tokens"] = ["速度套", "生命值"]
+        t_helm["substats"][0]["value"] = 13
 
         drv = FakeReforgeDriver(
             cards_by_hunt_slot={
                 ("wyvern", "Weapon"): [
-                    "Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17",
-                    "Lv.85 -> Lv.90 速度套 攻击力 装备分数 88->98 速度 15->18",
+                    _SAMPLE_WEAPON_CARD,
+                    (
+                        "Lv.85 -> Lv.90 速度套 攻击力 500 525 速度 15->18 暴击率 10% 12% "
+                        "暴击伤害 14% 17% 攻击力 8% 9% 装备分数 88->98"
+                    ),
                 ],
                 ("wyvern", "Helmet"): [
-                    "Lv.85 -> Lv.90 速度套 生命值 装备分数 87->97 速度 13->16",
+                    (
+                        "Lv.85 -> Lv.90 速度套 生命值 2,700 2,835 速度 13->16 暴击率 10% 12% "
+                        "暴击伤害 14% 17% 攻击力 8% 9% 装备分数 87->97"
+                    ),
                 ],
             },
             essence_by_hunt={"wyvern": 2000},
@@ -820,6 +854,7 @@ class TestReforgeRunner(unittest.TestCase):
             "set": "CounterSet",
             "gear": "Ring",
             "main": "HealthPercent",
+            "main_value": 60,
             "es_before": 87.0,
             "reforged_es": 98.0,
             "spd_before": 0,
@@ -828,9 +863,14 @@ class TestReforgeRunner(unittest.TestCase):
             "substats": [
                 {"type": "EffectResistancePercent", "value": 25, "rolls": 4},
                 {"type": "DefensePercent", "value": 12, "rolls": 2},
+                {"type": "Health", "value": 180, "rolls": 1},
+                {"type": "EffectivenessPercent", "value": 8, "rolls": 1},
             ],
         }
-        card = "Lv.85 -> Lv.90 生命值 25% 装备分数 87->98"
+        card = (
+            "Lv.85 -> Lv.90 生命值 60% 65% 效果抗性 25% 30% 防御力 12% 15% "
+            "生命值 180 230 效果命中 8% 9% 装备分数 87->98"
+        )
         drv = FakeReforgeDriver(
             cards_by_hunt_slot={("banshee", "Ring"): [card]},
             essence_by_hunt={"banshee": 1200},
@@ -885,6 +925,119 @@ class TestReforgeRunner(unittest.TestCase):
             (1197, 107),
         ]
         self.assertEqual(reset_taps, expected_reset_seq)
+
+    def test_page_guard_blocks_lobby_and_1800_daily_reset_checkin(self) -> None:
+        # 1) 纯顶栏在页校验：必须同时含「钢铁工坊」与「重铸装备」
+        self.assertEqual(rr.verify_reforge_page_header("钢铁工坊 重铸装备"), (True, []))
+        ok_only_ws, miss_ws = rr.verify_reforge_page_header("钢铁工坊 制作装备")
+        self.assertFalse(ok_only_ws)
+        self.assertEqual(miss_ws, ["重铸装备"])
+        ok_lobby, miss_lobby = rr.verify_reforge_page_header("大厅 每日签到 18:00 重置")
+        self.assertFalse(ok_lobby)
+        self.assertEqual(miss_lobby, ["钢铁工坊", "重铸装备"])
+
+        # 2) 启动时已在签到弹窗/大厅 -> 立刻 Fail-Closed 熔断，严格 0 点击
+        t1 = self._sample_target("rf-pg-1", "wyvern")
+        drv_lobby = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): [_SAMPLE_WEAPON_CARD]},
+            essence_by_hunt={"wyvern": 1200},
+            header_text="每日签到 领取奖励",
+        )
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_l:
+            rr.ReforgeStateMachine([t1], drv_lobby, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(ctx_l.exception.code, "PAGE_GUARD_FAILED")
+        self.assertEqual(drv_lobby.taps, [])
+
+        # 3) 批次中途遭遇 18:00 跨日重置弹签到切回大厅：第 1 件完成，第 2 件找装前立即熔断不盲点
+        t2 = self._sample_target("rf-pg-2", "wyvern")
+        t2["must_tokens"] = ["速度套", "18"]
+        t2["substats"][0]["value"] = 15
+        drv_reset = FakeReforgeDriver(
+            cards_by_hunt_slot={
+                ("wyvern", "Weapon"): [
+                    _SAMPLE_WEAPON_CARD,
+                    (
+                        "Lv.85 -> Lv.90 速度套 攻击力 500 525 速度 15->18 暴击率 10% 12% "
+                        "暴击伤害 14% 17% 攻击力 8% 9% 装备分数 88->98"
+                    ),
+                ],
+            },
+            essence_by_hunt={"wyvern": 2000},
+            gold=5000000,
+            header_sequence=["钢铁工坊 重铸装备", "大厅 每日签到奖励"],
+        )
+        sm_reset = rr.ReforgeStateMachine([t1, t2], drv_reset, dry_run=False, poll_interval_s=0.0)
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_r:
+            sm_reset.run()
+        self.assertEqual(ctx_r.exception.code, "PAGE_GUARD_FAILED")
+        self.assertEqual(len(sm_reset.executed), 1)
+        self.assertEqual(sm_reset.executed[0]["id"], "rf-pg-1")
+        self.assertFalse(any(lbl == "confirm:rf-pg-2" for _, lbl in drv_reset.taps))
+
+    def test_confirm_popup_full_verification_strict_4of4_and_forbidden_words(self) -> None:
+        target = self._sample_target("rf-full-chk", "wyvern")
+        prev = rr.parse_reforge_preview(_SAMPLE_WEAPON_CARD)
+        valid_popup = (
+            "重铸后的装备无法恢复 只能重铸1次 速度套 道具等级 85 90 "
+            "攻击力 500 525 速度 14 17 暴击率 10% 12% 暴击伤害 14% 17% 攻击力 8% 9% 装备分数 86 96"
+        )
+        ok_res = rr.verify_confirm_popup(valid_popup, target, prev)
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(len(ok_res["matched_substats"]), 4)
+        self.assertEqual(ok_res["missing_substats"], [])
+
+        # 1) 四大禁词（出售/萃取/删除/天空石）任一出现必拦截并点取消
+        for bad_kw in ("出售", "萃取", "删除", "天空石"):
+            bad_popup = f"{valid_popup} {bad_kw}"
+            chk_bad = rr.verify_confirm_popup(bad_popup, target, prev)
+            self.assertFalse(chk_bad["ok"])
+            self.assertIn(bad_kw, chk_bad["forbidden_hits"])
+            drv_kw = FakeReforgeDriver(
+                cards_by_hunt_slot={("wyvern", "Weapon"): [_SAMPLE_WEAPON_CARD]},
+                essence_by_hunt={"wyvern": 1200},
+                popup_override=bad_popup,
+            )
+            with self.assertRaises(rr.ReforgeSafetyError) as ctx_kw:
+                rr.ReforgeStateMachine([target], drv_kw, dry_run=False, poll_interval_s=0.0).run()
+            self.assertEqual(ctx_kw.exception.code, "CONFIRM_POPUP_MISMATCH")
+            self.assertIn(rr.REFORGE_COORDS["cancel_btn"], [xy for xy, _ in drv_kw.taps])
+            self.assertNotIn(rr.REFORGE_COORDS["confirm_btn"], [xy for xy, _ in drv_kw.taps])
+
+        # 2) 主属性数值不符（500 -> 450）必拦截
+        bad_main_popup = valid_popup.replace("攻击力 500 525", "攻击力 450 475")
+        chk_main = rr.verify_confirm_popup(bad_main_popup, target, prev)
+        self.assertFalse(chk_main["ok"])
+        self.assertFalse(chk_main["ok_main"])
+
+        # 3) 仅命中 3/4 副属性（第 4 条攻击力 8% 改为 7%）严禁放宽，必拦截并点取消
+        partial_3of4_popup = valid_popup.replace("攻击力 8% 9%", "攻击力 7% 8%")
+        chk_3of4 = rr.verify_confirm_popup(partial_3of4_popup, target, prev)
+        self.assertFalse(chk_3of4["ok"])
+        self.assertFalse(chk_3of4["ok_substats"])
+        self.assertEqual(len(chk_3of4["matched_substats"]), 3)
+        self.assertEqual(chk_3of4["missing_substats"], ["攻击力:8%"])
+        drv_3of4 = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): [_SAMPLE_WEAPON_CARD]},
+            essence_by_hunt={"wyvern": 1200},
+            popup_override=partial_3of4_popup,
+        )
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_34:
+            rr.ReforgeStateMachine([target], drv_3of4, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(ctx_34.exception.code, "CONFIRM_POPUP_MISMATCH")
+        self.assertIn(rr.REFORGE_COORDS["cancel_btn"], [xy for xy, _ in drv_3of4.taps])
+        self.assertNotIn(rr.REFORGE_COORDS["confirm_btn"], [xy for xy, _ in drv_3of4.taps])
+
+        # 4) 目标计划缺少 4 条副属性（仅 2 条）严禁放宽，必拒收
+        incomplete_target = dict(target, substats=target["substats"][:2])
+        chk_inc = rr.verify_confirm_popup(valid_popup, incomplete_target, prev)
+        self.assertFalse(chk_inc["ok"])
+        self.assertFalse(chk_inc["ok_substats"])
+
+        # 5) 缺少 Lv85->90 跃迁必拒收
+        no_lv_popup = valid_popup.replace("道具等级 85 90", "道具等级 88 90")
+        chk_lv = rr.verify_confirm_popup(no_lv_popup, target, prev)
+        self.assertFalse(chk_lv["ok"])
+        self.assertFalse(chk_lv["ok_level"])
 
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("reforge_runner.py", "test_reforge_runner.py"):

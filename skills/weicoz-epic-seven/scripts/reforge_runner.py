@@ -33,7 +33,9 @@ SLOT_GLOW_Y_RANGE: tuple[int, int] = (172, 180)
 SLOT_GLOW_HALF_WIDTH: int = 20
 SLOT_GLOW_BLUE_THRESHOLD: float = 85.0
 DISCRIMINATIVE_SPEED_MIN: float = 5.0
+PAGE_GUARD_REQUIRED_KEYWORDS: tuple[str, ...] = ("钢铁工坊", "重铸装备")
 CONFIRM_POPUP_KEYWORD: str = "只能重铸1次"
+CONFIRM_POPUP_FORBIDDEN_KEYWORDS: tuple[str, ...] = ("出售", "萃取", "删除", "天空石")
 DONE_POPUP_KEYWORD: str = "完成重铸"
 
 # 1280x720 国际服简体中文钢铁工坊无损重铸实机标定坐标
@@ -74,6 +76,7 @@ REFORGE_COORDS: dict[str, Any] = {
     "grid_xs": (950, 1040, 1130, 1220),
     "grid_ys": (230, 355),
     "grid_swipe_down": (1085, 430, 1085, 210, 350),
+    "header_roi": (0, 0, 520, 90),
     "preview_roi": (240, 420, 800, 670),
     "essence_roi": (950, 570, 1220, 630),
     "gold_roi": (680, 10, 960, 50),
@@ -234,6 +237,117 @@ def _token_in_text(token: str, raw_text: str, compact_text: str) -> bool:
     suffix = r"(?![\d%％])" if tok[-1].isdigit() else ""
     pat = re.compile(f"{prefix}{esc}{suffix}")
     return bool(pat.search(raw_norm) or pat.search(compact_norm))
+
+
+def _stat_pair_in_text(ui_name: str, val_tok: str, raw_text: str, compact_text: str) -> bool:
+    """校验「官方中文属性名 + 对应数值」在弹窗/预览文本中成对命中（兼容可选跳数括号与分隔符）。"""
+    name_clean = _compact_text(ui_name)
+    val_clean = _strip_thousand_commas(_compact_text(val_tok))
+    if not name_clean or not val_clean:
+        return False
+    raw_norm = _strip_thousand_commas(raw_text)
+    compact_norm = _strip_thousand_commas(compact_text)
+    val_esc = re.escape(val_clean).replace(r"\%", r"[%％]").replace("％", r"[%％]")
+    val_suffix = r"(?![\d%％])" if val_clean[-1].isdigit() else ""
+    pat_raw = re.compile(
+        f"{re.escape(name_clean)}(?:\\s*[（(]\\s*\\d\\s*[)）])?[\\s|｜:：+]*{val_esc}{val_suffix}"
+    )
+    pat_compact = re.compile(
+        f"{re.escape(name_clean)}(?:[（(]\\d[)）])?[|｜:：+]*{val_esc}{val_suffix}"
+    )
+    return bool(pat_raw.search(raw_norm) or pat_compact.search(compact_norm))
+
+
+def verify_reforge_page_header(text: str) -> tuple[bool, list[str]]:
+    """在页守卫校验：顶栏 OCR 必须同时包含「钢铁工坊」与「重铸装备」，防跨日重置大厅/签到弹窗盲点。"""
+    compact = _compact_text(text)
+    missing = [kw for kw in PAGE_GUARD_REQUIRED_KEYWORDS if kw not in compact]
+    return len(missing) == 0, missing
+
+
+def verify_confirm_popup(
+    popup_raw: str,
+    target: dict[str, Any],
+    preview: dict[str, Any],
+) -> dict[str, Any]:
+    """最终确认弹窗严格全量识图核验：关键词、禁词、Lv85->90、主属名值、4/4 副属名值与预览一致。"""
+    raw = str(popup_raw or "").strip()
+    compact = _compact_text(raw)
+
+    ok_kw = CONFIRM_POPUP_KEYWORD in compact
+    forbidden_hits = [kw for kw in CONFIRM_POPUP_FORBIDDEN_KEYWORDS if kw in compact]
+    ok_no_forbidden = len(forbidden_hits) == 0
+
+    m_lv = _LEVEL_ARROW_RE.search(raw) or _LEVEL_ARROW_RE.search(compact)
+    lv_before = int(m_lv.group(1)) if m_lv else None
+    lv_after = int(m_lv.group(2)) if m_lv else None
+    ok_level = lv_before == 85 and lv_after == 90
+
+    main_type = str(target.get("main", "") or "").strip()
+    main_ui_name = STAT_UI_ZH.get(main_type, main_type if main_type in _UI_STAT_VALUES else "")
+    main_val_tok = _format_ui_stat_value(main_type, target.get("main_value"))
+    ok_main = bool(main_ui_name and main_val_tok) and _stat_pair_in_text(
+        main_ui_name, main_val_tok, raw, compact
+    )
+
+    valid_subs = [
+        s for s in (target.get("substats") or [])
+        if isinstance(s, dict) and str(s.get("type", "") or "").strip()
+    ]
+    matched_substats: list[str] = []
+    missing_substats: list[str] = []
+    for sub in valid_subs:
+        st = str(sub.get("type", "") or "").strip()
+        sub_ui_name = STAT_UI_ZH.get(st, st if st in _UI_STAT_VALUES else "")
+        sub_val_tok = _format_ui_stat_value(st, sub.get("value"))
+        pair_label = f"{sub_ui_name or st}:{sub_val_tok or '?'}"
+        if sub_ui_name and sub_val_tok and _stat_pair_in_text(sub_ui_name, sub_val_tok, raw, compact):
+            matched_substats.append(pair_label)
+        else:
+            missing_substats.append(pair_label)
+    ok_substats = len(valid_subs) == 4 and len(matched_substats) == 4 and len(missing_substats) == 0
+
+    ok_tokens = all(
+        _token_in_text(tok, raw, compact) for tok in (target.get("must_tokens") or [])
+    )
+    ok_es = (
+        preview.get("es_after") is None
+        or _token_in_text(str(int(round(float(preview["es_after"])))), raw, compact)
+    )
+    ok_spd = (
+        preview.get("spd_after") is None
+        or _token_in_text(str(int(preview["spd_after"])), raw, compact)
+    )
+
+    passed = (
+        ok_kw
+        and ok_no_forbidden
+        and ok_level
+        and ok_main
+        and ok_substats
+        and ok_tokens
+        and ok_es
+        and ok_spd
+    )
+    return {
+        "ok": passed,
+        "has_keyword": ok_kw,
+        "forbidden_hits": forbidden_hits,
+        "ok_no_forbidden": ok_no_forbidden,
+        "ok_level": ok_level,
+        "level_before": lv_before,
+        "level_after": lv_after,
+        "ok_main": ok_main,
+        "main_expected": f"{main_ui_name}:{main_val_tok}",
+        "ok_substats": ok_substats,
+        "substats_expected_count": len(valid_subs),
+        "matched_substats": matched_substats,
+        "missing_substats": missing_substats,
+        "ok_tokens": ok_tokens,
+        "ok_es": ok_es,
+        "ok_spd": ok_spd,
+        "popup_text": raw,
+    }
 
 
 def _format_ui_stat_value(stat_type: str, value: Any) -> str:
@@ -551,6 +665,7 @@ def _normalize_plan_target(entry: dict[str, Any], idx: int) -> dict[str, Any]:
         "gear": gear,
         "gear_zh": ge.GEAR_ZH.get(gear, gear),
         "main": main_type,
+        "main_value": main_value,
         "es_before": float(entry.get("es_before", 0.0) or 0.0),
         "reforged_es": float(entry.get("reforged_es", 0.0) or 0.0),
         "spd_before": int(entry.get("spd_before", 0) or 0),
@@ -671,6 +786,9 @@ class ReforgeDriver(Protocol):
     ) -> None:
         ...
 
+    def read_header_text(self) -> str:
+        ...
+
     def read_preview_text(self) -> str:
         ...
 
@@ -767,6 +885,9 @@ class AdbReforgeDriver:
             return str(self._ocr_fn(self._frame_path, roi) or "").strip()
         engine = be.get_shared_cpu_ocr()
         return engine.recognize_gray_roi(be._crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
+
+    def read_header_text(self) -> str:
+        return self._ocr_roi(REFORGE_COORDS["header_roi"])
 
     def read_preview_text(self) -> str:
         return self._ocr_roi(REFORGE_COORDS["preview_roi"])
@@ -884,6 +1005,26 @@ class ReforgeStateMachine:
         if not self._passes_value_gate(preview.get("es_after"), preview.get("spd_after")):
             return False
         return True
+
+    def _assert_on_reforge_page(self, context_label: str = "") -> None:
+        """在页守卫：每件装备开始找装前核对顶栏含「钢铁工坊」与「重铸装备」，否则 Fail-Closed 熔断。"""
+        assert self.driver is not None
+        self.driver.refresh_frame()
+        read_hdr = getattr(self.driver, "read_header_text", None)
+        if not callable(read_hdr):
+            raise ReforgeSafetyError(
+                "PAGE_GUARD_FAILED",
+                "驱动缺少顶栏 OCR 能力 read_header_text()，拒绝在未确认重铸页状态时盲点",
+                {"context": context_label},
+            )
+        header_raw = str(read_hdr() or "").strip()
+        ok, missing = verify_reforge_page_header(header_raw)
+        if not ok:
+            raise ReforgeSafetyError(
+                "PAGE_GUARD_FAILED",
+                f"当前不在钢铁工坊重铸页（顶栏缺少 {missing}，实读 '{header_raw}'），已 Fail-Closed 熔断禁止盲点",
+                {"context": context_label, "missing": missing, "header_text": header_raw},
+            )
 
     def _select_slot_tab_idempotent(self, target_slot: str) -> bool:
         """部位栏幂等切换：仅当当前蓝光激活部位 != 目标部位时点击，防重复点击反选关闭。"""
@@ -1061,34 +1202,15 @@ class ReforgeStateMachine:
         assert self.driver is not None
         gold_before = parse_gold_amount(self.driver.read_gold_text())
         self._safe_tap(REFORGE_COORDS["reforge_btn"], wait_s=0.6, label=f"reforge:{target['id']}")
-        self.driver.refresh_frame()
+        confirm_shot = self.driver.refresh_frame()
         popup_raw = self.driver.read_popup_text()
-        popup_compact = _compact_text(popup_raw)
-        ok_kw = CONFIRM_POPUP_KEYWORD in popup_compact
-        ok_tokens = all(
-            _token_in_text(tok, popup_raw, popup_compact) for tok in target.get("must_tokens", [])
-        )
-        ok_es = (
-            preview["es_after"] is None
-            or _token_in_text(str(int(round(preview["es_after"]))), popup_raw, popup_compact)
-        )
-        ok_spd = (
-            preview["spd_after"] is None
-            or _token_in_text(str(int(preview["spd_after"])), popup_raw, popup_compact)
-        )
-        if not (ok_kw and ok_tokens and ok_es and ok_spd):
+        chk = verify_confirm_popup(popup_raw, target, preview)
+        if not chk["ok"]:
             self._safe_tap(REFORGE_COORDS["cancel_btn"], wait_s=0.4, label=f"cancel_mismatch:{target['id']}")
             raise ReforgeSafetyError(
                 "CONFIRM_POPUP_MISMATCH",
-                f"目标 {target['id']} 重铸二次确认弹窗与预览不一致，已点击取消中止",
-                {
-                    "id": target["id"],
-                    "has_keyword": ok_kw,
-                    "ok_tokens": ok_tokens,
-                    "ok_es": ok_es,
-                    "ok_spd": ok_spd,
-                    "popup_text": popup_raw,
-                },
+                f"目标 {target['id']} 重铸最终确认弹窗全量核验未通过，已点击取消中止",
+                {"id": target["id"], "confirm_frame": confirm_shot, **chk},
             )
         self._safe_tap(REFORGE_COORDS["confirm_btn"], wait_s=0.8, label=f"confirm:{target['id']}")
         done_ok = False
@@ -1228,6 +1350,7 @@ class ReforgeStateMachine:
             ):
                 self.skipped_value.append(target)
                 continue
+            self._assert_on_reforge_page(target["id"])
             hunts_to_try = [target["hunt"]]
             if target["fallback_hunt"] and target["fallback_hunt"] not in hunts_to_try:
                 hunts_to_try.append(target["fallback_hunt"])
@@ -1256,7 +1379,9 @@ class ReforgeStateMachine:
             if not matched and not saw_reserve_low:
                 self.skipped_not_found.append({"id": target["id"], "hunts_tried": hunts_to_try})
 
-        self._reset_reforge_filter()
+        if self._filter_dirty:
+            self._assert_on_reforge_page("batch_reset")
+            self._reset_reforge_filter()
         rep = self._build_report("completed")
         self.persist_audit(rep)
         return rep
