@@ -171,6 +171,53 @@ class TestVaultMover(unittest.TestCase):
         self.assertEqual(ns.cmd, "vault-move")
         self.assertEqual(ns.limit, 15)
 
+    def test_audit_regressions_p1_3_p1_4_p2_1(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # P1-3: heroes 为空但保管箱装备含 ingameEquippedId -> 严格排除
+            exp_p = os.path.join(td, "vault_eq.json")
+            item_eq = {
+                "id": "veq-1",
+                "set": "SpeedSet",
+                "gear": "Weapon",
+                "rank": "Epic",
+                "level": 88,
+                "enhance": 0,
+                "storage": True,
+                "ingameEquippedId": "hero-999",
+                "main": {"type": "Attack", "value": 100},
+                "substats": [
+                    {"type": "Speed", "value": 5, "rolls": 1},
+                    {"type": "AttackPercent", "value": 8, "rolls": 1},
+                    {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                    {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+                ],
+            }
+            with open(exp_p, "w", encoding="utf-8") as f:
+                json.dump({"heroes": [], "items": [item_eq]}, f)
+            plan = vm.plan_vault_moves_from_export(exp_p, limit=20)
+            self.assertEqual(plan["selected_count"], 0)
+
+            # P2-1: 列表形式 tap_coords 越界或重复坐标均必抛 CONFIG_ERROR
+            for bad_coords in ([(1280, 220)], [(-1, 220)], [(186, 720)], [(186, 220), (186, 220)]):
+                with self.assertRaises(vm.VaultMoveSafetyError) as ctx_c:
+                    vm.VaultMoverStateMachine(plan, tap_coords=bad_coords, dry_run=True)
+                self.assertEqual(ctx_c.exception.code, "CONFIG_ERROR")
+
+            # P1-4: CLI 前置熔断保底落盘 aborted 审计报告
+            ab_log = os.path.join(td, "vault_pre_abort.json")
+            cli_path = os.path.join(SCRIPT_DIR, "e7_cli.py")
+            proc = subprocess.run(
+                [sys.executable, cli_path, "vault-move", "--export", exp_p, "--limit", "25", "--audit-log", ab_log, "--dry-run"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(os.path.isfile(ab_log))
+            self.assertTrue(os.path.isfile(os.path.join(td, "vault_pre_abort.md")))
+            with open(ab_log, encoding="utf-8") as f:
+                ab_data = json.load(f)
+            self.assertEqual(ab_data["status"], "aborted")
+            self.assertEqual(ab_data["error"]["code"], "BATCH_LIMIT_VIOLATION")
+
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("vault_mover.py", "test_vault_mover.py"):
             path = os.path.join(SCRIPT_DIR, fname)

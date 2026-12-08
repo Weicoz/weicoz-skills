@@ -158,7 +158,19 @@ def select_batch_candidates(
     if not isinstance(items, list):
         raise BatchSelectorSafetyError("CONFIG_ERROR", "导出 JSON 缺少合法 items 列表")
 
-    hero_ids = {str(h.get("id", "")) for h in heroes if isinstance(h, dict) and h.get("id") is not None}
+    equipped_ids: set[str] = set()
+    for h in heroes:
+        if not isinstance(h, dict):
+            continue
+        eq = h.get("equipment")
+        if isinstance(eq, dict):
+            for gear_item in eq.values():
+                if isinstance(gear_item, dict) and gear_item.get("id") is not None:
+                    equipped_ids.add(str(gear_item["id"]))
+        elif isinstance(eq, list):
+            for gear_item in eq:
+                if isinstance(gear_item, dict) and gear_item.get("id") is not None:
+                    equipped_ids.add(str(gear_item["id"]))
     rules_obj = rules if rules is not None else ge.load_gear_rules()
     prof = (
         ge.AccountProfile.for_stage(stage, rules=rules_obj)
@@ -169,7 +181,11 @@ def select_batch_candidates(
 
     pool: list[dict[str, Any]] = []
     for it in items:
-        if str(it.get("ingameEquippedId", "")) in hero_ids:
+        if (
+            bool(str(it.get("equippedByName") or "").strip())
+            or bool(str(it.get("ingameEquippedId") or "").strip())
+            or (str(it.get("id") or "") in equipped_ids)
+        ):
             continue
         rank = str(it.get("rank", "") or "")
         if rank not in ("Epic", "Heroic"):
@@ -261,9 +277,37 @@ def select_batch_candidates(
     }
 
 
+def _find_adjacent_stat_span(
+    text: str,
+    stat_type: str,
+    value: float | None,
+    used_spans: list[tuple[int, int]],
+) -> tuple[int, int] | None:
+    """按「属性中文名 + 紧邻精确数字边界（严格区分有无 %）」匹配单条属性并防重复消费。"""
+    variants = _STAT_OCR_VARIANTS.get(stat_type, (ge.STAT_ZH.get(stat_type, stat_type),))
+    names_pat = "|".join(re.escape(v) for v in variants if v)
+    if not names_pat:
+        return None
+    is_pct = stat_type in _PCT_STATS
+    if value is not None and value > 0:
+        ival = int(round(float(value)))
+        pct_tail = r"\s*[%％]" if is_pct else r"(?!\s*[%％])"
+        pat = re.compile(rf"(?:{names_pat})[\s:+：]*(?<!\d){ival}(?!\d){pct_tail}")
+    else:
+        pct_tail = r"\s*[%％]" if is_pct else r"(?!\s*[%％])"
+        pat = re.compile(rf"(?:{names_pat})(?:[\s:+：]*\d+(?:\.\d+)?{pct_tail})?")
+    for m in pat.finditer(text):
+        s, e = m.span()
+        if any(not (e <= us or s >= ue) for us, ue in used_spans):
+            continue
+        return s, e
+    return None
+
+
 def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tuple[bool, list[str]]:
-    """五元组严格核验（套装 + 部位 + 等级/强化 + 主属 + 副词条数值/ES），任一不符返回 False 及原因。"""
-    compact = _compact(detail_ocr_text)
+    """五元组严格核验（套装 + 部位 + 精确等级/强化 + 主属与副词条邻近精确数值），消除假阳性。"""
+    raw_text = str(detail_ocr_text or "")
+    compact = _compact(raw_text)
     if not compact:
         return False, ["右侧详情卡 OCR 为空"]
     reasons: list[str] = []
@@ -279,29 +323,41 @@ def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tupl
         reasons.append(f"部位不匹配: 预期 {gear_tokens}")
 
     lv = int(target.get("level", 85))
-    enh = int(target.get("enhance", 0))
-    if str(lv) not in compact:
-        reasons.append(f"等级不匹配: 未见 Lv{lv}")
-    if enh > 0 and f"+{enh}" not in compact:
-        reasons.append(f"强化等级不匹配: 未见 +{enh}")
+    if not re.search(rf"(?:Lv\.?\s*|(?<!\d)){lv}(?!\d)", raw_text, re.IGNORECASE):
+        reasons.append(f"等级不匹配: 未见精确 Lv{lv}")
 
+    enh = int(target.get("enhance", 0))
+    has_max_flag = ("最大强化" in compact) or bool(re.search(r"\bMAX\b", raw_text, re.IGNORECASE))
+    if enh == 0:
+        if re.search(r"\+\s*[1-9]\d?", raw_text) or has_max_flag:
+            reasons.append("强化等级冲突: 目标为 +0 但详情卡含已强化标记")
+    else:
+        has_exact_enh = bool(re.search(rf"(?<!\d)\+\s*{enh}(?!\d)", raw_text))
+        if not (has_exact_enh or (enh == 15 and has_max_flag)):
+            reasons.append(f"强化等级不匹配: 未见精确 +{enh}")
+
+    used_spans: list[tuple[int, int]] = []
     main_obj = target.get("main") or {}
-    mt = str(main_obj.get("type", "") if isinstance(main_obj, dict) else main_obj)
-    main_tokens = _STAT_OCR_VARIANTS.get(mt, (ge.STAT_ZH.get(mt, mt),))
-    if not any(_compact(tok) in compact for tok in main_tokens if tok):
-        reasons.append(f"主属性不匹配: 预期 {main_tokens}")
+    if isinstance(main_obj, dict):
+        mt = str(main_obj.get("type", ""))
+        mv = float(main_obj.get("value", 0) or 0)
+    else:
+        mt = str(main_obj)
+        mv = 0.0
+    main_span = _find_adjacent_stat_span(raw_text, mt, mv if mv > 0 else None, used_spans)
+    if main_span is None:
+        reasons.append(f"主属性不匹配: 预期 {ge.STAT_ZH.get(mt, mt)}" + (f" {int(round(mv))}" if mv > 0 else ""))
+    else:
+        used_spans.append(main_span)
 
     subs = list(target.get("substats") or [])
     matched_subs = 0
     for s in subs:
         st_type = str(s.get("type", ""))
-        val = int(round(float(s.get("value", 0))))
-        pct = "%" if st_type in _PCT_STATS else ""
-        val_tok = f"{val}{pct}"
-        st_variants = _STAT_OCR_VARIANTS.get(st_type, (ge.STAT_ZH.get(st_type, st_type),))
-        has_val = val_tok in compact or (pct == "%" and f"{val}％" in compact)
-        has_name = any(_compact(v) in compact for v in st_variants if v)
-        if has_val and has_name:
+        val = float(s.get("value", 0) or 0)
+        sub_span = _find_adjacent_stat_span(raw_text, st_type, val, used_spans)
+        if sub_span is not None:
+            used_spans.append(sub_span)
             matched_subs += 1
     if subs and matched_subs < len(subs):
         reasons.append(f"副词条不完全匹配: 命中 {matched_subs}/{len(subs)}")
@@ -515,12 +571,22 @@ class BatchSelectorStateMachine:
         self.driver.verify_environment()
 
         remaining = list(planned_cards)
+        prev_detail_compact: str | None = None
         for cell_idx, xy in enumerate(self.grid_cells):
             if not remaining or len(self.selected_cards) >= MAX_BATCH_SLOTS:
                 break
             self._safe_tap(xy, wait_s=0.35, label=f"probe_cell:{cell_idx}")
             self.driver.refresh_frame()
             detail_text = self.driver.read_detail_card_text()
+            cur_compact = _compact(detail_text)
+            if not cur_compact or (prev_detail_compact is not None and cur_compact == prev_detail_compact):
+                self.rejected_cells.append({
+                    "cell_index": cell_idx,
+                    "xy": list(xy),
+                    "reasons": ["空槽位或详情卡未变化（残留详情保护）"],
+                })
+                continue
+            prev_detail_compact = cur_compact
             matched_idx: int | None = None
             last_reasons: list[str] = []
             for idx, cand in enumerate(remaining):
@@ -625,6 +691,8 @@ def run_select_batch(args: Any) -> int:
     audit_log = str(getattr(args, "audit_log", "") or "").strip()
     wave_label = str(getattr(args, "wave_label", "") or "").strip()
     out_registry = str(getattr(args, "out_registry", "") or "").strip()
+    sm: BatchSelectorStateMachine | None = None
+    t0 = time.monotonic()
     try:
         rules_path = str(getattr(args, "rules", "") or "").strip() or None
         rules = ge.load_gear_rules(rules_path) if rules_path else ge.load_gear_rules()
@@ -658,7 +726,48 @@ def run_select_batch(args: Any) -> int:
             out_dir=out_dir,
         )
         report = sm.run()
-    except (BatchSelectorSafetyError, be.BatchEnhanceSafetyError, ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+    except (
+        BatchSelectorSafetyError,
+        be.BatchEnhanceSafetyError,
+        ValueError,
+        FileNotFoundError,
+        json.JSONDecodeError,
+        RuntimeError,
+    ) as exc:
+        if sm is None or sm.last_audit_files is None:
+            paths = be.resolve_audit_paths(audit_log=audit_log, out_dir=out_dir)
+            if paths is not None:
+                err_obj = {
+                    "code": getattr(exc, "code", type(exc).__name__),
+                    "message": str(exc),
+                    "details": dict(getattr(exc, "details", {}) or {}),
+                }
+                fallback = (
+                    sm._build_report("aborted", list(sm.selected_cards), error=err_obj)
+                    if sm is not None
+                    else {
+                        "schema_version": AUDIT_SCHEMA_VERSION,
+                        "rule_version": ge.RULE_VERSION,
+                        "timestamp_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "duration_s": round(max(0.0, time.monotonic() - t0), 2),
+                        "wave_label": wave_label,
+                        "mode": "dry-run" if dry_run else "execute",
+                        "status": "aborted",
+                        "account_stage": str(getattr(args, "stage", "") or "mid_late"),
+                        "location": str(getattr(args, "location", "bag") or "bag"),
+                        "filter_mode": str(getattr(args, "mode", "all") or "all"),
+                        "pool_scanned": 0,
+                        "eligible_total": 0,
+                        "selected_count": 0,
+                        "rejected_count": 0,
+                        "out_registry": out_registry,
+                        "cards": [],
+                        "plan_rows": [],
+                        "rejected_cells": [],
+                        "error": err_obj,
+                    }
+                )
+                write_selector_audit_report(fallback, paths[0], paths[1])
         print(f"错误：{exc}", file=sys.stderr)
         return 2
     if getattr(args, "json_out", False):

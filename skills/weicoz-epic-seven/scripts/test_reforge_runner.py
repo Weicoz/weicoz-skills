@@ -35,6 +35,7 @@ class FakeReforgeDriver:
         done_text: str = "完成重铸",
         gold_delta: int = rr.REFORGE_GOLD_COST,
         essence_delta: int = rr.REFORGE_ESSENCE_COST,
+        essence_text_override: dict[str, str] | None = None,
     ) -> None:
         self.cards_by_hunt_slot = cards_by_hunt_slot
         self.essence_by_hunt = dict(essence_by_hunt)
@@ -43,6 +44,7 @@ class FakeReforgeDriver:
         self.done_text = done_text
         self.gold_delta = gold_delta
         self.essence_delta = essence_delta
+        self.essence_text_override = dict(essence_text_override or {})
         self.current_hunt = "wyvern"
         self.current_slot = "Weapon"
         self.current_grid_idx = 0
@@ -92,6 +94,8 @@ class FakeReforgeDriver:
         return ""
 
     def read_essence_text(self) -> str:
+        if self.current_hunt in self.essence_text_override:
+            return self.essence_text_override[self.current_hunt]
         return f"{self.essence_by_hunt.get(self.current_hunt, 0)} / 200"
 
     def read_gold_text(self) -> str:
@@ -143,13 +147,13 @@ class TestReforgeRunner(unittest.TestCase):
         t1 = self._sample_target("rf-manifest", "wyvern")
         t2 = self._sample_target("rf-reserve", "caides")
         t2["set"] = "PenetrationSet"
-        t2["must_tokens"] = ["穿透套"]
+        t2["must_tokens"] = ["穿透套", "攻击力"]
         preview_t1 = "Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"
         drv = FakeReforgeDriver(
             cards_by_hunt_slot={
                 ("wyvern", "Weapon"): ["Lv.85 -> Lv.90 暴击套 装备分数 72->80 速度 6->7"],
                 ("manifest", "Weapon"): [preview_t1],
-                ("caides", "Weapon"): ["Lv.85 -> Lv.90 穿透套 装备分数 85->95 速度 12->15"],
+                ("caides", "Weapon"): ["Lv.85 -> Lv.90 穿透套 攻击力 装备分数 85->95 速度 12->15"],
             },
             essence_by_hunt={"wyvern": 1000, "manifest": 900, "caides": 500},
             gold=2000000,
@@ -250,6 +254,90 @@ class TestReforgeRunner(unittest.TestCase):
         ns = e7_cli.build_parser().parse_args(["reforge", "--export", "x.json", "--min-es", "94", "--dry-run"])
         self.assertEqual(ns.cmd, "reforge")
         self.assertEqual(ns.min_es, 94.0)
+
+    def test_audit_regressions_p0_p1_p2(self) -> None:
+        # P0-1: 精髓消耗误读 550/20 必抛 PARSE_ERROR 且绝不点击确认
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_cost:
+            rr.parse_essence_stock("550/20")
+        self.assertEqual(ctx_cost.exception.code, "PARSE_ERROR")
+        t1 = self._sample_target("rf-p01", "wyvern")
+        drv_p01 = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): ["Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"]},
+            essence_by_hunt={"wyvern": 550},
+            essence_text_override={"wyvern": "550/20"},
+        )
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_p01:
+            rr.ReforgeStateMachine([t1], drv_p01, min_essence_reserve=400, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(ctx_p01.exception.code, "PARSE_ERROR")
+        self.assertNotIn(rr.REFORGE_COORDS["confirm_btn"], [xy for xy, _ in drv_p01.taps])
+
+        # P1-1: NaN/Inf/bool 阈值与预留线拒收 + 构造后属性篡改拦截
+        for bad_es, bad_spd in ((float("nan"), 15), (float("inf"), 15), (93.0, float("nan"))):
+            with self.assertRaises(rr.ReforgeSafetyError) as ctx_nan:
+                rr.validate_reforge_thresholds(bad_es, bad_spd)  # type: ignore[arg-type]
+            self.assertEqual(ctx_nan.exception.code, "THRESHOLD_VIOLATION")
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_res_bool:
+            rr.ReforgeStateMachine([t1], dry_run=True, min_essence_reserve=False)  # type: ignore[arg-type]
+        self.assertEqual(ctx_res_bool.exception.code, "THRESHOLD_VIOLATION")
+        sm_tamper = rr.ReforgeStateMachine([t1], dry_run=True)
+        sm_tamper.min_reforged_es = 60.0
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_tamp:
+            sm_tamper._passes_value_gate(96.0, 17)
+        self.assertEqual(ctx_tamp.exception.code, "THRESHOLD_VIOLATION")
+
+        # P1-2: 空 must_tokens 拒收、850/900 误命中拒收、960/170 弹窗数字碰撞拒收
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_tok:
+            rr._normalize_plan_target({"hunt": "wyvern", "gear": "Weapon"}, 0)
+        self.assertEqual(ctx_tok.exception.code, "PLAN_CONFLICT")
+        for bad_preview in ("装备分数 850 攻击 900 速度 14->17", "装备分数 85->90 速度 14->17", "Lv.85 速度套 装备分数 90"):
+            with self.assertRaises(rr.ReforgeSafetyError) as ctx_850:
+                rr.parse_reforge_preview(bad_preview)
+            self.assertEqual(ctx_850.exception.code, "PARSE_ERROR")
+        drv_col = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): ["Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"]},
+            essence_by_hunt={"wyvern": 1000},
+            popup_override="只能重铸1次 速度套 攻击力 装备分数 960 速度 170",
+        )
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_col:
+            rr.ReforgeStateMachine([t1], drv_col, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(ctx_col.exception.code, "CONFIRM_POPUP_MISMATCH")
+        self.assertIn(rr.REFORGE_COORDS["cancel_btn"], [xy for xy, _ in drv_col.taps])
+        self.assertNotIn(rr.REFORGE_COORDS["confirm_btn"], [xy for xy, _ in drv_col.taps])
+
+        # P2-2: 主讨伐精髓不足时仅跳过主讨伐，继续检查 manifest 页签并成功重铸转换装
+        drv_p22 = FakeReforgeDriver(
+            cards_by_hunt_slot={
+                ("wyvern", "Weapon"): [],
+                ("manifest", "Weapon"): ["Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"],
+            },
+            essence_by_hunt={"wyvern": 500, "manifest": 900},
+        )
+        rep_p22 = rr.ReforgeStateMachine(
+            [t1], drv_p22, min_essence_reserve=400, dry_run=False, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_p22["executed_count"], 1)
+        self.assertEqual(rep_p22["executed"][0]["hunt"], "manifest")
+        self.assertEqual(rep_p22["skipped_reserve_count"], 1)
+        self.assertEqual(rep_p22["skipped_reserve"][0]["hunt"], "wyvern")
+
+        # P1-4: CLI 前置熔断保底落盘 aborted 审计报告
+        with tempfile.TemporaryDirectory() as td:
+            exp_p = os.path.join(td, "exp.json")
+            ab_log = os.path.join(td, "pre_abort.json")
+            with open(exp_p, "w", encoding="utf-8") as f:
+                json.dump({"heroes": [], "items": []}, f)
+            cli_path = os.path.join(SCRIPT_DIR, "e7_cli.py")
+            proc = subprocess.run(
+                [sys.executable, cli_path, "reforge", "--export", exp_p, "--min-es", "50", "--audit-log", ab_log, "--dry-run"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(os.path.isfile(ab_log))
+            self.assertTrue(os.path.isfile(os.path.join(td, "pre_abort.md")))
+            with open(ab_log, encoding="utf-8") as f:
+                ab_data = json.load(f)
+            self.assertEqual(ab_data["status"], "aborted")
+            self.assertEqual(ab_data["error"]["code"], "THRESHOLD_VIOLATION")
 
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("reforge_runner.py", "test_reforge_runner.py"):

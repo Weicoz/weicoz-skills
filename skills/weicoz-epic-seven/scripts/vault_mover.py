@@ -106,11 +106,31 @@ def plan_vault_moves_from_export(
     )
 
 
+def _validate_tap_coords(raw_coords: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """校验目标坐标在 1280x720 合法像素范围内且无重复坐标。"""
+    validated: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for pair in raw_coords:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise VaultMoveSafetyError("CONFIG_ERROR", f"非法坐标项 '{pair}'，须为二元组 (x, y)")
+        rx, ry = pair
+        if isinstance(rx, bool) or isinstance(ry, bool):
+            raise VaultMoveSafetyError("CONFIG_ERROR", f"坐标禁止布尔值: {pair}")
+        cx, cy = int(rx), int(ry)
+        if not (0 <= cx < 1280 and 0 <= cy < 720):
+            raise VaultMoveSafetyError("CONFIG_ERROR", f"坐标 ({cx},{cy}) 超出 0..1279 x 0..719 范围")
+        if (cx, cy) in seen:
+            raise VaultMoveSafetyError("CONFIG_ERROR", f"存在重复目标坐标: ({cx},{cy})")
+        seen.add((cx, cy))
+        validated.append((cx, cy))
+    return validated
+
+
 def _parse_tap_coords(raw: str | list[tuple[int, int]] | None) -> list[tuple[int, int]]:
     if not raw:
         return []
     if isinstance(raw, list):
-        return [(int(x), int(y)) for x, y in raw]
+        return _validate_tap_coords(raw)
     coords: list[tuple[int, int]] = []
     for seg in str(raw).split(";"):
         s = seg.strip()
@@ -119,11 +139,8 @@ def _parse_tap_coords(raw: str | list[tuple[int, int]] | None) -> list[tuple[int
         parts = [p.strip() for p in s.split(",")]
         if len(parts) != 2:
             raise VaultMoveSafetyError("CONFIG_ERROR", f"非法坐标项 '{s}'，须为 'x,y'")
-        cx, cy = int(parts[0]), int(parts[1])
-        if not (0 <= cx <= 1280 and 0 <= cy <= 720):
-            raise VaultMoveSafetyError("CONFIG_ERROR", f"坐标 ({cx},{cy}) 超出 1280x720 范围")
-        coords.append((cx, cy))
-    return coords
+        coords.append((int(parts[0]), int(parts[1])))
+    return _validate_tap_coords(coords)
 
 
 class VaultMoverDriver(Protocol):
@@ -225,7 +242,7 @@ class VaultMoverStateMachine:
     ) -> None:
         self.plan = plan
         self.driver = driver
-        self.tap_coords = list(tap_coords or [])
+        self.tap_coords = _validate_tap_coords(list(tap_coords or []))
         self.dry_run = bool(dry_run)
         self.wave_label = str(wave_label or "").strip()
         self.audit_log = str(audit_log or "").strip()
@@ -400,6 +417,8 @@ def run_vault_move(args: Any) -> int:
     out_dir = str(getattr(args, "out_dir", "") or "").strip()
     audit_log = str(getattr(args, "audit_log", "") or "").strip()
     wave_label = str(getattr(args, "wave_label", "") or "").strip()
+    sm: VaultMoverStateMachine | None = None
+    t0 = time.monotonic()
     try:
         rules_path = str(getattr(args, "rules", "") or "").strip() or None
         rules = ge.load_gear_rules(rules_path) if rules_path else ge.load_gear_rules()
@@ -432,7 +451,44 @@ def run_vault_move(args: Any) -> int:
             out_dir=out_dir,
         )
         report = sm.run()
-    except (VaultMoveSafetyError, bs.BatchSelectorSafetyError, ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+    except (
+        VaultMoveSafetyError,
+        bs.BatchSelectorSafetyError,
+        ValueError,
+        FileNotFoundError,
+        json.JSONDecodeError,
+        RuntimeError,
+    ) as exc:
+        if sm is None or sm.last_audit_files is None:
+            paths = be.resolve_audit_paths(audit_log=audit_log, out_dir=out_dir)
+            if paths is not None:
+                err_obj = {
+                    "code": getattr(exc, "code", type(exc).__name__),
+                    "message": str(exc),
+                    "details": dict(getattr(exc, "details", {}) or {}),
+                }
+                fallback = (
+                    sm._build_report("aborted", error=err_obj)
+                    if sm is not None
+                    else {
+                        "schema_version": AUDIT_SCHEMA_VERSION,
+                        "rule_version": ge.RULE_VERSION,
+                        "timestamp_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "duration_s": round(max(0.0, time.monotonic() - t0), 2),
+                        "wave_label": wave_label,
+                        "mode": "dry-run" if dry_run else "execute",
+                        "status": "aborted",
+                        "account_stage": str(getattr(args, "stage", "") or "mid_late"),
+                        "vault_scanned": 0,
+                        "eligible_total": 0,
+                        "planned_count": 0,
+                        "moved_count": 0,
+                        "tap_coords": [],
+                        "items": [],
+                        "error": err_obj,
+                    }
+                )
+                write_vault_audit_report(fallback, paths[0], paths[1])
         print(f"错误：{exc}", file=sys.stderr)
         return 2
     if getattr(args, "json_out", False):
