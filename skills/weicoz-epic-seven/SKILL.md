@@ -1,6 +1,6 @@
 ---
 name: weicoz-epic-seven
-version: 1.5.2
+version: 1.6.0
 description: >-
   《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、14 项机械硬门禁审核、全自动零金币换装与 AES/Fribbels 统一驱动入口：
   以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持 pktmon 代理兼容抓包与完整性门禁、
@@ -9,7 +9,7 @@ description: >-
   用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸、多波次配装编排、透明审核确认与实机全自动换装。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.5.2）
+# 《第七史诗》统一操作与配装决策 SOP（v1.6.0）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 
@@ -26,7 +26,7 @@ description: >-
 | 属性变换石潜能与 Top 改词条清单 | `scripts/e7_cli.py mod` | 区分 Lv90 重铸档与 Lv88/Lv85 未重铸档（均值 0.50、1–6 跳），严守禁洗速度、套装核心定位、扣源词条净收益门槛、已改装重洗门槛与 **库存预留底线 `min_reserve`**（默认留 2、速度留 3，严禁清零），联动 `fribbels_optimize(use_substat_mods=True)` |
 | 声明式多波次配装编排器 | `scripts/e7_cli.py regear-plan` + `scripts/regear_pipeline.py` | 声明式策略 JSON（模板 `references/regear-policy-template.json`）驱动：只读导出禁覆写 `autosave.json` → 波次顺序求解（`prefer_original_if_untouched`/`keep_if_worse`/`exclude_sets`/`pure_bag_only`/`max_item_gs`/0 保管箱/锁定 PvE 零改动断言）→ Phase B 严格后置 12 星座 60 槽祝福高分衣架自动填槽 → Step 6 严格 `totGS>=0` 定位契合变换石筛出 → 自动跑 14 项机械硬门禁，默认 `--dry-run` |
 | 配装 14 项机械硬门禁与透明审核报告 | `scripts/e7_cli.py regear-report` + `scripts/regear_report.py` | 0 Token 秒级执行 14 项机械硬门禁（0 冲突、PvE/3★4★ 保护、波次隔离、暴击/机制红线、主力低级装、高分闲置、Step 6 `KIT_PROTECTED_SOURCES`+`totGS>=0`+源/改/重复校验、保管箱 0 取出/护盾/纯背包隔离、机制套装硬冲突、5 系星座属性与克制暴击、12 星座 60 槽祝福 ES 重算、高分极品流向仓管与主力反降级/残留 Lv85 告警、`verdict=PASS\|NEEDS_FIX` 与 `--strict-exit`），输出 Orca/浏览器双兼容交互式 HTML 审核报告；SOP 见 `references/regear-review-checklist.md` |
-| 实机全自动换装状态机 | `scripts/e7_cli.py equip` + `scripts/equip_runner.py` | 1280×720 简中真机标定与 Wave 1 实测（午时戏水芙兰 5/5 `p0#0`、新月露娜 4/5 `p0#0`、海上幽灵佛里蒂丝 3/4 `p0#0`，全程 0 金币）：英雄页属性/职业/星级内置筛选 + `(970,120,1265,635)` 列表 OCR 与 2–3 字短名未识别行探针回退 + 左上角标题强校验 → 管理装备页六重同屏内置筛选（`set`/`main`/`sub1..sub4` 每次必点 `(450,100)` 关闭、`order_substats_for_sub1` 同桶最小落后智能排 `sub1`）+ 3 页 30 格翻页 + `(20,215,365,560)` 窄 ROI 与 `(220,295,360,445)` 2× 放大留白重扫；三重零风险硬门禁（任一部位失败即重置跳过、确认按钮 0 非零金币硬锁与顶栏 0 消耗核对、每英雄持久化 checkpoint 断点续跑），默认 `--dry-run` |
+| 高性能实机全自动换装状态机 | `scripts/e7_cli.py equip` + `scripts/equip_runner.py` | 1280×720 简中高性能引擎（`nemu_ipc` 11ms 内存直读 + 持久 `adb shell` 36ms 触控 + `ocr_single_line` 10ms 单行区 + 左卡 0.2ms 亮带切行批量 `ocr_lines`）：零惯性 Tap-to-Advance 英雄轮盘（禁滑动，8 行批量 OCR + 底部点卡居中 + `<=3` 字短名探针）→ 状态化六重筛选（同套装跳过、主/副单选自动关闭+视觉关闭等待防竞态、最长公共前缀 `k` + `3->k` 逆序清 `All` 防左移、`best_minimal_subs` 最小副属性子集）；三重零风险硬门禁（任一槽失败重置退出、确认按钮 OCR+金币图标像素双锁 0 金币与确认前后金币差校验、双格式 checkpoint + 分阶段耗时；实机 `Mediator Kawerik` 6/6 槽 `51.43s` / 0 金币），默认 `--dry-run` |
 | 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 区分已穿戴旧 `+15`（零占格衣架默认保留不拆卖）与背包无主低分 `+15`（优先梯次下放，溢出才可选出售）、Lv90 重铸预估、K8 `+15` 保底、`<=Lv84` 旧装全覆盖、`locked`/`l` 锁保护、UI 碰撞告警、未知新套装兜底与 `herodata.json` 时效提醒 |
 | 背包 / 装备保管箱安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 支持 MuMu 12 `nemu_ipc` 共享内存截屏（自动降级 `adb_stream` → `adb_pull`）+ `mCurrentFocus`/`mFocusedApp` 前台校验 + `1280x720` 校验 + 蓝光页签/保管箱视觉熔断 + 复选框二次回读 + `--confirm-xy` 范围校验 + `--stage` 动态读真源，默认 `--dry-run`；清包前须先锁紫+0 绿灯/稀缺边缘/未知新套（详见 `references/invariants-proof-report.md` I8） |
 | 背包内置筛选与详细视图找装 | `scripts/e7_cli.py find-bag` + `scripts/bag_finder.py` | 导出 1280×720 实机标定筛选坐标、详细视图 4×4 网格几何与 `references/stat_icons/*.png` 8 大属性 `17×17` 灰度模板（OpenCV/NumPy/纯标准库 ZNCC，不达阈值 Fail-Closed 返回 `UNKNOWN` 回读右侧中文卡），默认 `--dry-run` |
@@ -70,7 +70,7 @@ python "$CLI" mod --json "<export.json>"
 python "$CLI" audit --json "<export.json>"
 python "$CLI" regear-plan --policy "<policy.json>" --base "<base.json>" --raw "<raw.json>" --dry-run
 python "$CLI" regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --rationales "<rationales.json>" --out-html "<review.html>" --out-audit-json "<audit.json>" --strict-exit
-python "$CLI" equip --base "<base.json>" --plan "<plan.json>" --herodata "<herodata.json>" --locale-zh "<zh.json>" --waves "1" --checkpoint "<equip_ckpt.json>" --dry-run
+python "$CLI" equip --base "<base.json>" --plan "<plan.json>" --raw-export "<raw.json>" --summary "<summary.json>" --waves "Wave1-T0,Wave2-T1" --only "Mediator Kawerik" --checkpoint "<equip_ckpt.json>" --dry-run
 python "$CLI" clean-bag --dry-run
 python "$CLI" clean-vault --dry-run
 python "$CLI" find-bag --set 速度套 --main 速度 --sub 暴击率% --view detail --dry-run

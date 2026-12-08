@@ -136,21 +136,26 @@ def build_parser() -> argparse.ArgumentParser:
     prp.add_argument("--strict-exit", action="store_true", help="执行模式下自检存在 P0/P1 返回非零退出码（1）")
     prp.add_argument("--json-out", action="store_true")
 
-    peq = sub.add_parser("equip", help="实机全自动换装状态机（英雄内置筛选+管理装备六重筛选+三重门禁，默认 --dry-run）")
+    peq = sub.add_parser("equip", help="高性能实机全自动换装状态机（nemu_ipc+持久adb+极速OCR+三重门禁，默认 --dry-run）")
     peq.add_argument("--base", default="", help="改前基准 Fribbels JSON 路径（留空读 E7_EXPORT_JSON）")
     peq.add_argument("--plan", default="", help="改后目标配装方案 Fribbels JSON 路径")
-    peq.add_argument("--raw", default="", help="可选未过滤原始导出 JSON（补充英雄星级与装备元数据）")
+    peq.add_argument("--raw-export", dest="raw_export", default="", help="可选未过滤原始导出 JSON（反算最小副属性集与星级）")
+    peq.add_argument("--raw", default="", help="--raw-export 别名")
+    peq.add_argument("--summary", default="", help="可选配装汇总 JSON（按 optimized_heroes/blessing 波次顺序驱动）")
     peq.add_argument("--herodata", default="", help="可选 Fribbels herodata.json 路径（解析属性/职业筛选）")
     peq.add_argument("--locale-zh", default="", help="可选官方简体中文英雄译名表 JSON 路径")
-    peq.add_argument("--fribbels-dir", default="", help="可选 Fribbels 安装目录（自动加载简体中文译名）")
-    peq.add_argument("--waves", default="", help="可选波次过滤（如 '1,2' 或 'Wave 1'）")
-    peq.add_argument("--checkpoint", default="", help="断点续跑 checkpoint JSON 路径（每完成 1 人自动落盘）")
+    peq.add_argument("--fribbels-dir", default="", help="可选 Fribbels 安装目录（自动探测 herodata 与简体中文译名）")
+    peq.add_argument("--waves", default="", help="可选波次过滤（如 'Wave1-T0,Wave2-T1' 或 '1,2'）")
+    peq.add_argument("--only", default="", help="可选仅执行指定英雄（逗号分隔，支持英文或简中名）")
+    peq.add_argument("--checkpoint", default="", help="断点续跑 checkpoint JSON 路径（兼容 v31 与 v1.5 格式）")
     peq.add_argument(
         "--allow-paid-gold",
         action="store_true",
         default=False,
-        help="显式允许消耗金币换装（默认 False，严格 0 金币硬锁）",
+        help="显式允许消耗金币换装（默认 False，严格 OCR+像素双锁 0 金币硬锁）",
     )
+    peq.add_argument("--nemu-folder", default="", help="可选 MuMu 12/15 安装目录（留空自动探测或读 E7_NEMU_FOLDER）")
+    peq.add_argument("--nemu-instance-id", default="", help="可选 MuMu 实例号（默认 0 或读 E7_NEMU_INSTANCE_ID）")
     for f in ("--adb", "--serial", "--out-dir", "--audit-log", "--wave-label"):
         peq.add_argument(f, default="")
     peq.add_argument("--dry-run", action="store_true")

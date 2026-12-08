@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""skills/weicoz-epic-seven/scripts/equip_runner.py 完整离线回归单测。"""
+"""skills/weicoz-epic-seven/scripts/equip_runner.py v1.6.0 完整离线回归单测。"""
 from __future__ import annotations
 
 import json
@@ -33,6 +33,7 @@ def _make_item(
 ) -> dict[str, Any]:
     return {
         "id": item_id,
+        "ingameId": item_id,
         "gear": gear,
         "set": set_name,
         "rank": "Epic",
@@ -70,36 +71,16 @@ def _make_savior_adin_fixture() -> tuple[dict[str, Any], dict[str, Any], dict[st
     )
     base_data = {
         "heroes": [
-            {
-                "id": "h-adin",
-                "name": "Savior Adin",
-                "stars": 6,
-                "equipment": {"Weapon": old_w},
-            },
-            {
-                "id": "h-zio",
-                "name": "Zio",
-                "stars": 6,
-                "equipment": {},
-            },
+            {"id": "h-adin", "name": "Savior Adin", "stars": 6, "equipment": {"Weapon": old_w}},
+            {"id": "h-zio", "name": "Zio", "stars": 6, "equipment": {}},
         ],
         "items": [old_w, new_w, new_h],
     }
     plan_data = {
         "hero_waves": {"Savior Adin": 1, "Zio": 2},
         "heroes": [
-            {
-                "id": "h-adin",
-                "name": "Savior Adin",
-                "stars": 6,
-                "equipment": {"Weapon": new_w, "Helmet": new_h},
-            },
-            {
-                "id": "h-zio",
-                "name": "Zio",
-                "stars": 6,
-                "equipment": {"Weapon": new_w},
-            },
+            {"id": "h-adin", "name": "Savior Adin", "stars": 6, "equipment": {"Weapon": new_w, "Helmet": new_h}},
+            {"id": "h-zio", "name": "Zio", "stars": 6, "equipment": {"Weapon": new_w}},
         ],
         "items": [old_w, new_w, new_h],
     }
@@ -107,15 +88,12 @@ def _make_savior_adin_fixture() -> tuple[dict[str, Any], dict[str, Any], dict[st
         "Savior Adin": {"attribute": "light", "role": "assassin", "rarity": 3},
         "Zio": {"attribute": "dark", "role": "mage", "rarity": 5},
     }
-    locale_zh = {
-        "Savior Adin": "救援者艾庭",
-        "Zio": "智武",
-    }
+    locale_zh = {"Savior Adin": "救援者艾庭", "Zio": "智武"}
     return base_data, plan_data, herodata, locale_zh
 
 
 class FakeEquipDriver:
-    """离线可编程换装驱动桩，精确记录每次点击与 2x 重扫调用。"""
+    """离线可编程换装驱动桩，精确记录每次点击、滑动、金币像素告警与 2x 重扫调用。"""
 
     def __init__(
         self,
@@ -126,6 +104,8 @@ class FakeEquipDriver:
         rescan_texts: list[str] | None = None,
         confirm_texts: list[str] | None = None,
         gold_texts: list[str] | None = None,
+        coin_alerts: list[bool] | None = None,
+        popup_check_texts: list[str] | None = None,
     ) -> None:
         self.taps: list[tuple[tuple[int, int], str]] = []
         self.swipes: list[tuple[tuple[int, int], tuple[int, int], str]] = []
@@ -138,6 +118,8 @@ class FakeEquipDriver:
         self._rescan_texts = list(rescan_texts or [])
         self._confirm_texts = list(confirm_texts or [])
         self._gold_texts = list(gold_texts or [])
+        self._coin_alerts = list(coin_alerts or [])
+        self._popup_checks = list(popup_check_texts or [])
 
     def verify_environment(self) -> None:
         self.env_verified = True
@@ -146,23 +128,21 @@ class FakeEquipDriver:
         self.refresh_count += 1
         return f"fake_frame_{self.refresh_count}.png"
 
-    def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
         self.taps.append((xy, label))
 
     def swipe(
         self,
         start_xy: tuple[int, int],
         end_xy: tuple[int, int],
-        duration_ms: int = 350,
-        wait_s: float = 0.5,
+        duration_ms: int = 300,
+        wait_s: float = 0.25,
         label: str = "",
     ) -> None:
         self.swipes.append((start_xy, end_xy, label))
 
     def read_hero_list_entries(self) -> list[dict[str, Any]]:
-        if self._hero_entries:
-            return self._hero_entries.pop(0)
-        return []
+        return self._hero_entries.pop(0) if self._hero_entries else []
 
     def read_hero_title_text(self) -> str:
         return self._hero_titles.pop(0) if self._hero_titles else ""
@@ -177,23 +157,40 @@ class FakeEquipDriver:
     def read_confirm_button_text(self) -> str:
         return self._confirm_texts.pop(0) if self._confirm_texts else ""
 
+    def has_confirm_gold_coin(self) -> bool:
+        return self._coin_alerts.pop(0) if self._coin_alerts else False
+
     def read_gold_text(self) -> str:
         return self._gold_texts.pop(0) if self._gold_texts else ""
 
+    def read_stat_popup_check_text(self) -> str:
+        return self._popup_checks.pop(0) if self._popup_checks else "15 15 15"
+
 
 class TestEquipRunner(unittest.TestCase):
-    def test_dry_run_zero_taps_and_cli_smoke(self) -> None:
+    def test_dry_run_zero_taps_and_cli_smoke_with_summary_and_only(self) -> None:
         base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
+        summary_data = {
+            "optimized_heroes": [
+                {"hero": "Zio", "wave": "Wave2-T1"},
+                {"hero": "Savior Adin", "wave": "Wave1-T0"},
+            ],
+            "blessing_filled_mules": [],
+        }
         tasks = er.build_equip_plan(
-            base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="1"
+            base_data,
+            plan_data,
+            summary_data=summary_data,
+            herodata=herodata,
+            locale_zh=locale_zh,
+            waves="Wave1-T0,Wave2-T1",
+            only="Savior Adin",
         )
         self.assertEqual(len(tasks), 1)
         self.assertEqual(tasks[0]["hero_name"], "Savior Adin")
         self.assertEqual(tasks[0]["name_zh"], "救援者艾庭")
-        self.assertEqual(tasks[0]["attribute"], "light")
-        self.assertEqual(tasks[0]["role"], "assassin")
-        self.assertEqual(tasks[0]["grade"], "6")
-        self.assertEqual([c["slot"] for c in tasks[0]["changes"]], ["Weapon", "Helmet"])
+        self.assertEqual(tasks[0]["wave"], "Wave1-T0")
+        self.assertTrue(tasks[0]["changes"][0]["minimal_subs"])
 
         driver = FakeEquipDriver()
         sm = er.EquipStateMachine(driver, tasks, dry_run=True)
@@ -203,22 +200,31 @@ class TestEquipRunner(unittest.TestCase):
         self.assertFalse(driver.env_verified)
         self.assertEqual(len(driver.taps), 0)
 
-        # --dry-run 下显式尝试 _safe_tap 也必须触发 DRY_RUN_VIOLATION
         with self.assertRaises(er.EquipSafetyError) as ctx:
             sm._safe_tap((100, 100), "forbidden_dry_run_tap")
         self.assertEqual(ctx.exception.code, "DRY_RUN_VIOLATION")
 
-        # 解析器默认 allow_paid_gold=False + 子进程 CLI 烟测
-        ns = e7_cli.build_parser().parse_args(["equip", "--base", "a.json", "--plan", "b.json"])
+        ns = e7_cli.build_parser().parse_args(
+            ["equip", "--base", "a.json", "--plan", "b.json", "--raw-export", "r.json", "--only", "Zio"]
+        )
         self.assertFalse(ns.allow_paid_gold)
         self.assertFalse(ns.execute)
+        self.assertEqual(ns.raw_export, "r.json")
+        self.assertEqual(ns.only, "Zio")
 
         with tempfile.TemporaryDirectory() as td:
             bp = os.path.join(td, "base.json")
             pp = os.path.join(td, "plan.json")
+            sp = os.path.join(td, "summary.json")
             hp = os.path.join(td, "herodata.json")
             lp = os.path.join(td, "zh.json")
-            for p, obj in ((bp, base_data), (pp, plan_data), (hp, herodata), (lp, locale_zh)):
+            for p, obj in (
+                (bp, base_data),
+                (pp, plan_data),
+                (sp, summary_data),
+                (hp, herodata),
+                (lp, locale_zh),
+            ):
                 with open(p, "w", encoding="utf-8") as f:
                     json.dump(obj, f, ensure_ascii=False)
             cli_path = os.path.join(SCRIPT_DIR, "e7_cli.py")
@@ -231,12 +237,14 @@ class TestEquipRunner(unittest.TestCase):
                     bp,
                     "--plan",
                     pp,
+                    "--summary",
+                    sp,
                     "--herodata",
                     hp,
                     "--locale-zh",
                     lp,
                     "--waves",
-                    "1",
+                    "Wave1-T0",
                     "--json-out",
                 ],
                 capture_output=True,
@@ -251,465 +259,343 @@ class TestEquipRunner(unittest.TestCase):
             self.assertEqual(out["total_heroes"], 1)
             self.assertEqual(out["heroes"][0]["name_zh"], "救援者艾庭")
 
-    def test_hero_filter_set_all_reset_and_2x_rescan_end_to_end(self) -> None:
-        base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
-        tasks = er.build_equip_plan(
-            base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="1"
-        )
-        # Weapon 首扫漏读单位数「速度 4」与「暴击伤害 7%」，触发 (220,295,360,445) 2x 放大重扫补齐
-        weapon_card_initial = "速度套装\n攻击力 525\n速度\n攻击力 18%\n暴击率 12%\n暴击伤害"
-        weapon_rescan_2x = "4\n18%\n12%\n7%"
-        helmet_card_full = "暴击套装\n生命值 2,835\n速度 14\n攻击力 16%\n暴击率 10%\n暴击伤害 15%"
-
-        driver = FakeEquipDriver(
-            hero_entries_by_seq=[[{"text": "Lv60 救援者艾庭", "xy": (1110, 195)}]],
-            hero_titles=["救援者艾庭"],
-            gear_cards=[weapon_card_initial, helmet_card_full],
-            rescan_texts=[weapon_rescan_2x],
-            confirm_texts=["更换装备"],
-            gold_texts=["12,345,678", "12,345,678"],
-        )
-        with tempfile.TemporaryDirectory() as td:
-            ck_path = os.path.join(td, "ckpt.json")
-            sm = er.EquipStateMachine(
-                driver,
-                tasks,
-                dry_run=False,
-                allow_paid_gold=False,
-                checkpoint_path=ck_path,
-                tap_wait_s=0.0,
-            )
-            res = sm.run()
-            self.assertEqual(res["status"], "COMPLETED")
-            self.assertEqual(res["completed_count"], 1)
-            self.assertEqual(driver.rescan_calls, 1)
-            self.assertEqual(res["completed"][0]["gold_spent"], 0)
-            self.assertEqual(res["completed"][0]["slot_results"][0]["rescans"], 1)
-
-            # 1) 验证英雄页内置筛选精确坐标序列
-            tap_xys = [xy for xy, _ in driver.taps]
-            tap_labels = [lb for _, lb in driver.taps]
-            expected_hero_seq = [
-                (1148, 92),  # 筛选抽屉开
-                (472, 201),  # 属性 All
-                (743, 201),  # 属性 light
-                (471, 296),  # 职业 All
-                (676, 296),  # 职业 assassin
-                (472, 390),  # 级别 All
-                (542, 390),  # 级别 6
-                (1148, 92),  # 筛选抽屉关
-                (1110, 195),  # 列表选中救援者艾庭
-                (42, 172),  # 装备页签
-                (575, 638),  # 管理装备
-            ]
-            self.assertEqual(tap_xys[: len(expected_hero_seq)], expected_hero_seq)
-
-            # 2) 验证每个部位切换套装时都强制先点 All (179,166)，再点目标套装，再点安全空白区 (450,100) 关闭
-            set_open_indices = [i for i, lb in enumerate(tap_labels) if lb == "filter_set_open"]
-            self.assertEqual(len(set_open_indices), 2)
-            # Slot 1: SpeedSet (528, 272)
-            i0 = set_open_indices[0]
-            self.assertEqual(
-                tap_xys[i0 : i0 + 4],
-                [(795, 166), (179, 166), (528, 272), (450, 100)],
-            )
-            # Slot 2: CriticalSet (228, 325)
-            i1 = set_open_indices[1]
-            self.assertEqual(
-                tap_xys[i1 : i1 + 4],
-                [(795, 166), (179, 166), (228, 325), (450, 100)],
-            )
-
-            # 验证每个主/副属性筛选后均固定追加关闭点击 (450,100)
-            for close_label in (
-                "filter_set_close",
-                "filter_main_close",
-                "filter_sub1_close",
-                "filter_sub2_close",
-                "filter_sub3_close",
-                "filter_sub4_close",
-            ):
-                hits = [xy for xy, lb in driver.taps if lb == close_label]
-                self.assertEqual(len(hits), 2, msg=f"缺少关闭点击 {close_label}")
-                self.assertTrue(all(xy == (450, 100) for xy in hits))
-
-            # 3) 验证排序、更换装备、确认、退出管理装备坐标
-            self.assertIn((1160, 104), tap_xys)
-            self.assertIn((1017, 392), tap_xys)
-            self.assertIn((1136, 670), tap_xys)
-            self.assertIn((769, 529), tap_xys)
-            self.assertEqual(tap_xys[-1], (28, 35))
-
-            # 4) 验证 checkpoint 已落盘
-            ck_saved = er.load_checkpoint(ck_path)
-            self.assertIn("h-adin", ck_saved["completed_heroes"])
-            self.assertIn("Savior Adin", ck_saved["completed_names"])
-
-    def test_verify_gear_card_rescan_multiset_prevents_double_borrow(self) -> None:
-        item = _make_item(
-            "dup-sub",
-            "Weapon",
-            "SpeedSet",
-            "Attack",
-            525,
-            [("Speed", 8), ("AttackPercent", 8), ("HealthPercent", 8), ("DefensePercent", 12)],
-        )
-        # 首扫只读出 AttackPercent 8% 与 DefensePercent 12%，缺 Speed 8 与 HealthPercent 8%
-        card = "速度套装\n攻击力 525\n速度\n攻击力 8%\n生命值\n防御力 12%"
-        # 重扫结果仅含一个 8% 和一个 8，合法对应
-        ok_v = er.verify_gear_card(card, item, rescan_text="8\n8%\n8%\n12%")
-        self.assertTrue(ok_v["matched"])
-        # 重扫结果若只有单个 8%（已被首扫 AttackPercent 8% 占用），不得重复借给 HealthPercent 8%
-        bad_v = er.verify_gear_card(card, item, rescan_text="8\n8%\n12%")
-        self.assertFalse(bad_v["matched"])
-        self.assertIn("生命值:8%", bad_v["missing_substats"])
-
-    def test_single_slot_failure_triggers_atomic_reset_rollback(self) -> None:
-        base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
-        tasks = er.build_equip_plan(
-            base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="1"
-        )
-        weapon_ok = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
-        wrong_helmet = "暴击套装\n生命值 2,835\n速度 5\n攻击力 6%\n防御力 8%\n效果命中 7%"
-        driver = FakeEquipDriver(
-            hero_entries_by_seq=[[{"text": "救援者艾庭", "xy": (1110, 195)}]],
-            hero_titles=["救援者艾庭"],
-            gear_cards=[weapon_ok, wrong_helmet, wrong_helmet, wrong_helmet],
-            rescan_texts=["5\n6%\n8%\n7%"] * 3,
-        )
-        with tempfile.TemporaryDirectory() as td:
-            ck_path = os.path.join(td, "ckpt.json")
-            sm = er.EquipStateMachine(
-                driver, tasks, dry_run=False, checkpoint_path=ck_path, tap_wait_s=0.0
-            )
-            res = sm.run()
-            self.assertEqual(res["completed_count"], 0)
-            self.assertEqual(res["skipped_incomplete_count"], 1)
-            self.assertTrue(res["skipped_incomplete"][0]["rolled_back"])
-            self.assertEqual(res["skipped_incomplete"][0]["failed_slot"], "Helmet")
-
-            tap_xys = [xy for xy, _ in driver.taps]
-            self.assertIn((415, 670), tap_xys)  # 必须点击重置 (415,670)
-            self.assertIn((28, 35), tap_xys)  # 必须退出管理装备
-            self.assertNotIn((1136, 670), tap_xys)  # 绝不点更换装备
-            self.assertNotIn((769, 529), tap_xys)  # 绝不点确认
-            ck_saved = er.load_checkpoint(ck_path)
-            self.assertEqual(ck_saved["completed_heroes"], [])
-
-    def test_nonzero_gold_confirm_triggers_cancel_and_fail_closed_abort(self) -> None:
-        base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
-        tasks = er.build_equip_plan(base_data, plan_data, herodata=herodata, locale_zh=locale_zh)
-        self.assertEqual(len(tasks), 2)
-        weapon_ok = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
-        helmet_ok = "暴击套装\n生命值 2,835\n速度 14\n攻击力 16%\n暴击率 10%\n暴击伤害 15%"
-
-        driver = FakeEquipDriver(
-            hero_entries_by_seq=[[{"text": "救援者艾庭", "xy": (1110, 195)}]],
-            hero_titles=["救援者艾庭"],
-            gear_cards=[weapon_ok, helmet_ok],
-            confirm_texts=["更换装备 50,000"],
-            gold_texts=["10,000,000"],
-        )
-        sm = er.EquipStateMachine(driver, tasks, dry_run=False, allow_paid_gold=False, tap_wait_s=0.0)
-        with self.assertRaises(er.EquipSafetyError) as ctx:
-            sm.run()
-        self.assertEqual(ctx.exception.code, "PAID_GOLD_BLOCKED")
-        tap_xys = [xy for xy, _ in driver.taps]
-        self.assertIn((1136, 670), tap_xys)  # 点了更换装备唤起确认框
-        self.assertIn((532, 528), tap_xys)  # 检测到非零金币立即点取消 (532,528)
-        self.assertNotIn((769, 529), tap_xys)  # 严格 0 次确认点击
-        # 立即熔断全批次：第 2 名英雄 Zio 从未被搜索
-        self.assertFalse(any("dark" in lb for _, lb in driver.taps))
-
-        # 若显式 allow_paid_gold=True，应允许带金币文案通过验证；但出现禁词依然拦截
-        self.assertTrue(er.verify_confirm_equip_button("更换装备 50,000", allow_paid_gold=True)["ok"])
-        self.assertTrue(er.verify_confirm_equip_button("更换装备 0", allow_paid_gold=False)["ok"])
-        self.assertFalse(er.verify_confirm_equip_button("出售 更换装备", allow_paid_gold=True)["ok"])
-
-    def test_post_confirm_gold_drop_triggers_fail_closed_abort(self) -> None:
-        base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
-        tasks = er.build_equip_plan(base_data, plan_data, herodata=herodata, locale_zh=locale_zh)
-        weapon_ok = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
-        helmet_ok = "暴击套装\n生命值 2,835\n速度 14\n攻击力 16%\n暴击率 10%\n暴击伤害 15%"
-        driver = FakeEquipDriver(
-            hero_entries_by_seq=[[{"text": "救援者艾庭", "xy": (1110, 195)}]],
-            hero_titles=["救援者艾庭"],
-            gear_cards=[weapon_ok, helmet_ok],
-            confirm_texts=["更换装备"],
-            gold_texts=["10,000,000", "9,950,000"],
-        )
-        sm = er.EquipStateMachine(driver, tasks, dry_run=False, allow_paid_gold=False, tap_wait_s=0.0)
-        with self.assertRaises(er.EquipSafetyError) as ctx:
-            sm.run()
-        self.assertEqual(ctx.exception.code, "GOLD_SPENT_DETECTED")
-        self.assertFalse(any("dark" in lb for _, lb in driver.taps))
-
-    def test_checkpoint_resume_skips_completed_hero(self) -> None:
-        base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
-        tasks = er.build_equip_plan(base_data, plan_data, herodata=herodata, locale_zh=locale_zh)
-        self.assertEqual(len(tasks), 2)
-        weapon_ok = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
-
-        with tempfile.TemporaryDirectory() as td:
-            ck_path = os.path.join(td, "resume_ckpt.json")
-            er.save_checkpoint(
-                ck_path,
-                {
-                    "completed_heroes": ["h-adin"],
-                    "completed_names": ["Savior Adin"],
-                    "skipped_heroes": [],
-                    "records": [],
-                },
-            )
-            driver = FakeEquipDriver(
-                hero_entries_by_seq=[[{"text": "Lv60 智武", "xy": (1110, 295)}]],
-                hero_titles=["智武"],
-                gear_cards=[weapon_ok],
-                confirm_texts=["更换装备"],
-                gold_texts=["8,000,000", "8,000,000"],
-            )
-            sm = er.EquipStateMachine(
-                driver, tasks, dry_run=False, checkpoint_path=ck_path, tap_wait_s=0.0
-            )
-            res = sm.run()
-            self.assertEqual(res["skipped_from_checkpoint"], 1)
-            self.assertEqual(res["completed_count"], 1)
-            self.assertEqual(res["completed"][0]["hero_name"], "Zio")
-            # 确认没有给已完成英雄 Savior Adin 点过光系/刺客筛选
-            self.assertFalse(any("hero_attr:light" in lb for _, lb in driver.taps))
-            self.assertTrue(any("hero_attr:dark" in lb for _, lb in driver.taps))
-            self.assertTrue(any("hero_class:mage" in lb for _, lb in driver.taps))
-            ck_after = er.load_checkpoint(ck_path)
-            self.assertIn("h-zio", ck_after["completed_heroes"])
-
-    def test_adb_driver_rescan_substats_2x_uses_calibrated_roi_and_2x_padding(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            captured_dims: list[tuple[int, int]] = []
-
-            def fake_ocr(_path: str, roi: tuple[int, int, int, int]) -> str:
-                captured_dims.append((roi[2] - roi[0], roi[3] - roi[1]))
-                return "4\n18%\n12%\n7%"
-
-            drv = er.AdbEquipDriver(serial="fake:1", out_dir=td, ocr_fn=fake_ocr)
-            drv._frame_path = os.path.join(td, "dummy.png")
-            drv._gray_cache = [[128] * 1280 for _ in range(720)]
-            txt = drv.rescan_substats_2x()
-            self.assertEqual(txt, "4\n18%\n12%\n7%")
-            # ROI (220,295,360,445) -> 140x150 -> 2x + 2*12 pad = 304x324
-            self.assertEqual(captured_dims, [(140 * 2 + 24, 150 * 2 + 24)])
-
-    def test_order_substats_for_sub1_picks_min_ahead_and_excludes_storage(self) -> None:
+    def test_best_minimal_subs_chooses_single_or_multi_and_excludes_storage(self) -> None:
         target = _make_item(
-            "tgt",
+            "tgt-kw",
             "Weapon",
             "SpeedSet",
             "Attack",
-            525,
+            515,
             [
-                ("Speed", 12),
-                ("AttackPercent", 15),
-                ("CriticalHitChancePercent", 11),
-                ("CriticalHitDamagePercent", 22),
+                ("HealthPercent", 30),
+                ("AttackPercent", 14),
+                ("Speed", 9),
+                ("CriticalHitChancePercent", 6),
             ],
         )
-        # 同桶非保管箱竞品：2 件 Speed 更高、1 件 AttackPercent 更高、0 件 CriticalHitDamagePercent 更高
-        peer1 = _make_item(
+        # 仅 2 件非保管箱 Speed 武器 HP%>=30，而其余 3 个词条各有 5+ 件更高 -> 仅需 1 项 HealthPercent 即落第 1 行
+        p1 = _make_item(
             "p1",
             "Weapon",
             "SpeedSet",
             "Attack",
-            525,
-            [
-                ("Speed", 18),
-                ("AttackPercent", 20),
-                ("CriticalHitChancePercent", 15),
-                ("CriticalHitDamagePercent", 14),
-            ],
+            515,
+            [("HealthPercent", 33), ("AttackPercent", 22), ("Speed", 15), ("CriticalHitChancePercent", 14)],
         )
-        peer2 = _make_item(
+        p2 = _make_item(
             "p2",
             "Weapon",
             "SpeedSet",
             "Attack",
-            525,
-            [
-                ("Speed", 15),
-                ("AttackPercent", 10),
-                ("CriticalHitChancePercent", 14),
-                ("CriticalHitDamagePercent", 19),
-            ],
+            475,
+            [("HealthPercent", 32), ("AttackPercent", 21), ("Speed", 14), ("CriticalHitChancePercent", 13)],
         )
-        # 保管箱装备（storage=True）即使 CD 更高也不得计入同桶
-        vault_peer = _make_item(
-            "vp",
-            "Weapon",
-            "SpeedSet",
-            "Attack",
-            525,
-            [
-                ("Speed", 20),
-                ("AttackPercent", 30),
-                ("CriticalHitChancePercent", 20),
-                ("CriticalHitDamagePercent", 35),
-            ],
-        )
-        vault_peer["storage"] = True
-        # 不同套装（不入同桶）
-        other_set = _make_item(
-            "os",
-            "Weapon",
-            "CriticalSet",
-            "Attack",
-            525,
-            [
-                ("Speed", 25),
-                ("AttackPercent", 35),
-                ("CriticalHitChancePercent", 25),
-                ("CriticalHitDamagePercent", 40),
-            ],
-        )
-
-        ordered = er.order_substats_for_sub1(target, [target, peer1, peer2, vault_peer, other_set])
-        # CriticalHitDamagePercent 落后数=0 最优，必须排第 1 位（sub1）
-        self.assertEqual(ordered[0]["type"], "CriticalHitDamagePercent")
-
-        # 并列落后数=0 时，优先 Speed；若无 Speed 并列则按数值降序
-        tie_item = _make_item(
-            "tie",
-            "Helmet",
-            "SpeedSet",
-            "Health",
-            2835,
-            [
-                ("AttackPercent", 24),
-                ("CriticalHitDamagePercent", 28),
-                ("Speed", 15),
-                ("CriticalHitChancePercent", 12),
-            ],
-        )
-        tie_ordered = er.order_substats_for_sub1(tie_item, [tie_item])
-        self.assertEqual(tie_ordered[0]["type"], "Speed")
-        self.assertEqual(
-            [s["type"] for s in tie_ordered[1:]],
-            ["CriticalHitDamagePercent", "AttackPercent", "CriticalHitChancePercent"],
-        )
-
-    def test_every_main_and_sub_filter_closes_popup_at_450_100(self) -> None:
-        item = er._normalize_target_item(
-            "Necklace",
+        other_high = [
             _make_item(
-                "nk-1",
-                "Necklace",
+                f"oh-{i}",
+                "Weapon",
                 "SpeedSet",
-                "CriticalHitDamagePercent",
-                70,
-                [
-                    ("Speed", 16),
-                    ("AttackPercent", 18),
-                    ("CriticalHitChancePercent", 12),
-                    ("HealthPercent", 8),
-                ],
+                "Attack",
+                525,
+                [("AttackPercent", 25), ("Speed", 16), ("CriticalHitChancePercent", 15), ("DefensePercent", 10)],
+            )
+            for i in range(6)
+        ]
+        # 保管箱里堆 10 件 HP%=40 武器，不得影响非保管箱统计
+        vault_peers = []
+        for idx in range(10):
+            vp = _make_item(f"vp-{idx}", "Weapon", "SpeedSet", "Attack", 525, [("HealthPercent", 40), ("Speed", 20)])
+            vp["storage"] = True
+            vault_peers.append(vp)
+
+        subs_1 = er.best_minimal_subs(target, [target, p1, p2] + other_high + vault_peers)
+        self.assertEqual(subs_1, ["HealthPercent"])
+
+        # 若每个单属性各自有 6+ 件竞品更高，而 (HealthPercent, AttackPercent) 组合仅 0 件竞品 -> 自动扩至 2 项
+        crowded_hp = [
+            _make_item(f"ch-{i}", "Weapon", "SpeedSet", "Attack", 515, [("HealthPercent", 31 + i), ("Speed", 15)])
+            for i in range(6)
+        ]
+        crowded_atk = [
+            _make_item(f"ca-{i}", "Weapon", "SpeedSet", "Attack", 515, [("AttackPercent", 20 + i), ("CriticalHitChancePercent", 15)])
+            for i in range(6)
+        ]
+        subs_2 = er.best_minimal_subs(target, [target] + crowded_hp + crowded_atk)
+        self.assertEqual(len(subs_2), 2)
+        self.assertEqual(set(subs_2), {"HealthPercent", "AttackPercent"})
+
+    def test_stateful_filter_skips_same_set_and_reverse_clears_without_left_shift(self) -> None:
+        # 槽 1：SpeedSet 武器，需要 sub1=Speed, sub2=AttackPercent, sub3=CriticalHitChancePercent
+        w_it = er._normalize_target_item(
+            "Weapon",
+            _make_item(
+                "w1",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("Speed", 16), ("AttackPercent", 18), ("CriticalHitChancePercent", 12), ("HealthPercent", 8)],
             ),
         )
+        w_it["minimal_subs"] = ["Speed", "AttackPercent", "CriticalHitChancePercent"]
+
+        # 槽 2：同为 SpeedSet 的头盔，需要 sub1=Speed, sub2=HealthPercent
+        # 期望：完全跳过 Set 弹窗；保留公共前缀 k=1 (Speed)；严格按 sub3 -> sub2 逆序清 All；再设 sub2=HealthPercent
+        h_it = er._normalize_target_item(
+            "Helmet",
+            _make_item(
+                "h1",
+                "Helmet",
+                "SpeedSet",
+                "Health",
+                2835,
+                [("Speed", 16), ("HealthPercent", 22), ("DefensePercent", 10), ("EffectivenessPercent", 8)],
+            ),
+        )
+        h_it["minimal_subs"] = ["Speed", "HealthPercent"]
+
         driver = FakeEquipDriver()
-        sm = er.EquipStateMachine(driver, [], dry_run=False, tap_wait_s=0.0)
-        sm._apply_slot_filters(item, set_sort=False)
+        sm = er.EquipStateMachine(driver, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        state: dict[str, Any] = {"set": None, "main": None, "subs": [None, None, None, None]}
 
-        labels = [lb for _, lb in driver.taps]
-        xys = [xy for xy, _ in driver.taps]
-        for key in ("set", "main", "sub1", "sub2", "sub3", "sub4"):
-            open_idx = labels.index(f"filter_{key}_open")
-            close_idx = labels.index(f"filter_{key}_close")
-            self.assertGreater(close_idx, open_idx)
-            self.assertEqual(xys[close_idx], (450, 100))
-            if key != "set":
-                # main / sub1..sub4 为 open -> 选属性 -> close(450,100) 三连击
-                self.assertEqual(close_idx - open_idx, 2)
+        sm._apply_slot_filters(w_it, state, force_tab_reset=True)
+        taps_after_slot1 = len(driver.taps)
+        labels_s1 = [lb for _, lb in driver.taps]
+        self.assertIn("filter_set_open", labels_s1)
+        self.assertIn("filter_set_close", labels_s1)
+        # 单选主/副属性弹窗自动关闭，正常情况不发多余 (450, 100) 关闭点击
+        self.assertFalse(any(lb.endswith("_fallback_close") for lb in labels_s1))
 
-    def test_short_name_hero_unrecognized_row_probe_fallback(self) -> None:
-        self.assertEqual(er.HERO_FILTER_COORDS["hero_list_roi"], (970, 120, 1265, 635))
-        self.assertEqual(er.HERO_FILTER_COORDS["hero_list_probe_ys"], (263, 325, 387, 447, 507, 567, 145, 204))
+        sm._apply_slot_filters(h_it, state, force_tab_reset=False)
+        labels_s2 = [lb for _, lb in driver.taps[taps_after_slot1:]]
+        # 连续槽位套装不变，必须完全跳过套装弹窗
+        self.assertNotIn("filter_set_open", labels_s2)
+        # 公共前缀 sub1=Speed 不得被清或重设
+        self.assertNotIn("filter_sub1_clear_open", labels_s2)
+        self.assertNotIn("filter_sub1_open", labels_s2)
+        # 严格 3->k 逆序清空：sub3 必须在 sub2 之前清空，再正序设置 sub2=HealthPercent
+        i_c3 = labels_s2.index("filter_sub3_clear_all")
+        i_c2 = labels_s2.index("filter_sub2_clear_all")
+        i_s2 = labels_s2.index("filter_sub2:HealthPercent")
+        self.assertLess(i_c3, i_c2)
+        self.assertLess(i_c2, i_s2)
+        self.assertEqual(state["subs"], ["Speed", "HealthPercent", None, None])
+
+    def test_bright_band_splitter_and_fast_card_verifier_with_2x_and_no_item_card(self) -> None:
+        # 构造 1280x720 纯 Python RGB 假图（在 y=242..545 放置 7 条亮文字带）
+        img = [[(10, 10, 10) for _ in range(400)] for _ in range(600)]
+        band_ys = (275, 325, 355, 385, 415, 445, 485)
+        for by in band_ys:
+            for dy in range(12):
+                for x in range(55, 160):
+                    img[by + dy][x] = (230, 230, 230)
+        bands = er.find_card_rows(img)
+        self.assertEqual(len(bands), 7)
+
+        item = _make_item(
+            "kw-w",
+            "Weapon",
+            "SpeedSet",
+            "Attack",
+            515,
+            [("HealthPercent", 30), ("AttackPercent", 14), ("Speed", 9), ("CriticalHitChancePercent", 6)],
+        )
+
+        # 1) 英雄面板关键字（战斗力/夹攻率）立判 no_item_card
+        ok_h, miss_h, _ = er.verify_left_card_fast(
+            img,
+            item,
+            ocr_lines_fn=lambda crops: [
+                "战斗力", "79141", "攻击力", "1598", "防御力", "967",
+                "生命值", "17977", "速度", "140", "夹攻率", "3.0%", "没有套装效果",
+            ],
+        )
+        self.assertFalse(ok_h)
+        self.assertEqual(miss_h, ["no_item_card"])
+
+        # 2) 首扫漏读 1 个单位数（暴击率 6% 漏读），触发 2x 放大批量重扫恢复命中
+        calls = {"n": 0}
+
+        def ocr_lines_with_retry(crops: list[Any]) -> list[str]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [
+                    "攻击力", "515", "生命值", "30%", "攻击力", "14%",
+                    "速度", "9", "暴击率", "", "装备分数", "97", "速度套装(1/4)",
+                ]
+            return ["515", "30%", "14%", "9", "6%", "97"]
+
+        ok_f, miss_f, rescans = er.verify_left_card_fast(img, item, ocr_lines_fn=ocr_lines_with_retry)
+        self.assertTrue(ok_f)
+        self.assertEqual(miss_f, [])
+        self.assertEqual(rescans, 1)
+        self.assertEqual(calls["n"], 2)
+
+    def test_gold_coin_pixel_guard_and_dual_zero_gold_lock(self) -> None:
+        # 50 像素黄橙色金币图标（BGR: B=30, G=180, R=240）必须触发告警
+        coin_crop = [[(30, 180, 240) for _ in range(10)] for _ in range(6)]
+        self.assertTrue(er.has_gold_coin_pixels(coin_crop))
+        clean_crop = [[(90, 160, 80) for _ in range(10)] for _ in range(6)]
+        self.assertFalse(er.has_gold_coin_pixels(clean_crop))
+
+        # 即使 OCR 读出干净「更换装备」，只要金币像素告警为 True 也必须拦截
+        chk = er.verify_confirm_equip_button("更换装备", allow_paid_gold=False, coin_alert=True)
+        self.assertFalse(chk["ok"])
+        self.assertEqual(chk["code"], "PAID_GOLD_BLOCKED")
 
         base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
-        tasks = er.build_equip_plan(
-            base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="2"
-        )
-        self.assertEqual(len(tasks), 1)
-        self.assertEqual(tasks[0]["name_zh"], "智武")
+        tasks = er.build_equip_plan(base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="1")
         weapon_ok = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
-
-        # 右侧列表 OCR 漏检 2 字短名「智武」，仅识别出 y=263 与 y=387 两行其他英雄；
-        # 回退探针必须跳过 ±22px 内的 263 与 387，首个探针点击 (1100, 325+10)=(1100, 335) 并由标题栏确认「智武」
+        helmet_ok = "暴击套装\n生命值 2,835\n速度 14\n攻击力 16%\n暴击率 10%\n暴击伤害 15%"
         driver = FakeEquipDriver(
+            hero_entries_by_seq=[[{"text": "救援者艾庭", "y": 145, "xy": (1100, 155)}]],
+            hero_titles=["救援者艾庭"],
+            gear_cards=[weapon_ok, helmet_ok],
+            confirm_texts=["更换装备"],
+            coin_alerts=[True],
+            gold_texts=["619,695,945"],
+        )
+        sm = er.EquipStateMachine(driver, tasks, dry_run=False, allow_paid_gold=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        with self.assertRaises(er.EquipSafetyError) as ctx:
+            sm.run()
+        self.assertEqual(ctx.exception.code, "PAID_GOLD_BLOCKED")
+        tap_xys = [xy for xy, _ in driver.taps]
+        self.assertIn((532, 528), tap_xys)  # Cancel
+        self.assertIn((415, 670), tap_xys)  # Reset
+        self.assertIn((28, 35), tap_xys)  # Exit
+        self.assertNotIn((769, 529), tap_xys)  # 0 Confirm taps
+
+    def test_tap_to_advance_hero_wheel_zero_swipe_and_short_name_probe(self) -> None:
+        base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
+        # 1) 测试 Tap-to-Advance 翻页（不滑动！点击最底部已填充卡 (1100, 567) 翻至第 2 页命中）
+        tasks_adin = er.build_equip_plan(base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="1")
+        weapon_ok = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
+        helmet_ok = "暴击套装\n生命值 2,835\n速度 14\n攻击力 16%\n暴击率 10%\n暴击伤害 15%"
+        page0_rows = [
+            {"text": "其他角色A", "y": 263, "xy": (1100, 273), "mean": 80.0},
+            {"text": "其他角色B", "y": 567, "xy": (1100, 577), "mean": 82.0},
+        ]
+        page1_rows = [
+            {"text": "救援者艾庭", "y": 325, "xy": (1100, 335), "mean": 85.0},
+        ]
+        driver = FakeEquipDriver(
+            hero_entries_by_seq=[page0_rows, page1_rows],
+            hero_titles=["救援者艾庭"],
+            gear_cards=[weapon_ok, helmet_ok],
+            confirm_texts=["更换装备"],
+            gold_texts=["619,695,945", "619,695,945"],
+        )
+        sm = er.EquipStateMachine(driver, tasks_adin, dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        res = sm.run()
+        self.assertEqual(res["completed_count"], 1)
+        self.assertEqual(len(driver.swipes), 0)  # 英雄轮盘严禁滑动
+        adv_taps = [(xy, lb) for xy, lb in driver.taps if lb.startswith("hero_wheel_advance:")]
+        self.assertEqual(adv_taps, [((1100, 567), "hero_wheel_advance:p0:y567")])
+
+        # 2) <=3 字短名未识别槽位探针回退（跳过 ±22px 已识别行 263/387，命中 325 -> (1100, 335)）
+        tasks_zio = er.build_equip_plan(base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="2")
+        driver_zio = FakeEquipDriver(
             hero_entries_by_seq=[
                 [
-                    {"text": "暗影萝季", "xy": (1100, 273)},
-                    {"text": "深渊优芬妮", "xy": (1100, 397)},
+                    {"text": "暗影萝季", "y": 263, "xy": (1100, 273), "mean": 80.0},
+                    {"text": "", "y": 325, "xy": (1100, 335), "mean": 75.0},
+                    {"text": "深渊优芬妮", "y": 387, "xy": (1100, 397), "mean": 80.0},
                 ]
             ],
             hero_titles=["智武"],
             gear_cards=[weapon_ok],
             confirm_texts=["更换装备"],
-            gold_texts=["9,000,000", "9,000,000"],
+            gold_texts=["619,695,945", "619,695,945"],
         )
-        sm = er.EquipStateMachine(driver, tasks, dry_run=False, tap_wait_s=0.0)
-        res = sm.run()
-        self.assertEqual(res["status"], "COMPLETED")
-        self.assertEqual(res["completed_count"], 1)
-        self.assertTrue(res["completed"][0]["hero_match"]["probe_fallback"])
-        self.assertEqual(res["completed"][0]["hero_match"]["probe_y"], 325)
+        sm_zio = er.EquipStateMachine(driver_zio, tasks_zio, dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        res_zio = sm_zio.run()
+        self.assertEqual(res_zio["completed_count"], 1)
+        self.assertTrue(res_zio["completed"][0]["hero_match"]["probe_fallback"])
+        self.assertEqual(res_zio["completed"][0]["hero_match"]["probe_y"], 325)
 
-        probe_taps = [(xy, lb) for xy, lb in driver.taps if lb.startswith("hero_list_probe:")]
-        self.assertEqual(probe_taps, [((1100, 335), "hero_list_probe:智武:y325")])
-
-    def test_narrow_gear_card_roi_and_3_page_30_cell_pagination(self) -> None:
-        self.assertEqual(er.EQUIP_COORDS["gear_card_roi"], (20, 215, 365, 560))
-        self.assertEqual(er.MAX_GRID_PAGES, 3)
-        self.assertEqual(er.MAX_GRID_CELLS, 30)
-
+    def test_g0_transient_no_item_card_retries_and_finds_g2_target(self) -> None:
         base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
-        tasks = er.build_equip_plan(
-            base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="2"
+        tasks = er.build_equip_plan(base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="2")
+        # g0 首击遇到弹窗刚关闭瞬态返回英雄面板（no_item_card），重击 g0 后显示 g0 竞品，g2 命中目标
+        hero_panel = "战斗力 79141\n夹攻率 3.0%"
+        g0_other = "速度套装\n攻击力 515\n生命值 33%\n效果抗性 16%\n速度 5\n效果命中 16%"
+        g1_other = "速度套装\n攻击力 475\n生命值 32%\n速度 4\n效果抗性 14%\n效果命中 7%"
+        g2_target = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
+        driver = FakeEquipDriver(
+            hero_entries_by_seq=[[{"text": "智武", "y": 145, "xy": (1100, 155)}]],
+            hero_titles=["智武"],
+            gear_cards=[hero_panel, g0_other, g1_other, g2_target],
+            confirm_texts=["更换装备"],
+            gold_texts=["619,695,945", "619,695,945"],
         )
-        # 27 张不同不匹配卡 + 第 28 张（第 3 页 page=2）精确命中
+        sm = er.EquipStateMachine(driver, tasks, dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        res = sm.run()
+        self.assertEqual(res["completed_count"], 1)
+        self.assertEqual(res["completed"][0]["matched"]["Weapon"], "p0#2")
+        self.assertTrue(any(lb.startswith("grid_cell_retry:") for _, lb in driver.taps))
+
+    def test_v31_checkpoint_compatibility_timing_and_atomic_rollback(self) -> None:
+        base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
+        tasks = er.build_equip_plan(base_data, plan_data, herodata=herodata, locale_zh=locale_zh)
+        weapon_ok = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
+
+        with tempfile.TemporaryDirectory() as td:
+            ck_path = os.path.join(td, "v31_ckpt.json")
+            # 写入已有 v31 格式 checkpoint（仅含 completed dict）
+            with open(ck_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "plan": "plan.json",
+                        "completed": {"Savior Adin": {"hero": "Savior Adin", "status": "applied"}},
+                        "failed": {"Zio": {"hero": "Zio", "status": "slot_not_found"}},
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            driver = FakeEquipDriver(
+                hero_entries_by_seq=[[{"text": "智武", "y": 145, "xy": (1100, 155)}]],
+                hero_titles=["智武"],
+                gear_cards=[weapon_ok],
+                confirm_texts=["更换装备"],
+                gold_texts=["619,695,945", "619,695,945"],
+            )
+            sm = er.EquipStateMachine(
+                driver, tasks, dry_run=False, checkpoint_path=ck_path, tap_wait_s=0.0, poll_interval_s=0.0
+            )
+            res = sm.run()
+            self.assertEqual(res["skipped_from_checkpoint"], 1)
+            self.assertEqual(res["completed_count"], 1)
+            rec = res["completed"][0]
+            self.assertEqual(rec["hero"], "Zio")
+            for k in ("select_s", "enter_s", "filter_s", "scan_s", "apply_s", "tiles_checked"):
+                self.assertIn(k, rec["timing"])
+            self.assertIn("elapsed_s", rec)
+
+            saved = er.load_checkpoint(ck_path)
+            self.assertIn("Savior Adin", saved["completed"])
+            self.assertIn("Zio", saved["completed"])
+            self.assertNotIn("Zio", saved["failed"])
+
+        # 验证单槽失败整人重置回滚
         wrong_cards = [
             f"速度套装\n攻击力 525\n速度 {10 + i}\n攻击力 9%\n暴击率 5%\n暴击伤害 6%"
-            for i in range(27)
-        ]
-        target_card = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
-        driver = FakeEquipDriver(
-            hero_entries_by_seq=[[{"text": "智武", "xy": (1100, 155)}]],
-            hero_titles=["智武"],
-            gear_cards=wrong_cards + [target_card],
-            rescan_texts=["9%\n5%\n6%"] * 27,
-            confirm_texts=["更换装备"],
-            gold_texts=["7,000,000", "7,000,000"],
-        )
-        sm = er.EquipStateMachine(driver, tasks, dry_run=False, tap_wait_s=0.0)
-        res = sm.run()
-        self.assertEqual(res["completed_count"], 1)
-        slot_res = res["completed"][0]["slot_results"][0]
-        self.assertEqual(slot_res["page"], 2)
-        self.assertEqual(slot_res["scanned"], 28)
-        self.assertEqual(len(driver.swipes), 2)
-
-        # 全 35 张不匹配时，上限严格封顶 3 页 30 格并触发 Reset (415,670) 回滚
-        too_many_wrong = [
-            f"速度套装\n攻击力 525\n速度 {20 + i}\n攻击力 9%\n暴击率 5%\n暴击伤害 6%"
             for i in range(35)
         ]
-        driver2 = FakeEquipDriver(
-            hero_entries_by_seq=[[{"text": "智武", "xy": (1100, 155)}]],
+        driver_fail = FakeEquipDriver(
+            hero_entries_by_seq=[[{"text": "智武", "y": 145, "xy": (1100, 155)}]],
             hero_titles=["智武"],
-            gear_cards=too_many_wrong,
+            gear_cards=wrong_cards,
             rescan_texts=["9%\n5%\n6%"] * 35,
         )
-        sm2 = er.EquipStateMachine(driver2, tasks, dry_run=False, tap_wait_s=0.0)
-        res2 = sm2.run()
-        self.assertEqual(res2["completed_count"], 0)
-        self.assertEqual(res2["skipped_incomplete_count"], 1)
-        self.assertEqual(res2["skipped_incomplete"][0]["slot_results"][0]["scanned"], 30)
-        self.assertIn((415, 670), [xy for xy, _ in driver2.taps])
+        sm_fail = er.EquipStateMachine(
+            driver_fail, tasks[1:], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0
+        )
+        res_fail = sm_fail.run()
+        self.assertEqual(res_fail["completed_count"], 0)
+        self.assertEqual(res_fail["skipped_incomplete_count"], 1)
+        self.assertEqual(res_fail["skipped_incomplete"][0]["slot_results"][0]["scanned"], 30)
+        self.assertIn((415, 670), [xy for xy, _ in driver_fail.taps])
+        self.assertNotIn((769, 529), [xy for xy, _ in driver_fail.taps])
 
     def test_code_quality_and_hygiene(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")

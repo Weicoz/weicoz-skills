@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.5.2）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.6.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -108,6 +108,11 @@
       - **主/副属性弹窗强制关闭修复**：实机确认 `main` / `sub1..sub4` 选中后同样不会自动关闭，统一在 `set` / `main` / `sub1..sub4` 每次选完后固定追加点击顶部安全空白区 `(450, 100)` 关闭弹窗；
       - **智能 `sub1` 排序优化（`order_substats_for_sub1`）**：基于全量非保管箱同桶 `(gear, set, main_type, frozenset(sub_types))` 统计最小严格落后副属性作 `sub1`（并列优先 `Speed`，再按数值降序），实测午时戏水芙兰 5/5、新月露娜 4/5、海上幽灵佛里蒂丝 3/4 槽 `p0#0` 首格命中；
       - **左卡窄 ROI 与 3 页 30 格翻页**：左侧装备卡 ROI 收窄至 `(20, 215, 365, 560)` 提速且保持 100% 精度（保留 `(220, 295, 360, 445)` 2× 重扫兜底），网格翻页上限升至 3 页（30 格）覆盖极少数 10–14 件同桶情形。
+    - **高性能全自动换装引擎重构与真机烟测验证（v1.6.0）**：
+      - **截屏与触控提速**：截屏优先 MuMu 12/15 `nemu_ipc` 共享内存直读（~11ms 零 PNG 落盘，自动降级 `adb`；目录支持 `--nemu-folder`/`E7_NEMU_FOLDER`/`--adb` 上级动态探测），触控改用持久 `adb shell` 管道（~36ms/tap、0% 漏点，规避 MuMu 15 `nemu_ipc` 触控漏释放）；
+      - **极速 OCR（17x–240x）**：页面标题 `(60,14,290,54)`、金币 `(718,14,875,52)`（修正 9 位金币首位裁切）、排序纯文字 `(1142,88,1238,120)` 与确认按钮 `(670,500,870,560)` 改走 `~10ms` `ocr_single_line`；左卡采用 0.2ms NumPy 亮带切行 `(x=45..350, y=242..545)` + 单次批量 `ocr_lines`（~150ms）与英雄面板 `no_item_card` 秒拒、20ms 右列 2× 批量重扫与 `<=1` 项歧义 full OCR 兜底；
+      - **零惯性 Tap-to-Advance 英雄轮盘**：严禁滑动英雄列表，采用固定 8 行批量 `ocr_lines` + 点击底部已填充卡 `(1100, adv_y)` 等 `0.52s` 自动居中翻 5 行，保留 `<=3` 字短名探针；
+      - **状态化筛选器、最优最小副属性集与竞态根除**：同角色同套装直接跳过；主/副单选自动关闭 + `(620,248,1160,290)` 视觉关闭等待 + `g0` 瞬态防抖重试彻底根除协调者卡威利武器 `7836420947` 漏检；维护 `filter_state` 保留最长公共前缀 `k` 并严格 `3->k` 逆序清 `All` 杜绝左移；新增 `best_minimal_subs()` 反算 1..4 项最小副属性子集；确认按钮升级 OCR + 黄橙金币像素双锁，CLI 新增 `--raw-export`/`--summary`/`--only` 与双格式 checkpoint 分阶段耗时记录，实机 `--only "Mediator Kawerik"` 6/6 槽 `51.43s` 一次通过且 `0` 金币实耗。
 
 ---
 
@@ -198,7 +203,7 @@ python "$CLI" mod --single "lv=90 rank=红 enh=15 set=速度套 gear=头盔 main
 python "$CLI" audit --json "<export.json>"
 python "$CLI" regear-plan --policy "<policy.json>" --base "<base.json>" --raw "<raw.json>" --dry-run
 python "$CLI" regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --rationales "<rationales.json>" --out-html "<review.html>" --out-audit-json "<audit.json>" --strict-exit
-python "$CLI" equip --base "<base.json>" --plan "<plan.json>" --herodata "<herodata.json>" --locale-zh "<zh.json>" --waves "1" --checkpoint "<equip_ckpt.json>" --dry-run
+python "$CLI" equip --base "<base.json>" --plan "<plan.json>" --raw-export "<raw.json>" --summary "<summary.json>" --waves "Wave1-T0,Wave2-T1" --only "Mediator Kawerik" --checkpoint "<equip_ckpt.json>" --dry-run
 
 # 3) 安全清仓与背包内置筛选（默认 --dry-run，必须先列明细表获授权 + 单件垃圾装金丝雀验证后才可执行）
 python "$CLI" clean-bag --dry-run
