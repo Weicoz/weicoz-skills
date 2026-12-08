@@ -43,12 +43,15 @@ class FakeReforgeDriver:
         initial_active_slot: str | None = None,
         header_text: str = "钢铁工坊 重铸装备",
         header_sequence: list[str] | None = None,
+        done_sequence: list[str] | None = None,
     ) -> None:
         self.cards_by_hunt_slot = {k: list(v) for k, v in cards_by_hunt_slot.items()}
         self.essence_by_hunt = dict(essence_by_hunt)
         self.gold = gold
         self.popup_override = popup_override
         self.done_text = done_text
+        self.done_sequence = list(done_sequence) if done_sequence is not None else None
+        self._done_reads = 0
         self.gold_delta = gold_delta
         self.essence_delta = essence_delta
         self.essence_text_override = dict(essence_text_override or {})
@@ -176,8 +179,13 @@ class FakeReforgeDriver:
         if self.stage == "confirm":
             if self.popup_override is not None:
                 return self.popup_override
-            return f"只能重铸1次 {self.read_preview_text()}"
+            ess_name = rr.HUNT_ESSENCE_ZH.get(self.current_hunt, "")
+            return f"只能重铸1次 {ess_name} 200 {self.read_preview_text()}"
         if self.stage == "done":
+            if self.done_sequence is not None:
+                idx = min(self._done_reads, len(self.done_sequence) - 1)
+                self._done_reads += 1
+                return self.done_sequence[idx]
             return self.done_text
         return ""
 
@@ -270,7 +278,7 @@ class TestReforgeRunner(unittest.TestCase):
     def test_popup_mismatch_cancels_and_persists_aborted_audit(self) -> None:
         t1 = self._sample_target("rf-bad-popup", "wyvern")
         drv = FakeReforgeDriver(
-            cards_by_hunt_slot={("wyvern", "Weapon"): ["Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"]},
+            cards_by_hunt_slot={("wyvern", "Weapon"): [_SAMPLE_WEAPON_CARD]},
             essence_by_hunt={"wyvern": 1000},
             popup_override="未知提示文本 80->85",
         )
@@ -381,9 +389,9 @@ class TestReforgeRunner(unittest.TestCase):
                 rr.parse_reforge_preview(bad_preview)
             self.assertEqual(ctx_850.exception.code, "PARSE_ERROR")
         drv_col = FakeReforgeDriver(
-            cards_by_hunt_slot={("wyvern", "Weapon"): ["Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"]},
+            cards_by_hunt_slot={("wyvern", "Weapon"): [_SAMPLE_WEAPON_CARD]},
             essence_by_hunt={"wyvern": 1000},
-            popup_override="只能重铸1次 速度套 攻击力 装备分数 960 速度 170",
+            popup_override="只能重铸1次 古龙心脏 200 速度套 攻击力 500 525 速度 14 170 暴击率 10% 12% 暴击伤害 14% 17% 攻击力 8% 9% 装备分数 960",
         )
         with self.assertRaises(rr.ReforgeSafetyError) as ctx_col:
             rr.ReforgeStateMachine([t1], drv_col, dry_run=False, poll_interval_s=0.0).run()
@@ -433,7 +441,7 @@ class TestReforgeRunner(unittest.TestCase):
             "暴击伤害 | 7% | 8% | 速度(3) | 16 | 19 | 效果命中 (2) | 21% | 25% | 装备分数 | 91 | 104"
         )
         real_helmet_popup = (
-            "重铸后的装备无法恢复 只能重铸1次 道具等级 85 90 生命值 2,700 2,835 "
+            "重铸后的装备无法恢复 只能重铸1次 黄昏精髓 200 生命值 2,700 2,835 "
             "防御力 5% 6% 暴击伤害 7% 8% 速度 16 19 效果命中 21% 25% 装备分数 91 104"
         )
         real_weapon_preview = (
@@ -977,19 +985,44 @@ class TestReforgeRunner(unittest.TestCase):
     def test_confirm_popup_full_verification_strict_4of4_and_forbidden_words(self) -> None:
         target = self._sample_target("rf-full-chk", "wyvern")
         prev = rr.parse_reforge_preview(_SAMPLE_WEAPON_CARD)
+        # 实机确认弹窗不含 85/90 图标角标 OCR，仅含 只能重铸1次 + 200 + 对应精髓全称 + 主属 + 4/4 副属 -> 必须放行
         valid_popup = (
-            "重铸后的装备无法恢复 只能重铸1次 速度套 道具等级 85 90 "
+            "重铸后的装备无法恢复 只能重铸1次 古龙心脏 200 速度套 "
             "攻击力 500 525 速度 14 17 暴击率 10% 12% 暴击伤害 14% 17% 攻击力 8% 9% 装备分数 86 96"
         )
-        ok_res = rr.verify_confirm_popup(valid_popup, target, prev)
+        ok_res = rr.verify_confirm_popup(valid_popup, target, prev, hunt_used="wyvern")
         self.assertTrue(ok_res["ok"])
+        self.assertTrue(ok_res["ok_cost"])
+        self.assertTrue(ok_res["ok_essence_name"])
+        self.assertEqual(ok_res["expected_essence"], "古龙心脏")
         self.assertEqual(len(ok_res["matched_substats"]), 4)
         self.assertEqual(ok_res["missing_substats"], [])
+
+        # 0) 缺少 200 或精髓全称错配（如用显现之石代替古龙心脏）必拦截并点取消
+        no_cost_popup = valid_popup.replace(" 200 ", " ")
+        chk_nc = rr.verify_confirm_popup(no_cost_popup, target, prev, hunt_used="wyvern")
+        self.assertFalse(chk_nc["ok"])
+        self.assertFalse(chk_nc["ok_cost"])
+
+        wrong_ess_popup = valid_popup.replace("古龙心脏", "显现之石")
+        chk_we = rr.verify_confirm_popup(wrong_ess_popup, target, prev, hunt_used="wyvern")
+        self.assertFalse(chk_we["ok"])
+        self.assertFalse(chk_we["ok_essence_name"])
+        drv_we = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): [_SAMPLE_WEAPON_CARD]},
+            essence_by_hunt={"wyvern": 1200},
+            popup_override=wrong_ess_popup,
+        )
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_we:
+            rr.ReforgeStateMachine([target], drv_we, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(ctx_we.exception.code, "CONFIRM_POPUP_MISMATCH")
+        self.assertIn(rr.REFORGE_COORDS["cancel_btn"], [xy for xy, _ in drv_we.taps])
+        self.assertNotIn(rr.REFORGE_COORDS["confirm_btn"], [xy for xy, _ in drv_we.taps])
 
         # 1) 四大禁词（出售/萃取/删除/天空石）任一出现必拦截并点取消
         for bad_kw in ("出售", "萃取", "删除", "天空石"):
             bad_popup = f"{valid_popup} {bad_kw}"
-            chk_bad = rr.verify_confirm_popup(bad_popup, target, prev)
+            chk_bad = rr.verify_confirm_popup(bad_popup, target, prev, hunt_used="wyvern")
             self.assertFalse(chk_bad["ok"])
             self.assertIn(bad_kw, chk_bad["forbidden_hits"])
             drv_kw = FakeReforgeDriver(
@@ -1005,13 +1038,13 @@ class TestReforgeRunner(unittest.TestCase):
 
         # 2) 主属性数值不符（500 -> 450）必拦截
         bad_main_popup = valid_popup.replace("攻击力 500 525", "攻击力 450 475")
-        chk_main = rr.verify_confirm_popup(bad_main_popup, target, prev)
+        chk_main = rr.verify_confirm_popup(bad_main_popup, target, prev, hunt_used="wyvern")
         self.assertFalse(chk_main["ok"])
         self.assertFalse(chk_main["ok_main"])
 
         # 3) 仅命中 3/4 副属性（第 4 条攻击力 8% 改为 7%）严禁放宽，必拦截并点取消
         partial_3of4_popup = valid_popup.replace("攻击力 8% 9%", "攻击力 7% 8%")
-        chk_3of4 = rr.verify_confirm_popup(partial_3of4_popup, target, prev)
+        chk_3of4 = rr.verify_confirm_popup(partial_3of4_popup, target, prev, hunt_used="wyvern")
         self.assertFalse(chk_3of4["ok"])
         self.assertFalse(chk_3of4["ok_substats"])
         self.assertEqual(len(chk_3of4["matched_substats"]), 3)
@@ -1029,15 +1062,136 @@ class TestReforgeRunner(unittest.TestCase):
 
         # 4) 目标计划缺少 4 条副属性（仅 2 条）严禁放宽，必拒收
         incomplete_target = dict(target, substats=target["substats"][:2])
-        chk_inc = rr.verify_confirm_popup(valid_popup, incomplete_target, prev)
+        chk_inc = rr.verify_confirm_popup(valid_popup, incomplete_target, prev, hunt_used="wyvern")
         self.assertFalse(chk_inc["ok"])
         self.assertFalse(chk_inc["ok_substats"])
 
-        # 5) 缺少 Lv85->90 跃迁必拒收
-        no_lv_popup = valid_popup.replace("道具等级 85 90", "道具等级 88 90")
-        chk_lv = rr.verify_confirm_popup(no_lv_popup, target, prev)
+        # 5) 弹窗检出非法等级跃迁（Lv.88->90）仍必拒收
+        bad_lv_popup = f"道具等级 88 90 {valid_popup}"
+        chk_lv = rr.verify_confirm_popup(bad_lv_popup, target, prev, hunt_used="wyvern")
         self.assertFalse(chk_lv["ok"])
         self.assertFalse(chk_lv["ok_level"])
+
+    def test_hunt_tab_coords_code_routing_eus_exclusion_and_done_polling(self) -> None:
+        # 1) 顶栏 y=110 实机标定顺位：otherworld=615(邪念碎片)，manifest=700(显现之石)
+        self.assertEqual(rr.REFORGE_COORDS["hunt_tabs"]["wyvern"], (190, 110))
+        self.assertEqual(rr.REFORGE_COORDS["hunt_tabs"]["golem"], (275, 110))
+        self.assertEqual(rr.REFORGE_COORDS["hunt_tabs"]["banshee"], (360, 110))
+        self.assertEqual(rr.REFORGE_COORDS["hunt_tabs"]["azimanak"], (445, 110))
+        self.assertEqual(rr.REFORGE_COORDS["hunt_tabs"]["caides"], (530, 110))
+        self.assertEqual(rr.REFORGE_COORDS["hunt_tabs"]["otherworld"], (615, 110))
+        self.assertEqual(rr.REFORGE_COORDS["hunt_tabs"]["manifest"], (700, 110))
+        self.assertEqual(rr.HUNT_ESSENCE_ZH["otherworld"], "邪念碎片")
+        self.assertEqual(rr.HUNT_ESSENCE_ZH["manifest"], "显现之石")
+        self.assertEqual(rr.HUNT_ESSENCE_ZH["caides"], "恶魔的证据")
+        self.assertEqual(rr.HUNT_ESSENCE_ZH["wyvern"], "古龙心脏")
+
+        # 2) route_hunt_by_code 全前缀确定性路由与 eus* 不可重铸过滤
+        cases = (
+            ("eus6w", "LifestealSet", None),
+            ("eus6h", "LifestealSet", None),
+            ("EUS85_ring", "SpeedSet", None),
+            ("eal85w_01", "SpeedSet", "manifest"),
+            ("ecp6a_02", "SpeedSet", "otherworld"),
+            ("e7_item_chaos_01", "HealthSet", "otherworld"),
+            ("ecw6w_01", "HealthSet", "wyvern"),
+            ("edw6h_02", "HealthSet", "wyvern"),
+            ("ecg6a_01", "SpeedSet", "golem"),
+            ("edg6n_01", "SpeedSet", "golem"),
+            ("ecb6r_01", "SpeedSet", "banshee"),
+            ("edb6b_01", "SpeedSet", "banshee"),
+            ("ecq6w_01", "SpeedSet", "azimanak"),
+            ("edq6h_01", "SpeedSet", "azimanak"),
+            ("ecd6a_01", "SpeedSet", "caides"),
+            ("edd6r_01", "SpeedSet", "caides"),
+            ("unknown_code", "PenetrationSet", "caides"),
+        )
+        for code, sn, expected in cases:
+            self.assertEqual(rr.route_hunt_by_code(code, sn), expected, f"code={code}")
+
+        # eus* 特殊装进入 _normalize_plan_target 必抛 NON_REFORGEABLE_ITEM，从 export 自动排除
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_eus:
+            rr._normalize_plan_target(
+                {"id": "abyss-85", "code": "eus6w", "set": "LifestealSet", "gear": "Weapon", "must_tokens": ["攻击力", "16"]},
+                0,
+            )
+        self.assertEqual(ctx_eus.exception.code, "NON_REFORGEABLE_ITEM")
+
+        with tempfile.TemporaryDirectory() as td:
+            exp_p = os.path.join(td, "exp_codes.json")
+            base_subs = [
+                {"type": "Speed", "value": 16, "rolls": 4},
+                {"type": "CriticalHitChancePercent", "value": 10, "rolls": 2},
+                {"type": "CriticalHitDamagePercent", "value": 14, "rolls": 2},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+            ]
+            items = [
+                {
+                    "id": "abyss-eus", "code": "eus6w", "set": "LifestealSet", "gear": "Weapon",
+                    "rank": "Epic", "level": 85, "enhance": 15, "main": {"type": "Attack", "value": 500},
+                    "substats": base_subs,
+                },
+                {
+                    "id": "conv-eal85", "code": "eal85w_09", "set": "SpeedSet", "gear": "Weapon",
+                    "rank": "Epic", "level": 85, "enhance": 15, "main": {"type": "Attack", "value": 500},
+                    "substats": base_subs,
+                },
+                {
+                    "id": "ow-ecp6", "code": "ecp6h_03", "set": "ReversalSet", "gear": "Helmet",
+                    "rank": "Epic", "level": 85, "enhance": 15, "main": {"type": "Health", "value": 2700},
+                    "substats": base_subs,
+                },
+                {
+                    "id": "caides-edd6", "code": "edd6r_04", "set": "PenetrationSet", "gear": "Ring",
+                    "rank": "Epic", "level": 85, "enhance": 15, "main": {"type": "AttackPercent", "value": 60},
+                    "substats": base_subs,
+                },
+            ]
+            with open(exp_p, "w", encoding="utf-8") as f:
+                json.dump({"heroes": [], "items": items}, f, ensure_ascii=False)
+            plan = rr.build_reforge_plan_from_export(exp_p)
+            by_id = {p["id"]: p for p in plan}
+            self.assertNotIn("abyss-eus", by_id)
+            self.assertEqual(by_id["conv-eal85"]["hunt"], "manifest")
+            self.assertEqual(by_id["ow-ecp6"]["hunt"], "otherworld")
+            self.assertEqual(by_id["caides-edd6"]["hunt"], "caides")
+
+        # 3) 预览页强校验：仅 3/4 副属性命中的干扰卡在预览阶段即被拒，0 次点击重铸按钮
+        target = self._sample_target("rf-prev-4of4", "wyvern")
+        decoy_3of4 = _SAMPLE_WEAPON_CARD.replace("攻击力 8% 9%", "攻击力 7% 8%")
+        drv_prev = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): [decoy_3of4], ("manifest", "Weapon"): []},
+            essence_by_hunt={"wyvern": 1200, "manifest": 1200},
+        )
+        rep_prev = rr.ReforgeStateMachine([target], drv_prev, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(rep_prev["executed_count"], 0)
+        self.assertNotIn(rr.REFORGE_COORDS["reforge_btn"], [xy for xy, _ in drv_prev.taps])
+
+        # 4) 完成页动态轮询（默认 6 次、间隔 0.65s）：第 5 次才出现「完成重铸」仍平滑成功，6 次全空抛 DONE_TIMEOUT
+        self.assertEqual(rr.DEFAULT_DONE_MAX_POLLS, 6)
+        self.assertAlmostEqual(rr.DEFAULT_DONE_POLL_INTERVAL_S, 0.65, places=2)
+        sleeps: list[float] = []
+        drv_slow = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): [_SAMPLE_WEAPON_CARD]},
+            essence_by_hunt={"wyvern": 1200},
+            gold=3000000,
+            done_sequence=["", "", "", "", "完成重铸 装备已强化"],
+        )
+        rep_slow = rr.ReforgeStateMachine(
+            [target], drv_slow, dry_run=False, sleep_fn=sleeps.append,
+        ).run()
+        self.assertEqual(rep_slow["executed_count"], 1)
+        self.assertEqual(rep_slow["executed"][0]["done_polls"], 5)
+        self.assertEqual(sleeps, [0.65, 0.65, 0.65, 0.65])
+
+        drv_timeout = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): [_SAMPLE_WEAPON_CARD]},
+            essence_by_hunt={"wyvern": 1200},
+            done_sequence=["", "", "", "", "", ""],
+        )
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_to:
+            rr.ReforgeStateMachine([target], drv_timeout, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(ctx_to.exception.code, "DONE_TIMEOUT")
 
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("reforge_runner.py", "test_reforge_runner.py"):

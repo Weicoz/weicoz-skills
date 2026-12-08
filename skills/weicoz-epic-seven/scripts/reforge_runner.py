@@ -29,6 +29,8 @@ DEFAULT_MIN_ESSENCE_RESERVE: int = 400
 REFORGE_ESSENCE_COST: int = 200
 REFORGE_GOLD_COST: int = 350000
 MAX_GRID_PAGES: int = 4
+DEFAULT_DONE_MAX_POLLS: int = 6
+DEFAULT_DONE_POLL_INTERVAL_S: float = 0.65
 SLOT_GLOW_Y_RANGE: tuple[int, int] = (172, 180)
 SLOT_GLOW_HALF_WIDTH: int = 20
 SLOT_GLOW_BLUE_THRESHOLD: float = 85.0
@@ -49,8 +51,8 @@ REFORGE_COORDS: dict[str, Any] = {
         "banshee": (360, 110),
         "azimanak": (445, 110),
         "caides": (530, 110),
-        "manifest": (615, 110),
-        "otherworld": (700, 110),
+        "otherworld": (615, 110),
+        "manifest": (700, 110),
     },
     "slot_tabs": {
         "Weapon": (950, 158),
@@ -93,8 +95,19 @@ HUNT_ZH: dict[str, str] = {
     "banshee": "水讨伐",
     "azimanak": "暗讨伐",
     "caides": "光讨伐",
-    "manifest": "转换显现石",
     "otherworld": "异界精髓",
+    "manifest": "转换显现石",
+}
+
+# 游戏实机重铸顶栏与确认弹窗官方简体中文精髓全称（y=110 实机逐格标定）
+HUNT_ESSENCE_ZH: dict[str, str] = {
+    "wyvern": "古龙心脏",
+    "golem": "漆黑碎片",
+    "banshee": "黄昏精髓",
+    "azimanak": "根源外壳",
+    "caides": "恶魔的证据",
+    "otherworld": "邪念碎片",
+    "manifest": "显现之石",
 }
 
 SET_TO_HUNT: dict[str, str] = {
@@ -265,31 +278,18 @@ def verify_reforge_page_header(text: str) -> tuple[bool, list[str]]:
     return len(missing) == 0, missing
 
 
-def verify_confirm_popup(
-    popup_raw: str,
+def _verify_main_and_substats(
+    raw: str,
+    compact: str,
     target: dict[str, Any],
-    preview: dict[str, Any],
-) -> dict[str, Any]:
-    """最终确认弹窗严格全量识图核验：关键词、禁词、Lv85->90、主属名值、4/4 副属名值与预览一致。"""
-    raw = str(popup_raw or "").strip()
-    compact = _compact_text(raw)
-
-    ok_kw = CONFIRM_POPUP_KEYWORD in compact
-    forbidden_hits = [kw for kw in CONFIRM_POPUP_FORBIDDEN_KEYWORDS if kw in compact]
-    ok_no_forbidden = len(forbidden_hits) == 0
-
-    m_lv = _LEVEL_ARROW_RE.search(raw) or _LEVEL_ARROW_RE.search(compact)
-    lv_before = int(m_lv.group(1)) if m_lv else None
-    lv_after = int(m_lv.group(2)) if m_lv else None
-    ok_level = lv_before == 85 and lv_after == 90
-
+) -> tuple[bool, str, bool, int, list[str], list[str]]:
+    """严格校验主属性名值与全部 4/4 副属性名称及重铸前数值逐条成对命中。"""
     main_type = str(target.get("main", "") or "").strip()
     main_ui_name = STAT_UI_ZH.get(main_type, main_type if main_type in _UI_STAT_VALUES else "")
     main_val_tok = _format_ui_stat_value(main_type, target.get("main_value"))
     ok_main = bool(main_ui_name and main_val_tok) and _stat_pair_in_text(
         main_ui_name, main_val_tok, raw, compact
     )
-
     valid_subs = [
         s for s in (target.get("substats") or [])
         if isinstance(s, dict) and str(s.get("type", "") or "").strip()
@@ -306,6 +306,49 @@ def verify_confirm_popup(
         else:
             missing_substats.append(pair_label)
     ok_substats = len(valid_subs) == 4 and len(matched_substats) == 4 and len(missing_substats) == 0
+    return (
+        ok_main,
+        f"{main_ui_name}:{main_val_tok}",
+        ok_substats,
+        len(valid_subs),
+        matched_substats,
+        missing_substats,
+    )
+
+
+def verify_confirm_popup(
+    popup_raw: str,
+    target: dict[str, Any],
+    preview: dict[str, Any],
+    *,
+    hunt_used: str = "",
+) -> dict[str, Any]:
+    """最终确认弹窗严格全量核验（无 85/90 图标角标依赖）：只能重铸1次 + 200 + 精髓全称 + 禁词 + 主属 + 4/4 副属。"""
+    raw = str(popup_raw or "").strip()
+    compact = _compact_text(raw)
+
+    ok_kw = CONFIRM_POPUP_KEYWORD in compact
+    ok_cost = _token_in_text(str(REFORGE_ESSENCE_COST), raw, compact)
+    hunt_key = str(hunt_used or target.get("hunt", "") or "").strip().lower()
+    expected_essence = HUNT_ESSENCE_ZH.get(hunt_key, "")
+    ok_essence_name = bool(expected_essence) and expected_essence in compact
+    forbidden_hits = [kw for kw in CONFIRM_POPUP_FORBIDDEN_KEYWORDS if kw in compact]
+    ok_no_forbidden = len(forbidden_hits) == 0
+
+    m_lv = _LEVEL_ARROW_RE.search(raw) or _LEVEL_ARROW_RE.search(compact)
+    lv_before = int(m_lv.group(1)) if m_lv else None
+    lv_after = int(m_lv.group(2)) if m_lv else None
+    # 弹窗内 85/90 为极小图标角标容易 OCR 漏读，允许缺失，但若检出非法跃迁（如 88->90）仍必拦
+    ok_level = (m_lv is None) or (lv_before == 85 and lv_after == 90)
+
+    (
+        ok_main,
+        main_expected,
+        ok_substats,
+        sub_count,
+        matched_substats,
+        missing_substats,
+    ) = _verify_main_and_substats(raw, compact, target)
 
     ok_tokens = all(
         _token_in_text(tok, raw, compact) for tok in (target.get("must_tokens") or [])
@@ -321,6 +364,8 @@ def verify_confirm_popup(
 
     passed = (
         ok_kw
+        and ok_cost
+        and ok_essence_name
         and ok_no_forbidden
         and ok_level
         and ok_main
@@ -332,15 +377,18 @@ def verify_confirm_popup(
     return {
         "ok": passed,
         "has_keyword": ok_kw,
+        "ok_cost": ok_cost,
+        "expected_essence": expected_essence,
+        "ok_essence_name": ok_essence_name,
         "forbidden_hits": forbidden_hits,
         "ok_no_forbidden": ok_no_forbidden,
         "ok_level": ok_level,
         "level_before": lv_before,
         "level_after": lv_after,
         "ok_main": ok_main,
-        "main_expected": f"{main_ui_name}:{main_val_tok}",
+        "main_expected": main_expected,
         "ok_substats": ok_substats,
-        "substats_expected_count": len(valid_subs),
+        "substats_expected_count": sub_count,
         "matched_substats": matched_substats,
         "missing_substats": missing_substats,
         "ok_tokens": ok_tokens,
@@ -503,8 +551,39 @@ def parse_reforge_preview(text: str) -> dict[str, Any]:
 
 
 def is_manifest_gear_code(code: Any) -> bool:
-    """判断装备 code 是否为炼制/转换装（以 'eal' 开头，直接归入 manifest 页签）。"""
+    """判断装备 code 是否为炼制/转换装（以 'eal85' 或 'eal' 开头，直接归入 manifest 页签）。"""
     return str(code or "").strip().lower().startswith("eal")
+
+
+def is_non_reforgeable_code(code: Any) -> bool:
+    """判断装备 code 是否为不可重铸特殊唯一装（如 eus* 深渊 85 吸血套等）。"""
+    return str(code or "").strip().lower().startswith("eus")
+
+
+def route_hunt_by_code(code: Any, set_name: str = "") -> str | None:
+    """按装备 code 前缀确定性路由精髓页签；不可重铸特殊装（eus*）返回 None，未知前缀回退 SET_TO_HUNT。"""
+    c = str(code or "").strip().lower()
+    if c:
+        if c.startswith("eus"):
+            return None
+        if c.startswith("eal85") or c.startswith("eal"):
+            return "manifest"
+        if c.startswith("ecp6") or "_chaos" in c:
+            return "otherworld"
+        if c.startswith(("ecw6", "edw6")):
+            return "wyvern"
+        if c.startswith(("ecg6", "edg6")):
+            return "golem"
+        if c.startswith(("ecb6", "edb6")):
+            return "banshee"
+        if c.startswith(("ecq6", "edq6")):
+            return "azimanak"
+        if c.startswith(("ecd6", "edd6")):
+            return "caides"
+    sn = str(set_name or "").strip()
+    if sn and sn in SET_TO_HUNT:
+        return SET_TO_HUNT[sn]
+    return "manifest" if sn else None
 
 
 def slot_tab_blue_mean(rgb: list[list[tuple[int, int, int]]], slot_x: int) -> float:
@@ -604,14 +683,25 @@ def build_reforge_filter_plan(target: dict[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_hunt(raw: str, set_name: str = "", code: str = "") -> str:
-    if is_manifest_gear_code(code):
-        return "manifest"
+    if is_non_reforgeable_code(code):
+        raise ReforgeSafetyError(
+            "NON_REFORGEABLE_ITEM",
+            f"装备 code='{code}' 为不可重铸特殊唯一装（eus*），严禁进入重铸清单",
+            {"code": code, "set": set_name},
+        )
+    routed_code = route_hunt_by_code(code, "")
+    if routed_code is not None:
+        return routed_code
     s = str(raw or "").strip().lower()
     if s in REFORGE_COORDS["hunt_tabs"]:
         return s
     zh_rev = {v: k for k, v in HUNT_ZH.items()}
-    if str(raw or "").strip() in zh_rev:
-        return zh_rev[str(raw).strip()]
+    ess_rev = {v: k for k, v in HUNT_ESSENCE_ZH.items()}
+    raw_clean = str(raw or "").strip()
+    if raw_clean in zh_rev:
+        return zh_rev[raw_clean]
+    if raw_clean in ess_rev:
+        return ess_rev[raw_clean]
     if set_name and set_name in SET_TO_HUNT:
         return SET_TO_HUNT[set_name]
     raise ReforgeSafetyError("PLAN_ERROR", f"无法识别重铸精髓类别: hunt='{raw}', set='{set_name}'")
@@ -720,7 +810,10 @@ def build_reforge_plan_from_export(
         if gear not in REFORGE_COORDS["slot_tabs"]:
             continue
         code = str(it.get("code", "") or "").strip()
-        hunt = "manifest" if is_manifest_gear_code(code) else SET_TO_HUNT.get(sn, "manifest")
+        routed_hunt = route_hunt_by_code(code, sn)
+        if routed_hunt is None:
+            continue
+        hunt = routed_hunt
         cur_spd = int(ge.spd_sub(it))
         cur_es = float(ge.est_ingame_es(it, rules=rules_obj))
         main_obj = it.get("main") if isinstance(it.get("main"), dict) else {}
@@ -924,8 +1017,8 @@ class ReforgeStateMachine:
         wave_label: str = "",
         audit_log: str = "",
         out_dir: str = "",
-        max_done_polls: int = 8,
-        poll_interval_s: float = 0.3,
+        max_done_polls: int = DEFAULT_DONE_MAX_POLLS,
+        poll_interval_s: float = DEFAULT_DONE_POLL_INTERVAL_S,
         max_grid_pages: int = MAX_GRID_PAGES,
         use_builtin_filter: bool = True,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -994,6 +1087,9 @@ class ReforgeStateMachine:
         return es_ok or spd_ok
 
     def _matches_target(self, target: dict[str, Any], preview: dict[str, Any]) -> bool:
+        """预览页强校验：道具等级 85->90 + must_tokens + 价值门禁 + 主属性名值 + 4/4 副属性名值。"""
+        if preview.get("level_before") != 85 or preview.get("level_after") != 90:
+            return False
         tokens = target.get("must_tokens") or []
         if not tokens:
             return False
@@ -1003,6 +1099,9 @@ class ReforgeStateMachine:
             if not _token_in_text(tok, raw_txt, compact):
                 return False
         if not self._passes_value_gate(preview.get("es_after"), preview.get("spd_after")):
+            return False
+        ok_main, _, ok_substats, _, _, _ = _verify_main_and_substats(raw_txt, compact, target)
+        if not (ok_main and ok_substats):
             return False
         return True
 
@@ -1204,7 +1303,7 @@ class ReforgeStateMachine:
         self._safe_tap(REFORGE_COORDS["reforge_btn"], wait_s=0.6, label=f"reforge:{target['id']}")
         confirm_shot = self.driver.refresh_frame()
         popup_raw = self.driver.read_popup_text()
-        chk = verify_confirm_popup(popup_raw, target, preview)
+        chk = verify_confirm_popup(popup_raw, target, preview, hunt_used=hunt_used)
         if not chk["ok"]:
             self._safe_tap(REFORGE_COORDS["cancel_btn"], wait_s=0.4, label=f"cancel_mismatch:{target['id']}")
             raise ReforgeSafetyError(
@@ -1214,7 +1313,9 @@ class ReforgeStateMachine:
             )
         self._safe_tap(REFORGE_COORDS["confirm_btn"], wait_s=0.8, label=f"confirm:{target['id']}")
         done_ok = False
+        done_polls_used = 0
         for poll in range(self.max_done_polls):
+            done_polls_used = poll + 1
             self.driver.refresh_frame()
             done_text = _compact_text(self.driver.read_popup_text())
             if DONE_POPUP_KEYWORD in done_text:
@@ -1225,8 +1326,8 @@ class ReforgeStateMachine:
         if not done_ok:
             raise ReforgeSafetyError(
                 "DONE_TIMEOUT",
-                f"目标 {target['id']} 点击确认后未检测到 '{DONE_POPUP_KEYWORD}' 结算提示",
-                {"id": target["id"]},
+                f"目标 {target['id']} 点击确认后轮询 {self.max_done_polls} 次未检测到 '{DONE_POPUP_KEYWORD}' 结算提示",
+                {"id": target["id"], "done_polls": done_polls_used},
             )
         self._safe_tap(REFORGE_COORDS["done_dismiss"], wait_s=0.5, label=f"dismiss_done:{target['id']}")
         self.driver.refresh_frame()
@@ -1274,6 +1375,7 @@ class ReforgeStateMachine:
             "essence_after": essence_after,
             "gold_before": gold_before,
             "gold_after": gold_after,
+            "done_polls": done_polls_used,
         }
 
     def _build_report(self, status: str, *, error: dict[str, Any] | None = None) -> dict[str, Any]:
