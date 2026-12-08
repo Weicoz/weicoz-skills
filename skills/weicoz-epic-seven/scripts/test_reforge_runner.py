@@ -36,8 +36,11 @@ class FakeReforgeDriver:
         gold_delta: int = rr.REFORGE_GOLD_COST,
         essence_delta: int = rr.REFORGE_ESSENCE_COST,
         essence_text_override: dict[str, str] | None = None,
+        require_selection_for_essence: bool = False,
+        remove_on_confirm: bool = False,
+        page_step: int = 8,
     ) -> None:
-        self.cards_by_hunt_slot = cards_by_hunt_slot
+        self.cards_by_hunt_slot = {k: list(v) for k, v in cards_by_hunt_slot.items()}
         self.essence_by_hunt = dict(essence_by_hunt)
         self.gold = gold
         self.popup_override = popup_override
@@ -45,11 +48,17 @@ class FakeReforgeDriver:
         self.gold_delta = gold_delta
         self.essence_delta = essence_delta
         self.essence_text_override = dict(essence_text_override or {})
+        self.require_selection_for_essence = require_selection_for_essence
+        self.remove_on_confirm = remove_on_confirm
+        self.page_step = max(1, int(page_step))
         self.current_hunt = "wyvern"
         self.current_slot = "Weapon"
-        self.current_grid_idx = 0
+        self.current_grid_idx = -1
+        self.scroll_offset = 0
+        self.has_selection = not require_selection_for_essence
         self.stage = "idle"
         self.taps: list[tuple[tuple[int, int], str]] = []
+        self.swipes: list[tuple[tuple[int, int], tuple[int, int], str]] = []
         self._hunt_by_xy = {xy: k for k, xy in rr.REFORGE_COORDS["hunt_tabs"].items()}
         self._slot_by_xy = {xy: k for k, xy in rr.REFORGE_COORDS["slot_tabs"].items()}
         self._grid_xys = [
@@ -62,18 +71,33 @@ class FakeReforgeDriver:
     def refresh_frame(self) -> str:
         return "fake_reforge.png"
 
+    def _current_cards(self) -> list[str]:
+        return self.cards_by_hunt_slot.get((self.current_hunt, self.current_slot), [])
+
+    def _abs_idx(self) -> int:
+        if self.current_grid_idx < 0:
+            return -1
+        return self.scroll_offset + self.current_grid_idx
+
     def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
         self.taps.append((xy, label))
         if xy in self._hunt_by_xy:
             self.current_hunt = self._hunt_by_xy[xy]
-            self.current_grid_idx = 0
+            self.current_grid_idx = -1
+            self.scroll_offset = 0
+            self.has_selection = not self.require_selection_for_essence
             return
         if xy in self._slot_by_xy:
             self.current_slot = self._slot_by_xy[xy]
-            self.current_grid_idx = 0
+            self.current_grid_idx = -1
+            self.scroll_offset = 0
+            self.has_selection = not self.require_selection_for_essence
             return
         if xy in self._grid_xys:
             self.current_grid_idx = self._grid_xys.index(xy)
+            cards = self._current_cards()
+            idx = self._abs_idx()
+            self.has_selection = 0 <= idx < len(cards) and bool(cards[idx].strip())
             return
         if xy == rr.REFORGE_COORDS["reforge_btn"]:
             self.stage = "confirm"
@@ -82,18 +106,44 @@ class FakeReforgeDriver:
             self.stage = "done"
             self.gold -= self.gold_delta
             self.essence_by_hunt[self.current_hunt] = self.essence_by_hunt.get(self.current_hunt, 0) - self.essence_delta
+            if self.remove_on_confirm:
+                cards = self._current_cards()
+                idx = self._abs_idx()
+                if 0 <= idx < len(cards):
+                    cards.pop(idx)
             return
         if xy in (rr.REFORGE_COORDS["cancel_btn"], rr.REFORGE_COORDS["done_dismiss"]):
             self.stage = "idle"
+            if xy == rr.REFORGE_COORDS["done_dismiss"] and self.require_selection_for_essence:
+                self.has_selection = False
+                self.current_grid_idx = -1
+                self.scroll_offset = 0
             return
 
+    def swipe(
+        self,
+        start_xy: tuple[int, int],
+        end_xy: tuple[int, int],
+        duration_ms: int = 350,
+        wait_s: float = 0.5,
+        label: str = "",
+    ) -> None:
+        self.swipes.append((start_xy, end_xy, label))
+        cards = self._current_cards()
+        grid_cap = len(self._grid_xys)
+        max_offset = max(0, len(cards) - grid_cap)
+        self.scroll_offset = min(max_offset, self.scroll_offset + self.page_step)
+
     def read_preview_text(self) -> str:
-        cards = self.cards_by_hunt_slot.get((self.current_hunt, self.current_slot), [])
-        if 0 <= self.current_grid_idx < len(cards):
-            return cards[self.current_grid_idx]
+        cards = self._current_cards()
+        idx = self._abs_idx()
+        if 0 <= idx < len(cards):
+            return cards[idx]
         return ""
 
     def read_essence_text(self) -> str:
+        if self.require_selection_for_essence and not self.has_selection:
+            return "请选择要重铸的装备"
         if self.current_hunt in self.essence_text_override:
             return self.essence_text_override[self.current_hunt]
         return f"{self.essence_by_hunt.get(self.current_hunt, 0)} / 200"
@@ -486,6 +536,177 @@ class TestReforgeRunner(unittest.TestCase):
             self.assertEqual(rep_both["status"], "completed")
             self.assertEqual(rep_both["executed_count"], 2)
             self.assertEqual({e["id"] for e in rep_both["executed"]}, {"real-counter-helm", "real-speed-weapon"})
+
+    def test_real_ui_essence_requires_selection_and_post_done_reselect(self) -> None:
+        t1 = self._sample_target("rf-sel-timing", "wyvern")
+        target_card = "Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"
+        other_card = "Lv.85 -> Lv.90 暴击套 生命值 装备分数 76->85 速度 8->10"
+
+        # 1) 未点选网格前 read_essence_text 返回“请选择要重铸的装备”，点选后才显示 avail/200，不得误报 PARSE_ERROR
+        drv_ok = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): [other_card, target_card]},
+            essence_by_hunt={"wyvern": 1000},
+            gold=2000000,
+            require_selection_for_essence=True,
+            remove_on_confirm=True,
+        )
+        rep_ok = rr.ReforgeStateMachine([t1], drv_ok, min_essence_reserve=400, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(rep_ok["status"], "completed")
+        self.assertEqual(rep_ok["executed_count"], 1)
+        self.assertEqual(rep_ok["executed"][0]["essence_before"], 1000)
+        self.assertEqual(rep_ok["executed"][0]["essence_after"], 800)
+        self.assertEqual(rep_ok["executed"][0]["gold_after"], 1650000)
+
+        # 2) 重铸最后 1 件后页签清空无余项：不因精髓余额消失崩溃，仍以金币 -350k 核对通过并记 warning
+        drv_last = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): [target_card]},
+            essence_by_hunt={"wyvern": 1000},
+            gold=2000000,
+            require_selection_for_essence=True,
+            remove_on_confirm=True,
+        )
+        rep_last = rr.ReforgeStateMachine(
+            [t1], drv_last, min_essence_reserve=400, dry_run=False, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_last["status"], "completed")
+        self.assertEqual(rep_last["executed_count"], 1)
+        self.assertIsNone(rep_last["executed"][0]["essence_after"])
+        self.assertEqual(rep_last["executed"][0]["gold_after"], 1650000)
+        self.assertTrue(any("未显示精髓余额" in w for w in rep_last["warnings"]))
+
+        # 3) 空页签未点中任何装备时优雅返回 not_found 并回退 manifest，不得抛 PARSE_ERROR
+        drv_empty = FakeReforgeDriver(
+            cards_by_hunt_slot={
+                ("wyvern", "Weapon"): [],
+                ("manifest", "Weapon"): [target_card],
+            },
+            essence_by_hunt={"wyvern": 1000, "manifest": 900},
+            gold=2000000,
+            require_selection_for_essence=True,
+        )
+        rep_empty = rr.ReforgeStateMachine(
+            [t1], drv_empty, min_essence_reserve=400, dry_run=False, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_empty["executed_count"], 1)
+        self.assertEqual(rep_empty["executed"][0]["hunt"], "manifest")
+
+        # 4) 点选后依然严格执行 cost==200 与 avail-200>=min_reserve 校验
+        drv_bad_cost = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): [target_card]},
+            essence_by_hunt={"wyvern": 1000},
+            essence_text_override={"wyvern": "1000 / 20"},
+            require_selection_for_essence=True,
+        )
+        with self.assertRaises(rr.ReforgeSafetyError) as ctx_c:
+            rr.ReforgeStateMachine([t1], drv_bad_cost, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(ctx_c.exception.code, "PARSE_ERROR")
+        self.assertNotIn(rr.REFORGE_COORDS["confirm_btn"], [xy for xy, _ in drv_bad_cost.taps])
+
+        drv_low = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): [target_card], ("manifest", "Weapon"): []},
+            essence_by_hunt={"wyvern": 550, "manifest": 1000},
+            require_selection_for_essence=True,
+        )
+        rep_low = rr.ReforgeStateMachine(
+            [t1], drv_low, min_essence_reserve=400, dry_run=False, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_low["executed_count"], 0)
+        self.assertEqual(rep_low["skipped_reserve_count"], 1)
+        self.assertEqual(rep_low["skipped_reserve"][0]["available"], 550)
+
+    def test_grid_paging_up_to_4_pages_dedup_and_eal_manifest_routing(self) -> None:
+        t1 = self._sample_target("rf-page3", "wyvern")
+        decoy_cards = [
+            f"Lv.85 -> Lv.90 暴击套 攻击力 装备分数 75->{82 + (i % 6)} 速度 {5 + (i % 4)}->{6 + (i % 4)} 编号{i}"
+            for i in range(13)
+        ]
+        target_card = "Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"
+
+        # 1) 每次下滑步进 4 格（重叠 1 行），第 3 页命中目标且去重不重复解析
+        drv_p3 = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): decoy_cards + [target_card]},
+            essence_by_hunt={"wyvern": 1200},
+            gold=3000000,
+            require_selection_for_essence=True,
+            page_step=4,
+        )
+        rep_p3 = rr.ReforgeStateMachine([t1], drv_p3, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(rep_p3["executed_count"], 1)
+        self.assertEqual(len(drv_p3.swipes), 2)
+
+        # 2) 目标在第 5 页之外（>4 页上限）：最多翻页 3 次（共扫 4 页）后停止
+        many_decoys = [
+            f"Lv.85 -> Lv.90 暴击套 攻击力 装备分数 75->83 速度 6->7 项{i}"
+            for i in range(40)
+        ]
+        drv_cap = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): many_decoys + [target_card], ("manifest", "Weapon"): []},
+            essence_by_hunt={"wyvern": 1200, "manifest": 1200},
+            require_selection_for_essence=True,
+            page_step=8,
+        )
+        rep_cap = rr.ReforgeStateMachine([t1], drv_cap, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(rep_cap["executed_count"], 0)
+        self.assertEqual(len(drv_cap.swipes), rr.MAX_GRID_PAGES - 1)
+
+        # 3) 刚好 1 满页（8 件）无后续新装：翻第 2 页发现全为重复预览立即停止，仅滑 1 次
+        exact_one_page = [
+            f"Lv.85 -> Lv.90 暴击套 攻击力 装备分数 75->83 速度 6->7 满页{i}"
+            for i in range(8)
+        ]
+        drv_dup_stop = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): exact_one_page, ("manifest", "Weapon"): []},
+            essence_by_hunt={"wyvern": 1200, "manifest": 1200},
+            require_selection_for_essence=True,
+            page_step=8,
+        )
+        rr.ReforgeStateMachine([t1], drv_dup_stop, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(len(drv_dup_stop.swipes), 1)
+
+        # 4) code 以 eal 开头的炼制/转换装直接归入 manifest，普通讨伐装仍归原讨伐
+        self.assertTrue(rr.is_manifest_gear_code("eal1_weapon_01"))
+        self.assertTrue(rr.is_manifest_gear_code("EAL_ring_99"))
+        self.assertFalse(rr.is_manifest_gear_code("esh1_ring_01"))
+        self.assertFalse(rr.is_manifest_gear_code(""))
+
+        norm_eal = rr._normalize_plan_target(
+            {
+                "id": "eal-norm",
+                "code": "eal3_helm_02",
+                "hunt": "banshee",
+                "set": "CounterSet",
+                "gear": "Helmet",
+                "must_tokens": ["生命值", "16"],
+            },
+            0,
+        )
+        self.assertEqual(norm_eal["hunt"], "manifest")
+
+        with tempfile.TemporaryDirectory() as td:
+            exp_eal = os.path.join(td, "exp_eal.json")
+            eal_item = {
+                "id": "eal-speed-ring",
+                "code": "eal2_ring_05",
+                "set": "SpeedSet",
+                "gear": "Ring",
+                "rank": "Epic",
+                "level": 85,
+                "enhance": 15,
+                "main": {"type": "HealthPercent", "value": 60},
+                "substats": [
+                    {"type": "Speed", "value": 16, "rolls": 4},
+                    {"type": "DefensePercent", "value": 12, "rolls": 2},
+                    {"type": "EffectResistancePercent", "value": 15, "rolls": 2},
+                    {"type": "EffectivenessPercent", "value": 8, "rolls": 1},
+                ],
+            }
+            hunt_item = dict(eal_item, id="hunt-speed-ring", code="e7w_ring_01")
+            with open(exp_eal, "w", encoding="utf-8") as f:
+                json.dump({"heroes": [], "items": [eal_item, hunt_item]}, f, ensure_ascii=False)
+            plan_eal = rr.build_reforge_plan_from_export(exp_eal)
+            by_id = {p["id"]: p for p in plan_eal}
+            self.assertEqual(by_id["eal-speed-ring"]["hunt"], "manifest")
+            self.assertEqual(by_id["hunt-speed-ring"]["hunt"], "wyvern")
 
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("reforge_runner.py", "test_reforge_runner.py"):

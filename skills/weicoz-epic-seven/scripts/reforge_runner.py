@@ -27,6 +27,7 @@ DEFAULT_MIN_REFORGED_SPD: int = 15
 DEFAULT_MIN_ESSENCE_RESERVE: int = 400
 REFORGE_ESSENCE_COST: int = 200
 REFORGE_GOLD_COST: int = 350000
+MAX_GRID_PAGES: int = 4
 CONFIRM_POPUP_KEYWORD: str = "只能重铸1次"
 DONE_POPUP_KEYWORD: str = "完成重铸"
 
@@ -58,6 +59,7 @@ REFORGE_COORDS: dict[str, Any] = {
     "sort_by_substat": (1035, 297),
     "grid_xs": (950, 1040, 1130, 1220),
     "grid_ys": (230, 355),
+    "grid_swipe_down": (1085, 430, 1085, 210, 350),
     "preview_roi": (240, 420, 800, 670),
     "essence_roi": (950, 570, 1220, 630),
     "gold_roi": (680, 10, 960, 50),
@@ -372,7 +374,14 @@ def parse_reforge_preview(text: str) -> dict[str, Any]:
     }
 
 
-def _normalize_hunt(raw: str, set_name: str = "") -> str:
+def is_manifest_gear_code(code: Any) -> bool:
+    """判断装备 code 是否为炼制/转换装（以 'eal' 开头，直接归入 manifest 页签）。"""
+    return str(code or "").strip().lower().startswith("eal")
+
+
+def _normalize_hunt(raw: str, set_name: str = "", code: str = "") -> str:
+    if is_manifest_gear_code(code):
+        return "manifest"
     s = str(raw or "").strip().lower()
     if s in REFORGE_COORDS["hunt_tabs"]:
         return s
@@ -391,7 +400,8 @@ def _normalize_plan_target(entry: dict[str, Any], idx: int) -> dict[str, Any]:
     set_name = be._normalize_set(set_raw) if set_raw else ""
     gear_raw = str(entry.get("gear", "") or entry.get("slot", "") or "").strip()
     gear = be._normalize_gear(gear_raw)
-    hunt = _normalize_hunt(str(entry.get("hunt", "") or ""), set_name)
+    code = str(entry.get("code", "") or "").strip()
+    hunt = _normalize_hunt(str(entry.get("hunt", "") or ""), set_name, code)
     fallback_hunt = str(entry.get("fallback_hunt", "manifest") or "manifest").strip().lower()
     if fallback_hunt not in REFORGE_COORDS["hunt_tabs"]:
         fallback_hunt = "manifest"
@@ -423,6 +433,7 @@ def _normalize_plan_target(entry: dict[str, Any], idx: int) -> dict[str, Any]:
         )
     return {
         "id": str(entry.get("id", f"reforge-{idx}")),
+        "code": code,
         "hunt": hunt,
         "fallback_hunt": fallback_hunt,
         "set": set_name,
@@ -483,7 +494,8 @@ def build_reforge_plan_from_export(
         gear = str(it.get("gear", "") or "")
         if gear not in REFORGE_COORDS["slot_tabs"]:
             continue
-        hunt = SET_TO_HUNT.get(sn, "manifest")
+        code = str(it.get("code", "") or "").strip()
+        hunt = "manifest" if is_manifest_gear_code(code) else SET_TO_HUNT.get(sn, "manifest")
         cur_spd = int(ge.spd_sub(it))
         cur_es = float(ge.est_ingame_es(it, rules=rules_obj))
         main_obj = it.get("main") if isinstance(it.get("main"), dict) else {}
@@ -506,6 +518,7 @@ def build_reforge_plan_from_export(
         )
         plan.append({
             "id": str(it.get("id", f"export-{idx}")),
+            "code": code,
             "hunt": hunt,
             "fallback_hunt": "manifest",
             "set": sn,
@@ -536,6 +549,16 @@ class ReforgeDriver(Protocol):
         ...
 
     def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+        ...
+
+    def swipe(
+        self,
+        start_xy: tuple[int, int],
+        end_xy: tuple[int, int],
+        duration_ms: int = 350,
+        wait_s: float = 0.5,
+        label: str = "",
+    ) -> None:
         ...
 
     def read_preview_text(self) -> str:
@@ -599,6 +622,28 @@ class AdbReforgeDriver:
     def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
         ac._tap(self.adb, self.serial, xy, wait_s)
 
+    def swipe(
+        self,
+        start_xy: tuple[int, int],
+        end_xy: tuple[int, int],
+        duration_ms: int = 350,
+        wait_s: float = 0.5,
+        label: str = "",
+    ) -> None:
+        ac._run_adb(
+            self.adb,
+            self.serial,
+            "shell",
+            "input",
+            "swipe",
+            str(start_xy[0]),
+            str(start_xy[1]),
+            str(end_xy[0]),
+            str(end_xy[1]),
+            str(max(100, int(duration_ms))),
+        )
+        time.sleep(wait_s)
+
     def _ocr_roi(self, roi: tuple[int, int, int, int]) -> str:
         if not self._frame_path or self._gray_cache is None:
             self.refresh_frame()
@@ -638,6 +683,7 @@ class ReforgeStateMachine:
         out_dir: str = "",
         max_done_polls: int = 8,
         poll_interval_s: float = 0.3,
+        max_grid_pages: int = MAX_GRID_PAGES,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         es_min, spd_min = validate_reforge_thresholds(min_reforged_es, min_reforged_spd)
@@ -653,6 +699,7 @@ class ReforgeStateMachine:
         self.out_dir = str(out_dir or "").strip()
         self.max_done_polls = max(1, int(max_done_polls))
         self.poll_interval_s = max(0.0, float(poll_interval_s))
+        self.max_grid_pages = max(1, min(MAX_GRID_PAGES, int(max_grid_pages)))
         self.sleep_fn = sleep_fn
         self.executed: list[dict[str, Any]] = []
         self.skipped_reserve: list[dict[str, Any]] = []
@@ -671,6 +718,28 @@ class ReforgeStateMachine:
             )
         assert self.driver is not None
         self.driver.tap(xy, wait_s=wait_s, label=label)
+
+    def _safe_swipe(
+        self,
+        start_xy: tuple[int, int],
+        end_xy: tuple[int, int],
+        *,
+        duration_ms: int = 350,
+        wait_s: float = 0.5,
+        label: str = "",
+    ) -> bool:
+        if self.dry_run:
+            raise ReforgeSafetyError(
+                "DRY_RUN_VIOLATION",
+                f"dry_run 模式下禁止滑动: start={start_xy}, end={end_xy}, label={label}",
+                {"start_xy": start_xy, "end_xy": end_xy, "label": label},
+            )
+        assert self.driver is not None
+        swipe_fn = getattr(self.driver, "swipe", None)
+        if not callable(swipe_fn):
+            return False
+        swipe_fn(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s, label=label)
+        return True
 
     def _passes_value_gate(self, es_after: float | None, spd_after: int | None) -> bool:
         es_min, spd_min = validate_reforge_thresholds(self.min_reforged_es, self.min_reforged_spd)
@@ -696,28 +765,71 @@ class ReforgeStateMachine:
         hunt: str,
         target: dict[str, Any],
     ) -> tuple[str, int, dict[str, Any] | None]:
-        """切到指定精髓页签 + 部位页签，先查精髓预留线，再扫网格匹配目标卡片。"""
+        """切到指定精髓页签 + 部位页签，点选网格有预览后再查精髓预留线，并支持最多 4 页翻页去重。"""
         assert self.driver is not None
         reserve_min = validate_essence_reserve(self.min_essence_reserve)
         self._safe_tap(REFORGE_COORDS["hunt_tabs"][hunt], wait_s=0.5, label=f"hunt_tab:{hunt}")
         self._safe_tap(REFORGE_COORDS["slot_tabs"][target["gear"]], wait_s=0.4, label=f"slot_tab:{target['gear']}")
-        self.driver.refresh_frame()
-        avail, cost = parse_essence_stock(self.driver.read_essence_text())
-        if avail - max(cost, REFORGE_ESSENCE_COST) < reserve_min:
-            return "reserve_low", avail, None
-        for gy in REFORGE_COORDS["grid_ys"]:
-            for gx in REFORGE_COORDS["grid_xs"]:
-                self._safe_tap((gx, gy), wait_s=0.35, label=f"select_grid:{gx},{gy}")
-                self.driver.refresh_frame()
-                raw_prev = self.driver.read_preview_text()
-                if not raw_prev.strip():
-                    continue
-                try:
-                    prev = parse_reforge_preview(raw_prev)
-                except ReforgeSafetyError:
-                    continue
-                if self._matches_target(target, prev):
-                    return "matched", avail, prev
+
+        seen_previews: set[str] = set()
+        essence_checked = False
+        avail = 0
+        grid_xs = REFORGE_COORDS["grid_xs"]
+        grid_ys = REFORGE_COORDS["grid_ys"]
+        sx1, sy1, sx2, sy2, s_dur = REFORGE_COORDS["grid_swipe_down"]
+
+        for page_idx in range(self.max_grid_pages):
+            page_new_previews = 0
+            last_cell_has_preview = False
+            for r_idx, gy in enumerate(grid_ys):
+                for c_idx, gx in enumerate(grid_xs):
+                    is_last_cell = (r_idx == len(grid_ys) - 1) and (c_idx == len(grid_xs) - 1)
+                    self._safe_tap(
+                        (gx, gy),
+                        wait_s=0.35,
+                        label=f"select_grid:p{page_idx + 1}:{gx},{gy}",
+                    )
+                    self.driver.refresh_frame()
+                    raw_prev = self.driver.read_preview_text()
+                    if not raw_prev.strip():
+                        continue
+                    if is_last_cell:
+                        last_cell_has_preview = True
+                    prev_key = _compact_text(raw_prev)
+                    if prev_key in seen_previews:
+                        continue
+                    seen_previews.add(prev_key)
+                    page_new_previews += 1
+                    try:
+                        prev = parse_reforge_preview(raw_prev)
+                    except ReforgeSafetyError:
+                        continue
+                    if not essence_checked:
+                        avail, cost = parse_essence_stock(self.driver.read_essence_text())
+                        essence_checked = True
+                        if avail - max(cost, REFORGE_ESSENCE_COST) < reserve_min:
+                            return "reserve_low", avail, None
+                    if self._matches_target(target, prev):
+                        return "matched", avail, prev
+            if page_new_previews == 0 or not last_cell_has_preview:
+                break
+            if page_idx + 1 < self.max_grid_pages:
+                swiped = self._safe_swipe(
+                    (sx1, sy1),
+                    (sx2, sy2),
+                    duration_ms=s_dur,
+                    wait_s=0.45,
+                    label=f"grid_page_down:{hunt}:p{page_idx + 1}->p{page_idx + 2}",
+                )
+                if not swiped:
+                    break
+
+        if not essence_checked:
+            raw_ess = self.driver.read_essence_text()
+            if _ESSENCE_RE.search(raw_ess):
+                avail, cost = parse_essence_stock(raw_ess)
+                if avail - max(cost, REFORGE_ESSENCE_COST) < reserve_min:
+                    return "reserve_low", avail, None
         return "not_found", avail, None
 
     def _execute_single_reforge(
@@ -778,9 +890,21 @@ class ReforgeStateMachine:
             )
         self._safe_tap(REFORGE_COORDS["done_dismiss"], wait_s=0.5, label=f"dismiss_done:{target['id']}")
         self.driver.refresh_frame()
-        essence_after, _ = parse_essence_stock(self.driver.read_essence_text())
+        ess_after_raw = self.driver.read_essence_text()
+        essence_after: int | None = None
+        if not _ESSENCE_RE.search(ess_after_raw):
+            first_xy = (REFORGE_COORDS["grid_xs"][0], REFORGE_COORDS["grid_ys"][0])
+            self._safe_tap(first_xy, wait_s=0.35, label=f"reselect_after_done:{target['id']}")
+            self.driver.refresh_frame()
+            ess_after_raw = self.driver.read_essence_text()
+        if _ESSENCE_RE.search(ess_after_raw) or self.driver.read_preview_text().strip():
+            essence_after, _ = parse_essence_stock(ess_after_raw)
+        else:
+            self.warnings.append(
+                f"目标 {target['id']} 重铸后当前页签已无剩余装备，未显示精髓余额，改以金币扣减核对"
+            )
         gold_after = parse_gold_amount(self.driver.read_gold_text())
-        if essence_before - essence_after != REFORGE_ESSENCE_COST:
+        if essence_after is not None and essence_before - essence_after != REFORGE_ESSENCE_COST:
             raise ReforgeSafetyError(
                 "ACCOUNTING_MISMATCH",
                 f"重铸后精髓扣减异常: {essence_before} -> {essence_after}（预期 -{REFORGE_ESSENCE_COST}）",
