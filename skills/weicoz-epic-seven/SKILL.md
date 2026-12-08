@@ -1,15 +1,15 @@
 ---
 name: weicoz-epic-seven
-version: 1.3.0
+version: 1.4.0
 description: >-
-  《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包与 AES/Fribbels 统一驱动入口：
+  《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、配装透明审核与 AES/Fribbels 统一驱动入口：
   以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持 pktmon 代理兼容抓包、
   全中文账号体检与 AccountProfile 成长自适应、+0/+3/+6/+9/+12 双轨强化止损与 K1–K8 跨界保底、
-  sync-aes 安全同步自动整理参数、driver-status 脱敏体检、纯 ADB 安全清仓及权威攻略交叉核实。
-  用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸与配装协作。
+  regear-report 7 项确定性预审与交互式 HTML 审核报告、sync-aes 安全同步自动整理参数、driver-status 脱敏体检、纯 ADB 安全清仓及权威攻略交叉核实。
+  用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸、配装对抗审核与透明确认。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.3.0）
+# 《第七史诗》统一操作与配装决策 SOP（v1.4.0）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 
@@ -24,6 +24,7 @@ description: >-
 | 全中文账号体检与重铸清单 | `scripts/e7_cli.py analyze` | 全简体中文英雄/套装诊断、一速上限、闲置极品与统一口径重铸清单（`estimate_reforged_lv90` + `AccountProfile` 零差异对齐 Fribbels），划出 PvE 保护名单 |
 | `+0~+15` 强化止损与 K1–K8 保底 | `scripts/e7_cli.py eval` | 批量复用 `evaluate_batch()`（位掩码 + 查表 O(1) 协同匹配）与 `AccountProfile` 校准、Lv85+15 重铸后评估、变换石潜能与稀缺保护，或 `--single [--stage early\|mid_late\|endgame]` 单件评估；细则见 `references/enhance-rules.md` |
 | 属性变换石潜能与 Top 改词条清单 | `scripts/e7_cli.py mod` | 区分 Lv90 重铸档与 Lv88/Lv85 未重铸档（均值 0.50、1–6 跳），严守禁洗速度、套装核心定位、扣源词条净收益门槛、已改装重洗门槛与 **库存预留底线 `min_reserve`**（默认留 2、速度留 3，严禁清零），联动 `fribbels_optimize(use_substat_mods=True)` |
+| 配装 7 项确定性预审与透明审核报告 | `scripts/e7_cli.py regear-report` + `scripts/regear_report.py` | 执行 7 项确定性预审（全局 0 冲突、PvE 0 改动与 3★/4★ 护盾、跨波次借装隔离、暴击过溢/断暴与英雄机制红线、主力 `Lv<78` 告警、`GS>=74` 闲置极品清单、Step 6 变换石定位契合过滤），并输出 Orca/浏览器双兼容自包含交互式 HTML 审核报告与审批回执导出；SOP 见 `references/regear-review-checklist.md` |
 | 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 区分已穿戴旧 `+15`（零占格衣架默认保留不拆卖）与背包无主低分 `+15`（优先梯次下放，溢出才可选出售）、Lv90 重铸预估、K8 `+15` 保底、`<=Lv84` 旧装全覆盖、`locked`/`l` 锁保护、UI 碰撞告警、未知新套装兜底与 `herodata.json` 时效提醒 |
 | 背包 / 装备保管箱安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 支持 MuMu 12 `nemu_ipc` 共享内存截屏（自动降级 `adb_stream` → `adb_pull`）+ `mCurrentFocus`/`mFocusedApp` 前台校验 + `1280x720` 校验 + 蓝光页签/保管箱视觉熔断 + 复选框二次回读 + `--confirm-xy` 范围校验 + `--stage` 动态读真源，默认 `--dry-run`；清包前须先锁紫+0 绿灯/稀缺边缘/未知新套（详见 `references/invariants-proof-report.md` I8） |
 | 背包内置筛选与详细视图找装 | `scripts/e7_cli.py find-bag` + `scripts/bag_finder.py` | 导出 1280×720 实机标定筛选坐标、详细视图 4×4 网格几何与 `references/stat_icons/*.png` 8 大属性 `17×17` 灰度模板（OpenCV/NumPy/纯标准库 ZNCC，不达阈值 Fail-Closed 返回 `UNKNOWN` 回读右侧中文卡），默认 `--dry-run` |
@@ -43,7 +44,7 @@ description: >-
 2. **全量强化库存高优胚**：集中强化库存神胚、赌速胚与绿灯半成品，每段用 `eval --single` 或确定性状态机 `e7_cli.py batch-enhance`（原生「批量强化」波次提速 20–40x，5 重硬代码安全门禁：单步推进、单帧多卡图标+避图标数字解析、`2×` 留白重扫、v2.2 止损自动取消勾选+像素回读确认与 Fail-Closed 熔断，严禁凭肉眼或模型自由发挥连点）。
 3. **按强化后新缺口敲铁与炼制**：针对强化后暴露的稀缺套装与部位短板集中敲铁/炼制并连续强化。
 4. **集中无损重铸 `Lv85+15`**：统一进钢铁工坊无损重铸 `recommend_reforge` 达标 `Lv85+15` 成品。
-5. **终版抓包 → 一括最优配装**：游戏内打开一次保管箱抓 1 次终版全量包，用 Fribbels 原生优化器一括最优零冲突配装（T0/T1 换下的二档 `+15` 梯次下放给 PvE/2 线/仓管作「零占格衣架」）。
+5. **终版抓包 → 一括最优配装 → 对抗审查与透明 HTML 确认**：游戏内打开一次保管箱抓 1 次终版全量包，用 Fribbels 原生优化器一括最优零冲突配装；必须运行 `e7_cli.py regear-report` 过 7 项确定性预审并派**独立只读子代理（Antigravity/Claude Code，不用 Codex）**完成 7 维度对抗式审查（P0/P1 必收敛复审通过），交付交互式 HTML 审核报告获用户逐角色确认并归档配装思路后方可实机换装（T0/T1 换下的二档 `+15` 梯次下放给 PvE/2 线/仓管作「零占格衣架」）。
 6. **最后一步才动变换石**：仅对最终配装器选入上场的高收益成品、严格在 `min_reserve` 预留底线内点对点微调，**绝不在强化前消耗、绝不清空变换石库存**。
 
 ## 2. 环境变量约定（全部外置，零硬编码）
@@ -65,6 +66,7 @@ python "$CLI" eval --json "<export.json>"
 python "$CLI" eval --single "lv=85 rank=紫 enh=9 set=暴击套 gear=项链 main=暴击伤害% subs=速度:12:4,攻击%:7:1,生命%:6:1"
 python "$CLI" mod --json "<export.json>"
 python "$CLI" audit --json "<export.json>"
+python "$CLI" regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --rationales "<rationales.json>" --out-html "<review.html>" --out-audit-json "<audit.json>"
 python "$CLI" clean-bag --dry-run
 python "$CLI" clean-vault --dry-run
 python "$CLI" find-bag --set 速度套 --main 速度 --sub 暴击率% --view detail --dry-run
@@ -84,3 +86,4 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 6. **变换石后置与预留底线**：变换石仅在终版配装后（第 6 步）对入选上场的高收益成品微调，严守 `min_reserve` 底线（默认留 2、速度留 3），绝不在强化前消耗、绝不清空库存。
 7. **纯 ADB / `nemu_ipc` 零容错护栏**：优先 `nemu_ipc`（OpenGL bottom-up 垂直翻转，`2.5–5.0 ms/帧`）+ 本地 OCR 读屏，严禁跨页盲点、硬编码强化阶段 Y 坐标与主会话堆大图；`clean-bag`/`clean-vault` 默认 `--dry-run`，强制 `1280x720` 与 `Pillow` fail-closed，未传 `--confirm-xy` 停在二次确认弹窗；绝不取消保护异界传说装。
 8. **攻略必须权威交叉核实 + 结合账号实况**：须引用官方主源 + 1–2 个活跃权威站标注来源与日期（禁用停更站 `epic7x.com`），结合玩家实时导出/实屏数据输出个体化决策。
+9. **换装前强制透明 HTML 确认 + 独立只读子代理 7 维度对抗审查**：未经用户核对交互式 HTML 审核报告并逐角色确认，严禁实机拆穿装或消耗变换石；每次配装必须过 `regear-report` 确定性预审 + 独立只读子代理（Antigravity / Claude Code，不用 Codex）7 维度对抗审查，P0/P1 必收敛复审通过后方可交付确认，详见 `references/regear-review-checklist.md`。

@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.3.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.4.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -22,7 +22,8 @@
 │  e7_cli.py (本 Skill)     │ │  AutoEpicSeven (AES)     │ │  Fribbels Optimizer      │
 │  - capture (pktmon抓包)   │ │  - sync-aes 自动整理推送  │ │  - 原生 backend.jar 优化  │
 │  - analyze / eval / audit│ │  - 无人值守刷本/日常调度   │ │  - MCP 零冲突穿装/回滚    │
-│  - clean-bag/clean-vault │ │  - MCP: autoepicseven    │ │  - MCP: fribbels         │
+│  - regear-report 透明审核│ │  - MCP: autoepicseven    │ │  - MCP: fribbels         │
+│  - clean-bag/clean-vault │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 │  - driver-status 体检     │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 └──────────────────────────┘ └──────────────────────────┘ └──────────────────────────┘
 ```
@@ -84,6 +85,9 @@
       - `scripts/batch_selector.py` + `e7_cli.py select-batch`：离线从 Fribbels 导数按优先级生成标准 `registry.json`，`--execute` 实机五元组核验不匹配自动反选；
       - `scripts/reforge_runner.py` + `e7_cli.py reforge`：钢铁工坊无损重铸 5 重门禁（`85→90` 与重铸 ES/速下限硬锁、精髓 `min_reserve=400` 保护、`只能重铸1次` 弹窗双锁、金币/精髓账实核对与审计落盘）；
       - `scripts/vault_mover.py` + `e7_cli.py vault-move`：装备保管箱高优待强化批量取出规划（硬上限 `<=20` 件）与确认弹窗件数一致硬校验。
+    - **配装透明确认铁律与 7 维度对抗式审查闭环（v1.4.0）**：
+      - `references/regear-review-checklist.md`：固化换装前强制透明 HTML 确认铁律与独立只读子代理（优先 Antigravity / Claude Code，不用 Codex）7 维度对抗式审查门禁（英雄机制与隐藏阈值、属性过溢/断暴、高分闲置极品利用、PvE 0 改动与 3★/4★ 护盾、分波次隔离、性价比与零占格衣架、Step 6 变换石定位契合与预留底线），P0/P1 必收敛复审通过才可交付确认；
+      - `scripts/regear_report.py` + `e7_cli.py regear-report`：提供 7 项确定性结构预审 `audit_regear_plan()`、Step 6 变换石角色定位过滤器 `filter_mod_gem_recommendations()` 与单文件自包含、Orca 内联/普通浏览器双兼容交互式 HTML 审核报告生成（含 8 维面板对照、6 部位逐件来源/原装对照、波次筛选、实时搜索与 `✓ 批准换装 / 🔒 留原装 / ✎ 需微调` 审批回执一键复制导出）。
 
 ---
 
@@ -117,9 +121,11 @@
    - 结合强化后暴露的套装稀缺度与部位高速短板顺序，集中消耗材料敲铁与炼制右三件主属，并连续强化、即时止损。
 4. **步骤 4｜集中进钢铁工坊无损重铸达标 `Lv85+15`**
    - 统一重铸 `recommend_reforge` 榜单中达标的 `Lv85+15` 优质成品（按 `estimate_reforged_lv90()` + `AccountProfile` 动态阈值 `reforged_es >= reforge_cull_es` 或高速/未知套保护，与 Fribbels 0 差异）。
-5. **步骤 5｜打开一次保管箱抓 1 次终版全量包 → Fribbels 原生一括最优配装**
+5. **步骤 5｜打开一次保管箱抓 1 次终版全量包 → Fribbels 原生一括最优配装 → 对抗审查与透明 HTML 确认**
    - 全部强化与重铸完毕后，游戏内打开一次装备保管箱并执行 `capture` 生成终版全量导出 JSON；
-   - 经 `fribbels` MCP（或 `E7_FRIBBELS_CTL`）调用原生 `backend.jar` 全员一括最优零冲突配装；T0/T1 主力换装替换下来的二档 `+15` 成品优先**梯次下放给 PvE 工具人、远征/迷宫或 2 线/仓管角色作「零占格衣架」**，并同步账号状态文档。
+   - 经 `fribbels` MCP（或 `E7_FRIBBELS_CTL`）调用原生 `backend.jar` 全员一括最优零冲突配装；
+   - 运行 `e7_cli.py regear-report` 完成 7 项确定性预审与交互式 HTML 生成，并派发**独立只读子代理（Antigravity / Claude Code，不使用 Codex）**按 [`references/regear-review-checklist.md`](./references/regear-review-checklist.md) 逐一审查 7 大维度；若发现 P0/P1 必须重算收敛并经复审通过；
+   - 交付交互式 HTML 审核报告由用户逐角色批复确认并归档配装思路后，才可执行游戏内换装；T0/T1 主力换装替换下来的二档 `+15` 成品优先**梯次下放给 PvE 工具人、远征/迷宫或 2 线/仓管角色作「零占格衣架」**，并同步账号状态文档。
 6. **步骤 6｜最后一步才动变换石（严守 `min_reserve` 底线）**
    - 仅对最终配装器选入上场的高收益成品、严格在 `min_reserve` 预留底线（默认留 2 颗、`Speed` 留 3 颗）内用 `e7_cli.py mod` 与 `fribbels_optimize(use_substat_mods=True)` 点对点微调；
    - **绝不在强化前消耗、绝不清空变换石库存**。
@@ -169,6 +175,7 @@ python "$CLI" eval --single "lv=85 rank=紫 enh=9 set=暴击套 gear=项链 main
 python "$CLI" mod --json "<export.json>"
 python "$CLI" mod --single "lv=90 rank=红 enh=15 set=速度套 gear=头盔 main=固定血 subs=攻击%:24:3,暴击率%:12:2,速度:12:3,固定攻:45:1"
 python "$CLI" audit --json "<export.json>"
+python "$CLI" regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --rationales "<rationales.json>" --out-html "<review.html>" --out-audit-json "<audit.json>"
 
 # 3) 安全清仓与背包内置筛选（默认 --dry-run，必须先列明细表获授权 + 单件垃圾装金丝雀验证后才可执行）
 python "$CLI" clean-bag --dry-run
@@ -193,6 +200,9 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
    - `clean-bag` / `clean-vault` 默认 `--dry-run`，默认参数全部动态读取 `gear_rules.json`（支持 `--stage`），内置 `mCurrentFocus`/`mFocusedApp` 精确前台校验、`1280x720` 分辨率校验、保管箱进入视觉校验、复选框点击后二次截屏回读确认、`--confirm-xy` 坐标范围校验；缺失 `Pillow` 时执行模式 fail-closed 直接报错中止，未传 `--confirm-xy` 强制停在游戏二次确认弹窗；
    - `audit` 识别 `locked` 与 Fribbels 原始锁键 `l`，严禁已锁装进入任何淘汰清单，并主动告警同外观 UI 碰撞组；
    - 严守 PvP/PvE 防拆装铁律（详见 [`references/pve-safety.md`](./references/pve-safety.md)），绝不拆现役 PvP 主力装备给 PvE 工具人。
+4. **换装前强制透明 HTML 确认与独立子代理对抗式审查（硬红线）**
+   - 任何全员/分波次换装与 Step 6 变换石精修，必须先跑 `e7_cli.py regear-report` 过 7 项确定性预审并经独立只读子代理（Antigravity / Claude Code，不用 Codex）完成 7 维度对抗式复审（P0/P1 必收敛）；
+   - 必须向用户交付交互式 HTML 审核报告（逐角色配装思路、取舍、8 维全数据对比、6 部位逐件来源与原装对照、Step 6 清单与一键审批回执），拿到逐角色确认后方可实机拆穿装或消耗变换石，详见 [`references/regear-review-checklist.md`](./references/regear-review-checklist.md)。
 
 ---
 
@@ -200,7 +210,7 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 
 ```powershell
 # 1) 字节码编译检查
-python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/batch_selector.py skills/weicoz-epic-seven/scripts/reforge_runner.py skills/weicoz-epic-seven/scripts/vault_mover.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_batch_selector.py skills/weicoz-epic-seven/scripts/test_reforge_runner.py skills/weicoz-epic-seven/scripts/test_vault_mover.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
+python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/batch_selector.py skills/weicoz-epic-seven/scripts/reforge_runner.py skills/weicoz-epic-seven/scripts/vault_mover.py skills/weicoz-epic-seven/scripts/regear_report.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_batch_selector.py skills/weicoz-epic-seven/scripts/test_reforge_runner.py skills/weicoz-epic-seven/scripts/test_vault_mover.py skills/weicoz-epic-seven/scripts/test_regear_report.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
 
 # 2) 全量单元测试 + 18 类历史 Bug 属性测试（纯标准库零依赖）
 python -m unittest discover -s skills/weicoz-epic-seven/scripts -p "test_*.py" -v

@@ -69,7 +69,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-mesh-p2p-ops`](skills/weicoz-mesh-p2p-ops/) | 1.0.2 | P2P 组网排障（EasyTier/Tailscale/DERP）、广播风暴与 WebRTC 云串流 TUN 冲突诊断、链路验收及移动端单 VPN 共存方案 |
 | [`weicoz-azur-promilia-homestead`](skills/weicoz-azur-promilia-homestead/) | 1.0.0 | 《蓝色星原：旅谣》家园劳作与奇波牧场自动化重配：批扫小屋、匈牙利算法最优配队、牧场去童工满编与闭环核验 |
 | [`weicoz-azur-promilia-daily`](skills/weicoz-azur-promilia-daily/) | 1.0.0 | 《蓝色星原：旅谣》ok-ap MCP 日常编排：提权互动启动、纯 OCR 巡检星赐缺口智能选关（排除基础训练）、游戏内自动战斗防错、升级弹窗与切页超时自愈 |
-| [`weicoz-epic-seven`](skills/weicoz-epic-seven/) | 1.3.0 | 《第七史诗》国际服统一规则真源与运维中枢：`gear_rules.json` v2.2 单一规则真源与 47 黄金用例/I1–I14 形式化证明、AES/Fribbels 统一驱动（`sync-aes`/`driver-status`）、背包筛选+8 图标模板匹配（`find-bag`）、全链路确定性装备自动化（`vault-move` 保管箱取出、`select-batch` 智能选装与五元组核验、`batch-enhance` 5 重门禁批强与默认黄灯停手、`reforge` 钢铁工坊 5 重门禁无损重铸，全量审计与熔断保底落盘）、旧 `+15` 零占格衣架与变换石后置 6 步流水线 |
+| [`weicoz-epic-seven`](skills/weicoz-epic-seven/) | 1.4.0 | 《第七史诗》国际服统一规则真源与运维中枢：`gear_rules.json` v2.2 单一规则真源与 47 黄金用例/I1–I14 形式化证明、AES/Fribbels 统一驱动（`sync-aes`/`driver-status`）、背包筛选+8 图标模板匹配（`find-bag`）、全链路确定性装备自动化（`vault-move` 保管箱取出、`select-batch` 智能选装与五元组核验、`batch-enhance` 5 重门禁批强与默认黄灯停手、`reforge` 钢铁工坊 5 重门禁无损重铸，全量审计与熔断保底落盘）、配装 7 项确定性预审与交互式 HTML 透明审核报告（`regear-report` + 独立只读子代理 7 维度对抗式审查清单）、旧 `+15` 零占格衣架与变换石后置 6 步流水线 |
 
 #### 游戏攻略与资料
 

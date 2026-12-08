@@ -1,0 +1,2178 @@
+#!/usr/bin/env python3
+"""《第七史诗》全员配装 7 项确定性预审与交互式 HTML 审核报告生成器（零硬编码，Orca/浏览器双兼容）。"""
+from __future__ import annotations
+
+import datetime as dt
+import html
+import json
+import os
+import re
+import sys
+from typing import Any, Iterable
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import gear_eval as ge
+
+REPORT_SCHEMA_VERSION: str = "1.0"
+DEFAULT_REPORT_TITLE: str = "《第七史诗》全员配装透明审核报告"
+MAX_HTML_BYTES: int = 512 * 1024
+
+CRIT_OVERFLOW_THRESHOLD: float = 112.0
+CRIT_SHORTFALL_MIN: float = 85.0
+CRIT_SHORTFALL_MAX: float = 99.0
+CORE_MIN_EFFECTIVE_LEVEL: int = 78
+UNUSED_GODROLL_MIN_GS: float = 74.0
+ABYSSAL_YUFINE_MIN_DEF: float = 2000.0
+ZIO_BONUS_CRIT: float = 50.0
+
+CORE_STAT_KEYS: tuple[str, ...] = ("atk", "hp", "def", "spd", "cr", "cd", "eff", "res")
+STAT_LABELS_ZH: dict[str, str] = {
+    "atk": "攻击",
+    "hp": "生命",
+    "def": "防御",
+    "spd": "速度",
+    "cr": "暴击率",
+    "cd": "暴击伤害",
+    "eff": "效果命中",
+    "res": "效果抗性",
+    "ehp": "有效血量",
+    "cp": "战斗力",
+    "gs": "装分GS",
+}
+PCT_STAT_KEYS: frozenset[str] = frozenset({"cr", "cd", "eff", "res"})
+
+AUTO_CRIT_HEROES: frozenset[str] = frozenset(
+    {
+        "afternoon soak flan",
+        "midnight gala lilias",
+        "charlotte",
+        "lone crescent bellona",
+        "martial artist ken",
+        "hwayoung",
+        "senya",
+        "beehoo",
+        "gunther",
+        "inferno khawazu",
+    }
+)
+ZIO_NAMES: frozenset[str] = frozenset({"zio", "智武"})
+ABYSSAL_YUFINE_NAMES: frozenset[str] = frozenset({"abyssal yufine", "深渊优芬妮"})
+
+_TANK_SUPPORT_ROLES: frozenset[str] = frozenset(
+    {
+        "tank",
+        "healer",
+        "soulweaver",
+        "support",
+        "mitigation",
+        "纯肉",
+        "奶妈",
+        "辅助",
+        "坦克",
+        "精灵师",
+    }
+)
+_HIGH_RES_ROLES: frozenset[str] = frozenset(
+    {"high_res", "resist", "cleanser", "er_tank", "er_healer", "高抗", "高抗手", "解控"}
+)
+_HIGH_EFF_ROLES: frozenset[str] = frozenset(
+    {"debuffer", "control", "high_eff", "opener", "控制", "高命中", "先手"}
+)
+_AUTO_CRIT_ROLES: frozenset[str] = frozenset(
+    {"auto_crit", "no_crit", "cannot_crit", "必暴", "不可暴击"}
+)
+_CORE_TIERS: frozenset[str] = frozenset({"T0", "T0.5", "T1", "CORE", "主力"})
+_NON_CORE_TIERS: frozenset[str] = frozenset({"T2", "T3", "PVE", "BENCH", "仓管", "工具人"})
+_OFFENSE_MOD_TARGETS: frozenset[str] = frozenset(
+    {"CriticalHitChancePercent", "CriticalHitDamagePercent", "AttackPercent", "Attack"}
+)
+_OFFENSE_RIGHT_MAINS: frozenset[str] = frozenset(
+    {"AttackPercent", "CriticalHitChancePercent", "CriticalHitDamagePercent"}
+)
+
+_BUILTIN_HERO_ZH: dict[str, str] = {
+    "Sigret": "赛珂兰特",
+    "Furious": "尤贝乌斯",
+    "Muwi": "武蔚",
+    "Brieg": "布里克",
+    "Seaside Bellona": "海边的维尔萝娜",
+    "Bellona": "维尔萝娜",
+    "Straze": "史瑞杰思",
+    "Vivian": "薇薇安",
+    "Cermia": "洁若米亚",
+    "Immortal Wukong": "不灭神机悟空",
+    "Cecilia": "赛西莉亚",
+    "Watcher Schuri": "注视者修里",
+    "Mascot Hazel": "吉祥物海兹",
+    "Tamarinne": "塔玛林尔",
+    "Iseria": "伊赛丽亚",
+    "Roana": "罗安纳",
+    "Adventurer Ras": "冒险家拉斯",
+    "Sinful Angelica": "罪戾的安洁莉卡",
+    "Commander Lorina": "指挥官萝里娜",
+    "Angelic Montmorancy": "守护天使蒙茉朗西",
+    "Zio": "智武",
+    "Abyssal Yufine": "深渊优芬妮",
+    "Afternoon Soak Flan": "午后浸泡芙兰",
+    "Midnight Gala Lilias": "午夜盛宴莉莉亚斯",
+    "Charlotte": "夏绿蒂",
+    "Lone Crescent Bellona": "孤挺花维尔萝娜",
+    "Martial Artist Ken": "武斗家肯恩",
+    "Hwayoung": "和英",
+    "Senya": "赛娜",
+    "Beehoo": "琵沪",
+    "Destina": "戴丝蒂娜",
+    "Ruele of Light": "光之瑞儿",
+    "Elena": "艾蕾娜",
+    "Diene": "迪埃妮",
+    "Landy": "兰蒂",
+    "Cerise": "赛瑞丝",
+}
+
+_SET_PIECE_REQ: dict[str, int] = {
+    "SpeedSet": 4,
+    "AttackSet": 4,
+    "DestructionSet": 4,
+    "LifestealSet": 4,
+    "CounterSet": 4,
+    "RageSet": 4,
+    "RevengeSet": 4,
+    "InjurySet": 4,
+    "ProtectionSet": 4,
+    "ReversalSet": 4,
+    "RiposteSet": 4,
+    "FervorSet": 4,
+    "WeakeningSet": 4,
+    "HealthSet": 2,
+    "DefenseSet": 2,
+    "CriticalSet": 2,
+    "HitSet": 2,
+    "ResistSet": 2,
+    "UnitySet": 2,
+    "ImmunitySet": 2,
+    "PenetrationSet": 2,
+    "TorrentSet": 2,
+}
+
+_WAVE_NUM_RE = re.compile(r"(\d+)")
+
+
+def _norm_token(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    return int(round(_safe_float(value, float(default))))
+
+
+def _parse_wave(raw_wave: Any) -> tuple[int | None, str]:
+    if raw_wave is None or raw_wave == "":
+        return None, "未分波"
+    if isinstance(raw_wave, int) and not isinstance(raw_wave, bool):
+        return raw_wave, f"Wave {raw_wave}"
+    text = str(raw_wave).strip()
+    if not text:
+        return None, "未分波"
+    match = _WAVE_NUM_RE.search(text)
+    if match:
+        num = int(match.group(1))
+        label = text if ("wave" in text.lower() or "波" in text) else f"Wave {num}"
+        return num, label
+    return None, text
+
+
+def _normalize_rationales(
+    rationales: dict[str, Any] | list[dict[str, Any]] | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any], list[dict[str, Any]], list[str]]:
+    """标准化 rationales 输入，返回 (hero_map_by_lower_key, waves_map, explicit_mod_gems, extra_pve)."""
+    hero_map: dict[str, dict[str, Any]] = {}
+    waves_map: dict[str, Any] = {}
+    explicit_mods: list[dict[str, Any]] = []
+    extra_pve: list[str] = []
+    if not rationales:
+        return hero_map, waves_map, explicit_mods, extra_pve
+
+    if isinstance(rationales, list):
+        for entry in rationales:
+            if not isinstance(entry, dict):
+                continue
+            for key_name in ("id", "name", "hero", "name_zh"):
+                val = entry.get(key_name)
+                if val:
+                    hero_map[_norm_token(val)] = entry
+        return hero_map, waves_map, explicit_mods, extra_pve
+
+    if not isinstance(rationales, dict):
+        return hero_map, waves_map, explicit_mods, extra_pve
+
+    if isinstance(rationales.get("waves"), dict):
+        waves_map.update(rationales["waves"])
+    if isinstance(rationales.get("mod_gems"), list):
+        explicit_mods.extend(m for m in rationales["mod_gems"] if isinstance(m, dict))
+    if isinstance(rationales.get("mod_recommendations"), list):
+        explicit_mods.extend(m for m in rationales["mod_recommendations"] if isinstance(m, dict))
+    if isinstance(rationales.get("pve_protected"), list):
+        extra_pve.extend(str(x) for x in rationales["pve_protected"] if str(x).strip())
+
+    meta_keys = {"heroes", "waves", "mod_gems", "mod_recommendations", "pve_protected", "summary", "title"}
+    heroes_src = rationales.get("heroes")
+    if isinstance(heroes_src, dict):
+        for k, v in heroes_src.items():
+            if isinstance(v, dict):
+                hero_map[_norm_token(k)] = v
+                for alt in (v.get("id"), v.get("name"), v.get("name_zh")):
+                    if alt:
+                        hero_map[_norm_token(alt)] = v
+    elif isinstance(heroes_src, list):
+        for entry in heroes_src:
+            if isinstance(entry, dict):
+                for alt in (entry.get("id"), entry.get("name"), entry.get("hero"), entry.get("name_zh")):
+                    if alt:
+                        hero_map[_norm_token(alt)] = entry
+
+    for k, v in rationales.items():
+        if k in meta_keys:
+            continue
+        if isinstance(v, dict):
+            hero_map[_norm_token(k)] = v
+            for alt in (v.get("id"), v.get("name"), v.get("name_zh")):
+                if alt:
+                    hero_map[_norm_token(alt)] = v
+    return hero_map, waves_map, explicit_mods, extra_pve
+
+
+def _lookup_hero_entry(hero: dict[str, Any], mapping: dict[str, Any]) -> Any:
+    if not mapping:
+        return None
+    for candidate in (hero.get("id"), hero.get("name"), hero.get("name_zh"), hero.get("zh_name")):
+        tok = _norm_token(candidate)
+        if tok and tok in mapping:
+            return mapping[tok]
+    return None
+
+
+def _resolve_hero_zh(
+    hero: dict[str, Any],
+    rationale: dict[str, Any] | None = None,
+    zh_map: dict[str, str] | None = None,
+) -> str:
+    if rationale:
+        for k in ("name_zh", "zh_name", "display_name"):
+            val = str(rationale.get(k) or "").strip()
+            if val:
+                return val
+    for k in ("name_zh", "zh_name", "display_name"):
+        val = str(hero.get(k) or "").strip()
+        if val:
+            return val
+    name = str(hero.get("name") or hero.get("id") or "未知角色").strip()
+    if zh_map and name in zh_map:
+        return str(zh_map[name])
+    if name in _BUILTIN_HERO_ZH:
+        return _BUILTIN_HERO_ZH[name]
+    return name
+
+
+def _index_items(data: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    idx: dict[str, dict[str, Any]] = {}
+    if not isinstance(data, dict):
+        return idx
+    for it in data.get("items") or ():
+        if isinstance(it, dict) and it.get("id") is not None:
+            idx[str(it["id"])] = it
+    for hero in data.get("heroes") or ():
+        if not isinstance(hero, dict):
+            continue
+        eq = hero.get("equipment")
+        if isinstance(eq, dict):
+            for it in eq.values():
+                if isinstance(it, dict) and it.get("id") is not None:
+                    idx.setdefault(str(it["id"]), it)
+    return idx
+
+
+def _extract_hero_equipment(
+    hero: dict[str, Any],
+    item_by_id: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    eq = hero.get("equipment")
+    if isinstance(eq, dict):
+        for slot in ge.ALL_SLOTS:
+            raw = eq.get(slot)
+            if isinstance(raw, dict) and raw.get("id") is not None:
+                result[slot] = raw
+            elif isinstance(raw, str) and raw in item_by_id:
+                result[slot] = item_by_id[raw]
+        return result
+    if eq is None:
+        hid = str(hero.get("id") or "")
+        hname = str(hero.get("name") or "")
+        for it in item_by_id.values():
+            eq_id = str(it.get("equippedById") or "")
+            eq_name = str(it.get("equippedByName") or "")
+            if (hid and eq_id == hid) or (not hid and hname and eq_name == hname):
+                slot = str(it.get("gear") or "")
+                if slot in ge.ALL_SLOTS:
+                    result[slot] = it
+    return result
+
+
+def _extract_hero_stats(
+    hero: dict[str, Any],
+    equipment: dict[str, dict[str, Any]],
+    rules: dict[str, Any] | None = None,
+) -> dict[str, float]:
+    src_nested = hero.get("stats") if isinstance(hero.get("stats"), dict) else {}
+    if not src_nested and isinstance(hero.get("finalStats"), dict):
+        src_nested = hero["finalStats"]
+
+    aliases: dict[str, tuple[str, ...]] = {
+        "atk": ("atk", "attack", "Attack"),
+        "hp": ("hp", "health", "Health"),
+        "def": ("def", "defense", "Defense"),
+        "spd": ("spd", "speed", "Speed"),
+        "cr": ("cr", "crit", "critChance", "CriticalHitChancePercent"),
+        "cd": ("cd", "critDamage", "CriticalHitDamagePercent"),
+        "eff": ("eff", "effectiveness", "EffectivenessPercent"),
+        "res": ("res", "effectResistance", "EffectResistancePercent"),
+        "ehp": ("ehp", "effectiveHp"),
+        "cp": ("cp", "combatPower"),
+        "score": ("score", "gs", "gearScore"),
+    }
+    stats: dict[str, float] = {}
+    for canonical, keys in aliases.items():
+        found = None
+        for k in keys:
+            if k in hero and hero[k] is not None:
+                found = hero[k]
+                break
+        if found is None:
+            for k in keys:
+                if k in src_nested and src_nested[k] is not None:
+                    found = src_nested[k]
+                    break
+        stats[canonical] = round(_safe_float(found, 0.0), 1)
+
+    gear_gs = round(sum(ge.calc_gs(it, rules=rules) for it in equipment.values()), 1)
+    stats["gs"] = stats["score"] if stats["score"] > 0 else gear_gs
+    if stats["ehp"] <= 0 and stats["hp"] > 0:
+        stats["ehp"] = round(stats["hp"] * (stats["def"] / 300.0 + 1.0), 0)
+    return stats
+
+
+def _compute_active_sets(equipment: dict[str, dict[str, Any]], rules: dict[str, Any] | None = None) -> list[str]:
+    counts: dict[str, int] = {}
+    for it in equipment.values():
+        sn = str(it.get("set") or "")
+        if sn:
+            counts[sn] = counts.get(sn, 0) + 1
+    active: list[str] = []
+    for sn, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        req = _SET_PIECE_REQ.get(sn, 2)
+        times = cnt // req
+        for _ in range(times):
+            active.append(ge.set_display_name(sn, rules=rules))
+    return active
+
+
+def _build_protected_tokens(
+    pve_protected: Iterable[str] | None,
+    extra_pve: list[str],
+    zh_map: dict[str, str] | None = None,
+) -> set[str]:
+    base_list = list(ge.DEFAULT_PVE_PROTECTED) if pve_protected is None else [str(x) for x in pve_protected]
+    tokens: set[str] = set()
+    for raw in (*base_list, *extra_pve):
+        tok = _norm_token(raw)
+        if not tok:
+            continue
+        tokens.add(tok)
+        if raw in _BUILTIN_HERO_ZH:
+            tokens.add(_norm_token(_BUILTIN_HERO_ZH[raw]))
+        if zh_map and raw in zh_map:
+            tokens.add(_norm_token(zh_map[raw]))
+    for en, zh in _BUILTIN_HERO_ZH.items():
+        if _norm_token(zh) in tokens:
+            tokens.add(_norm_token(en))
+    return tokens
+
+
+def _is_hero_in_tokens(hero: dict[str, Any], hero_zh: str, tokens: set[str]) -> bool:
+    for candidate in (hero.get("id"), hero.get("name"), hero.get("name_zh"), hero_zh):
+        tok = _norm_token(candidate)
+        if tok and tok in tokens:
+            return True
+    return False
+
+
+def _infer_hero_roles(
+    hero: dict[str, Any],
+    hero_zh: str,
+    stats: dict[str, float],
+    rationale: dict[str, Any] | None = None,
+) -> set[str]:
+    tags: set[str] = set()
+    raw_role = str((rationale or {}).get("role") or hero.get("role") or "").strip().lower()
+    role_parts = [p for p in re.split(r"[\s,/|+]+", raw_role) if p]
+    for part in role_parts:
+        if part in _TANK_SUPPORT_ROLES:
+            tags.add("tank_support")
+        if part in _HIGH_RES_ROLES:
+            tags.add("high_res")
+        if part in _HIGH_EFF_ROLES:
+            tags.add("high_eff")
+        if part in _AUTO_CRIT_ROLES:
+            tags.add("auto_crit")
+        if part in ("zio", "智武"):
+            tags.add("zio")
+
+    name_l = _norm_token(hero.get("name"))
+    zh_l = _norm_token(hero_zh)
+    if name_l in AUTO_CRIT_HEROES or zh_l in {
+        "午后浸泡芙兰",
+        "午夜盛宴莉莉亚斯",
+        "夏绿蒂",
+        "孤挺花维尔萝娜",
+        "和英",
+        "赛娜",
+        "琵沪",
+    }:
+        tags.add("auto_crit")
+    if name_l in ZIO_NAMES or zh_l in ZIO_NAMES:
+        tags.add("zio")
+    if name_l in ABYSSAL_YUFINE_NAMES or zh_l in ABYSSAL_YUFINE_NAMES:
+        tags.add("abyssal_yufine")
+
+    cr = stats.get("cr", 0.0)
+    cd = stats.get("cd", 0.0)
+    hp = stats.get("hp", 0.0)
+    df = stats.get("def", 0.0)
+    atk = stats.get("atk", 0.0)
+    res = stats.get("res", 0.0)
+    eff = stats.get("eff", 0.0)
+
+    if res >= 120.0:
+        tags.add("high_res")
+    if eff >= 120.0:
+        tags.add("high_eff")
+    if (
+        "auto_crit" not in tags
+        and "zio" not in tags
+        and cr <= 35.0
+        and cd <= 170.0
+        and (hp >= 16000.0 or df >= 1300.0 or res >= 100.0)
+        and (atk <= 2400.0 or atk == 0.0)
+    ):
+        tags.add("tank_support")
+    return tags
+
+
+def _check_stock_reserve(
+    set_name: str,
+    target_stat: str,
+    gem_inventory: dict[str, int] | None,
+    rules: dict[str, Any] | None = None,
+) -> tuple[bool, int | None, int]:
+    min_res = ge.get_mod_gem_min_reserve(target_stat, rules=rules)
+    if gem_inventory is None:
+        return True, None, min_res
+    for key in ((set_name, target_stat), f"{set_name}:{target_stat}", target_stat):
+        if key in gem_inventory:
+            stock = int(gem_inventory[key])
+            return stock > min_res, stock, min_res
+    return True, None, min_res
+
+
+def filter_mod_gem_recommendations(
+    proposals: list[dict[str, Any]],
+    *,
+    rules: dict[str, Any] | None = None,
+    gem_inventory: dict[str, int] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """按角色定位、零负总 GS、禁洗速度与 min_reserve 底线过滤 Step 6 变换石建议。"""
+    approved: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    rem_stock = dict(gem_inventory) if gem_inventory is not None else None
+
+    for prop in proposals:
+        rec = dict(prop)
+        src = str(rec.get("source_stat") or "")
+        tgt = str(rec.get("target_stat") or "")
+        set_name = str(rec.get("set") or "")
+        net_delta = _safe_float(rec.get("net_total_gs_delta"), 0.0)
+        roles = set(rec.get("role_tags") or ())
+
+        reason_code = ""
+        reason_zh = ""
+
+        if src == "Speed" or tgt == "Speed":
+            reason_code = "MOD_FORBIDDEN_SPEED"
+            reason_zh = "严禁洗掉或洗入速度副词条"
+        elif net_delta < 0.0:
+            reason_code = "MOD_NEGATIVE_TOTAL_GS"
+            reason_zh = f"净总 GS 变化 {net_delta:+.1f} < 0，违反 Step 6 零负总 GS 底线"
+        elif "tank_support" in roles and tgt in _OFFENSE_MOD_TARGETS:
+            reason_code = "MOD_ROLE_MISMATCH_OFFENSE_ON_SUPPORT"
+            tgt_zh = ge.STAT_ZH.get(tgt, tgt)
+            reason_zh = f"纯肉/奶妈/辅助定位禁止洗入输出词条（{tgt_zh}）"
+        elif "high_res" in roles and src == "EffectResistancePercent":
+            reason_code = "MOD_ROLE_MISMATCH_DROP_RES_ON_HIGH_RES"
+            reason_zh = "高抗定位禁止洗掉效果抗性%"
+        elif "high_eff" in roles and src == "EffectivenessPercent":
+            reason_code = "MOD_ROLE_MISMATCH_DROP_EFF_ON_HIGH_EFF"
+            reason_zh = "高命中/先手控制定位禁止洗掉效果命中%"
+        elif "auto_crit" in roles and tgt == "CriticalHitChancePercent":
+            reason_code = "MOD_ROLE_MISMATCH_CR_ON_AUTOCRIT"
+            reason_zh = "必暴/不可暴击角色禁止洗入暴击率%"
+        else:
+            ok_stock, stock_val, min_res = _check_stock_reserve(set_name, tgt, rem_stock, rules=rules)
+            rec["stock_before"] = stock_val
+            rec["min_reserve"] = min_res
+            if not ok_stock:
+                reason_code = "MOD_BELOW_MIN_RESERVE"
+                reason_zh = f"变换石库存 {stock_val} 已触及预留底线 min_reserve={min_res}，禁止消耗"
+
+        rec["source_stat_zh"] = ge.STAT_ZH.get(src, src)
+        rec["target_stat_zh"] = ge.STAT_ZH.get(tgt, tgt)
+        rec["set_zh"] = ge.set_display_name(set_name, rules=rules) if set_name else ""
+        rec["slot_zh"] = ge.GEAR_ZH.get(str(rec.get("gear") or ""), str(rec.get("gear") or ""))
+        rec["role_tags"] = sorted(roles)
+
+        if reason_code:
+            rec["blocked"] = True
+            rec["reason_code"] = reason_code
+            rec["reason_zh"] = reason_zh
+            blocked.append(rec)
+        else:
+            rec["blocked"] = False
+            rec["reason_code"] = ""
+            rec["reason_zh"] = ""
+            if rem_stock is not None:
+                for key in ((set_name, tgt), f"{set_name}:{tgt}", tgt):
+                    if key in rem_stock:
+                        rem_stock[key] = int(rem_stock[key]) - 1
+                        break
+            approved.append(rec)
+
+    return {"approved": approved, "blocked": blocked}
+
+
+def _make_finding(
+    severity: str,
+    code: str,
+    message: str,
+    *,
+    hero: str = "",
+    hero_zh: str = "",
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "severity": severity,
+        "code": code,
+        "hero": hero,
+        "hero_zh": hero_zh,
+        "message": message,
+        "details": dict(details or {}),
+    }
+
+
+def _collect_hero_map(data: dict[str, Any] | None) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    heroes = [h for h in (data.get("heroes") or ()) if isinstance(h, dict)] if isinstance(data, dict) else []
+    by_key: dict[str, dict[str, Any]] = {}
+    for h in heroes:
+        hid = _norm_token(h.get("id"))
+        hname = _norm_token(h.get("name"))
+        if hid:
+            by_key[hid] = h
+        if hname and hname not in by_key:
+            by_key[hname] = h
+    return heroes, by_key
+
+
+def _format_item_summary(it: dict[str, Any] | None, rules: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    if not isinstance(it, dict):
+        return None
+    main = it.get("main") or {}
+    main_type = str(main.get("type") or "")
+    main_val = _safe_float(main.get("value"), 0.0)
+    main_zh = ge.STAT_ZH.get(main_type, main_type)
+    main_val_str = f"{int(round(main_val))}%" if main_type.endswith("Percent") else f"{int(round(main_val))}"
+    subs_out: list[str] = []
+    modified = False
+    for sub in it.get("substats") or ():
+        if not isinstance(sub, dict):
+            continue
+        st = str(sub.get("type") or "")
+        sv = _safe_float(sub.get("value"), 0.0)
+        st_zh = ge.STAT_ZH.get(st, st)
+        val_txt = f"{int(round(sv))}%" if st.endswith("Percent") else f"{int(round(sv))}"
+        mod_mark = "*" if ge._as_bool(sub.get("modified", False)) else ""
+        if mod_mark:
+            modified = True
+        subs_out.append(f"{st_zh}{val_txt}{mod_mark}")
+    gs = ge.calc_gs(it, rules=rules)
+    es = ge.est_ingame_es(it, rules=rules)
+    lv = _safe_int(it.get("level"), 85)
+    eff_lv = ge.effective_level(it)
+    enh = _safe_int(it.get("enhance"), 0)
+    sn = str(it.get("set") or "")
+    rank = str(it.get("rank") or "")
+    return {
+        "id": str(it.get("id") or ""),
+        "set": sn,
+        "set_zh": ge.set_display_name(sn, rules=rules),
+        "gear": str(it.get("gear") or ""),
+        "gear_zh": ge.GEAR_ZH.get(str(it.get("gear") or ""), str(it.get("gear") or "")),
+        "rank": rank,
+        "rank_zh": ge.RANK_ZH.get(rank, rank),
+        "level": lv,
+        "effective_level": eff_lv,
+        "enhance": enh,
+        "main_type": main_type,
+        "main_zh": f"{main_zh} {main_val_str}".strip(),
+        "substats_zh": subs_out,
+        "gs": gs,
+        "es": es,
+        "spd": int(round(ge.spd_sub(it))),
+        "storage": ge.is_in_storage(it),
+        "locked": ge.is_locked(it),
+        "modified": modified,
+    }
+
+
+def audit_regear_plan(
+    base_data: dict[str, Any],
+    plan_data: dict[str, Any],
+    *,
+    raw_data: dict[str, Any] | None = None,
+    rationales: dict[str, Any] | list[dict[str, Any]] | None = None,
+    pve_protected: Iterable[str] | None = None,
+    hero_waves: dict[str, int | str] | None = None,
+    rules: dict[str, Any] | None = None,
+    gem_inventory: dict[str, int] | None = None,
+    fribbels_dir: str | None = None,
+) -> dict[str, Any]:
+    """执行配装方案 7 项确定性结构预审，返回 {ok, p0, p1, p2, stats}。"""
+    p0: list[dict[str, Any]] = []
+    p1: list[dict[str, Any]] = []
+    p2: list[dict[str, Any]] = []
+
+    _, zh_map = ge.load_fribbels_meta(fribbels_dir)
+    rat_map, rat_waves, explicit_mods, extra_pve = _normalize_rationales(rationales)
+    protected_tokens = _build_protected_tokens(pve_protected, extra_pve, zh_map=zh_map)
+
+    merged_waves: dict[str, Any] = {_norm_token(k): v for k, v in rat_waves.items()}
+    if hero_waves:
+        for k, v in hero_waves.items():
+            merged_waves[_norm_token(k)] = v
+
+    base_items_idx = _index_items(base_data)
+    plan_items_idx = _index_items(plan_data)
+    base_heroes, base_hero_by_key = _collect_hero_map(base_data)
+    plan_heroes, plan_hero_by_key = _collect_hero_map(plan_data)
+
+    # 1. 建立 base 与 plan 的装备归属映射
+    base_owner_by_item: dict[str, dict[str, Any]] = {}
+    base_eq_by_hero: dict[str, dict[str, dict[str, Any]]] = {}
+    for bh in base_heroes:
+        bkey = _norm_token(bh.get("id") or bh.get("name"))
+        beq = _extract_hero_equipment(bh, base_items_idx)
+        base_eq_by_hero[bkey] = beq
+        brat = _lookup_hero_entry(bh, rat_map)
+        bzh = _resolve_hero_zh(bh, brat, zh_map)
+        for slot, it in beq.items():
+            iid = str(it.get("id") or "")
+            if iid:
+                base_owner_by_item[iid] = {
+                    "hero_key": bkey,
+                    "hero_id": str(bh.get("id") or ""),
+                    "hero_name": str(bh.get("name") or ""),
+                    "hero_zh": bzh,
+                    "slot": slot,
+                    "hero_obj": bh,
+                }
+
+    plan_owners_by_item: dict[str, list[dict[str, Any]]] = {}
+    plan_eq_by_hero: dict[str, dict[str, dict[str, Any]]] = {}
+    plan_stats_by_hero: dict[str, dict[str, float]] = {}
+    for ph in plan_heroes:
+        pkey = _norm_token(ph.get("id") or ph.get("name"))
+        peq = _extract_hero_equipment(ph, plan_items_idx)
+        plan_eq_by_hero[pkey] = peq
+        plan_stats_by_hero[pkey] = _extract_hero_stats(ph, peq, rules=rules)
+        prat = _lookup_hero_entry(ph, rat_map)
+        pzh = _resolve_hero_zh(ph, prat, zh_map)
+        for slot, it in peq.items():
+            iid = str(it.get("id") or "")
+            if iid:
+                plan_owners_by_item.setdefault(iid, []).append(
+                    {
+                        "hero_key": pkey,
+                        "hero_id": str(ph.get("id") or ""),
+                        "hero_name": str(ph.get("name") or ""),
+                        "hero_zh": pzh,
+                        "slot": slot,
+                    }
+                )
+
+    # Check 1: 全局 0 装备冲突
+    conflict_count = 0
+    for iid, owners in plan_owners_by_item.items():
+        if len(owners) > 1:
+            conflict_count += 1
+            owner_desc = "、".join(f"{o['hero_zh']}({o['slot']})" for o in owners)
+            p0.append(
+                _make_finding(
+                    "P0",
+                    "GLOBAL_ITEM_CONFLICT",
+                    f"装备 {iid} 同时被 {len(owners)} 名角色穿戴：{owner_desc}",
+                    hero=owners[0]["hero_name"],
+                    hero_zh=owners[0]["hero_zh"],
+                    details={"item_id": iid, "owners": owners},
+                )
+            )
+
+    for it in plan_data.get("items") or ():
+        if not isinstance(it, dict) or it.get("id") is None:
+            continue
+        iid = str(it["id"])
+        eq_by_id = str(it.get("equippedById") or "")
+        if not eq_by_id:
+            continue
+        owners = plan_owners_by_item.get(iid, [])
+        if owners and not any(o["hero_id"] == eq_by_id for o in owners):
+            conflict_count += 1
+            p0.append(
+                _make_finding(
+                    "P0",
+                    "ITEM_OWNER_MISMATCH",
+                    f"装备 {iid} 的 equippedById={eq_by_id} 与角色槽位归属不一致",
+                    hero=owners[0]["hero_name"],
+                    hero_zh=owners[0]["hero_zh"],
+                    details={"item_id": iid, "equippedById": eq_by_id, "owners": owners},
+                )
+            )
+        elif not owners and _norm_token(eq_by_id) in plan_hero_by_key:
+            conflict_count += 1
+            p0.append(
+                _make_finding(
+                    "P0",
+                    "ITEM_OWNER_MISMATCH",
+                    f"装备 {iid} 标记 equippedById={eq_by_id}，但目标角色槽位未穿戴该件装备",
+                    details={"item_id": iid, "equippedById": eq_by_id},
+                )
+            )
+
+    # Check 2: PvE 保护 0 改动 + raw_data 3★/4★ 已穿戴装防误抢
+    pve_protected_found = 0
+    checked_pve_keys: set[str] = set()
+    for bh in base_heroes:
+        brat = _lookup_hero_entry(bh, rat_map)
+        bzh = _resolve_hero_zh(bh, brat, zh_map)
+        if not _is_hero_in_tokens(bh, bzh, protected_tokens):
+            continue
+        pve_protected_found += 1
+        bkey = _norm_token(bh.get("id") or bh.get("name"))
+        checked_pve_keys.add(bkey)
+        beq = base_eq_by_hero.get(bkey, {})
+        ph = plan_hero_by_key.get(_norm_token(bh.get("id"))) or plan_hero_by_key.get(_norm_token(bh.get("name")))
+        if ph is None:
+            if beq:
+                p0.append(
+                    _make_finding(
+                        "P0",
+                        "PVE_PROTECTED_MODIFIED",
+                        f"PvE 保护角色 {bzh} 在方案中缺失（原穿戴 {len(beq)} 件装备）",
+                        hero=str(bh.get("name") or ""),
+                        hero_zh=bzh,
+                        details={"changed_slots": sorted(beq.keys())},
+                    )
+                )
+            continue
+        pkey = _norm_token(ph.get("id") or ph.get("name"))
+        peq = plan_eq_by_hero.get(pkey, {})
+        diff_slots: list[dict[str, Any]] = []
+        for slot in ge.ALL_SLOTS:
+            bid = str((beq.get(slot) or {}).get("id") or "")
+            pid = str((peq.get(slot) or {}).get("id") or "")
+            if bid != pid:
+                diff_slots.append({"slot": slot, "before_id": bid, "after_id": pid})
+        if diff_slots:
+            slot_names = "、".join(ge.GEAR_ZH.get(d["slot"], d["slot"]) for d in diff_slots)
+            p0.append(
+                _make_finding(
+                    "P0",
+                    "PVE_PROTECTED_MODIFIED",
+                    f"PvE 保护角色 {bzh} 发生拆改（涉及部位：{slot_names}），违反 PvE 0 改动铁律",
+                    hero=str(bh.get("name") or ""),
+                    hero_zh=bzh,
+                    details={"changed_slots": diff_slots},
+                )
+            )
+
+    if isinstance(raw_data, dict):
+        raw_items_idx = _index_items(raw_data)
+        raw_heroes, _ = _collect_hero_map(raw_data)
+        raw_owner_by_item: dict[str, dict[str, Any]] = {}
+        for rh in raw_heroes:
+            rrat = _lookup_hero_entry(rh, rat_map)
+            rzh = _resolve_hero_zh(rh, rrat, zh_map)
+            req = _extract_hero_equipment(rh, raw_items_idx)
+            r_stars = _safe_int(rh.get("stars") or rh.get("rarity") or rh.get("grade"), 0)
+            in_plan = bool(
+                plan_hero_by_key.get(_norm_token(rh.get("id")))
+                or plan_hero_by_key.get(_norm_token(rh.get("name")))
+            )
+            for slot, it in req.items():
+                iid = str(it.get("id") or "")
+                if iid:
+                    raw_owner_by_item[iid] = {
+                        "hero_id": str(rh.get("id") or ""),
+                        "hero_name": str(rh.get("name") or ""),
+                        "hero_zh": rzh,
+                        "stars": r_stars,
+                        "in_plan": in_plan,
+                        "protected": _is_hero_in_tokens(rh, rzh, protected_tokens),
+                        "slot": slot,
+                    }
+        for iid, owners in plan_owners_by_item.items():
+            raw_own = raw_owner_by_item.get(iid)
+            if not raw_own:
+                continue
+            for new_own in owners:
+                same_hero = (
+                    (raw_own["hero_id"] and raw_own["hero_id"] == new_own["hero_id"])
+                    or (_norm_token(raw_own["hero_name"]) == _norm_token(new_own["hero_name"]))
+                )
+                if same_hero:
+                    continue
+                if raw_own["protected"]:
+                    p0.append(
+                        _make_finding(
+                            "P0",
+                            "PVE_PROTECTED_MODIFIED",
+                            f"{new_own['hero_zh']} 误抢原始导出中 PvE 保护角色 {raw_own['hero_zh']} 的装备 {iid}",
+                            hero=new_own["hero_name"],
+                            hero_zh=new_own["hero_zh"],
+                            details={"item_id": iid, "raw_owner": raw_own},
+                        )
+                    )
+                elif not raw_own["in_plan"] or (0 < raw_own["stars"] <= 4):
+                    star_tag = f"{raw_own['stars']}★ " if raw_own["stars"] > 0 else "未导入 "
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "UNIMPORTED_HERO_GEAR_STOLEN",
+                            f"{new_own['hero_zh']} 疑似误抢 {star_tag}角色 {raw_own['hero_zh']} 已穿戴装备 {iid}",
+                            hero=new_own["hero_name"],
+                            hero_zh=new_own["hero_zh"],
+                            details={"item_id": iid, "raw_owner": raw_own},
+                        )
+                    )
+
+    # 预判是否有显式 tier / wave 配置
+    any_explicit_tier = any(
+        bool(str(v.get("tier") or "").strip()) for v in rat_map.values() if isinstance(v, dict)
+    )
+
+    def _hero_wave_num(hero_obj: dict[str, Any]) -> tuple[int | None, str]:
+        w_val = _lookup_hero_entry(hero_obj, merged_waves)
+        if w_val is None:
+            entry = _lookup_hero_entry(hero_obj, rat_map)
+            if isinstance(entry, dict):
+                w_val = entry.get("wave")
+        if w_val is None:
+            w_val = hero_obj.get("wave")
+        return _parse_wave(w_val)
+
+    changed_hero_count = 0
+    total_slot_changes = 0
+    mod_proposals: list[dict[str, Any]] = []
+    hero_roles_by_key: dict[str, set[str]] = {}
+    hero_zh_by_key: dict[str, str] = {}
+
+    # Checks 3, 4, 5, 6(ROI) 遍历方案角色
+    for ph in plan_heroes:
+        pkey = _norm_token(ph.get("id") or ph.get("name"))
+        prat = _lookup_hero_entry(ph, rat_map)
+        pzh = _resolve_hero_zh(ph, prat, zh_map)
+        hero_zh_by_key[pkey] = pzh
+        hname = str(ph.get("name") or "")
+        peq = plan_eq_by_hero.get(pkey, {})
+        pstats = plan_stats_by_hero.get(pkey, {})
+        roles = _infer_hero_roles(ph, pzh, pstats, prat)
+        hero_roles_by_key[pkey] = roles
+
+        bh = base_hero_by_key.get(_norm_token(ph.get("id"))) or base_hero_by_key.get(_norm_token(ph.get("name")))
+        beq = base_eq_by_hero.get(_norm_token(bh.get("id") or bh.get("name")), {}) if bh else {}
+        bstats = _extract_hero_stats(bh, beq, rules=rules) if bh else {k: 0.0 for k in (*CORE_STAT_KEYS, "ehp", "cp", "gs")}
+
+        slot_changes = 0
+        for slot in ge.ALL_SLOTS:
+            bid = str((beq.get(slot) or {}).get("id") or "")
+            pid = str((peq.get(slot) or {}).get("id") or "")
+            if bid != pid:
+                slot_changes += 1
+        if slot_changes > 0:
+            changed_hero_count += 1
+            total_slot_changes += slot_changes
+
+        w_num, w_label = _hero_wave_num(ph)
+
+        # Check 3: 跨波次借装隔离
+        if w_num is not None:
+            for slot, it in peq.items():
+                iid = str(it.get("id") or "")
+                if not iid:
+                    continue
+                b_own = base_owner_by_item.get(iid)
+                if not b_own:
+                    continue
+                same_owner = (
+                    (b_own["hero_id"] and b_own["hero_id"] == str(ph.get("id") or ""))
+                    or (_norm_token(b_own["hero_name"]) == _norm_token(hname))
+                )
+                if same_owner:
+                    continue
+                src_w_num, src_w_label = _hero_wave_num(b_own["hero_obj"])
+                if src_w_num is not None and src_w_num != w_num:
+                    slot_zh = ge.GEAR_ZH.get(slot, slot)
+                    direction = (
+                        f"{w_label} 提前借用 {src_w_label} 尚未换装角色"
+                        if w_num < src_w_num
+                        else f"{w_label} 跨波次借用 {src_w_label} 尚未退役角色"
+                    )
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "CROSS_WAVE_BORROW",
+                            f"{pzh}（{slot_zh}）{direction} {b_own['hero_zh']} 的原装 {iid}，破坏波次独立性",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={
+                                "item_id": iid,
+                                "slot": slot,
+                                "target_wave": w_num,
+                                "source_wave": src_w_num,
+                                "source_hero": b_own["hero_name"],
+                                "source_hero_zh": b_own["hero_zh"],
+                            },
+                        )
+                    )
+
+        # Check 4: 英雄技能机制阈值、暴击过溢 (>=112%) 与非必暴断暴 (85<=CR<99)
+        if peq:
+            cr = pstats.get("cr", 0.0)
+            cd = pstats.get("cd", 0.0)
+            df = pstats.get("def", 0.0)
+            crit_exempt = bool((prat or {}).get("crit_exempt") or (prat or {}).get("ignore_crit_rule"))
+
+            if "zio" in roles:
+                eff_cr = cr + ZIO_BONUS_CRIT if cr > 0 else 0.0
+                if eff_cr >= CRIT_OVERFLOW_THRESHOLD:
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "CRIT_OVERFLOW",
+                            f"{pzh} 面板暴击 {cr:.0f}% 叠加 S2 +50% 后达 {eff_cr:.0f}%（>={CRIT_OVERFLOW_THRESHOLD:.0f}%），严重溢出",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={"cr": cr, "effective_cr": eff_cr},
+                        )
+                    )
+                elif cd >= 200.0 and 0.0 < cr < 50.0 and not crit_exempt:
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "CRIT_SHORTFALL",
+                            f"{pzh} 走暴伤输出路线但面板暴击仅 {cr:.0f}%（<50% 满暴线）",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={"cr": cr, "required_min_cr": 50.0},
+                        )
+                    )
+            elif "auto_crit" in roles or crit_exempt:
+                if cr >= CRIT_OVERFLOW_THRESHOLD:
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "CRIT_OVERFLOW",
+                            f"{pzh} 暴击率 {cr:.0f}% >= {CRIT_OVERFLOW_THRESHOLD:.0f}% 严重溢出",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={"cr": cr},
+                        )
+                    )
+            else:
+                if cr >= CRIT_OVERFLOW_THRESHOLD:
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "CRIT_OVERFLOW",
+                            f"{pzh} 暴击率 {cr:.0f}% >= {CRIT_OVERFLOW_THRESHOLD:.0f}% 严重溢出，建议释放词条",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={"cr": cr},
+                        )
+                    )
+                elif CRIT_SHORTFALL_MIN <= cr < CRIT_SHORTFALL_MAX:
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "CRIT_SHORTFALL",
+                            f"{pzh} 为非必暴角色但暴击率仅 {cr:.0f}%（85–98% 断暴隐患区）",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={"cr": cr},
+                        )
+                    )
+
+            req_def = _safe_float((prat or {}).get("required_min_def"), 0.0)
+            if req_def <= 0.0 and "abyssal_yufine" in roles:
+                req_def = ABYSSAL_YUFINE_MIN_DEF
+            if req_def > 0.0 and 0.0 < df < req_def:
+                p1.append(
+                    _make_finding(
+                        "P1",
+                        "HERO_MECHANIC_THRESHOLD",
+                        f"{pzh} 防御 {df:.0f} 低于机制红线 {req_def:.0f}",
+                        hero=hname,
+                        hero_zh=pzh,
+                        details={"def": df, "required_min_def": req_def},
+                    )
+                )
+
+            if "tank_support" in roles:
+                for slot in ("Necklace", "Ring"):
+                    it = peq.get(slot)
+                    if not it:
+                        continue
+                    mt = str((it.get("main") or {}).get("type") or "")
+                    if mt in _OFFENSE_RIGHT_MAINS:
+                        p2.append(
+                            _make_finding(
+                                "P2",
+                                "ROLE_MAIN_STAT_MISMATCH",
+                                f"纯肉/辅助角色 {pzh} 的{ge.GEAR_ZH.get(slot, slot)}主属性为 {ge.STAT_ZH.get(mt, mt)}，建议核对定位",
+                                hero=hname,
+                                hero_zh=pzh,
+                                details={"slot": slot, "main_type": mt, "item_id": str(it.get("id") or "")},
+                            )
+                        )
+
+        # Check 5: T0/T1 穿戴 Lv<78 低级装备告警
+        tier_raw = str((prat or {}).get("tier") or ph.get("tier") or "").strip().upper()
+        is_pve = _is_hero_in_tokens(ph, pzh, protected_tokens)
+        if tier_raw in _CORE_TIERS:
+            is_core = True
+        elif tier_raw in _NON_CORE_TIERS:
+            is_core = False
+        elif w_num in (1, 2):
+            is_core = not is_pve
+        elif not any_explicit_tier and not merged_waves:
+            is_core = not is_pve
+        else:
+            is_core = False
+
+        if is_core:
+            for slot, it in peq.items():
+                eff_lv = ge.effective_level(it)
+                if eff_lv < CORE_MIN_EFFECTIVE_LEVEL:
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "LOW_LEVEL_GEAR_ON_CORE",
+                            f"主力角色 {pzh} 的{ge.GEAR_ZH.get(slot, slot)}有效等级仅 Lv{eff_lv}（<Lv{CORE_MIN_EFFECTIVE_LEVEL}）",
+                            hero=hname,
+                            hero_zh=pzh,
+                            details={
+                                "slot": slot,
+                                "item_id": str(it.get("id") or ""),
+                                "level": _safe_int(it.get("level"), 0),
+                                "effective_level": eff_lv,
+                            },
+                        )
+                    )
+
+        # Check 6-ROI: 换 5–6 件低性价比伪升级提示 (P2)
+        if bh and slot_changes >= 5 and beq:
+            gs_delta = pstats.get("gs", 0.0) - bstats.get("gs", 0.0)
+            spd_delta = pstats.get("spd", 0.0) - bstats.get("spd", 0.0)
+            ehp_delta = pstats.get("ehp", 0.0) - bstats.get("ehp", 0.0)
+            atk_delta = pstats.get("atk", 0.0) - bstats.get("atk", 0.0)
+            if gs_delta <= 1.5 and spd_delta <= 0 and ehp_delta <= 0 and atk_delta <= 0:
+                p2.append(
+                    _make_finding(
+                        "P2",
+                        "LOW_ROI_REGEAR",
+                        f"{pzh} 更换 {slot_changes} 件装备但装分差 {gs_delta:+.1f}、关键面板无正向提升，建议锁定原装省金币",
+                        hero=hname,
+                        hero_zh=pzh,
+                        details={"changed_slots": slot_changes, "gs_delta": round(gs_delta, 1)},
+                    )
+                )
+
+        # 收集自动生成的 Step 6 变换石候选
+        for slot, it in peq.items():
+            if ge.effective_level(it) < 85 or _safe_int(it.get("enhance"), 0) < 15:
+                continue
+            mp = ge.recommend_mod_gem(it, rules=rules)
+            if mp.get("recommended"):
+                mod_proposals.append(
+                    {
+                        "origin": "auto",
+                        "hero": hname,
+                        "hero_zh": pzh,
+                        "role_tags": sorted(roles),
+                        "item_id": str(it.get("id") or ""),
+                        "gear": slot,
+                        "set": str(it.get("set") or ""),
+                        "level": ge.effective_level(it),
+                        "source_stat": str(mp.get("source_stat") or ""),
+                        "source_value": _safe_float(mp.get("source_value"), 0.0),
+                        "source_rolls": _safe_int(mp.get("source_rolls"), 1),
+                        "target_stat": str(mp.get("target_stat") or ""),
+                        "expected_value": _safe_float(mp.get("expected_value"), 0.0),
+                        "expected_range": mp.get("expected_range"),
+                        "effective_gs_gain": _safe_float(mp.get("effective_gs_gain"), 0.0),
+                        "net_total_gs_delta": _safe_float(mp.get("net_total_gs_delta"), 0.0),
+                    }
+                )
+
+    # Check 6: 高分闲置极品 (GS >= 74) 未使用清单
+    all_plan_items = list(plan_data.get("items") or ())
+    if not all_plan_items and isinstance(base_data, dict):
+        all_plan_items = list(base_data.get("items") or ())
+    unused_godrolls: list[dict[str, Any]] = []
+    seen_unused_ids: set[str] = set()
+    for it in all_plan_items:
+        if not isinstance(it, dict):
+            continue
+        iid = str(it.get("id") or "")
+        if not iid or iid in seen_unused_ids or iid in plan_owners_by_item:
+            continue
+        gs = ge.calc_gs(it, rules=rules)
+        if gs >= UNUSED_GODROLL_MIN_GS:
+            seen_unused_ids.add(iid)
+            summary = _format_item_summary(it, rules=rules)
+            if summary:
+                unused_godrolls.append(summary)
+    unused_godrolls.sort(key=lambda x: (x["gs"], x["es"], x["spd"]), reverse=True)
+    if unused_godrolls:
+        top_desc = "；".join(
+            f"{g['set_zh']}{g['gear_zh']}(Lv{g['effective_level']} GS {g['gs']}/ES {g['es']})"
+            for g in unused_godrolls[:3]
+        )
+        p2.append(
+            _make_finding(
+                "P2",
+                "UNUSED_HIGH_GS_GEAR",
+                f"检测到 {len(unused_godrolls)} 件 GS>={UNUSED_GODROLL_MIN_GS:.0f} 高分极品闲置未穿戴：{top_desc}",
+                details={"count": len(unused_godrolls), "top_items": unused_godrolls[:5]},
+            )
+        )
+
+    # Check 7: Step 6 变换石定位契合过滤（合并显式方案建议与自动建议）
+    plan_explicit_mods = [
+        m for m in (plan_data.get("mod_recommendations") or ()) if isinstance(m, dict)
+    ]
+    combined_explicit = [*explicit_mods, *plan_explicit_mods]
+    normalized_explicit: list[dict[str, Any]] = []
+    for raw_m in combined_explicit:
+        h_ref = str(raw_m.get("hero") or raw_m.get("hero_name") or raw_m.get("hero_id") or "")
+        h_tok = _norm_token(h_ref)
+        h_obj = plan_hero_by_key.get(h_tok)
+        h_key = _norm_token(h_obj.get("id") or h_obj.get("name")) if h_obj else h_tok
+        roles = set(hero_roles_by_key.get(h_key, set()))
+        if raw_m.get("role_tags"):
+            roles.update(str(t) for t in raw_m["role_tags"])
+        if raw_m.get("role"):
+            extra_roles = _infer_hero_roles(
+                h_obj or {"name": h_ref},
+                hero_zh_by_key.get(h_key, h_ref),
+                plan_stats_by_hero.get(h_key, {}),
+                {"role": raw_m["role"]},
+            )
+            roles.update(extra_roles)
+        it_obj = plan_items_idx.get(str(raw_m.get("item_id") or ""))
+        normalized_explicit.append(
+            {
+                "origin": "explicit",
+                "hero": str((h_obj or {}).get("name") or h_ref),
+                "hero_zh": hero_zh_by_key.get(h_key) or str(raw_m.get("hero_zh") or h_ref),
+                "role_tags": sorted(roles),
+                "item_id": str(raw_m.get("item_id") or ""),
+                "gear": str(raw_m.get("gear") or raw_m.get("slot") or (it_obj or {}).get("gear") or ""),
+                "set": str(raw_m.get("set") or (it_obj or {}).get("set") or ""),
+                "level": _safe_int(raw_m.get("level") or (it_obj or {}).get("level"), 90),
+                "source_stat": str(raw_m.get("source_stat") or ""),
+                "source_value": _safe_float(raw_m.get("source_value"), 0.0),
+                "source_rolls": _safe_int(raw_m.get("source_rolls"), 1),
+                "target_stat": str(raw_m.get("target_stat") or ""),
+                "expected_value": _safe_float(raw_m.get("expected_value"), 0.0),
+                "expected_range": raw_m.get("expected_range"),
+                "effective_gs_gain": _safe_float(raw_m.get("effective_gs_gain"), 0.0),
+                "net_total_gs_delta": _safe_float(raw_m.get("net_total_gs_delta"), 0.0),
+            }
+        )
+
+    all_mod_proposals = [*normalized_explicit, *mod_proposals]
+    mod_filtered = filter_mod_gem_recommendations(
+        all_mod_proposals,
+        rules=rules,
+        gem_inventory=gem_inventory,
+    )
+    for blk in mod_filtered["blocked"]:
+        sev = "P1" if blk.get("origin") == "explicit" else "P2"
+        code = "MOD_GEM_POLICY_VIOLATION" if sev == "P1" else "MOD_GEM_AUTO_FILTERED"
+        msg = (
+            f"Step 6 变换石拦截：{blk['hero_zh']} {blk['set_zh']}{blk['slot_zh']} "
+            f"({blk['source_stat_zh']}→{blk['target_stat_zh']}) — {blk['reason_zh']}"
+        )
+        finding = _make_finding(
+            sev,
+            code,
+            msg,
+            hero=str(blk.get("hero") or ""),
+            hero_zh=str(blk.get("hero_zh") or ""),
+            details={
+                "item_id": blk.get("item_id"),
+                "reason_code": blk.get("reason_code"),
+                "source_stat": blk.get("source_stat"),
+                "target_stat": blk.get("target_stat"),
+                "net_total_gs_delta": blk.get("net_total_gs_delta"),
+            },
+        )
+        if sev == "P1":
+            p1.append(finding)
+        else:
+            p2.append(finding)
+
+    return {
+        "ok": len(p0) == 0 and len(p1) == 0,
+        "p0": p0,
+        "p1": p1,
+        "p2": p2,
+        "stats": {
+            "hero_count": len(plan_heroes),
+            "changed_hero_count": changed_hero_count,
+            "total_slot_changes": total_slot_changes,
+            "pve_protected_count": pve_protected_found,
+            "global_conflict_count": conflict_count,
+            "unused_godroll_count": len(unused_godrolls),
+            "unused_godrolls": unused_godrolls,
+            "mod_gem_approved": mod_filtered["approved"],
+            "mod_gem_blocked": mod_filtered["blocked"],
+        },
+    }
+
+
+def build_regear_report_data(
+    base_data: dict[str, Any],
+    plan_data: dict[str, Any],
+    *,
+    raw_data: dict[str, Any] | None = None,
+    rationales: dict[str, Any] | list[dict[str, Any]] | None = None,
+    pve_protected: Iterable[str] | None = None,
+    hero_waves: dict[str, int | str] | None = None,
+    rules: dict[str, Any] | None = None,
+    gem_inventory: dict[str, int] | None = None,
+    fribbels_dir: str | None = None,
+    title: str = "",
+) -> dict[str, Any]:
+    """构建全员配装审核报告结构化数据（供 HTML 渲染与 JSON 归档复用）。"""
+    audit = audit_regear_plan(
+        base_data,
+        plan_data,
+        raw_data=raw_data,
+        rationales=rationales,
+        pve_protected=pve_protected,
+        hero_waves=hero_waves,
+        rules=rules,
+        gem_inventory=gem_inventory,
+        fribbels_dir=fribbels_dir,
+    )
+    _, zh_map = ge.load_fribbels_meta(fribbels_dir)
+    rat_map, rat_waves, _, extra_pve = _normalize_rationales(rationales)
+    protected_tokens = _build_protected_tokens(pve_protected, extra_pve, zh_map=zh_map)
+    merged_waves: dict[str, Any] = {_norm_token(k): v for k, v in rat_waves.items()}
+    if hero_waves:
+        for k, v in hero_waves.items():
+            merged_waves[_norm_token(k)] = v
+
+    base_items_idx = _index_items(base_data)
+    plan_items_idx = _index_items(plan_data)
+    base_heroes, base_hero_by_key = _collect_hero_map(base_data)
+    plan_heroes, _ = _collect_hero_map(plan_data)
+
+    base_owner_zh_by_item: dict[str, tuple[str, str]] = {}
+    for bh in base_heroes:
+        brat = _lookup_hero_entry(bh, rat_map)
+        bzh = _resolve_hero_zh(bh, brat, zh_map)
+        beq = _extract_hero_equipment(bh, base_items_idx)
+        for it in beq.values():
+            iid = str(it.get("id") or "")
+            if iid:
+                base_owner_zh_by_item[iid] = (str(bh.get("id") or ""), bzh)
+
+    findings_by_hero: dict[str, list[dict[str, Any]]] = {}
+    for sev_list in (audit["p0"], audit["p1"], audit["p2"]):
+        for fd in sev_list:
+            h_tok = _norm_token(fd.get("hero") or fd.get("hero_zh"))
+            if h_tok:
+                findings_by_hero.setdefault(h_tok, []).append(fd)
+
+    hero_cards: list[dict[str, Any]] = []
+    wave_counter: dict[str, tuple[int, str, int]] = {}
+
+    for ph in plan_heroes:
+        prat = _lookup_hero_entry(ph, rat_map) or {}
+        pzh = _resolve_hero_zh(ph, prat, zh_map)
+        hname = str(ph.get("name") or "")
+        hid = str(ph.get("id") or "")
+        peq = _extract_hero_equipment(ph, plan_items_idx)
+        pstats = _extract_hero_stats(ph, peq, rules=rules)
+
+        bh = base_hero_by_key.get(_norm_token(hid)) or base_hero_by_key.get(_norm_token(hname))
+        beq = _extract_hero_equipment(bh, base_items_idx) if bh else {}
+        bstats = (
+            _extract_hero_stats(bh, beq, rules=rules)
+            if bh
+            else {k: 0.0 for k in (*CORE_STAT_KEYS, "ehp", "cp", "gs")}
+        )
+
+        w_raw = _lookup_hero_entry(ph, merged_waves)
+        if w_raw is None:
+            w_raw = prat.get("wave", ph.get("wave"))
+        w_num, w_label = _parse_wave(w_raw)
+        wave_key = f"wave_{w_num}" if w_num is not None else "wave_unassigned"
+        sort_order = w_num if w_num is not None else 999
+        prev_w = wave_counter.get(wave_key)
+        wave_counter[wave_key] = (sort_order, w_label, (prev_w[2] if prev_w else 0) + 1)
+
+        slots_detail: list[dict[str, Any]] = []
+        changed_slots = 0
+        for slot in ge.ALL_SLOTS:
+            b_it = beq.get(slot)
+            p_it = peq.get(slot)
+            bid = str((b_it or {}).get("id") or "")
+            pid = str((p_it or {}).get("id") or "")
+            changed = bid != pid
+            if changed:
+                changed_slots += 1
+            if not pid:
+                src_type, src_label = "empty", "空槽"
+            elif not changed:
+                src_type, src_label = "kept", "原装留用"
+            else:
+                prev_owner = base_owner_zh_by_item.get(pid)
+                if prev_owner and prev_owner[0] != hid and prev_owner[1] != pzh:
+                    src_type = "transferred"
+                    src_label = f"来自 {prev_owner[1]}"
+                elif ge.is_in_storage(p_it or {}):
+                    src_type = "vault"
+                    src_label = "保管箱闲置"
+                else:
+                    src_type = "bag"
+                    src_label = "背包闲置"
+
+            slots_detail.append(
+                {
+                    "slot": slot,
+                    "slot_zh": ge.GEAR_ZH.get(slot, slot),
+                    "changed": changed,
+                    "source_type": src_type,
+                    "source_label": src_label,
+                    "after": _format_item_summary(p_it, rules=rules),
+                    "before": _format_item_summary(b_it, rules=rules),
+                }
+            )
+
+        delta_stats = {
+            k: round(pstats.get(k, 0.0) - bstats.get(k, 0.0), 1)
+            for k in (*CORE_STAT_KEYS, "ehp", "cp", "gs")
+        }
+        hero_findings = findings_by_hero.get(_norm_token(hname), [])
+        if not hero_findings:
+            hero_findings = findings_by_hero.get(_norm_token(pzh), [])
+
+        rationale_text = str(
+            prat.get("rationale") or prat.get("build_idea") or prat.get("思路") or ""
+        ).strip()
+        tradeoffs_text = str(prat.get("tradeoffs") or prat.get("取舍") or "").strip()
+        verify_text = str(
+            prat.get("verify_notes") or prat.get("check_note") or prat.get("核对提示") or ""
+        ).strip()
+        rec_action = str(prat.get("recommended_action") or ("regear" if changed_slots > 0 else "keep"))
+
+        hero_cards.append(
+            {
+                "id": hid or hname,
+                "name": hname,
+                "name_zh": pzh,
+                "wave": w_num,
+                "wave_key": wave_key,
+                "wave_label": w_label,
+                "tier": str(prat.get("tier") or ph.get("tier") or ""),
+                "role": str(prat.get("role") or ph.get("role") or ""),
+                "is_pve_protected": _is_hero_in_tokens(ph, pzh, protected_tokens),
+                "changed_slots": changed_slots,
+                "rationale": rationale_text,
+                "tradeoffs": tradeoffs_text,
+                "verify_notes": verify_text,
+                "recommended_action": rec_action,
+                "stats_before": bstats,
+                "stats_after": pstats,
+                "stats_delta": delta_stats,
+                "sets_before": _compute_active_sets(beq, rules=rules),
+                "sets_after": _compute_active_sets(peq, rules=rules),
+                "slots": slots_detail,
+                "findings": hero_findings,
+            }
+        )
+
+    hero_cards.sort(
+        key=lambda c: (
+            c["wave"] if c["wave"] is not None else 999,
+            0 if c["changed_slots"] > 0 else 1,
+            c["name_zh"],
+        )
+    )
+
+    waves_list = [{"key": "all", "label": "全部角色", "count": len(hero_cards)}]
+    for wkey, (_, wlabel, wcnt) in sorted(wave_counter.items(), key=lambda kv: (kv[1][0], kv[0])):
+        waves_list.append({"key": wkey, "label": wlabel, "count": wcnt})
+
+    stats = audit["stats"]
+    pve_intact = not any(f["code"] == "PVE_PROTECTED_MODIFIED" for f in audit["p0"])
+    resolved_title = title.strip() if title and title.strip() else DEFAULT_REPORT_TITLE
+    if isinstance(rationales, dict) and not title.strip() and str(rationales.get("title") or "").strip():
+        resolved_title = str(rationales["title"]).strip()
+
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "title": resolved_title,
+        "generated_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "rule_version": ge.RULE_VERSION,
+        "summary": {
+            "total_heroes": len(hero_cards),
+            "changed_heroes": stats["changed_hero_count"],
+            "unchanged_heroes": len(hero_cards) - stats["changed_hero_count"],
+            "total_slot_changes": stats["total_slot_changes"],
+            "p0_count": len(audit["p0"]),
+            "p1_count": len(audit["p1"]),
+            "p2_count": len(audit["p2"]),
+            "audit_ok": audit["ok"],
+            "pve_protected_count": stats["pve_protected_count"],
+            "pve_protected_intact": pve_intact,
+            "global_zero_conflicts": stats["global_conflict_count"] == 0,
+            "unused_godroll_count": stats["unused_godroll_count"],
+            "mod_gem_approved_count": len(stats["mod_gem_approved"]),
+            "mod_gem_blocked_count": len(stats["mod_gem_blocked"]),
+        },
+        "audit": {
+            "ok": audit["ok"],
+            "p0": audit["p0"],
+            "p1": audit["p1"],
+            "p2": audit["p2"],
+        },
+        "waves": waves_list,
+        "heroes": hero_cards,
+        "unused_godrolls": stats["unused_godrolls"],
+        "mod_gems": {
+            "approved": stats["mod_gem_approved"],
+            "blocked": stats["mod_gem_blocked"],
+        },
+    }
+
+
+def _safe_json_for_script(payload: Any) -> str:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return (
+        raw.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+_HTML_CSS = """
+*{box-sizing:border-box}
+html,body{
+  margin:0;padding:0;
+  background:var(--background,#ffffff);
+  color:var(--foreground,#171717);
+  font-family:var(--font-sans,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif);
+  font-size:14px;line-height:1.5;
+}
+.rg-root{display:flex;flex-direction:column;gap:14px}
+.rg-header{
+  display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:12px;
+  padding:16px;background:var(--card,#f8fafc);color:var(--card-foreground,#171717);
+  border:1px solid var(--border,#e2e8f0);border-radius:var(--radius,8px);
+}
+.rg-title{margin:0;font-size:18px;font-weight:700}
+.rg-sub{margin:4px 0 0;font-size:12px;color:var(--muted-foreground,#64748b)}
+.rg-badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.rg-badge{
+  display:inline-flex;align-items:center;gap:4px;padding:3px 8px;font-size:12px;font-weight:600;
+  border-radius:999px;border:1px solid var(--border,#e2e8f0);
+  background:var(--secondary,#f1f5f9);color:var(--secondary-foreground,#0f172a);
+}
+.rg-ok{border-color:#16a34a;color:#15803d;background:color-mix(in srgb,#16a34a 12%,transparent)}
+.rg-warn{border-color:#d97706;color:#b45309;background:color-mix(in srgb,#d97706 12%,transparent)}
+.rg-err{border-color:var(--destructive,#dc2626);color:var(--destructive,#dc2626);
+  background:color-mix(in srgb,#dc2626 12%,transparent)}
+.rg-receipt-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.rg-btn{
+  cursor:pointer;padding:6px 11px;font-size:12px;font-weight:600;
+  border-radius:var(--radius,8px);border:1px solid var(--border,#e2e8f0);
+  background:var(--secondary,#f1f5f9);color:var(--secondary-foreground,#0f172a);
+}
+.rg-btn:hover{background:var(--accent,#eff6ff);color:var(--accent-foreground,#1d4ed8)}
+.rg-btn-primary{
+  background:var(--primary,#2563eb);color:var(--primary-foreground,#ffffff);
+  border-color:var(--primary,#2563eb);
+}
+.rg-btn-primary:hover{opacity:0.92}
+.rg-kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px}
+.rg-kpi{
+  padding:12px 14px;background:var(--card,#f8fafc);color:var(--card-foreground,#171717);
+  border:1px solid var(--border,#e2e8f0);border-radius:var(--radius,8px);
+}
+.rg-kpi-label{font-size:12px;color:var(--muted-foreground,#64748b)}
+.rg-kpi-val{font-size:20px;font-weight:700;font-family:var(--font-mono,ui-monospace,monospace);margin-top:2px}
+.rg-panel{
+  padding:16px;background:var(--card,#f8fafc);color:var(--card-foreground,#171717);
+  border:1px solid var(--border,#e2e8f0);border-radius:var(--radius,8px);
+}
+.rg-panel h2{margin:0 0 10px;font-size:15px}
+.rg-finding{
+  padding:8px 10px;margin-bottom:6px;border-radius:var(--radius,6px);font-size:13px;
+  border-left:4px solid var(--border,#cbd5e1);background:var(--background,#ffffff);
+}
+.rg-finding-p0{border-left-color:var(--destructive,#dc2626)}
+.rg-finding-p1{border-left-color:#d97706}
+.rg-finding-p2{border-left-color:var(--chart-1,#2563eb)}
+.rg-controls{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px}
+.rg-tabs{display:flex;flex-wrap:wrap;gap:6px}
+.rg-tab{
+  cursor:pointer;padding:6px 12px;font-size:13px;font-weight:600;
+  border-radius:var(--radius,8px);border:1px solid var(--border,#e2e8f0);
+  background:var(--card,#f8fafc);color:var(--foreground,#171717);
+}
+.rg-tab:hover{background:var(--accent,#eff6ff);color:var(--accent-foreground,#1d4ed8)}
+.rg-tab.active{
+  background:var(--primary,#2563eb);color:var(--primary-foreground,#ffffff);
+  border-color:var(--primary,#2563eb);
+}
+.rg-search-wrap{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.rg-input{
+  padding:6px 10px;font-size:13px;min-width:210px;
+  border-radius:var(--radius,8px);border:1px solid var(--input,#cbd5e1);
+  background:var(--background,#ffffff);color:var(--foreground,#171717);
+}
+.rg-hero-list{display:flex;flex-direction:column;gap:14px}
+.rg-card{
+  padding:16px;background:var(--card,#f8fafc);color:var(--card-foreground,#171717);
+  border:1px solid var(--border,#e2e8f0);border-radius:var(--radius,8px);
+}
+.rg-card-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
+.rg-hero-name{font-size:16px;font-weight:700}
+.rg-hero-en{font-size:12px;color:var(--muted-foreground,#64748b);margin-left:6px}
+.rg-actions{display:flex;flex-wrap:wrap;gap:6px}
+.rg-act-btn{
+  cursor:pointer;padding:5px 10px;font-size:12px;font-weight:600;
+  border-radius:var(--radius,6px);border:1px solid var(--border,#cbd5e1);
+  background:var(--background,#ffffff);color:var(--foreground,#171717);
+}
+.rg-act-btn:hover{background:var(--accent,#eff6ff);color:var(--accent-foreground,#1d4ed8)}
+.rg-act-btn.sel-approve{background:#16a34a;color:#ffffff;border-color:#16a34a}
+.rg-act-btn.sel-keep{background:#475569;color:#ffffff;border-color:#475569}
+.rg-act-btn.sel-tweak{background:#d97706;color:#ffffff;border-color:#d97706}
+.rg-note-box{margin-top:8px;display:none}
+.rg-note-box.show{display:block}
+.rg-rationale{
+  padding:10px 12px;margin-bottom:12px;border-radius:var(--radius,6px);
+  background:var(--background,#ffffff);border:1px solid var(--border,#e2e8f0);font-size:13px;
+}
+.rg-rationale div{margin:2px 0}
+.rg-stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:8px;margin-bottom:12px}
+.rg-stat{
+  padding:8px;border-radius:var(--radius,6px);
+  background:var(--background,#ffffff);border:1px solid var(--border,#e2e8f0);
+}
+.rg-stat-k{font-size:11px;color:var(--muted-foreground,#64748b)}
+.rg-stat-v{font-size:14px;font-weight:700;font-family:var(--font-mono,ui-monospace,monospace)}
+.rg-stat-d{font-size:11px;font-family:var(--font-mono,ui-monospace,monospace)}
+.rg-pos{color:#15803d}
+.rg-neg{color:var(--destructive,#dc2626)}
+.rg-zero{color:var(--muted-foreground,#64748b)}
+.rg-table-wrap{overflow-x:auto}
+table.rg-tbl{width:100%;border-collapse:collapse;font-size:12px}
+table.rg-tbl th,table.rg-tbl td{
+  text-align:left;padding:7px 8px;border-bottom:1px solid var(--border,#e2e8f0);vertical-align:top;
+}
+table.rg-tbl th{
+  font-weight:600;color:var(--muted-foreground,#64748b);background:var(--secondary,#f1f5f9);
+}
+.rg-row-chg td{background:color-mix(in srgb,var(--chart-1,#2563eb) 6%,transparent)}
+.rg-mono{font-family:var(--font-mono,ui-monospace,monospace)}
+.rg-receipt-area{
+  width:100%;min-height:110px;margin-top:8px;padding:8px;font-size:12px;
+  font-family:var(--font-mono,ui-monospace,monospace);
+  border:1px solid var(--input,#cbd5e1);border-radius:var(--radius,6px);
+  background:var(--background,#ffffff);color:var(--foreground,#171717);
+}
+.rg-hidden{display:none}
+"""
+
+_HTML_JS = """
+(function(){
+  const rawEl = document.getElementById("regear-data");
+  const DATA = rawEl ? JSON.parse(rawEl.textContent || "{}") : {};
+  const heroes = DATA.heroes || [];
+  const state = {
+    tab: "all",
+    query: "",
+    changedOnly: false,
+    decisions: {},
+    notes: {}
+  };
+  heroes.forEach(function(h){
+    const rec = h.recommended_action === "keep" ? "keep" : (h.recommended_action === "tweak" ? "tweak" : "approve");
+    state.decisions[h.id] = h.changed_slots > 0 ? rec : "keep";
+    state.notes[h.id] = "";
+  });
+
+  function esc(v){
+    return String(v == null ? "" : v)
+      .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+      .replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+  }
+  function fmtStat(k, v){
+    const n = Number(v || 0);
+    const pct = (k === "cr" || k === "cd" || k === "eff" || k === "res") ? "%" : "";
+    return Math.round(n) + pct;
+  }
+  function fmtDelta(k, d){
+    const n = Math.round(Number(d || 0));
+    const pct = (k === "cr" || k === "cd" || k === "eff" || k === "res") ? "%" : "";
+    if(n > 0) return '<span class="rg-stat-d rg-pos">+' + n + pct + '</span>';
+    if(n < 0) return '<span class="rg-stat-d rg-neg">' + n + pct + '</span>';
+    return '<span class="rg-stat-d rg-zero">±0' + pct + '</span>';
+  }
+  function fmtGear(g){
+    if(!g) return '<span class="rg-zero">空</span>';
+    const subs = (g.substats_zh || []).map(esc).join(" / ");
+    return '<div><strong>' + esc(g.set_zh) + '</strong> Lv' + esc(g.effective_level) + ' +' + esc(g.enhance)
+      + ' · ' + esc(g.main_zh) + ' <span class="rg-mono">(GS ' + esc(g.gs) + ' / ES ' + esc(g.es) + ')</span></div>'
+      + '<div class="rg-sub">' + subs + '</div>';
+  }
+  function updateReceiptCounts(){
+    let a = 0, k = 0, t = 0;
+    heroes.forEach(function(h){
+      const d = state.decisions[h.id] || "approve";
+      if(d === "approve") a += 1;
+      else if(d === "keep") k += 1;
+      else t += 1;
+    });
+    const el = document.getElementById("rg-receipt-counts");
+    if(el){
+      el.textContent = "✓ 批准 " + a + " · 🔒 留原装 " + k + " · ✎ 微调 " + t;
+    }
+  }
+  function buildReceiptText(){
+    const lines = ["【配装审核回执】" + (DATA.title || "")];
+    const groups = {approve: [], keep: [], tweak: []};
+    heroes.forEach(function(h){
+      const d = state.decisions[h.id] || "approve";
+      const note = (state.notes[h.id] || "").trim();
+      const label = h.name_zh + "（" + h.wave_label + "，换" + h.changed_slots + "件）" + (note ? "：" + note : "");
+      (groups[d] || groups.approve).push(label);
+    });
+    lines.push("✓ 批准换装(" + groups.approve.length + ")：" + (groups.approve.join("、") || "无"));
+    lines.push("🔒 留原装(" + groups.keep.length + ")：" + (groups.keep.join("、") || "无"));
+    lines.push("✎ 需微调(" + groups.tweak.length + ")：" + (groups.tweak.join("；") || "无"));
+    return lines.join("\\n");
+  }
+  function renderHeroes(){
+    const box = document.getElementById("rg-hero-list");
+    if(!box) return;
+    const q = state.query.trim().toLowerCase();
+    const list = heroes.filter(function(h){
+      if(state.tab !== "all" && h.wave_key !== state.tab) return false;
+      if(state.changedOnly && h.changed_slots === 0) return false;
+      if(!q) return true;
+      const hay = [
+        h.name_zh, h.name, h.wave_label, h.tier, h.role, h.rationale, h.tradeoffs,
+        (h.sets_after || []).join(" ")
+      ].join(" ").toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+    if(!list.length){
+      box.innerHTML = '<div class="rg-panel">当前筛选条件下无匹配角色。</div>';
+      return;
+    }
+    const statOrder = [
+      ["atk","攻击"],["hp","生命"],["def","防御"],["spd","速度"],
+      ["cr","暴击率"],["cd","暴击伤害"],["eff","效果命中"],["res","效果抗性"],
+      ["ehp","EHP"],["gs","装分GS"]
+    ];
+    box.innerHTML = list.map(function(h){
+      const dec = state.decisions[h.id] || "approve";
+      const badges = [
+        '<span class="rg-badge">' + esc(h.wave_label) + '</span>',
+        h.tier ? '<span class="rg-badge">' + esc(h.tier) + '</span>' : '',
+        h.role ? '<span class="rg-badge">' + esc(h.role) + '</span>' : '',
+        h.is_pve_protected ? '<span class="rg-badge rg-ok">PvE 保护</span>' : '',
+        '<span class="rg-badge ' + (h.changed_slots > 0 ? 'rg-warn' : 'rg-ok') + '">'
+          + (h.changed_slots > 0 ? ('换 ' + h.changed_slots + '/6 件') : '原装不动') + '</span>'
+      ].filter(Boolean).join("");
+      const heroFindings = (h.findings || []).map(function(f){
+        const cls = f.severity === "P0" ? "rg-finding-p0" : (f.severity === "P1" ? "rg-finding-p1" : "rg-finding-p2");
+        return '<div class="rg-finding ' + cls + '"><strong>[' + esc(f.severity) + ']</strong> ' + esc(f.message) + '</div>';
+      }).join("");
+      const statsHtml = statOrder.map(function(pair){
+        const k = pair[0], lbl = pair[1];
+        const bv = (h.stats_before || {})[k] || 0;
+        const av = (h.stats_after || {})[k] || 0;
+        const dv = (h.stats_delta || {})[k] || 0;
+        return '<div class="rg-stat"><div class="rg-stat-k">' + esc(lbl) + '</div>'
+          + '<div class="rg-stat-v">' + esc(fmtStat(k, av)) + '</div>'
+          + '<div class="rg-sub">' + esc(fmtStat(k, bv)) + ' → ' + fmtDelta(k, dv) + '</div></div>';
+      }).join("");
+      const rowsHtml = (h.slots || []).map(function(s){
+        return '<tr class="' + (s.changed ? 'rg-row-chg' : '') + '">'
+          + '<td><strong>' + esc(s.slot_zh) + '</strong></td>'
+          + '<td><span class="rg-badge">' + esc(s.source_label) + '</span></td>'
+          + '<td>' + fmtGear(s.after) + '</td>'
+          + '<td>' + fmtGear(s.before) + '</td></tr>';
+      }).join("");
+      const noteVal = state.notes[h.id] || "";
+      return '<section class="rg-card" data-hid="' + esc(h.id) + '">'
+        + '<div class="rg-card-head">'
+        + '<div><span class="rg-hero-name">' + esc(h.name_zh) + '</span>'
+        + '<span class="rg-hero-en">' + esc(h.name) + '</span>'
+        + '<div class="rg-badges">' + badges
+        + ((h.sets_after || []).length ? '<span class="rg-badge">套装：' + esc(h.sets_after.join(" + ")) + '</span>' : '')
+        + '</div></div>'
+        + '<div class="rg-actions">'
+        + '<button type="button" class="rg-act-btn ' + (dec === "approve" ? "sel-approve" : "") + '" data-act="approve" data-hid="' + esc(h.id) + '">✓ 批准换装</button>'
+        + '<button type="button" class="rg-act-btn ' + (dec === "keep" ? "sel-keep" : "") + '" data-act="keep" data-hid="' + esc(h.id) + '">🔒 留原装</button>'
+        + '<button type="button" class="rg-act-btn ' + (dec === "tweak" ? "sel-tweak" : "") + '" data-act="tweak" data-hid="' + esc(h.id) + '">✎ 需微调</button>'
+        + '</div></div>'
+        + '<div class="rg-note-box ' + (dec === "tweak" ? "show" : "") + '">'
+        + '<input class="rg-input" style="width:100%" placeholder="填写微调要求（写入审批回执）" data-note-hid="' + esc(h.id) + '" value="' + esc(noteVal) + '" />'
+        + '</div>'
+        + heroFindings
+        + '<div class="rg-rationale">'
+        + '<div><strong>配装思路：</strong>' + esc(h.rationale || "未填写专项说明（按默认定位对比面板）") + '</div>'
+        + (h.tradeoffs ? '<div><strong>属性取舍：</strong>' + esc(h.tradeoffs) + '</div>' : '')
+        + (h.verify_notes ? '<div><strong>核对提示：</strong>' + esc(h.verify_notes) + '</div>' : '')
+        + '</div>'
+        + '<div class="rg-stat-grid">' + statsHtml + '</div>'
+        + '<div class="rg-table-wrap"><table class="rg-tbl"><thead><tr>'
+        + '<th>部位</th><th>来源</th><th>改后新装（套装/Lv/主属/四词条/GS·ES）</th><th>改前原装对照</th>'
+        + '</tr></thead><tbody>' + rowsHtml + '</tbody></table></div></section>';
+    }).join("");
+  }
+
+  function switchView(tabKey){
+    state.tab = tabKey;
+    document.querySelectorAll(".rg-tab").forEach(function(btn){
+      btn.classList.toggle("active", btn.getAttribute("data-tab") === tabKey);
+    });
+    const heroWrap = document.getElementById("rg-heroes-section");
+    const modWrap = document.getElementById("rg-mod-section");
+    const unusedWrap = document.getElementById("rg-unused-section");
+    if(tabKey === "__mod__"){
+      heroWrap.classList.add("rg-hidden");
+      modWrap.classList.remove("rg-hidden");
+      unusedWrap.classList.add("rg-hidden");
+    } else if(tabKey === "__unused__"){
+      heroWrap.classList.add("rg-hidden");
+      modWrap.classList.add("rg-hidden");
+      unusedWrap.classList.remove("rg-hidden");
+    } else {
+      heroWrap.classList.remove("rg-hidden");
+      modWrap.classList.add("rg-hidden");
+      unusedWrap.classList.add("rg-hidden");
+      renderHeroes();
+    }
+  }
+
+  document.addEventListener("click", function(ev){
+    const tabBtn = ev.target.closest(".rg-tab");
+    if(tabBtn){
+      switchView(tabBtn.getAttribute("data-tab") || "all");
+      return;
+    }
+    const actBtn = ev.target.closest(".rg-act-btn");
+    if(actBtn){
+      const hid = actBtn.getAttribute("data-hid");
+      const act = actBtn.getAttribute("data-act");
+      if(hid && act){
+        state.decisions[hid] = act;
+        updateReceiptCounts();
+        renderHeroes();
+      }
+      return;
+    }
+    if(ev.target && ev.target.id === "rg-copy-receipt"){
+      const txt = buildReceiptText();
+      const box = document.getElementById("rg-receipt-panel");
+      const area = document.getElementById("rg-receipt-area");
+      if(area) area.value = txt;
+      if(box) box.classList.remove("rg-hidden");
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(txt).then(function(){
+          ev.target.textContent = "已复制回执 ✓";
+          setTimeout(function(){ ev.target.textContent = "复制审批回执"; }, 1800);
+        }).catch(function(){});
+      }
+    }
+  });
+
+  document.addEventListener("input", function(ev){
+    if(ev.target && ev.target.id === "rg-search"){
+      state.query = ev.target.value || "";
+      renderHeroes();
+      return;
+    }
+    const hid = ev.target && ev.target.getAttribute && ev.target.getAttribute("data-note-hid");
+    if(hid){
+      state.notes[hid] = ev.target.value || "";
+    }
+  });
+  document.addEventListener("change", function(ev){
+    if(ev.target && ev.target.id === "rg-changed-only"){
+      state.changedOnly = Boolean(ev.target.checked);
+      renderHeroes();
+    }
+  });
+
+  updateReceiptCounts();
+  renderHeroes();
+})();
+"""
+
+
+def _render_findings_html(audit: dict[str, Any]) -> str:
+    items: list[str] = []
+    for sev, cls in (("p0", "rg-finding-p0"), ("p1", "rg-finding-p1"), ("p2", "rg-finding-p2")):
+        for fd in audit.get(sev) or ():
+            label = html.escape(str(fd.get("severity") or sev.upper()), quote=True)
+            code = html.escape(str(fd.get("code") or ""), quote=True)
+            msg = html.escape(str(fd.get("message") or ""), quote=True)
+            items.append(f'<div class="rg-finding {cls}"><strong>[{label} · {code}]</strong> {msg}</div>')
+    if not items:
+        return '<div class="rg-finding">全部 7 项确定性预审均零告警（P0=0 / P1=0 / P2=0）。</div>'
+    return "\n".join(items)
+
+
+def _render_mod_gems_html(mod_gems: dict[str, list[dict[str, Any]]]) -> str:
+    approved = mod_gems.get("approved") or []
+    blocked = mod_gems.get("blocked") or []
+    app_rows = []
+    for m in approved:
+        rng = m.get("expected_range")
+        rng_txt = f"{rng[0]}–{rng[1]}" if isinstance(rng, (list, tuple)) and len(rng) == 2 else "-"
+        app_rows.append(
+            "<tr>"
+            f"<td><strong>{html.escape(str(m.get('hero_zh') or ''), quote=True)}</strong></td>"
+            f"<td>{html.escape(str(m.get('set_zh') or ''), quote=True)} {html.escape(str(m.get('slot_zh') or ''), quote=True)}</td>"
+            f"<td>{html.escape(str(m.get('source_stat_zh') or ''), quote=True)} → "
+            f"<strong>{html.escape(str(m.get('target_stat_zh') or ''), quote=True)}</strong></td>"
+            f"<td class=\"rg-mono\">{html.escape(rng_txt, quote=True)}</td>"
+            f"<td class=\"rg-mono\">+{_safe_float(m.get('effective_gs_gain')):0.1f}</td>"
+            f"<td class=\"rg-mono\">{_safe_float(m.get('net_total_gs_delta')):+0.1f}</td>"
+            "</tr>"
+        )
+    blk_rows = []
+    for b in blocked:
+        blk_rows.append(
+            "<tr>"
+            f"<td><strong>{html.escape(str(b.get('hero_zh') or ''), quote=True)}</strong></td>"
+            f"<td>{html.escape(','.join(b.get('role_tags') or ()), quote=True) or '-'}</td>"
+            f"<td>{html.escape(str(b.get('set_zh') or ''), quote=True)} {html.escape(str(b.get('slot_zh') or ''), quote=True)}</td>"
+            f"<td>{html.escape(str(b.get('source_stat_zh') or ''), quote=True)} → "
+            f"{html.escape(str(b.get('target_stat_zh') or ''), quote=True)}</td>"
+            f"<td><span class=\"rg-badge rg-err\">{html.escape(str(b.get('reason_zh') or ''), quote=True)}</span></td>"
+            "</tr>"
+        )
+    app_body = "\n".join(app_rows) or '<tr><td colspan="6">当前无通过定位过滤的 Step 6 变换石候选。</td></tr>'
+    blk_body = "\n".join(blk_rows) or '<tr><td colspan="5">当前无被拦截的变换石错配项。</td></tr>'
+    return (
+        '<div class="rg-panel"><h2>Step 6 变换石精修候选（经定位契合 + 零负 GS + 禁洗速过滤）</h2>'
+        '<p class="rg-sub">实机消耗前必须实屏核对库存并严守 min_reserve 底线（默认留 2 颗、速度留 3 颗）。</p>'
+        '<div class="rg-table-wrap"><table class="rg-tbl"><thead><tr>'
+        "<th>角色</th><th>套装/部位</th><th>词条替换</th><th>预期区间</th><th>有效GS增益</th><th>净总GS变化</th>"
+        f"</tr></thead><tbody>{app_body}</tbody></table></div></div>"
+        '<div class="rg-panel" style="margin-top:12px"><h2>已拦截的变换石错配建议</h2>'
+        '<div class="rg-table-wrap"><table class="rg-tbl"><thead><tr>'
+        "<th>角色</th><th>识别定位</th><th>套装/部位</th><th>被拦截提案</th><th>拦截原因</th>"
+        f"</tr></thead><tbody>{blk_body}</tbody></table></div></div>"
+    )
+
+
+def _render_unused_godrolls_html(godrolls: list[dict[str, Any]]) -> str:
+    rows = []
+    for g in godrolls:
+        subs = html.escape(" / ".join(g.get("substats_zh") or ()), quote=True)
+        loc = "保管箱" if g.get("storage") else "背包"
+        rows.append(
+            "<tr>"
+            f"<td><strong>{html.escape(str(g.get('set_zh') or ''), quote=True)}</strong></td>"
+            f"<td>{html.escape(str(g.get('gear_zh') or ''), quote=True)}</td>"
+            f"<td class=\"rg-mono\">Lv{g.get('effective_level')} +{g.get('enhance')}</td>"
+            f"<td>{html.escape(str(g.get('main_zh') or ''), quote=True)}</td>"
+            f"<td>{subs}</td>"
+            f"<td class=\"rg-mono\"><strong>{g.get('gs')}</strong> / {g.get('es')}</td>"
+            f"<td>{loc}</td>"
+            "</tr>"
+        )
+    body = "\n".join(rows) or '<tr><td colspan="7">当前无 GS≥74 高分闲置极品。</td></tr>'
+    return (
+        '<div class="rg-panel"><h2>高分闲置极品未使用清单（GS ≥ 74）</h2>'
+        '<div class="rg-table-wrap"><table class="rg-tbl"><thead><tr>'
+        "<th>套装</th><th>部位</th><th>等级/强化</th><th>主属性</th><th>四副词条</th><th>GS / ES</th><th>位置</th>"
+        f"</tr></thead><tbody>{body}</tbody></table></div></div>"
+    )
+
+
+def render_regear_html(report_data: dict[str, Any], *, title: str = "") -> str:
+    """渲染单文件自包含、Orca 内联与浏览器双兼容的交互式配装审核 HTML 报告。"""
+    doc_title = title.strip() if title and title.strip() else str(report_data.get("title") or DEFAULT_REPORT_TITLE)
+    esc_title = html.escape(doc_title, quote=True)
+    summary = report_data.get("summary") or {}
+    audit = report_data.get("audit") or {}
+
+    gate_ok = bool(summary.get("audit_ok", False))
+    gate_badge = (
+        '<span class="rg-badge rg-ok">预审门禁 PASS（P0=0 / P1=0）</span>'
+        if gate_ok
+        else f'<span class="rg-badge rg-err">预审阻断（P0={summary.get("p0_count", 0)} / P1={summary.get("p1_count", 0)}）</span>'
+    )
+    conflict_badge = (
+        '<span class="rg-badge rg-ok">全局 0 装备冲突</span>'
+        if summary.get("global_zero_conflicts", False)
+        else '<span class="rg-badge rg-err">存在装备冲突</span>'
+    )
+    pve_badge = (
+        f'<span class="rg-badge rg-ok">PvE 保护 {summary.get("pve_protected_count", 0)} 人 0 改动</span>'
+        if summary.get("pve_protected_intact", False)
+        else '<span class="rg-badge rg-err">PvE 保护被触碰</span>'
+    )
+
+    tabs_html_parts: list[str] = []
+    for idx, w in enumerate(report_data.get("waves") or ()):
+        active_cls = " active" if idx == 0 else ""
+        wkey = html.escape(str(w.get("key") or "all"), quote=True)
+        wlbl = html.escape(str(w.get("label") or ""), quote=True)
+        wcnt = int(w.get("count") or 0)
+        tabs_html_parts.append(
+            f'<button type="button" class="rg-tab{active_cls}" data-tab="{wkey}">{wlbl} ({wcnt})</button>'
+        )
+    mod_cnt = int(summary.get("mod_gem_approved_count") or 0)
+    blk_cnt = int(summary.get("mod_gem_blocked_count") or 0)
+    unused_cnt = int(summary.get("unused_godroll_count") or 0)
+    tabs_html_parts.append(
+        f'<button type="button" class="rg-tab" data-tab="__mod__">Step 6 变换石精修 ({mod_cnt}合格/{blk_cnt}拦截)</button>'
+    )
+    tabs_html_parts.append(
+        f'<button type="button" class="rg-tab" data-tab="__unused__">高分闲置极品 ({unused_cnt})</button>'
+    )
+
+    data_for_client = {
+        "title": doc_title,
+        "heroes": report_data.get("heroes") or [],
+    }
+    embedded_json = _safe_json_for_script(data_for_client)
+
+    meta_line = (
+        f"生成时间：{html.escape(str(report_data.get('generated_at') or ''), quote=True)} · "
+        f"规则版本：{html.escape(str(report_data.get('rule_version') or ge.RULE_VERSION), quote=True)} · "
+        "严禁未经逐角色确认先在游戏内拆穿装或消耗变换石"
+    )
+
+    html_doc = (
+        "<!DOCTYPE html>\n"
+        '<html lang="zh-CN">\n'
+        "<head>\n"
+        '<meta charset="utf-8" />\n'
+        '<meta name="viewport" content="width=device-width,initial-scale=1" />\n'
+        f"<title>{esc_title}</title>\n"
+        f"<style>{_HTML_CSS}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '<div class="rg-root">\n'
+        '  <header class="rg-header">\n'
+        "    <div>\n"
+        f'      <h1 class="rg-title">{esc_title}</h1>\n'
+        f'      <p class="rg-sub">{meta_line}</p>\n'
+        '      <div class="rg-badges">\n'
+        f"        {gate_badge}\n"
+        f"        {conflict_badge}\n"
+        f"        {pve_badge}\n"
+        '        <span class="rg-badge">Step 6 变换石后置</span>\n'
+        "      </div>\n"
+        "    </div>\n"
+        '    <div class="rg-receipt-bar">\n'
+        '      <span id="rg-receipt-counts" class="rg-badge">✓ 批准 0 · 🔒 留原装 0 · ✎ 微调 0</span>\n'
+        '      <button type="button" id="rg-copy-receipt" class="rg-btn rg-btn-primary">复制审批回执</button>\n'
+        "    </div>\n"
+        "  </header>\n"
+        '  <section id="rg-receipt-panel" class="rg-panel rg-hidden">\n'
+        "    <h2>审批回执文本（可直接回复确认）</h2>\n"
+        '    <textarea id="rg-receipt-area" class="rg-receipt-area" readonly></textarea>\n'
+        "  </section>\n"
+        '  <section class="rg-kpi-grid">\n'
+        f'    <div class="rg-kpi"><div class="rg-kpi-label">涉及换装角色</div><div class="rg-kpi-val">{summary.get("changed_heroes", 0)} / {summary.get("total_heroes", 0)}</div></div>\n'
+        f'    <div class="rg-kpi"><div class="rg-kpi-label">总更换装备件数</div><div class="rg-kpi-val">{summary.get("total_slot_changes", 0)}</div></div>\n'
+        f'    <div class="rg-kpi"><div class="rg-kpi-label">P0 / P1 / P2 发现</div><div class="rg-kpi-val">{summary.get("p0_count", 0)} / {summary.get("p1_count", 0)} / {summary.get("p2_count", 0)}</div></div>\n'
+        f'    <div class="rg-kpi"><div class="rg-kpi-label">GS≥74 闲置极品</div><div class="rg-kpi-val">{unused_cnt}</div></div>\n'
+        f'    <div class="rg-kpi"><div class="rg-kpi-label">Step 6 合格变换石</div><div class="rg-kpi-val">{mod_cnt}</div></div>\n'
+        f'    <div class="rg-kpi"><div class="rg-kpi-label">拦截错配变换石</div><div class="rg-kpi-val">{blk_cnt}</div></div>\n'
+        "  </section>\n"
+        '  <section class="rg-panel">\n'
+        "    <h2>7 项确定性预审摘要（P0/P1 必收敛并经独立只读子代理复审通过）</h2>\n"
+        f"    {_render_findings_html(audit)}\n"
+        "  </section>\n"
+        '  <section class="rg-controls">\n'
+        f'    <div class="rg-tabs">{"".join(tabs_html_parts)}</div>\n'
+        '    <div class="rg-search-wrap">\n'
+        '      <input id="rg-search" class="rg-input" type="search" placeholder="搜索角色名 / 套装 / 思路..." />\n'
+        '      <label><input id="rg-changed-only" type="checkbox" /> 仅看有改动角色</label>\n'
+        "    </div>\n"
+        "  </section>\n"
+        '  <main id="rg-heroes-section"><div id="rg-hero-list" class="rg-hero-list"></div></main>\n'
+        f'  <section id="rg-mod-section" class="rg-hidden">{_render_mod_gems_html(report_data.get("mod_gems") or {})}</section>\n'
+        f'  <section id="rg-unused-section" class="rg-hidden">{_render_unused_godrolls_html(report_data.get("unused_godrolls") or [])}</section>\n'
+        "</div>\n"
+        f'<script id="regear-data" type="application/json">{embedded_json}</script>\n'
+        f"<script>{_HTML_JS}</script>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+    return html_doc
+
+
+def _load_json_file(path: str, label: str) -> Any:
+    resolved = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(resolved):
+        raise FileNotFoundError(f"未找到 {label} JSON 文件：{resolved}")
+    with open(resolved, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _parse_pve_protected_arg(raw_arg: str) -> list[str] | None:
+    text = str(raw_arg or "").strip()
+    if not text:
+        return None
+    if os.path.isfile(text):
+        loaded = _load_json_file(text, "pve-protected")
+        if isinstance(loaded, list):
+            return [str(x).strip() for x in loaded if str(x).strip()]
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def _write_text_file(path: str, content: str) -> str:
+    resolved = os.path.abspath(os.path.expanduser(path))
+    parent = os.path.dirname(resolved)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(resolved, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    return resolved
+
+
+def run_regear_report(args: Any) -> int:
+    """e7_cli.py regear-report CLI 入口。"""
+    ge._ensure_utf8_stdout()
+    base_path = str(getattr(args, "base", "") or os.environ.get("E7_EXPORT_JSON", "")).strip()
+    plan_path = str(getattr(args, "plan", "") or "").strip()
+    if not base_path or not plan_path:
+        print("错误：必须提供 --base 与 --plan 两个配装 JSON 路径。", file=sys.stderr)
+        return 2
+
+    try:
+        base_data = _load_json_file(base_path, "base")
+        plan_data = _load_json_file(plan_path, "plan")
+        raw_path = str(getattr(args, "raw", "") or "").strip()
+        raw_data = _load_json_file(raw_path, "raw") if raw_path else None
+        rat_path = str(getattr(args, "rationales", "") or "").strip()
+        rationales = _load_json_file(rat_path, "rationales") if rat_path else None
+        pve_protected = _parse_pve_protected_arg(getattr(args, "pve_protected", ""))
+    except (OSError, ValueError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+
+    title = str(getattr(args, "title", "") or "").strip()
+    fribbels_dir = str(getattr(args, "fribbels_dir", "") or "").strip() or None
+
+    report_data = build_regear_report_data(
+        base_data,
+        plan_data,
+        raw_data=raw_data,
+        rationales=rationales,
+        pve_protected=pve_protected,
+        fribbels_dir=fribbels_dir,
+        title=title,
+    )
+
+    out_audit_path = str(getattr(args, "out_audit_json", "") or "").strip()
+    written_audit = ""
+    if out_audit_path:
+        written_audit = _write_text_file(
+            out_audit_path,
+            json.dumps(report_data["audit"] | {"summary": report_data["summary"]}, ensure_ascii=False, indent=2),
+        )
+
+    out_html_path = str(getattr(args, "out_html", "") or "").strip()
+    written_html = ""
+    html_bytes = 0
+    if out_html_path:
+        html_doc = render_regear_html(report_data, title=title)
+        html_bytes = len(html_doc.encode("utf-8"))
+        written_html = _write_text_file(out_html_path, html_doc)
+
+    summary_out = {
+        "ok": report_data["audit"]["ok"],
+        "summary": report_data["summary"],
+        "out_html": written_html,
+        "html_bytes": html_bytes,
+        "out_audit_json": written_audit,
+    }
+    if getattr(args, "json_out", False):
+        print(json.dumps(summary_out, ensure_ascii=False, indent=2))
+    else:
+        s = report_data["summary"]
+        status_txt = "PASS" if s["audit_ok"] else "BLOCKED"
+        print(
+            f"[regear-report] 预审门禁={status_txt} | "
+            f"换装角色={s['changed_heroes']}/{s['total_heroes']} | "
+            f"换件={s['total_slot_changes']} | "
+            f"P0={s['p0_count']} P1={s['p1_count']} P2={s['p2_count']} | "
+            f"闲置极品={s['unused_godroll_count']} | "
+            f"变换石={s['mod_gem_approved_count']}合格/{s['mod_gem_blocked_count']}拦截"
+        )
+        if written_audit:
+            print(f"审计 JSON：{written_audit}")
+        if written_html:
+            print(f"审核 HTML：{written_html} ({html_bytes} bytes)")
+    return 0
