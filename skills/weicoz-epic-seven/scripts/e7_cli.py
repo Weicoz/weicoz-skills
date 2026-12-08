@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
-"""weicoz-epic-seven 统一 CLI 总入口（capture / analyze / eval / mod / audit / clean-bag / clean-vault / sync-aes / driver-status）。"""
+"""weicoz-epic-seven 统一 CLI 总入口（capture / analyze / eval / mod / audit / clean-bag / clean-vault / find-bag / sync-aes / driver-status）。"""
 from __future__ import annotations
-import argparse, os, sys
+
+import argparse
+import os
+import sys
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from adb_cleaner import DEFAULT_CLEAN_EPIC_SPD, DEFAULT_CLEAN_FLAT_RIGHT, DEFAULT_CLEAN_HEROIC_SPD, DEFAULT_CLEAN_MAX_SCORE, DEFAULT_CLEAN_SKIP_OTHERWORLD, run_clean_bag, run_clean_vault
+from adb_cleaner import (
+    DEFAULT_CLEAN_EPIC_SPD,
+    DEFAULT_CLEAN_FLAT_RIGHT,
+    DEFAULT_CLEAN_HEROIC_SPD,
+    DEFAULT_CLEAN_MAX_SCORE,
+    DEFAULT_CLEAN_SKIP_OTHERWORLD,
+    run_clean_bag,
+    run_clean_vault,
+)
+from bag_finder import run_find_bag
 from capture_pktmon import run_capture
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
 from unified_driver import run_driver_status, run_sync_aes
@@ -28,7 +40,14 @@ def _add_clean_args(p: argparse.ArgumentParser, with_already: bool = False) -> N
     p.add_argument("--epic-spd", type=int, default=DEFAULT_CLEAN_EPIC_SPD, choices=[2, 3, 4, 5], action=_TrackExplicit)
     p.add_argument("--flat-right", dest="flat_right", nargs=0, const=True, action=_TrackExplicit)
     p.add_argument("--no-flat-right", dest="flat_right", nargs=0, const=False, action=_TrackExplicit)
-    p.add_argument("--no-skip-otherworld", dest="skip_otherworld", nargs=0, const=False, default=DEFAULT_CLEAN_SKIP_OTHERWORLD, action=_TrackExplicit)
+    p.add_argument(
+        "--no-skip-otherworld",
+        dest="skip_otherworld",
+        nargs=0,
+        const=False,
+        default=DEFAULT_CLEAN_SKIP_OTHERWORLD,
+        action=_TrackExplicit,
+    )
     p.set_defaults(flat_right=DEFAULT_CLEAN_FLAT_RIGHT, _explicit_clean_args=set())
     if with_already:
         p.add_argument("--already-in-arrange", action="store_true")
@@ -49,40 +68,70 @@ def build_parser() -> argparse.ArgumentParser:
         pc.add_argument(f, type=int, default=d)
 
     pa = sub.add_parser("analyze", help="全简体中文账号体检与重铸清单")
-    pa.add_argument("--json", default=""); pa.add_argument("--fribbels-dir", default=""); pa.add_argument("--top", type=int, default=15)
+    pa.add_argument("--json", default="")
+    pa.add_argument("--fribbels-dir", default="")
+    pa.add_argument("--top", type=int, default=15)
 
     pe = sub.add_parser("eval", help="+0~+15 双轨强化止损与 K1–K8 跨界评估")
-    pe.add_argument("--json", default=""); pe.add_argument("--single", default=""); pe.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="mid_late")
+    pe.add_argument("--json", default="")
+    pe.add_argument("--single", default="")
+    pe.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="mid_late")
 
     pu = sub.add_parser("audit", help="背包未穿戴旧 +15 与 +0 好胚结构审计")
-    pu.add_argument("--json", default=""); pu.add_argument("--fribbels-dir", default="")
+    pu.add_argument("--json", default="")
+    pu.add_argument("--fribbels-dir", default="")
 
     pm = sub.add_parser("mod", help="属性变换石潜能分析与 Top 极品清单")
-    pm.add_argument("--json", default=""); pm.add_argument("--single", default=""); pm.add_argument("--fribbels-dir", default="")
-    pm.add_argument("--top", type=int, default=15); pm.add_argument("--min-enhance", type=int, default=15)
+    pm.add_argument("--json", default="")
+    pm.add_argument("--single", default="")
+    pm.add_argument("--fribbels-dir", default="")
+    pm.add_argument("--top", type=int, default=15)
+    pm.add_argument("--min-enhance", type=int, default=15)
 
     _add_clean_args(sub.add_parser("clean-bag", help="纯 ADB 安全清理装备背包"), with_already=True)
     _add_clean_args(sub.add_parser("clean-vault", help="纯 ADB 安全清理装备保管箱"))
+
+    pfb = sub.add_parser("find-bag", help="背包内置筛选 + 详细视图一帧全览导航")
+    pfb.add_argument("--set", dest="set_name", default="")
+    pfb.add_argument("--main", dest="main_stat", default="")
+    pfb.add_argument("--sub", dest="substat", default="")
+    pfb.add_argument("--view", choices=["detail", "score", "basic"], default="detail")
+    pfb.add_argument("--hide-equipped", action="store_true")
+    pfb.add_argument("--hide-max", action="store_true")
+    for f in ("--adb", "--serial", "--out-dir"):
+        pfb.add_argument(f, default="")
+    pfb.add_argument("--dry-run", action="store_true")
+    pfb.add_argument("--execute", action="store_true")
+    pfb.add_argument("--json-out", action="store_true")
 
     psa = sub.add_parser("sync-aes", help="按 gear_rules.json 同步 AutoEpicSeven 自动整理参数")
     for f in ("--json", "--rules", "--aes-ctl", "--aes-api-url", "--aes-config"):
         psa.add_argument(f, default="")
     psa.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="")
-    psa.add_argument("--dry-run", action="store_true"); psa.add_argument("--apply", action="store_true"); psa.add_argument("--json-out", action="store_true")
+    psa.add_argument("--dry-run", action="store_true")
+    psa.add_argument("--apply", action="store_true")
+    psa.add_argument("--json-out", action="store_true")
 
     pds = sub.add_parser("driver-status", help="脱敏探测统一驱动就绪状态")
-    pds.add_argument("--rules", default=""); pds.add_argument("--probe-live", action="store_true"); pds.add_argument("--json-out", action="store_true")
+    pds.add_argument("--rules", default="")
+    pds.add_argument("--probe-live", action="store_true")
+    pds.add_argument("--json-out", action="store_true")
     return p
 
 
 def main() -> int:
     a = build_parser().parse_args()
     dispatch = {
-        "capture": lambda: run_capture(a), "analyze": lambda: run_analyze(a.json, a.fribbels_dir, a.top),
-        "eval": lambda: run_eval(a.json, a.single, a.stage), "audit": lambda: run_audit(a.json, a.fribbels_dir),
+        "capture": lambda: run_capture(a),
+        "analyze": lambda: run_analyze(a.json, a.fribbels_dir, a.top),
+        "eval": lambda: run_eval(a.json, a.single, a.stage),
+        "audit": lambda: run_audit(a.json, a.fribbels_dir),
         "mod": lambda: run_mod(a.json, a.single, a.fribbels_dir, a.top, a.min_enhance),
-        "clean-bag": lambda: run_clean_bag(a), "clean-vault": lambda: run_clean_vault(a),
-        "sync-aes": lambda: run_sync_aes(a), "driver-status": lambda: run_driver_status(a),
+        "clean-bag": lambda: run_clean_bag(a),
+        "clean-vault": lambda: run_clean_vault(a),
+        "find-bag": lambda: run_find_bag(a),
+        "sync-aes": lambda: run_sync_aes(a),
+        "driver-status": lambda: run_driver_status(a),
     }
     return dispatch[a.cmd]() if a.cmd in dispatch else 1
 

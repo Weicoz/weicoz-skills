@@ -5,7 +5,12 @@ from collections import defaultdict
 import json, os, subprocess, sys, tempfile, time, urllib.request
 
 DEFAULT_FRIBBELS_API = "https://krivpfvxi0.execute-api.us-west-2.amazonaws.com/dev/getItems"
-STAT_MAP = {"att_rate": "AttackPercent", "max_hp_rate": "HealthPercent", "def_rate": "DefensePercent", "att": "Attack", "max_hp": "Health", "def": "Defense", "speed": "Speed", "res": "EffectResistancePercent", "cri": "CriticalHitChancePercent", "cri_dmg": "CriticalHitDamagePercent", "acc": "EffectivenessPercent", "coop": "DualAttackChancePercent"}
+STAT_MAP = {
+    "att_rate": "AttackPercent", "max_hp_rate": "HealthPercent", "def_rate": "DefensePercent",
+    "att": "Attack", "max_hp": "Health", "def": "Defense", "speed": "Speed",
+    "res": "EffectResistancePercent", "cri": "CriticalHitChancePercent",
+    "cri_dmg": "CriticalHitDamagePercent", "acc": "EffectivenessPercent", "coop": "DualAttackChancePercent",
+}
 FLAT_STATS = frozenset({"max_hp", "speed", "att", "def"})
 RANK_MAP = ("Unknown", "Normal", "Good", "Rare", "Heroic", "Epic")
 COUNT_BY_RANK = {"Normal": 5, "Good": 6, "Rare": 7, "Heroic": 8, "Epic": 9}
@@ -27,13 +32,29 @@ def _convert_item(raw: dict) -> dict:
     item, g, op = dict(raw), raw.get("g", 0), raw.get("op") or []
     rank = RANK_MAP[g] if isinstance(g, int) and 0 <= g < len(RANK_MAP) else "Unknown"
     base = str(item.get("code", "")).split("_")[0]
+    if item.get("type"):
+        gear = GEAR_TYPE_MAP.get(item["type"], item["type"])
+    else:
+        gear = GEAR_LETTER_MAP.get(base[-1], "Unknown") if base else "Unknown"
+    enh_steps = min(max(len(op) - 1, 0), COUNT_BY_RANK[rank]) - OFFSET_BY_RANK[rank] if rank in COUNT_BY_RANK else 0
+    if op:
+        mv = item.get("mainStatValue", op[0][1] if len(op[0]) > 1 else 0) or 0
+        main_obj = {
+            "type": STAT_MAP.get(op[0][0], op[0][0]),
+            "value": mv if op[0][0] in FLAT_STATS else _r10(mv * 100),
+        }
+    else:
+        main_obj = {"type": "Unknown", "value": 0}
     item.update({
-        "rank": rank, "set": SET_MAP.get(item.get("f"), item.get("f", "Unknown")),
-        "gear": GEAR_TYPE_MAP.get(item["type"], item["type"]) if item.get("type") else (GEAR_LETTER_MAP.get(base[-1], "Unknown") if base else "Unknown"),
-        "level": item.get("level") or 0, "name": item.get("name") or "Unknown",
-        "enhance": max((min(max(len(op) - 1, 0), COUNT_BY_RANK[rank]) - OFFSET_BY_RANK[rank]) * 3, 0) if rank in COUNT_BY_RANK else 0,
-        "ingameId": item.get("id"), "ingameEquippedId": str(item.get("p", "")),
-        "main": {"type": STAT_MAP.get(op[0][0], op[0][0]), "value": (mv if op[0][0] in FLAT_STATS else _r10(mv * 100))} if op and (mv := item.get("mainStatValue", op[0][1] if len(op[0]) > 1 else 0) or 0) is not None else {"type": "Unknown", "value": 0},
+        "rank": rank,
+        "set": SET_MAP.get(item.get("f"), item.get("f", "Unknown")),
+        "gear": gear,
+        "level": item.get("level") or 0,
+        "name": item.get("name") or "Unknown",
+        "enhance": max(enh_steps * 3, 0),
+        "ingameId": item.get("id"),
+        "ingameEquippedId": str(item.get("p", "")),
+        "main": main_obj,
     })
     acc: dict[str, dict] = {}
     for entry in op[1:]:
@@ -68,8 +89,15 @@ def decode_pcap_to_json(pcap_path: str, out_json: str, fribbels_dir: str | None 
     acks, seen = defaultdict(list), set()
     for p in rdpcap(pcap_path):
         raw = bytes(p)
-        ip = IP(raw) if len(raw) >= 20 and (raw[0] >> 4) == 4 else (IP(raw[14:]) if len(raw) >= 34 and raw[12:14] == b"\x08\x00" and (raw[14] >> 4) == 4 else None)
-        if ip is None or TCP not in ip or Raw not in ip[TCP] or not ip[TCP][Raw].load or not ({ip[TCP].sport, ip[TCP].dport} & {3333, 5222}):
+        if len(raw) >= 20 and (raw[0] >> 4) == 4:
+            ip = IP(raw)
+        elif len(raw) >= 34 and raw[12:14] == b"\x08\x00" and (raw[14] >> 4) == 4:
+            ip = IP(raw[14:])
+        else:
+            ip = None
+        if ip is None or TCP not in ip or Raw not in ip[TCP] or not ip[TCP][Raw].load:
+            continue
+        if not ({ip[TCP].sport, ip[TCP].dport} & {3333, 5222}):
             continue
         payload = bytes(ip[TCP][Raw].load)
         if (h := payload.hex()) not in seen:
@@ -81,7 +109,12 @@ def decode_pcap_to_json(pcap_path: str, out_json: str, fribbels_dir: str | None 
         print("错误：未捕获到 3333/5222 登录数据包。")
         return 3
     endpoint = api_url or os.environ.get("E7_FRIBBELS_API_URL", "").strip() or DEFAULT_FRIBBELS_API
-    with urllib.request.urlopen(urllib.request.Request(endpoint, data=json.dumps({"data": hex_chunks}).encode("utf-8"), headers={"Content-Type": "application/json"}), timeout=60) as resp:
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"data": hex_chunks}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
         res = json.loads(resp.read().decode("utf-8"))
     if res.get("status") != "SUCCESS":
         print(f"错误：解析接口返回异常状态: {res.get('status')}")
@@ -100,27 +133,39 @@ def run_capture(args) -> int:
     if args.list_nics:
         return subprocess.run(["pktmon", "comp", "list"], text=True).returncode
     if not (out_json := (args.out or os.environ.get("E7_EXPORT_JSON", "")).strip()):
-        print("错误：请传 --out 或设 E7_EXPORT_JSON。"); return 2
+        print("错误：请传 --out 或设 E7_EXPORT_JSON。")
+        return 2
     if args.pcap:
         return decode_pcap_to_json(args.pcap, out_json, args.fribbels_dir, args.api_url)
     if not (comp_id := (args.comp_id or os.environ.get("E7_PKTMON_COMP_ID", "")).strip()):
-        print("错误：未指定 pktmon 网卡组件 ID（传 --comp-id 或设 E7_PKTMON_COMP_ID）。"); return 2
+        print("错误：未指定 pktmon 网卡组件 ID（传 --comp-id 或设 E7_PKTMON_COMP_ID）。")
+        return 2
     with tempfile.TemporaryDirectory(prefix="e7_pktmon_") as td:
         etl, pcap = os.path.join(td, "e7_live.etl"), os.path.join(td, "e7_live.pcapng")
         subprocess.run(["pktmon", "stop"], capture_output=True)
         subprocess.run(["pktmon", "filter", "remove"], capture_output=True)
-        if (r := subprocess.run(["pktmon", "start", "--capture", "--comp", str(comp_id), "--pkt-size", "0", "--file-name", etl, "--file-size", "256"])).returncode != 0:
-            print("错误：启动 pktmon 失败（需管理员权限）。"); return r.returncode
+        start_cmd = [
+            "pktmon", "start", "--capture", "--comp", str(comp_id),
+            "--pkt-size", "0", "--file-name", etl, "--file-size", "256",
+        ]
+        if (r := subprocess.run(start_cmd)).returncode != 0:
+            print("错误：启动 pktmon 失败（需管理员权限）。")
+            return r.returncode
         if args.relaunch_adb:
             adb = args.adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
             ser = args.serial or os.environ.get("E7_ADB_SERIAL", "").strip()
             pkg = args.package or os.environ.get("E7_PACKAGE_NAME", "").strip() or "com.stove.epic7.google"
             base = [adb] + (["-s", ser] if ser else [])
-            subprocess.run(base + ["shell", "am", "force-stop", pkg], capture_output=True); time.sleep(1)
-            subprocess.run(base + ["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"], capture_output=True); time.sleep(args.boot_wait)
-            subprocess.run(base + ["shell", "input", "tap", "640", "360"], capture_output=True); time.sleep(args.lobby_wait)
+            subprocess.run(base + ["shell", "am", "force-stop", pkg], capture_output=True)
+            time.sleep(1)
+            launch_cmd = base + ["shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]
+            subprocess.run(launch_cmd, capture_output=True)
+            time.sleep(args.boot_wait)
+            subprocess.run(base + ["shell", "input", "tap", "640", "360"], capture_output=True)
+            time.sleep(args.lobby_wait)
         else:
-            print(f"pktmon 监听中：请在 {args.manual_wait}s 内重登进大厅..."); time.sleep(args.manual_wait)
+            print(f"pktmon 监听中：请在 {args.manual_wait}s 内重登进大厅...")
+            time.sleep(args.manual_wait)
         subprocess.run(["pktmon", "stop"], check=False)
         subprocess.run(["pktmon", "etl2pcap", etl, "--out", pcap], check=True)
         return decode_pcap_to_json(pcap, out_json, args.fribbels_dir, args.api_url)

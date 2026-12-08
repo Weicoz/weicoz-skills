@@ -108,7 +108,10 @@ def _fetch_current_aes(targets: dict[str, str], keys: list[str]) -> tuple[dict[s
     env = {**os.environ, "AES_LOCAL_API_TOKEN": tok} if tok else dict(os.environ)
     if _tool_ok(ctl):
         try:
-            p = subprocess.run(_build_ctl_cmd(ctl, ["config", "get", "--task", "Combat"], api, cfg), capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=8)
+            p = subprocess.run(
+                _build_ctl_cmd(ctl, ["config", "get", "--task", "Combat"], api, cfg),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=8,
+            )
             if p.returncode == 0 and p.stdout.strip():
                 return _extract_current_combat_values(json.loads(p.stdout), keys), "aes_ctl"
         except Exception:
@@ -116,13 +119,23 @@ def _fetch_current_aes(targets: dict[str, str], keys: list[str]) -> tuple[dict[s
     if api:
         try:
             qs = urllib.parse.urlencode({"task": "Combat", **({"config": cfg} if cfg else {})})
-            return _extract_current_combat_values(_http_aes("GET", f"{api}/api/v1/config?{qs}", token=tok, timeout=5.0), keys), "aes_api"
+            resp = _http_aes("GET", f"{api}/api/v1/config?{qs}", token=tok, timeout=5.0)
+            return _extract_current_combat_values(resp, keys), "aes_api"
         except Exception:
             pass
     return {}, "unavailable"
 
 
-compute_aes_diff = lambda target_config, current_config: [{"key": k, "current": current_config.get(k, "<unknown>"), "target": v, "changed": (k not in current_config) or (current_config[k] != v)} for k, v in target_config.items()]
+def compute_aes_diff(target_config: dict[str, Any], current_config: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "key": k,
+            "current": current_config.get(k, "<unknown>"),
+            "target": v,
+            "changed": (k not in current_config) or (current_config[k] != v),
+        }
+        for k, v in target_config.items()
+    ]
 
 
 def apply_aes_config(target_config: dict[str, Any], targets: dict[str, str]) -> tuple[bool, str, Any]:
@@ -133,7 +146,10 @@ def apply_aes_config(target_config: dict[str, Any], targets: dict[str, str]) -> 
         pairs = [f"{k}={'true' if v is True else 'false' if v is False else v}" for k, v in target_config.items()]
         env = {**os.environ, "AES_LOCAL_API_TOKEN": tok} if tok else dict(os.environ)
         try:
-            p = subprocess.run(_build_ctl_cmd(ctl, ["config", "set", *pairs], api, cfg), capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20)
+            p = subprocess.run(
+                _build_ctl_cmd(ctl, ["config", "set", *pairs], api, cfg),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=20,
+            )
         except Exception as exc:
             return False, f"错误：调用 E7_AES_CTL 失败：{exc}", None
         if p.returncode != 0:
@@ -145,7 +161,9 @@ def apply_aes_config(target_config: dict[str, Any], targets: dict[str, str]) -> 
         return True, "已通过 E7_AES_CTL 成功同步 AutoEpicSeven 自动整理配置。", parsed
     if api:
         try:
-            return True, "已通过 E7_AES_API_URL 成功同步 AutoEpicSeven 自动整理配置。", _http_aes("PATCH", f"{api}/api/v1/config", token=tok, body={"updates": target_config, **({"config": cfg} if cfg else {})}, timeout=10.0)
+            body = {"updates": target_config, **({"config": cfg} if cfg else {})}
+            resp = _http_aes("PATCH", f"{api}/api/v1/config", token=tok, body=body, timeout=10.0)
+            return True, "已通过 E7_AES_API_URL 成功同步 AutoEpicSeven 自动整理配置。", resp
         except urllib.error.HTTPError as exc:
             return False, f"错误：AutoEpicSeven API 返回 HTTP {exc.code}：{exc.read().decode('utf-8', errors='replace').strip()}", None
         except Exception as exc:
@@ -176,7 +194,12 @@ def run_sync_aes(args) -> int:
         "mode": "apply" if is_apply else "dry-run", "rule_version": rules["rule_version"], "game_baseline": rules["game_baseline"],
         "rules_path": _redact_path(rpath), "stage": stage, "stage_zh": rules["account_stages"]["stages"][stage]["label_zh"],
         "stage_source": src, "target_config": target_cfg, "current_source": cur_src, "diff": diff, "applied": False,
-        "account_summary": {"lv90_count": prof.lv90_count, "lv85_plus_p15_count": prof.lv85_plus_p15_count, "median_gs_85plus_p15": prof.median_gs_85plus_p15, "reforge_cull_es": prof.reforge_cull_es},
+        "account_summary": {
+            "lv90_count": prof.lv90_count,
+            "lv85_plus_p15_count": prof.lv85_plus_p15_count,
+            "median_gs_85plus_p15": prof.median_gs_85plus_p15,
+            "reforge_cull_es": prof.reforge_cull_es,
+        },
     }
     code = 0
     if is_apply:
@@ -187,7 +210,10 @@ def run_sync_aes(args) -> int:
     if getattr(args, "json_out", False):
         print(json.dumps(rep, ensure_ascii=False, indent=2))
         return code
-    print(f"=== AutoEpicSeven 自动整理参数同步 [{'APPLY' if is_apply else 'DRY-RUN'}] ===\n规则真源: v{rep['rule_version']} ({rep['game_baseline']}) | 账号阶段: {rep['stage_zh']}({stage}) [{src}]\n{json.dumps(target_cfg, ensure_ascii=False, indent=2)}\n--- 差异对比 (来源: {cur_src}) ---")
+    print(f"=== AutoEpicSeven 自动整理参数同步 [{'APPLY' if is_apply else 'DRY-RUN'}] ===")
+    print(f"规则真源: v{rep['rule_version']} ({rep['game_baseline']}) | 账号阶段: {rep['stage_zh']}({stage}) [{src}]")
+    print(json.dumps(target_cfg, ensure_ascii=False, indent=2))
+    print(f"--- 差异对比 (来源: {cur_src}) ---")
     for row in diff:
         print(f"  [{'*' if row['changed'] else '='}] {row['key']}: {row['current']} -> {row['target']}")
     print(f"\n结果: {rep['message']}" if is_apply else "\n提示: 当前为 --dry-run 预览模式，加 --apply 推送。")
@@ -196,45 +222,128 @@ def run_sync_aes(args) -> int:
 
 def collect_driver_status(*, rules_path: str = "", probe_live: bool = False) -> dict[str, Any]:
     rr = ge.resolve_gear_rules_path(rules_path or None)
-    r_info: dict[str, Any] = {"env_var": "E7_GEAR_RULES_PATH", "source": "cli" if rules_path else ("env" if _env("E7_GEAR_RULES_PATH") else "builtin"), "path": _redact_path(rr), "ready": False}
+    r_info: dict[str, Any] = {
+        "env_var": "E7_GEAR_RULES_PATH",
+        "source": "cli" if rules_path else ("env" if _env("E7_GEAR_RULES_PATH") else "builtin"),
+        "path": _redact_path(rr),
+        "ready": False,
+    }
     try:
         ld = ge.load_gear_rules(rr)
-        r_info.update({"ready": True, "rule_version": ld["rule_version"], "game_baseline": ld["game_baseline"], "last_verified": ld["last_verified"], "sets_count": len(ld["sets"]["zh"]), "clusters_count": len(ld["cohesive_clusters"])})
+        r_info.update({
+            "ready": True,
+            "rule_version": ld["rule_version"],
+            "game_baseline": ld["game_baseline"],
+            "last_verified": ld["last_verified"],
+            "sets_count": len(ld["sets"]["zh"]),
+            "clusters_count": len(ld["cohesive_clusters"]),
+        })
     except Exception as exc:
         r_info["error"] = str(exc)
-    aes_ctl, aes_api, aes_tok = _env("E7_AES_CTL") or (shutil.which("aesctl") or ""), _env("E7_AES_API_URL", "AES_LOCAL_API_URL"), _env("E7_AES_API_TOKEN", "AES_LOCAL_API_TOKEN")
-    aes_info: dict[str, Any] = {"env_vars": ["E7_AES_CTL", "E7_AES_API_URL", "E7_AES_CONFIG", "E7_AES_API_TOKEN"], "ctl_configured": bool(aes_ctl), "ctl_ready": _tool_ok(aes_ctl), "ctl_path": _redact_path(aes_ctl), "api_url_configured": bool(aes_api), "api_url": aes_api if aes_api.startswith(("http://127.0.0.1", "http://localhost")) else ("configured(redacted)" if aes_api else ""), "api_token_configured": bool(aes_tok), "config_name_configured": bool(_env("E7_AES_CONFIG")), "mcp_server_hint": "autoepicseven", "ready": _tool_ok(aes_ctl) or bool(aes_api)}
+    aes_ctl = _env("E7_AES_CTL") or (shutil.which("aesctl") or "")
+    aes_api = _env("E7_AES_API_URL", "AES_LOCAL_API_URL")
+    aes_tok = _env("E7_AES_API_TOKEN", "AES_LOCAL_API_TOKEN")
+    aes_url_safe = aes_api if aes_api.startswith(("http://127.0.0.1", "http://localhost")) else (
+        "configured(redacted)" if aes_api else ""
+    )
+    aes_info: dict[str, Any] = {
+        "env_vars": ["E7_AES_CTL", "E7_AES_API_URL", "E7_AES_CONFIG", "E7_AES_API_TOKEN"],
+        "ctl_configured": bool(aes_ctl),
+        "ctl_ready": _tool_ok(aes_ctl),
+        "ctl_path": _redact_path(aes_ctl),
+        "api_url_configured": bool(aes_api),
+        "api_url": aes_url_safe,
+        "api_token_configured": bool(aes_tok),
+        "config_name_configured": bool(_env("E7_AES_CONFIG")),
+        "mcp_server_hint": "autoepicseven",
+        "ready": _tool_ok(aes_ctl) or bool(aes_api),
+    }
     if probe_live and aes_api:
         try:
             _http_aes("GET", f"{aes_api.rstrip('/')}/api/v1/status", token=aes_tok, timeout=3.0)
             aes_info["live_reachable"] = True
         except Exception:
             aes_info["live_reachable"] = False
-    f_ctl, f_dir, exp = _env("E7_FRIBBELS_CTL") or (shutil.which("fribbelsctl") or ""), _env("E7_FRIBBELS_DIR"), _env("E7_EXPORT_JSON")
+    f_ctl = _env("E7_FRIBBELS_CTL") or (shutil.which("fribbelsctl") or "")
+    f_dir = _env("E7_FRIBBELS_DIR")
+    exp = _env("E7_EXPORT_JSON")
     f_dir_ok = bool(f_dir and os.path.isdir(f_dir))
     hd = ge.check_herodata_freshness(f_dir) if f_dir_ok else {"found": False, "is_stale": False, "age_days": None}
-    f_info: dict[str, Any] = {"env_vars": ["E7_FRIBBELS_CTL", "E7_FRIBBELS_DIR", "E7_EXPORT_JSON", "E7_FRIBBELS_API_URL"], "ctl_configured": bool(f_ctl), "ctl_ready": _tool_ok(f_ctl), "ctl_path": _redact_path(f_ctl), "dir_configured": bool(f_dir), "dir_ready": f_dir_ok, "dir_path": _redact_path(f_dir), "export_json_configured": bool(exp), "export_json_ready": bool(exp and os.path.isfile(exp)), "herodata_found": bool(hd.get("found")), "herodata_age_days": hd.get("age_days"), "herodata_stale": bool(hd.get("is_stale")), "mcp_server_hint": "fribbels", "ready": _tool_ok(f_ctl) or f_dir_ok}
-    adb_bin, adb_ser = _env("E7_ADB_PATH") or (shutil.which("adb") or ""), _env("E7_ADB_SERIAL")
+    f_info: dict[str, Any] = {
+        "env_vars": ["E7_FRIBBELS_CTL", "E7_FRIBBELS_DIR", "E7_EXPORT_JSON", "E7_FRIBBELS_API_URL"],
+        "ctl_configured": bool(f_ctl),
+        "ctl_ready": _tool_ok(f_ctl),
+        "ctl_path": _redact_path(f_ctl),
+        "dir_configured": bool(f_dir),
+        "dir_ready": f_dir_ok,
+        "dir_path": _redact_path(f_dir),
+        "export_json_configured": bool(exp),
+        "export_json_ready": bool(exp and os.path.isfile(exp)),
+        "herodata_found": bool(hd.get("found")),
+        "herodata_age_days": hd.get("age_days"),
+        "herodata_stale": bool(hd.get("is_stale")),
+        "mcp_server_hint": "fribbels",
+        "ready": _tool_ok(f_ctl) or f_dir_ok,
+    }
+    adb_bin = _env("E7_ADB_PATH") or (shutil.which("adb") or "")
+    adb_ser = _env("E7_ADB_SERIAL")
     try:
         from PIL import Image as _P  # noqa: F401
         pil_ok = True
     except ImportError:
         pil_ok = False
-    adb_info: dict[str, Any] = {"env_vars": ["E7_ADB_PATH", "E7_ADB_SERIAL", "E7_NEMU_FOLDER", "E7_NEMU_INSTANCE_ID", "E7_CAPTURE_BACKEND"], "adb_ready": _tool_ok(adb_bin), "adb_path": _redact_path(adb_bin), "serial_configured": bool(adb_ser), "serial": adb_ser if adb_ser.startswith("127.0.0.1:") else ("configured(redacted)" if adb_ser else ""), "pillow_ready": pil_ok, "nemu_configured": bool(_env("E7_NEMU_FOLDER")), "ready": _tool_ok(adb_bin) and bool(adb_ser)}
-    return {"overall_ready": bool(r_info["ready"]), "components": {"gear_rules": r_info, "autoepicseven": aes_info, "fribbels": f_info, "adb": adb_info}}
+    ser_safe = adb_ser if adb_ser.startswith("127.0.0.1:") else ("configured(redacted)" if adb_ser else "")
+    adb_info: dict[str, Any] = {
+        "env_vars": [
+            "E7_ADB_PATH", "E7_ADB_SERIAL", "E7_NEMU_FOLDER",
+            "E7_NEMU_INSTANCE_ID", "E7_CAPTURE_BACKEND",
+        ],
+        "adb_ready": _tool_ok(adb_bin),
+        "adb_path": _redact_path(adb_bin),
+        "serial_configured": bool(adb_ser),
+        "serial": ser_safe,
+        "pillow_ready": pil_ok,
+        "nemu_configured": bool(_env("E7_NEMU_FOLDER")),
+        "ready": _tool_ok(adb_bin) and bool(adb_ser),
+    }
+    return {
+        "overall_ready": bool(r_info["ready"]),
+        "components": {
+            "gear_rules": r_info,
+            "autoepicseven": aes_info,
+            "fribbels": f_info,
+            "adb": adb_info,
+        },
+    }
 
 
 def run_driver_status(args) -> int:
     ge._ensure_utf8_stdout()
-    rep = collect_driver_status(rules_path=getattr(args, "rules", "") or "", probe_live=bool(getattr(args, "probe_live", False)))
+    rep = collect_driver_status(
+        rules_path=getattr(args, "rules", "") or "",
+        probe_live=bool(getattr(args, "probe_live", False)),
+    )
     if getattr(args, "json_out", False):
         print(json.dumps(rep, ensure_ascii=False, indent=2))
         return 0 if rep["overall_ready"] else 1
     c = rep["components"]
     gr, aes, frib, adb = c["gear_rules"], c["autoepicseven"], c["fribbels"], c["adb"]
     print("=== weicoz-epic-seven 统一驱动就绪体检报告（脱敏） ===")
-    print(f"[OK] gear_rules.json : v{gr['rule_version']} ({gr['game_baseline']}, {gr['source']}, {gr['path']})" if gr["ready"] else f"[FAIL] gear_rules.json : {gr.get('error')}")
-    print(f"[{'OK' if aes['ready'] else 'WARN'}] AutoEpicSeven : ctl={aes['ctl_ready']} | api={aes['api_url_configured']} | token={aes['api_token_configured']}")
-    print(f"[{'OK' if frib['ready'] else 'WARN'}] Fribbels : ctl={frib['ctl_ready']} | dir={frib['dir_ready']} | export_json={frib['export_json_ready']}")
-    print(f"[{'OK' if adb['ready'] else 'WARN'}] ADB/nemu_ipc : adb={adb['adb_ready']} | serial={adb['serial_configured']} | nemu={adb['nemu_configured']} | Pillow={adb['pillow_ready']}")
+    if gr["ready"]:
+        print(f"[OK] gear_rules.json : v{gr['rule_version']} ({gr['game_baseline']}, {gr['source']}, {gr['path']})")
+    else:
+        print(f"[FAIL] gear_rules.json : {gr.get('error')}")
+    print(
+        f"[{'OK' if aes['ready'] else 'WARN'}] AutoEpicSeven : "
+        f"ctl={aes['ctl_ready']} | api={aes['api_url_configured']} | token={aes['api_token_configured']}"
+    )
+    print(
+        f"[{'OK' if frib['ready'] else 'WARN'}] Fribbels : "
+        f"ctl={frib['ctl_ready']} | dir={frib['dir_ready']} | export_json={frib['export_json_ready']}"
+    )
+    print(
+        f"[{'OK' if adb['ready'] else 'WARN'}] ADB/nemu_ipc : "
+        f"adb={adb['adb_ready']} | serial={adb['serial_configured']} | "
+        f"nemu={adb['nemu_configured']} | Pillow={adb['pillow_ready']}"
+    )
     return 0 if rep["overall_ready"] else 1

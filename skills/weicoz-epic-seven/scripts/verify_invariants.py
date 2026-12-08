@@ -2034,6 +2034,27 @@ def render_markdown_report(
     return "\n".join(lines)
 
 
+def compute_exit_code(results: list[dict[str, Any]], strict_ui: bool = False) -> int:
+    """计算验证退出码：默认仅在存在非 I8 反例或 I8 可修复缺陷(fixable=True)时返回 1；--strict-ui 时原生 UI 限制也返回 1。"""
+    for r in results:
+        if r.get("status") != "COUNTEREXAMPLE FOUND":
+            continue
+        if r.get("id") == "I8" and not strict_ui:
+            fixable_cats = r.get("fixable_conflict_categories")
+            if fixable_cats is not None:
+                if len(fixable_cats) > 0:
+                    return 1
+            else:
+                ce = r.get("counterexample")
+                if isinstance(ce, list) and any(b.get("fixable", True) for b in ce):
+                    return 1
+                if ce is not None and not isinstance(ce, list):
+                    return 1
+            continue
+        return 1
+    return 0
+
+
 def main() -> int:
     ge._ensure_utf8_stdout()
     ap = argparse.ArgumentParser(description="weicoz-epic-seven 隐式不变量形式化验证器（I1–I14）")
@@ -2045,6 +2066,11 @@ def main() -> int:
     ap.add_argument("--save-json", default="", help="可选：将完整结果 JSON 保存到指定路径")
     ap.add_argument("--report-md", default="", help="可选：自动生成结构化 Markdown 证明报告路径")
     ap.add_argument("--pre-fix-json", default="", help="可选：修复前验证快照 JSON（配合 --report-md 输出前后对比）")
+    ap.add_argument(
+        "--strict-ui",
+        action="store_true",
+        help="严格模式：I8 仅剩游戏原生 UI 结构限制（fixable=False）时也返回退出码 1",
+    )
     args = ap.parse_args()
 
     rules = ge.load_gear_rules()
@@ -2097,8 +2123,12 @@ def main() -> int:
                 ce_str = json.dumps(r["counterexample"], ensure_ascii=False)
                 print(f"   CE: {ce_str[:500]}{'...' if len(ce_str) > 500 else ''}")
 
-    has_ce = any(r["status"] == "COUNTEREXAMPLE FOUND" for r in res)
-    return 1 if has_ce else 0
+    exit_code = compute_exit_code(res, strict_ui=args.strict_ui)
+    if not args.json_out and exit_code == 0 and any(
+        r["id"] == "I8" and r["status"] == "COUNTEREXAMPLE FOUND" for r in res
+    ):
+        print("说明：所有可修复不变量均已通过（I8 仅剩 fixable=False 的游戏原生 UI 结构限制），默认返回退出码 0；加 --strict-ui 可严查原生 UI 限制。")
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -10,14 +10,26 @@ if SCRIPT_DIR not in sys.path:
 import gear_eval as ge
 
 EXPECTED_RESOLUTION, _PNG_SIG = (1280, 720), b"\x89PNG\r\n\x1a\n"
-_NEMU_DLL_RELS = (os.path.join("shell", "sdk", "external_renderer_ipc.dll"), os.path.join("nx_main", "sdk", "external_renderer_ipc.dll"), "external_renderer_ipc.dll")
+_NEMU_DLL_RELS = (
+    os.path.join("shell", "sdk", "external_renderer_ipc.dll"),
+    os.path.join("nx_main", "sdk", "external_renderer_ipc.dll"),
+    "external_renderer_ipc.dll",
+)
 
 
 def get_clean_defaults(stage: str = "mid_late", rules: dict[str, Any] | None = None) -> dict[str, Any]:
     stages = (rules if rules is not None else ge.load_gear_rules())["account_stages"]["stages"]
     norm = stage if stage in stages else "mid_late"
     aa = stages[norm]["auto_arrange"]
-    return {"stage": norm, "action": str(aa.get("action", "extract")), "max_score": int(aa["max_score"]), "heroic_spd": int(aa["heroic_spd"]), "epic_spd": int(aa["epic_spd"]), "flat_right": bool(aa["flat_right"]), "skip_otherworld": bool(aa["skip_otherworld"])}
+    return {
+        "stage": norm,
+        "action": str(aa.get("action", "extract")),
+        "max_score": int(aa["max_score"]),
+        "heroic_spd": int(aa["heroic_spd"]),
+        "epic_spd": int(aa["epic_spd"]),
+        "flat_right": bool(aa["flat_right"]),
+        "skip_otherworld": bool(aa["skip_otherworld"]),
+    }
 
 
 _DEF = get_clean_defaults("mid_late")
@@ -40,15 +52,22 @@ def resolve_nemu_dll(nemu_folder: str = "") -> str:
     folder = (nemu_folder or os.environ.get("E7_NEMU_FOLDER", "")).strip()
     if not folder:
         return ""
-    return folder if (os.path.isfile(folder) and folder.lower().endswith(".dll")) else next((p for r in _NEMU_DLL_RELS if os.path.isfile(p := os.path.join(folder, r))), "")
+    if os.path.isfile(folder) and folder.lower().endswith(".dll"):
+        return folder
+    return next((p for r in _NEMU_DLL_RELS if os.path.isfile(p := os.path.join(folder, r))), "")
 
 
 def _write_rgba_png(path: str, w: int, h: int, rgba_bu: bytes) -> None:
     st = w * 4
     rows = b"".join(b"\x00" + rgba_bu[y * st:(y + 1) * st] for y in range(h - 1, -1, -1))
-    chk = lambda tag, d: struct.pack("!I", len(d)) + tag + d + struct.pack("!I", zlib.crc32(tag + d) & 0xFFFFFFFF)
+
+    def chk(tag: bytes, d: bytes) -> bytes:
+        return struct.pack("!I", len(d)) + tag + d + struct.pack("!I", zlib.crc32(tag + d) & 0xFFFFFFFF)
+
+    ihdr = chk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0))
+    idat = chk(b"IDAT", zlib.compress(rows, 1))
     with open(path, "wb") as f:
-        f.write(_PNG_SIG + chk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)) + chk(b"IDAT", zlib.compress(rows, 1)) + chk(b"IEND", b""))
+        f.write(_PNG_SIG + ihdr + idat + chk(b"IEND", b""))
 
 
 class NemuIpcCapture:
@@ -64,7 +83,10 @@ class NemuIpcCapture:
         self._lib = ctypes.CDLL(self.dll_path)
         self._lib.nemu_connect.argtypes, self._lib.nemu_connect.restype = [ctypes.c_wchar_p, ctypes.c_int], ctypes.c_int
         self._lib.nemu_disconnect.argtypes = [ctypes.c_int]
-        self._lib.nemu_capture_display.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.c_void_p]
+        self._lib.nemu_capture_display.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.c_void_p,
+        ]
         self._lib.nemu_capture_display.restype = ctypes.c_int
         self._cid = self._lib.nemu_connect(self.folder, self.instance_id)
         if self._cid <= 0:
@@ -72,11 +94,17 @@ class NemuIpcCapture:
 
     def capture_rgba(self) -> tuple[int, int, bytes]:
         if self._w.value <= 0 or self._h.value <= 0:
-            rc = self._lib.nemu_capture_display(self._cid, self.display_id, 0, ctypes.byref(self._w), ctypes.byref(self._h), None)
+            rc = self._lib.nemu_capture_display(
+                self._cid, self.display_id, 0, ctypes.byref(self._w), ctypes.byref(self._h), None
+            )
             if rc != 0 or self._w.value <= 0 or self._h.value <= 0:
                 raise RuntimeError(f"nemu_capture_display 探测失败 (rc={rc})")
             self._buf = (ctypes.c_ubyte * (self._w.value * self._h.value * 4))()
-        if (rc := self._lib.nemu_capture_display(self._cid, self.display_id, len(self._buf), ctypes.byref(self._w), ctypes.byref(self._h), self._buf)) != 0:
+        rc = self._lib.nemu_capture_display(
+            self._cid, self.display_id, len(self._buf),
+            ctypes.byref(self._w), ctypes.byref(self._h), self._buf,
+        )
+        if rc != 0:
             raise RuntimeError(f"nemu_capture_display 抓帧失败 (rc={rc})")
         return self._w.value, self._h.value, bytes(self._buf)
 
@@ -132,7 +160,15 @@ def _tap(adb: str, serial: str, xy: tuple[int, int], wait_s: float = 0.6) -> Non
     time.sleep(wait_s)
 
 
-def capture_screen(adb: str, serial: str, local_path: str, *, backend: str = "", nemu_folder: str = "", instance_id: int | None = None) -> tuple[str, str]:
+def capture_screen(
+    adb: str,
+    serial: str,
+    local_path: str,
+    *,
+    backend: str = "",
+    nemu_folder: str = "",
+    instance_id: int | None = None,
+) -> tuple[str, str]:
     """统一截屏通道：按 nemu_ipc -> adb_stream -> adb_pull 自动降级，返回 (local_path, backend_used)。"""
     mode = (backend or os.environ.get("E7_CAPTURE_BACKEND", "auto")).strip().lower()
     os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
@@ -222,26 +258,47 @@ def _resolve_clean_params(args) -> tuple[int, int, int, bool, bool]:
     rp = getattr(args, "rules", None) or ""
     defs = get_clean_defaults(getattr(args, "stage", None) or "mid_late", rules=ge.load_gear_rules(rp) if rp else None)
     exp = getattr(args, "_explicit_clean_args", None)
-    pk = lambda k: (getattr(args, k) if k in exp else defs[k]) if exp is not None else (defs[k] if getattr(args, k, None) is None else getattr(args, k))
+
+    def pk(k: str) -> Any:
+        if exp is not None:
+            return getattr(args, k) if k in exp else defs[k]
+        val = getattr(args, k, None)
+        return defs[k] if val is None else val
+
     return int(pk("max_score")), int(pk("heroic_spd")), int(pk("epic_spd")), bool(pk("flat_right")), bool(pk("skip_otherworld"))
 
 
 def _is_tab_highlighted_blue(img_path: str, cx: int, cy: int) -> bool:
     im = _import_pil_image().open(img_path).convert("RGB")
-    return sum(1 for dx in range(-25, 26, 5) for dy in range(-18, 19, 6) if (px := im.getpixel((cx + dx, cy + dy)))[2] > 140 and px[2] > px[0] + 50) >= 5
+    hits = sum(
+        1 for dx in range(-25, 26, 5) for dy in range(-18, 19, 6)
+        if (px := im.getpixel((cx + dx, cy + dy)))[2] > 140 and px[2] > px[0] + 50
+    )
+    return hits >= 5
 
 
 def _is_vault_screen_open(img_path: str) -> bool:
     im = _import_pil_image().open(img_path).convert("RGB")
     if im.size != EXPECTED_RESOLUTION or _is_tab_highlighted_blue(img_path, *COORDS["bag_equip_tab"]):
         return False
-    pts = [im.getpixel((max(0, min(1279, COORDS[k][0] + dx)), max(0, min(719, COORDS[k][1] + dy)))) for k in ("vault_manage_btn", "vault_close_btn") for dx in (-15, 0, 15) for dy in (-10, 0, 10)]
+    pts = [
+        im.getpixel((max(0, min(1279, COORDS[k][0] + dx)), max(0, min(719, COORDS[k][1] + dy))))
+        for k in ("vault_manage_btn", "vault_close_btn")
+        for dx in (-15, 0, 15)
+        for dy in (-10, 0, 10)
+    ]
     return sum(1 for r, g, b in pts if max(r, g, b) > 35) >= 3 and len(set(pts)) >= 2
 
 
 def _is_checkbox_checked(img_path: str, cx: int, cy: int) -> bool:
     im = _import_pil_image().open(img_path).convert("RGB")
-    return sum(1 for dx in range(-10, 11, 2) for dy in range(-10, 11, 2) if (px := im.getpixel((cx + dx, cy + dy)))[1] > 140 and px[1] > px[0] + 35 and px[1] > px[2] + 40) >= 6
+    hits = sum(
+        1 for dx in range(-10, 11, 2) for dy in range(-10, 11, 2)
+        if (px := im.getpixel((cx + dx, cy + dy)))[1] > 140
+        and px[1] > px[0] + 35
+        and px[1] > px[2] + 40
+    )
+    return hits >= 6
 
 
 def _ensure_checkbox(adb: str, serial: str, tmp_img: str, key: str, want: bool) -> None:
@@ -289,37 +346,54 @@ def _run_clean_flow(args, is_vault: bool) -> int:
         print(f"错误（安全熔断）：分辨率为 {res_str}，非 1280x720，已中止。")
         return 5
     if is_vault:
-        _tap(adb, serial, COORDS["lobby_bag_btn"], 1.5); _tap(adb, serial, COORDS["bag_vault_tab"], 1.3)
+        _tap(adb, serial, COORDS["lobby_bag_btn"], 1.5)
+        _tap(adb, serial, COORDS["bag_vault_tab"], 1.3)
         if has_pil and not _is_vault_screen_open(_screencap(adb, serial, tmp_img)):
-            print("安全熔断：保管箱视觉校验未通过，已中止。"); cleanup(); return 3
-        _tap(adb, serial, COORDS["vault_manage_btn"], 1.0); _tap(adb, serial, COORDS["vault_arrange_btn"], 1.0)
+            print("安全熔断：保管箱视觉校验未通过，已中止。")
+            cleanup()
+            return 3
+        _tap(adb, serial, COORDS["vault_manage_btn"], 1.0)
+        _tap(adb, serial, COORDS["vault_arrange_btn"], 1.0)
     elif not getattr(args, "already_in_arrange", False):
-        _tap(adb, serial, COORDS["lobby_bag_btn"], 1.8); _tap(adb, serial, COORDS["bag_equip_tab"], 1.5)
+        _tap(adb, serial, COORDS["lobby_bag_btn"], 1.8)
+        _tap(adb, serial, COORDS["bag_equip_tab"], 1.5)
         if has_pil and not _is_tab_highlighted_blue(_screencap(adb, serial, tmp_img), *COORDS["bag_equip_tab"]):
-            print("安全熔断：未命中左侧装备蓝光页签，已中止。"); cleanup(); return 3
-        _tap(adb, serial, COORDS["equip_manage_btn"], 1.0); _tap(adb, serial, COORDS["equip_arrange_btn"], 1.2)
+            print("安全熔断：未命中左侧装备蓝光页签，已中止。")
+            cleanup()
+            return 3
+        _tap(adb, serial, COORDS["equip_manage_btn"], 1.0)
+        _tap(adb, serial, COORDS["equip_arrange_btn"], 1.2)
     else:
         _tap(adb, serial, COORDS["arrange_reset_btn"], 0.6)
     ms, hspd, espd, fr, so = _resolve_clean_params(args)
     print(f"[快速选择] 分数<{ms}, 紫>={hspd}速, 红>={espd}速, 固值右三={fr}, 护异界={so}")
     gk, sk = ("vault_gear_btn", "vault_select_btn") if is_vault else ("arrange_gear_btn", "arrange_select_btn")
-    _tap(adb, serial, COORDS[gk], 0.8); _tap(adb, serial, COORDS["tab_quick_select"], 0.6)
+    _tap(adb, serial, COORDS[gk], 0.8)
+    _tap(adb, serial, COORDS["tab_quick_select"], 0.6)
     try:
         _apply_quick_select_params(adb, serial, tmp_img, args, has_pil)
     except RuntimeError as exc:
-        print(f"错误：{exc}"); cleanup(); return 6
+        print(f"错误：{exc}")
+        cleanup()
+        return 6
     cfg_s = _screencap(adb, serial, os.path.join(out_dir, f"{pfx}_clean_cfg_{ts}.png"))
-    _tap(adb, serial, COORDS[gk], 0.7); _tap(adb, serial, COORDS[sk], 1.2)
-    print(f"  规则图: {cfg_s} | 预选图: {_screencap(adb, serial, os.path.join(out_dir, f'{pfx}_clean_preview_{ts}.png'))}")
+    _tap(adb, serial, COORDS[gk], 0.7)
+    _tap(adb, serial, COORDS[sk], 1.2)
+    preview_s = _screencap(adb, serial, os.path.join(out_dir, f"{pfx}_clean_preview_{ts}.png"))
+    print(f"  规则图: {cfg_s} | 预选图: {preview_s}")
     if not args.execute:
         _tap(adb, serial, COORDS["arrange_cancel_btn"], 0.7)
         if is_vault:
             _tap(adb, serial, COORDS["vault_close_btn"], 0.8)
-        _tap(adb, serial, COORDS["back_btn"], 0.9); cleanup(); return 0
-    _tap(adb, serial, COORDS[f"{'vault' if is_vault else 'arrange'}_{'extract' if args.action == 'extract' else 'sell'}_btn"], 1.2)
+        _tap(adb, serial, COORDS["back_btn"], 0.9)
+        cleanup()
+        return 0
+    action_key = f"{'vault' if is_vault else 'arrange'}_{'extract' if args.action == 'extract' else 'sell'}_btn"
+    _tap(adb, serial, COORDS[action_key], 1.2)
     print(f"  二次确认弹窗: {_screencap(adb, serial, os.path.join(out_dir, f'{pfx}_clean_modal_{ts}.png'))}")
     if confirm_xy is not None:
-        _tap(adb, serial, confirm_xy, 1.6); _tap(adb, serial, (640, 650), 0.7)
+        _tap(adb, serial, confirm_xy, 1.6)
+        _tap(adb, serial, (640, 650), 0.7)
         print(f"  已完成: {_screencap(adb, serial, os.path.join(out_dir, f'{pfx}_clean_after_{ts}.png'))}")
     else:
         print("  未传 --confirm-xy，安全停在二次确认弹窗。")

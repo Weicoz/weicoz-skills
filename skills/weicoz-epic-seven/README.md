@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.2.1）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.2.2）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -78,7 +78,7 @@
     - **热路径加速与极速截屏**：`gear_eval.py` 引入 11-bit 位掩码 + 256 项预编译协同查表 + `evaluate_batch()` 批量引擎；`adb_cleaner.py` 集成零硬编码 MuMu 12 `nemu_ipc` 共享内存截屏适配层（OpenGL bottom-up 垂直翻转，实测 `2.5–5.0 ms/帧`，较 ADB `452 ms/帧` 提速 `90x–180x`，自动降级 `adb_stream` → `adb_pull`）；`capture_pktmon.py:SET_MAP` 补齐 `set_might`→`FervorSet`、`set_weak`→`WeakeningSet`。
     - **形式化验证与修复闭环**：修复 I11 紫装 `+9→+12` 满跳暴伤舍入断崖（`heroic.yellow["12"]`: `66.0→65.5`）、I13/I8-1 `+0` 稀缺套 Step 11 低分无协同倒挂、以及 `audit_inventory` 在 `ref_spd==12` 时的静默漏桶；详见 [`references/invariants-proof-report.md`](./references/invariants-proof-report.md)。
     - **旧 `+15` 梯次下放与零占格衣架原则**：穿在角色身上的装备占 0 背包/保管箱格；已穿戴旧 `+15` 默认原样保留不拆卖，主力换下的二档 `+15` 优先梯次下放给 PvE 工具人/远征/2 线/仓管角色，绝不轻易出售满级 `+15`（详见 [`references/pve-safety.md`](./references/pve-safety.md)）。
-    - **2026-12-08 实机金丝雀校准**：沉淀背包筛选/单件萃取全量校准坐标、逐段强化零容错四重锁（动态阶段菜单实时 OCR、动画落定徽章轮询、`validate_enhance_ocr_transition()` 词条守恒与单调不减校验、首次满 `+15` 教学遮罩自动跳过）与原生「批量强化」波次提速（20–40x；入池前五元组 OCR 核对、禁凭纯图标盲判），详见 [`references/adb-ops-templates.md`](./references/adb-ops-templates.md)。
+    - **2026-12-08 实机金丝雀校准与详细视图图标模板沉淀（v1.2.1–v1.2.2）**：沉淀背包内置筛选全量 1280×720 坐标、`4×4` 详细视图几何与 8 张官方 `17×17` 属性灰度模板（`references/stat_icons/*.png` + `scripts/bag_finder.py` + `e7_cli.py find-bag`，实机交叉验证 20/20 = 100%，支持 OpenCV/NumPy/纯标准库 ZNCC 且 Fail-Closed 拒判）、逐段强化零容错四重锁与原生「批量强化」波次提速；并清理生产代码分号拼行与超长单行、`verify_invariants.py` 默认对仅剩 `fixable=False` 的原生 UI 限制返回退出码 `0`（支持 `--strict-ui` 严查），详见 [`references/adb-ops-templates.md`](./references/adb-ops-templates.md)。
 
 ---
 
@@ -165,9 +165,10 @@ python "$CLI" mod --json "<export.json>"
 python "$CLI" mod --single "lv=90 rank=红 enh=15 set=速度套 gear=头盔 main=固定血 subs=攻击%:24:3,暴击率%:12:2,速度:12:3,固定攻:45:1"
 python "$CLI" audit --json "<export.json>"
 
-# 3) 安全清仓（默认 --dry-run，必须先列明细表获授权 + 单件垃圾装金丝雀验证后才可执行）
+# 3) 安全清仓与背包内置筛选（默认 --dry-run，必须先列明细表获授权 + 单件垃圾装金丝雀验证后才可执行）
 python "$CLI" clean-bag --dry-run
 python "$CLI" clean-vault --dry-run
+python "$CLI" find-bag --set 速度套 --main 速度 --sub 暴击率% --view detail --dry-run
 ```
 
 ---
@@ -190,12 +191,12 @@ python "$CLI" clean-vault --dry-run
 
 ```powershell
 # 1) 字节码编译检查
-python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
+python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
 
-# 2) 全量单元测试 + 18 类历史 Bug 属性测试（77 项，纯标准库零依赖）
+# 2) 全量单元测试 + 18 类历史 Bug 属性测试（纯标准库零依赖）
 python -m unittest discover -s skills/weicoz-epic-seven/scripts -p "test_*.py" -v
 
-# 3) 隐式不变量形式化验证（I1–I14，50,000 trials）
+# 3) 隐式不变量形式化验证（I1–I14；默认仅对可修复缺陷返回 1，加 --strict-ui 严查原生 UI 限制）
 python skills/weicoz-epic-seven/scripts/verify_invariants.py --trials 50000
 
 # 4) 可复现性能基准测试（通过 --json 传入导出 JSON，零硬编码路径）

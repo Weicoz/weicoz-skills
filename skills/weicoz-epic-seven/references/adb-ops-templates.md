@@ -54,13 +54,33 @@
 - 统一调用 `scripts/e7_cli.py clean-bag` / `clean-vault`（内置 `mCurrentFocus`/`mFocusedApp` 精确前台焦点校验、`1280x720` 分辨率核验、左侧蓝光页签/保管箱进入视觉熔断、Pillow 复选框点击后二次截屏回读校验与 `--confirm-xy` 坐标范围校验，缺失 Pillow 时执行模式 fail-closed 报错中止，详见 `scripts/adb_cleaner.py`）。
 - `clean-bag` 与 `clean-vault` 默认参数全部动态从 `references/gear_rules.json`（v2.2）按 `--stage early|mid_late|endgame` 加载（`mid_late` 默认 `--max-score 24`、`--heroic-spd 3`、`--epic-spd 3`、`--no-flat-right`、保护异界传说装；`endgame` 自动收紧为 `--max-score 26`、`--heroic-spd 4`）；显式 CLI 参数优先覆盖；`clean-vault` 每次操作前均校验进入保管箱画面并同步快速选择面板保护参数，不再盲目依赖上次状态。
 
-### 4.1 背包筛选与单件萃取（Origin 1280×720 简中，2026-12-08 金丝雀 100% 校准）
+### 4.1 背包内置筛选、详细视图与单件萃取（Origin 1280×720 简中，2026-12-08 实机 100% 标定）
+- **脚本入口**：统一调用 `scripts/e7_cli.py find-bag`（详见 `scripts/bag_finder.py`，支持 `--set` / `--main` / `--sub` / `--view detail|score|basic` / `--hide-equipped` / `--hide-max`，默认 `--dry-run` 仅输出点击计划，加 `--execute` 才真点并截屏）。
 - **排序/筛选面板**：入口 `(911, 108)`
-  - `套装 点击筛选`：`(371, 328)`
-  - `主能力值 点击筛选`：`(371, 421)`
-  - `副能力值 点击筛选`：`(373, 561)`
-  - `隐藏已配戴装备`：`(384, 624)`
-  - `隐藏Max强化装备`：`(392, 670)`
+  - **显示内容切换**：`基本 (348, 218)` / `装备分数 (479, 219)` / **`详细 (609, 218)`**
+  - **筛选分类按钮**：`套装 点击筛选 (371, 328)` / `主能力值 点击筛选 (371, 421)` / `副能力值 点击筛选 (373, 561)` / `隐藏已配戴装备 (384, 624)` / `隐藏Max强化装备 (392, 670)`
+- **套装面板坐标**（19 项，对应 `bag_finder.SET_FILTER_COORDS`）：
+  - `All (719, 166)`
+  - `攻击套装 (767, 218)` / `防御套装 (1067, 218)` | `生命值套装 (776, 272)` / `速度套装 (1067, 270)`
+  - `暴击套装 (767, 324)` / `破灭套装 (1067, 324)` | `命中套装 (767, 377)` / `抵抗套装 (1067, 377)`
+  - `吸血套装 (767, 430)` / `反击套装 (1068, 430)` | `夹攻套装 (766, 483)` / `免疫套装 (1067, 484)`
+  - `愤怒套装 (768, 536)` / `穿透套装 (1068, 536)` | `复仇套装 (751, 589)` / `伤口套装 (1068, 590)`
+  - `守护套装 (748, 640)` / `激流套装 (1048, 640)`
+- **主能力值 & 副能力值共用 12 格坐标**（对应 `bag_finder.STAT_FILTER_COORDS`）：
+  - `All (720, 384)` | `HealthPercent (1084, 385)`
+  - `Attack (754, 435)` | `Speed (1059, 436)`
+  - `Defense (755, 485)` | `CriticalHitChancePercent (1057, 485)`
+  - `Health (769, 535)` | `CriticalHitDamagePercent (1068, 535)`
+  - `AttackPercent (780, 585)` | `EffectivenessPercent (1067, 585)`
+  - `DefensePercent (780, 636)` | `EffectResistancePercent (1069, 635)`
+- **「详细视图」4×4 网格几何（一屏 16 件，对应 `bag_finder.DETAIL_GRID`）**：
+  - 卡片点击/装备图标中心 X：`[189, 360, 531, 702]`（列间距 `dx = 171px`）
+  - 副词条图标精确列中心 X：`[250, 421, 592, 763]`（`17×17` 灰度模板，数字紧贴右侧 `x+14` 起）
+  - 4 行卡片主/副词条与官分 Y：Row 1 `main=168, subs=[192,213,234,255], score=249`；Row 2 `main=297, subs=[321,342,362,383], score=378`；Row 3 `main=425, subs=[450,471,491,511], score=506`；Row 4 `main=555, subs=[579,600,620,640], score=635`
+- **8 大属性图标模板匹配（`references/stat_icons/*.png` + `bag_finder.match_stat_icon`）**：
+  - 已收录 8 张官方 `17×17` 灰度模板（`Attack`/`Health`/`Defense`/`Speed`/`CritChance`/`CritDamage`/`Effectiveness`/`EffectResistance`，实机交叉验证 20/20 = 100%，非自匹配最低分 `0.9346`、最高干扰分 `0.6781`、间隔 `+0.2565`）；
+  - 结合 `resolve_stat_type(icon_base, value_text)` 通过 `%` 后缀精准区分 `AttackPercent`/`Attack`、`HealthPercent`/`Health`、`DefensePercent`/`Defense`；
+  - 严格 Fail-Closed：匹配分 `< 0.85` 或领先间隔 `< 0.15` 一律返回 `UNKNOWN`，必须点击卡片回读右侧中文详情卡，严禁猜测。
 - **管理下拉与整理顶栏**：
   - `管理`：`(1189, 107)` → `整理`：`(1172, 170)`（旁 `批量强化`：`(1172, 228)`）
   - 整理顶栏：`快速选择 (210, 104)` / `出售 (425, 103)` / `萃取 (576, 103)` / `取消 (1188, 108)`
