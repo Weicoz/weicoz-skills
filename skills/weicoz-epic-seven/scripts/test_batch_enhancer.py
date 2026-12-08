@@ -99,6 +99,8 @@ class FakeBatchEnhanceDriver:
         rescan_recover_faults: set[tuple[int, int]] | None = None,
         use_real_icon_rois: bool = True,
         occlude_during_delay: bool = False,
+        stage_land_override: dict[tuple[int, int], int] | None = None,
+        glow_frames_before_deselect: dict[int, int] | None = None,
     ) -> None:
         self.trajectories = copy.deepcopy(card_trajectories)
         self.templates = templates
@@ -117,6 +119,8 @@ class FakeBatchEnhanceDriver:
         self.rescan_recover_faults = set(rescan_recover_faults or set())
         self.use_real_icon_rois = use_real_icon_rois
         self.occlude_during_delay = occlude_during_delay
+        self.stage_land_override = dict(stage_land_override or {})
+        self.glow_frames_before_deselect = dict(glow_frames_before_deselect or {})
 
         self.taps: list[tuple[tuple[int, int], str]] = []
         self.refresh_count = 0
@@ -147,8 +151,9 @@ class FakeBatchEnhanceDriver:
                 tgt = self._pending_target_stage
                 for slot, is_sel in self.selected.items():
                     if is_sel and self.current_stage[slot] < tgt:
-                        self.current_stage[slot] = tgt
-                        self.enhance_counts[slot].append(tgt)
+                        landed = self.stage_land_override.get((slot, tgt), tgt)
+                        self.current_stage[slot] = landed
+                        self.enhance_counts[slot].append(landed)
                 if tgt in self.refund_popup_stages:
                     self.popup_active = True
                     self.refund_popup_stages.discard(tgt)
@@ -187,6 +192,15 @@ class FakeBatchEnhanceDriver:
         if refresh:
             self.refresh_frame()
         return bool(self.selected[slot])
+
+    def read_card_border_state(self, slot: int, *, refresh: bool = True) -> str:
+        if refresh:
+            self.refresh_frame()
+        rem = self.glow_frames_before_deselect.get(slot, 0)
+        if rem > 0:
+            self.glow_frames_before_deselect[slot] = rem - 1
+            return "great_success_glow"
+        return "selected" if self.selected[slot] else "unselected"
 
     def read_card_enhance_text(self, slot: int) -> str:
         if self._pending_target_stage is not None and self.occlude_during_delay:
@@ -928,6 +942,89 @@ class TestBatchEnhanceStateMachine(unittest.TestCase):
             ).run()
         self.assertEqual(ctx_fail.exception.code, "PARSE_ERROR")
         self.assertEqual(drv_fail.enhance_counts[0], [3, 6])
+
+    def test_great_success_cross_level_and_glow_border_guard(self) -> None:
+        # a) +6 点 +9 触发大成功落 +10（与 +9 同里程碑 3 跳）-> 正常放行且下一阶段推 +12 -> +15
+        m0, t0_full = _make_good_epic_trajectory(0, drop_at=None)
+        m0["enhance"] = 6
+        m0["substats"] = copy.deepcopy(t0_full[6]["substats"])
+        t0 = {
+            6: copy.deepcopy(t0_full[6]),
+            10: copy.deepcopy(t0_full[9]),
+            12: copy.deepcopy(t0_full[12]),
+            15: copy.deepcopy(t0_full[15]),
+        }
+        drv_gs = FakeBatchEnhanceDriver(
+            {0: t0}, templates=self.templates, stage_land_override={(0, 9): 10},
+        )
+        rep_gs = be.BatchEnhanceStateMachine(
+            [m0], drv_gs, max_stage=15, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_gs["status"], "completed")
+        self.assertEqual(drv_gs.enhance_counts[0], [10, 12, 15])
+        stage_taps = [lbl for _, lbl in drv_gs.taps if lbl.startswith("select_stage:")]
+        self.assertEqual(stage_taps, ["select_stage:+9", "select_stage:+12", "select_stage:+15"])
+
+        # b) +9 点 +12 提前触发大成功直落 +15 -> 正常评估收尾，绝不重复点 +15
+        m1, t1_full = _make_good_epic_trajectory(0, drop_at=None)
+        m1["enhance"] = 9
+        m1["substats"] = copy.deepcopy(t1_full[9]["substats"])
+        t1 = {
+            9: copy.deepcopy(t1_full[9]),
+            15: copy.deepcopy(t1_full[15]),
+        }
+        drv_early15 = FakeBatchEnhanceDriver(
+            {0: t1}, templates=self.templates, stage_land_override={(0, 12): 15},
+        )
+        rep_early15 = be.BatchEnhanceStateMachine(
+            [m1], drv_early15, max_stage=15, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_early15["status"], "completed")
+        self.assertEqual(drv_early15.enhance_counts[0], [15])
+        taps_early15 = [lbl for _, lbl in drv_early15.taps if lbl.startswith("select_stage:")]
+        self.assertEqual(taps_early15, ["select_stage:+12"])
+        self.assertEqual(rep_early15["steps"][-1]["cards"][0]["action"], "completed_15")
+
+        # c) +0 点 +3 异常大跨级跳到 +9（超过 min(15, 3+3)=6）-> 仍必抛 STAGE_TRANSITION_ERROR
+        m2, t2 = _make_good_epic_trajectory(0, drop_at=None)
+        drv_jump = FakeBatchEnhanceDriver(
+            {0: t2}, templates=self.templates, stage_land_override={(0, 3): 9},
+        )
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_jump:
+            be.BatchEnhanceStateMachine(
+                [m2], drv_jump, max_stage=15, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+            ).run()
+        self.assertEqual(ctx_jump.exception.code, "STAGE_TRANSITION_ERROR")
+
+        # d) 大成功亮紫白光效边框 RGB=(180,170,235) 绝不被误判为真未选中，等待消散后再取消勾选
+        img_glow = _make_blank_1280x720_rgb()
+        xl, yt, xr, yb = be.get_slot_geometry(2)["bbox"]
+        for x in range(xl, xr + 1):
+            for y in (yt - 1, yt, yt + 1, yb - 1, yb, yb + 1):
+                img_glow[y][x] = (180, 170, 235)
+        for y in range(yt, yb + 1):
+            for x in (xl, xl + 1, xl + 2, xr, xr + 1, xr + 2):
+                img_glow[y][x] = (180, 170, 235)
+        self.assertEqual(be.get_card_border_state(img_glow, 2), "great_success_glow")
+        self.assertFalse(be.is_card_unselected(img_glow, 2))
+        self.assertTrue(be.is_card_unselected(img_glow, 0))
+
+        # 模拟止损时前 2 帧处于大成功紫白光效，绝不可跳过取消勾选；第 3 帧恢复选中态后正常点击取消勾选
+        m_stop, t_stop = _make_good_epic_trajectory(0, drop_at=3)
+        drv_glow = FakeBatchEnhanceDriver(
+            {0: t_stop}, templates=self.templates, glow_frames_before_deselect={0: 2},
+        )
+        sm_glow = be.BatchEnhanceStateMachine(
+            [m_stop], drv_glow, max_stage=6, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+        )
+        rep_glow = sm_glow.run()
+        self.assertEqual(rep_glow["status"], "completed_all_stopped")
+        self.assertFalse(drv_glow.selected[0])
+        deselect_taps = [lbl for _, lbl in drv_glow.taps if lbl.startswith("deselect:")]
+        self.assertEqual(len(deselect_taps), 1)
+        # 默认 post_settle_wait_s >= 1.5s（非零 poll_interval_s 实机模式）
+        sm_def = be.BatchEnhanceStateMachine([m_stop], drv_glow, dry_run=True, templates=self.templates)
+        self.assertGreaterEqual(sm_def.post_settle_wait_s, 1.5)
 
     def test_refund_popup_whitespace_split_ocr_detection(self) -> None:
         for spaced_text in ("获得 奖励", "获  得\t奖\n励", "点击 关闭", "点 击\u3000关 闭"):

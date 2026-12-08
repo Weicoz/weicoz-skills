@@ -28,6 +28,8 @@ import gear_eval as ge
 STAGES: tuple[int, ...] = (3, 6, 9, 12, 15)
 MIN_ICON_SCORE_FLOOR: float = 0.85
 MIN_ICON_MARGIN_FLOOR: float = 0.15
+MAX_GREAT_SUCCESS_OVERFLOW: int = 3
+DEFAULT_POST_SETTLE_WAIT_S: float = 1.5
 
 # 1280x720 国际服简体中文原生「批量强化」实机标定坐标（严禁包含出售/萃取坐标）
 BATCH_COORDS: dict[str, Any] = {
@@ -543,22 +545,19 @@ def _pixel_at(rgb_img: Any, x: int, y: int) -> tuple[int, int, int]:
 
 
 def _is_cyan_border_pixel(r: int, g: int, b: int) -> bool:
-    """判定批量强化选中态的青蓝发光外框像素（亮青白核或青蓝光晕，严格排除绿/金/白/灰）。"""
-    is_bright_core = b >= 180 and g >= 165 and b >= g and (b - r) >= 20
+    """判定批量强化选中态的青蓝发光外框像素（高 B/G 且 G > R，严格排除紫白光效与绿/金/白/灰）。"""
+    is_bright_core = b >= 180 and g >= 165 and b >= g and (b - r) >= 20 and (g - r) >= 15
     is_cyan_glow = b >= 80 and g >= 55 and b > g and (b - r) >= 45 and (g - r) >= 25
     return is_bright_core or is_cyan_glow
 
 
-def is_card_selected(rgb_img: Any, slot: int) -> bool:
-    """基于 1280x720 实机四条外边框窄带青蓝发光特征，判断卡片是否处于选中态。
+def _is_great_success_glow_pixel(r: int, g: int, b: int) -> bool:
+    """判定强化大成功瞬间闪烁的亮紫白光效外框像素（高蓝高红高绿且非青蓝，显著区别于暗灰未选中）。"""
+    return b >= 160 and r >= 90 and g >= 90 and (g - r) < 20
 
-    严禁扫描卡片内部与左侧装备缩略图区；仅采四边外框 3px 窄带：
-    - 上边 y ∈ [yt-1..yt+1], x ∈ [xl+16..xr-16]
-    - 下边 y ∈ [yb-1..yb+1], x ∈ [xl+16..xr-16]
-    - 左边 x ∈ [xl..xl+2],   y ∈ [yt+16..yb-16]
-    - 右边 x ∈ [xr..xr+2],   y ∈ [yt+16..yb-16]
-    至少 3 条边一致命中亮青蓝外框（青蓝像素占比 >=25% 且均值 B-R >=12）才判 True。
-    """
+
+def _sample_card_border_bands(rgb_img: Any, slot: int) -> tuple[list[tuple[int, int, int]], ...]:
+    """仅采卡片四条外边框 3px 窄带像素，严禁扫描卡片内部与左侧装备缩略图区。"""
     geo = get_slot_geometry(slot)
     xl, yt, xr, yb = geo["bbox"]
     h = len(rgb_img)
@@ -568,27 +567,59 @@ def is_card_selected(rgb_img: Any, slot: int) -> bool:
             "ENVIRONMENT_ERROR",
             f"图像尺寸 {w}x{h} 小于槽位 {slot} 边界 ({xr},{yb})",
         )
-
     top_ys = tuple(y for y in (yt - 1, yt, yt + 1) if 0 <= y < h)
     bot_ys = tuple(y for y in (yb - 1, yb, yb + 1) if 0 <= y < h)
     lft_xs = tuple(x for x in (xl, xl + 1, xl + 2) if 0 <= x < w)
     rgt_xs = tuple(x for x in (xr, xr + 1, xr + 2) if 0 <= x < w)
-
-    edge_bands = (
+    return (
         [_pixel_at(rgb_img, x, y) for y in top_ys for x in range(xl + 16, xr - 15, 2)],
         [_pixel_at(rgb_img, x, y) for y in bot_ys for x in range(xl + 16, xr - 15, 2)],
         [_pixel_at(rgb_img, x, y) for x in lft_xs for y in range(yt + 16, yb - 15, 2)],
         [_pixel_at(rgb_img, x, y) for x in rgt_xs for y in range(yt + 16, yb - 15, 2)],
     )
-    matched_edges = 0
+
+
+def get_card_border_state(rgb_img: Any, slot: int) -> str:
+    """识别批量强化卡片外框三态：'selected'（青蓝选中）、'great_success_glow'（大成功紫白闪光）、
+    'unselected'（真暗灰未选中）或 'ambiguous'（瞬态不确定，绝不误判为未选中）。"""
+    edge_bands = _sample_card_border_bands(rgb_img, slot)
+    cyan_edges = 0
+    glow_edges = 0
+    dark_edges = 0
+    valid_edges = 0
     for samples in edge_bands:
         if not samples:
             continue
-        cyan_ratio = sum(1 for r, g, b in samples if _is_cyan_border_pixel(r, g, b)) / len(samples)
-        mean_b_minus_r = sum(b - r for r, _, b in samples) / len(samples)
-        if cyan_ratio >= 0.25 and mean_b_minus_r >= 12.0:
-            matched_edges += 1
-    return matched_edges >= 3
+        valid_edges += 1
+        n = len(samples)
+        mean_r = sum(r for r, _, _ in samples) / n
+        mean_g = sum(g for _, g, _ in samples) / n
+        mean_b = sum(b for _, _, b in samples) / n
+        cyan_ratio = sum(1 for r, g, b in samples if _is_cyan_border_pixel(r, g, b)) / n
+        glow_ratio = sum(1 for r, g, b in samples if _is_great_success_glow_pixel(r, g, b)) / n
+        if cyan_ratio >= 0.25 and (mean_b - mean_r) >= 12.0 and (mean_g - mean_r) >= 10.0:
+            cyan_edges += 1
+        if (mean_b >= 160.0 and mean_r >= 90.0 and (mean_g - mean_r) < 20.0) or glow_ratio >= 0.30:
+            glow_edges += 1
+        if max(mean_r, mean_g, mean_b) <= 75.0 and cyan_ratio < 0.10 and glow_ratio < 0.10:
+            dark_edges += 1
+    if cyan_edges >= 3:
+        return "selected"
+    if glow_edges >= 2:
+        return "great_success_glow"
+    if valid_edges == 4 and dark_edges == 4:
+        return "unselected"
+    return "ambiguous"
+
+
+def is_card_selected(rgb_img: Any, slot: int) -> bool:
+    """基于 1280x720 实机四条外边框窄带青蓝发光特征，判断卡片是否处于选中态。"""
+    return get_card_border_state(rgb_img, slot) == "selected"
+
+
+def is_card_unselected(rgb_img: Any, slot: int) -> bool:
+    """仅当卡片四条外边框全部处于真暗灰中性区间（无青蓝框亦无大成功紫白光效）时返回 True。"""
+    return get_card_border_state(rgb_img, slot) == "unselected"
 
 
 def parse_substat_line(text: str) -> dict[str, Any]:
@@ -944,6 +975,12 @@ class AdbBatchEnhanceDriver:
         assert self._rgb_cache is not None
         return is_card_selected(self._rgb_cache, slot)
 
+    def read_card_border_state(self, slot: int, *, refresh: bool = True) -> str:
+        if refresh or self._rgb_cache is None:
+            self.refresh_frame()
+        assert self._rgb_cache is not None
+        return get_card_border_state(self._rgb_cache, slot)
+
     def read_card_enhance_text(self, slot: int) -> str:
         """从当前已缓存单帧仅读取槽位强化等级徽章文本（供动画轮询期轻量校验）。"""
         if not self._frame_path or self._gray_cache is None:
@@ -1065,7 +1102,9 @@ class BatchEnhanceStateMachine:
         self.max_settle_polls = max(1, int(max_settle_polls))
         self.poll_interval_s = max(0.0, float(poll_interval_s))
         if post_settle_wait_s is None:
-            self.post_settle_wait_s = 0.0 if self.poll_interval_s == 0.0 else max(0.3, self.poll_interval_s)
+            self.post_settle_wait_s = (
+                0.0 if self.poll_interval_s == 0.0 else max(DEFAULT_POST_SETTLE_WAIT_S, self.poll_interval_s)
+            )
         else:
             self.post_settle_wait_s = max(0.0, float(post_settle_wait_s))
         self.rules = rules if rules is not None else ge.load_gear_rules()
@@ -1380,6 +1419,15 @@ class BatchEnhanceStateMachine:
             prolls = int(prev.get("rolls", 1))
             if cur_rolls.get(ptype, 0) < prolls:
                 all_errs.append(f"词条跳数倒退: {ptype} ({prolls} -> {cur_rolls.get(ptype, 0)})")
+        expected_roll_gain = (cur_enh // 3) - (st.enhance // 3)
+        if cur_enh > st.enhance and expected_roll_gain >= 0:
+            prev_total = sum(int(s.get("rolls", 1)) for s in st.substats)
+            cur_total = sum(int(s.get("rolls", 1)) for s in cur_subs)
+            if cur_total - prev_total != expected_roll_gain:
+                all_errs.append(
+                    f"里程碑跳数增量不匹配: +{st.enhance}->+{cur_enh} "
+                    f"预期 +{expected_roll_gain} 跳，实读 +{cur_total - prev_total} 跳"
+                )
         return all_errs
 
     def _validate_transition_with_rescan(
@@ -1469,40 +1517,73 @@ class BatchEnhanceStateMachine:
         except TypeError:
             return self.driver.read_card_selected(slot)
 
-    def _deselect_and_verify(self, slot: int, stage_label: int) -> None:
-        """门禁 4：止损自动取消勾选 + 重新抓帧像素回读确认（最多重试 1 次，仍失败 Fail-Closed）。"""
+    def _read_border_state_compat(self, slot: int, *, refresh: bool) -> str:
         assert self.driver is not None
-        if not self._read_selected_compat(slot, refresh=True):
+        border_fn = getattr(self.driver, "read_card_border_state", None)
+        if callable(border_fn):
+            try:
+                return str(border_fn(slot, refresh=refresh))
+            except TypeError:
+                return str(border_fn(slot))
+        return "selected" if self._read_selected_compat(slot, refresh=refresh) else "unselected"
+
+    def _wait_for_stable_border_state(self, slot: int, *, refresh: bool = True) -> str:
+        """等待大成功紫白闪光等瞬态光效消散，仅当明确稳定为 selected/unselected 才返回该终态。"""
+        need_refresh = refresh
+        state = "ambiguous"
+        for attempt in range(6):
+            state = self._read_border_state_compat(slot, refresh=need_refresh)
+            if state in ("selected", "unselected"):
+                return state
+            if attempt < 5 and self.poll_interval_s > 0:
+                self.sleep_fn(max(0.35, self.poll_interval_s))
+            need_refresh = True
+        return state
+
+    def _deselect_and_verify(self, slot: int, stage_label: int) -> None:
+        """门禁 4：止损自动取消勾选 + 重新抓帧像素回读确认（防大成功光效误判，最多重试 1 次，仍失败 Fail-Closed）。"""
+        assert self.driver is not None
+        init_state = self._wait_for_stable_border_state(slot, refresh=True)
+        if init_state == "unselected":
             return
+        if init_state != "selected":
+            raise BatchEnhanceSafetyError(
+                "DESELECT_VERIFY_FAILED",
+                f"槽位 {slot} 在 +{stage_label} 外框持续处于光效/不确定态 ({init_state})，拒绝误判为已取消勾选",
+                {"slot": slot, "stage": stage_label, "border_state": init_state},
+            )
         geo = get_slot_geometry(slot)
         for attempt in (1, 2):
             self._safe_tap(geo["toggle_xy"], wait_s=0.45, label=f"deselect:slot={slot}:try={attempt}")
-            still_selected = self._read_selected_compat(slot, refresh=True)
-            if not still_selected:
+            after_state = self._wait_for_stable_border_state(slot, refresh=True)
+            if after_state == "unselected":
                 return
         raise BatchEnhanceSafetyError(
             "DESELECT_VERIFY_FAILED",
-            f"槽位 {slot} 在 +{stage_label} 止损取消勾选后二次回读仍处于选中态（已重试 1 次），安全熔断中止",
+            f"槽位 {slot} 在 +{stage_label} 止损取消勾选后二次回读未确认真未选中（已重试 1 次），安全熔断中止",
             {"slot": slot, "stage": stage_label, "toggle_xy": geo["toggle_xy"]},
         )
 
     def _verify_selection_before_enhance(self, to_enhance: list[int], target_stage: int) -> None:
-        """单帧硬校验：任何已止损卡必须未选中，且所有待强化激活卡均处于选中态。"""
+        """单帧硬校验：任何已止损卡必须确认真暗灰未选中，且所有待强化激活卡均确认选中态。"""
         assert self.driver is not None
         self.driver.refresh_frame()
         for slot, st in sorted(self.states.items()):
-            if not st.active and self._read_selected_compat(slot, refresh=False):
-                raise BatchEnhanceSafetyError(
-                    "DESELECT_VERIFY_FAILED",
-                    f"强化 +{target_stage} 前检测到已止损槽位 {slot} 仍处于勾选态，禁止点击强化",
-                    {"slot": slot, "target_stage": target_stage},
-                )
+            if not st.active:
+                bstate = self._wait_for_stable_border_state(slot, refresh=False)
+                if bstate != "unselected":
+                    raise BatchEnhanceSafetyError(
+                        "DESELECT_VERIFY_FAILED",
+                        f"强化 +{target_stage} 前检测到已止损槽位 {slot} 外框状态为 {bstate}（非真未选中），禁止点击强化",
+                        {"slot": slot, "target_stage": target_stage, "border_state": bstate},
+                    )
         for slot in to_enhance:
-            if not self._read_selected_compat(slot, refresh=False):
+            bstate = self._wait_for_stable_border_state(slot, refresh=False)
+            if bstate != "selected":
                 raise BatchEnhanceSafetyError(
                     "DESELECT_VERIFY_FAILED",
-                    f"强化 +{target_stage} 前发现激活槽位 {slot} 未勾选，拒绝盲点强化",
-                    {"slot": slot, "target_stage": target_stage},
+                    f"强化 +{target_stage} 前发现激活槽位 {slot} 外框状态为 {bstate}（非选中态），拒绝盲点强化",
+                    {"slot": slot, "target_stage": target_stage, "border_state": bstate},
                 )
 
     def _dismiss_refund_popup_if_present(self) -> bool:
@@ -1551,8 +1632,9 @@ class BatchEnhanceStateMachine:
         return None
 
     def _wait_for_stage_settle(self, active_slots: list[int], target_stage: int) -> dict[int, dict[str, Any]]:
-        """门禁 2：轮询期仅校验等级徽章（容忍动画瞬态遮挡），全批落定后静置并做单帧严格全卡解析。"""
+        """门禁 2：轮询期仅校验等级徽章（兼容成功/大成功自然跨级 <=min(15, target+3)），全批落定静置后单帧严格全解析。"""
         assert self.driver is not None
+        max_allowed = min(15, target_stage + MAX_GREAT_SUCCESS_OVERFLOW)
         last_seen: dict[int, int | None] = {}
         settled_ok = False
         for poll in range(1, self.max_settle_polls + 1):
@@ -1560,19 +1642,26 @@ class BatchEnhanceStateMachine:
             self._dismiss_refund_popup_if_present()
             all_settled = True
             for slot in active_slots:
+                prev_lv = self.states[slot].enhance
                 lv = self._read_card_enhance_for_poll(slot)
                 if lv is None:
                     last_seen.setdefault(slot, None)
                     all_settled = False
                     continue
                 last_seen[slot] = lv
-                if lv < target_stage:
-                    all_settled = False
-                elif lv > target_stage:
+                if lv < prev_lv:
                     raise BatchEnhanceSafetyError(
                         "STAGE_TRANSITION_ERROR",
-                        f"槽位 {slot} 强化等级越过目标 +{target_stage}（实读 +{lv}），中止",
-                        {"slot": slot, "expected": target_stage, "actual": lv},
+                        f"槽位 {slot} 强化等级倒退（原 +{prev_lv} -> 实读 +{lv}），中止",
+                        {"slot": slot, "prev": prev_lv, "actual": lv},
+                    )
+                if lv < target_stage:
+                    all_settled = False
+                elif lv > max_allowed:
+                    raise BatchEnhanceSafetyError(
+                        "STAGE_TRANSITION_ERROR",
+                        f"槽位 {slot} 强化等级越过大成功上限 +{max_allowed}（目标 +{target_stage}，实读 +{lv}），中止",
+                        {"slot": slot, "expected": target_stage, "max_allowed": max_allowed, "actual": lv},
                     )
             if all_settled:
                 settled_ok = True
@@ -1592,19 +1681,27 @@ class BatchEnhanceStateMachine:
         self._dismiss_refund_popup_if_present()
         parsed_map: dict[int, dict[str, Any]] = {}
         for slot in active_slots:
+            prev_lv = self.states[slot].enhance
             raw_obs = self.driver.read_card(slot)
             parsed = self._parse_observed_card(slot, raw_obs, allow_rescan=True)
-            if parsed["enhance"] > target_stage:
+            actual_lv = parsed["enhance"]
+            if actual_lv < prev_lv:
                 raise BatchEnhanceSafetyError(
                     "STAGE_TRANSITION_ERROR",
-                    f"槽位 {slot} 强化等级越过目标 +{target_stage}（实读 +{parsed['enhance']}），中止",
-                    {"slot": slot, "expected": target_stage, "actual": parsed["enhance"]},
+                    f"槽位 {slot} 落定后强化等级倒退（原 +{prev_lv} -> 实读 +{actual_lv}），中止",
+                    {"slot": slot, "prev": prev_lv, "actual": actual_lv},
                 )
-            if parsed["enhance"] < target_stage:
+            if actual_lv > max_allowed:
+                raise BatchEnhanceSafetyError(
+                    "STAGE_TRANSITION_ERROR",
+                    f"槽位 {slot} 强化等级越过大成功上限 +{max_allowed}（目标 +{target_stage}，实读 +{actual_lv}），中止",
+                    {"slot": slot, "expected": target_stage, "max_allowed": max_allowed, "actual": actual_lv},
+                )
+            if actual_lv < target_stage:
                 raise BatchEnhanceSafetyError(
                     "STAGE_SETTLE_TIMEOUT",
-                    f"槽位 {slot} 落定后单帧复读未达 +{target_stage}（实读 +{parsed['enhance']}）",
-                    {"slot": slot, "expected": target_stage, "actual": parsed["enhance"]},
+                    f"槽位 {slot} 落定后单帧复读未达 +{target_stage}（实读 +{actual_lv}）",
+                    {"slot": slot, "expected": target_stage, "actual": actual_lv},
                 )
             parsed_map[slot] = parsed
         return parsed_map
@@ -1826,19 +1923,19 @@ class BatchEnhanceStateMachine:
                 st.substats = cur["substats"]
                 st.official_score = cur["official_score"]
 
-                # 门禁 4：v2.2 强制止损评估
+                # 门禁 4：v2.2 强制止损评估（按实读等级评估，兼容大成功提前满 +15）
                 ev = self._evaluate_card(st)
                 if self._is_stop_verdict(ev["verdict"]):
                     st.active = False
-                    st.stopped_at_stage = target_stage
-                    if target_stage < 15:
-                        self._deselect_and_verify(slot, target_stage)
-                    action = "deselected" if target_stage < 15 else "stopped_at_15"
-                elif target_stage == 15:
+                    st.stopped_at_stage = st.enhance
+                    if st.enhance < 15:
+                        self._deselect_and_verify(slot, st.enhance)
+                    action = "deselected" if st.enhance < 15 else "stopped_at_15"
+                elif st.enhance >= 15:
                     action = "completed_15"
                 else:
                     action = "keep"
-                step_records.append(self._record_card_eval(slot, target_stage, ev, action))
+                step_records.append(self._record_card_eval(slot, st.enhance, ev, action))
 
             self.audit_steps.append({
                 "phase": "enhance_stage",
