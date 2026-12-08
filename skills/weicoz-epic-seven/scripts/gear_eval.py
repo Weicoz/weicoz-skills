@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""《第七史诗》账号体检、双轨强化止损、属性变换石（含 min_reserve）与 K1–K8 跨界保底引擎（v1.2.0 / 规则 v2.2）。"""
+"""《第七史诗》账号体检、双轨强化止损、属性变换石（含 min_reserve）与 K1–K8 跨界保底引擎（v1.2.1 / 规则 v2.2）。"""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -813,7 +813,10 @@ def _eval_batch_core(items: list[dict], b: dict[str, Any], prof: AccountProfile,
                     if mod_info["high_mod_potential"]:
                         mod_tag = f"｜💎高变换潜能(换「{mod_info['source_stat_zh']}」->「{mod_info['target_stat_zh']}」有效GS≈{mod_info['post_mod_effective_gs']})"
                 if mod_info["high_mod_potential"] and mod_info["post_mod_reforged_es"] >= cull_es: verdict = f"⚠️+15高变换潜能观察({es_lbl}={ref_es}，打变换石后预计ES={mod_info['post_mod_reforged_es']} >= {cull_es:.1f}){mod_tag}"
-                else: verdict = f"❌止损(+15{es_lbl}={ref_es} < 淘汰线{cull_es:.1f}且无高速/K8/稀缺保底，建议出售或萃取)"
+                else:
+                    equipped = bool(str(it.get("ingameEquippedId") or "").strip())
+                    disp15 = "已穿戴旧+15零占格，默认原样保留在角色身上不拆卖" if equipped else "无主+15优先梯次下放给PvE/2线/仓管零占格穿戴，实在溢出才可选出售"
+                    verdict = f"❌止损(+15{es_lbl}={ref_es} < 淘汰线{cull_es:.1f}且无高速/K8/稀缺保底；{disp15})"
         else:
             disp = ("萃取" if lv >= 85 else "出售或萃取") if enh == 0 else "出售换金币+强化粉"
             spd_v, hard_flat = (None, False) if (spd < tb_min_spd or gear in tb_excl) else _eval_track_b(rank, gear, sn, mt, lv, stage, spd, spd_rolls, es, fcnt, d0, b)
@@ -916,6 +919,7 @@ def audit_inventory(items: list[dict], heroes: list[dict] | None = None) -> dict
     prof = AccountProfile.from_items(items, rules=rw)
     hids = {str(h.get("id", "")) for h in (heroes or ())}
     free = [i for i in items if str(i.get("ingameEquippedId", "")) not in hids]
+    equipped_p15 = [i for i in items if str(i.get("ingameEquippedId", "")) in hids and int(i.get("enhance", 0)) == 15]
     f15, locked_free = [i for i in free if int(i.get("enhance", 0)) == 15], [i for i in free if is_locked(i)]
     unknown_sets = sorted({i.get("set", "") for i in items if i.get("set", "") and i.get("set", "") not in b["set_zh"]})
     old_t, old_k, old_l, low_c, mid_w, spd_p, k8_p, sc_p, l85_l, mid_l = ([] for _ in range(10))
@@ -935,7 +939,7 @@ def audit_inventory(items: list[dict], heroes: list[dict] | None = None) -> dict
     for it, r in zip(f0, _eval_batch_core(f0, b, prof, None, None, False)):
         if r["verdict"].startswith("🔥"): f0_spd.append(it)
         elif r["verdict"].startswith("✅") and it.get("rank") == "Epic": f0_hi.append(it)
-    return {"profile": prof, "free": free, "f15": f15, "locked_free": locked_free, "old_trash": old_t, "old_keep": old_k, "old_locked_skipped": old_l, "lv85_low_cull": low_c, "lv85_mid_watch": mid_w, "lv85_spd_protected": spd_p, "lv85_k8_protected": k8_p, "lv85_scarce_protected": sc_p, "lv85_locked_skipped": l85_l, "lv85_mid_locked_skipped": mid_l, "f0_spd": f0_spd, "f0_hi": f0_hi, "collisions": find_ui_collisions(old_t + low_c, free), "unknown_sets": unknown_sets}
+    return {"profile": prof, "free": free, "equipped_p15": equipped_p15, "f15": f15, "locked_free": locked_free, "old_trash": old_t, "old_keep": old_k, "old_locked_skipped": old_l, "lv85_low_cull": low_c, "lv85_mid_watch": mid_w, "lv85_spd_protected": spd_p, "lv85_k8_protected": k8_p, "lv85_scarce_protected": sc_p, "lv85_locked_skipped": l85_l, "lv85_mid_locked_skipped": mid_l, "f0_spd": f0_spd, "f0_hi": f0_hi, "collisions": find_ui_collisions(old_t + low_c, free), "unknown_sets": unknown_sets}
 
 
 def parse_single_spec(spec: str) -> dict[str, Any]:
@@ -958,6 +962,7 @@ def parse_single_spec(spec: str) -> dict[str, Any]:
     it: dict[str, Any] = {"level": int(kv.get("lv", 85)), "rank": r_al.get(kv.get("rank", "红").lower(), kv.get("rank", "Epic")), "enhance": int(kv.get("enh", 0)), "set": s_al.get(kv.get("set", "速度套"), kv.get("set", "SpeedSet")), "gear": g_al.get(kv.get("gear", "武器"), kv.get("gear", "Weapon")), "main": {"type": mt, "value": mv}, "substats": subs}
     if "code" in kv: it["code"] = kv["code"]
     if "locked" in kv or "l" in kv: it["locked"] = _as_bool(kv.get("locked", kv.get("l", False)))
+    if "equipped" in kv and _as_bool(kv["equipped"]): it["ingameEquippedId"] = "equipped"
     return it
 
 
@@ -1023,7 +1028,7 @@ def run_audit(json_path: str | None, fribbels_dir: str | None = None) -> int:
     print(f"=== 背包科学审计报告 ({os.path.basename(src)}) ===")
     _print_profile_header(prof, fribbels_dir=fribbels_dir)
     if rep["unknown_sets"]: print(f"⚠️ 发现未知新套装 ID（已自动归入稀缺保护）: {', '.join(rep['unknown_sets'])}")
-    print(f"导出未穿戴总数: {len(rep['free'])} (+15: {len(rep['f15'])}，已锁: {len(rep['locked_free'])})\n1. 旧等级(<=84级)未锁低分无高速 +15 可淘汰: {len(rep['old_trash'])} 件（保留 {len(rep['old_keep'])}；已锁跳过 {len(rep['old_locked_skipped'])}）\n2. 85+级未锁终生低分 +15 (重铸后ES<{cull_es}): {len(rep['lv85_low_cull'])} 件（高速 {len(rep['lv85_spd_protected'])} / K8 {len(rep['lv85_k8_protected'])} / 稀缺 {len(rep['lv85_scarce_protected'])} / 已锁跳过 {len(rep['lv85_locked_skipped'])}）\n3. 85+级未锁重铸边缘 +15 (重铸后ES {cull_es}-{cull_es + 4.9:.1f}): {len(rep['lv85_mid_watch'])} 件\n4. 必留 +0 赌速金矿 : {len(rep['f0_spd'])} 件 | 5. 必留 +0 高分红胚 : {len(rep['f0_hi'])} 件\n6. 已锁定跳过件数汇总: 未穿戴已锁 {len(rep['locked_free'])} 件（免淘汰 +15 共 {len(rep['old_locked_skipped']) + len(rep['lv85_locked_skipped'])} 件）")
+    print(f"已穿戴 +15 成品: {len(rep['equipped_p15'])} 件（零占格衣架，默认原样保留在角色身上不拆卖，贡献世界首领/活动战力）\n导出未穿戴总数: {len(rep['free'])} (+15: {len(rep['f15'])}，已锁: {len(rep['locked_free'])})\n1. 背包无主旧等级(<=84级)未锁低分无高速 +15: {len(rep['old_trash'])} 件（优先梯次下放给PvE/2线/仓管零占格穿戴，实在溢出才可选出售；保留 {len(rep['old_keep'])}；已锁跳过 {len(rep['old_locked_skipped'])}）\n2. 背包无主85+级未锁终生低分 +15 (重铸后ES<{cull_es}): {len(rep['lv85_low_cull'])} 件（优先下放零占格衣架，实在溢出才可选出售；高速 {len(rep['lv85_spd_protected'])} / K8 {len(rep['lv85_k8_protected'])} / 稀缺 {len(rep['lv85_scarce_protected'])} / 已锁跳过 {len(rep['lv85_locked_skipped'])}）\n3. 背包无主85+级未锁重铸边缘 +15 (重铸后ES {cull_es}-{cull_es + 4.9:.1f}): {len(rep['lv85_mid_watch'])} 件（二档梯次下放主力池，不建议出售）\n4. 必留 +0 赌速金矿 : {len(rep['f0_spd'])} 件 | 5. 必留 +0 高分红胚 : {len(rep['f0_hi'])} 件\n6. 已锁定跳过件数汇总: 未穿戴已锁 {len(rep['locked_free'])} 件（免淘汰 +15 共 {len(rep['old_locked_skipped']) + len(rep['lv85_locked_skipped'])} 件）")
     cols = rep["collisions"]
     print(f"7. UI 碰撞风险提醒: 共 {len(cols)} 组（涉及 {sum(c for _, c, _ in cols)} 件淘汰候选）" if cols else "7. UI 碰撞风险提醒: 无碰撞风险")
     for (sn, gr, rk, eh, mt), c, p in cols[:10]: print(f"   - {set_display_name(sn)}{GEAR_ZH.get(gr, gr)}({RANK_ZH.get(rk, rk)}+{eh}/{STAT_ZH.get(mt, mt)}): 淘汰 {c} / 同类 {p}")

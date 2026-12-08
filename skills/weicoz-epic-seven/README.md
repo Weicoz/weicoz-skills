@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.2.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.2.1）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -74,9 +74,11 @@
     - 严格拆分 **`reforged_greater_ranges`**（Lv90）与 **`unreforged_greater_ranges`**（Lv88 不可重铸 & Lv85 未重铸）双表并补齐 `rolls=1..6`（与 Fribbels `constants.js` 零漂移对齐），采用均值 `expected_roll_quality = 0.50` 杜绝乐观虚高；
     - **禁洗速度 + 尊重套装核心定位 + 净收益门槛**：默认禁止洗入速度（除非显式 `allow_speed_target=True`）、禁止洗掉未锁定速度与套装核心属性（命中套不洗命中、抗性套不洗抗性、暴击/毁灭套不洗双暴）；需同时满足 `effective_gs_gain ≥ 4.0` 且 `net_total_gs_delta ≥ -2.0`（已改装重洗额外要求 `≥ +3.0`，速度重洗需 `≥ +1.5` 速）；
     - **过滤止损垃圾、紫+0 与库存预留底线（`min_reserve`）**：止损装、`<=Lv84` 旧装与紫装 `+0` 一律禁止推荐与高潜能标记；`+9/+12` 仅过黄/绿线且 `rolls == 1` 给潜力提示，`rolls == 2` 仅限 `+15` 高分/高速主力件；批量推荐支持 `gem_inventory` + `min_reserve` 库存底线保护（规则默认每类留 2 颗、`Speed` 留 3 颗，严禁清零），联动 `fribbels_optimize(use_substat_mods=True)` 自动求解最优变换石组合。
-  - **v1.2.0 工程强化（性能、瘦身、属性测试与形式化验证）**：
-    - **热路径加速**：`gear_eval.py` 引入 11-bit 位掩码 + 256 项预编译协同查表 + `evaluate_batch()` 批量引擎；`adb_cleaner.py` 集成零硬编码 MuMu 12 `nemu_ipc` 共享内存截屏适配层（自动降级 `adb_stream` → `adb_pull`）；`capture_pktmon.py:SET_MAP` 补齐 `set_might`→`FervorSet`、`set_weak`→`WeakeningSet`。
+  - **v1.2.0–v1.2.1 工程强化与实机校准沉淀**：
+    - **热路径加速与极速截屏**：`gear_eval.py` 引入 11-bit 位掩码 + 256 项预编译协同查表 + `evaluate_batch()` 批量引擎；`adb_cleaner.py` 集成零硬编码 MuMu 12 `nemu_ipc` 共享内存截屏适配层（OpenGL bottom-up 垂直翻转，实测 `2.5–5.0 ms/帧`，较 ADB `452 ms/帧` 提速 `90x–180x`，自动降级 `adb_stream` → `adb_pull`）；`capture_pktmon.py:SET_MAP` 补齐 `set_might`→`FervorSet`、`set_weak`→`WeakeningSet`。
     - **形式化验证与修复闭环**：修复 I11 紫装 `+9→+12` 满跳暴伤舍入断崖（`heroic.yellow["12"]`: `66.0→65.5`）、I13/I8-1 `+0` 稀缺套 Step 11 低分无协同倒挂、以及 `audit_inventory` 在 `ref_spd==12` 时的静默漏桶；详见 [`references/invariants-proof-report.md`](./references/invariants-proof-report.md)。
+    - **旧 `+15` 梯次下放与零占格衣架原则**：穿在角色身上的装备占 0 背包/保管箱格；已穿戴旧 `+15` 默认原样保留不拆卖，主力换下的二档 `+15` 优先梯次下放给 PvE 工具人/远征/2 线/仓管角色，绝不轻易出售满级 `+15`（详见 [`references/pve-safety.md`](./references/pve-safety.md)）。
+    - **2026-12-08 实机金丝雀校准**：沉淀背包筛选/单件萃取全量校准坐标、逐段强化零容错四重锁（动态阶段菜单实时 OCR、动画落定徽章轮询、`validate_enhance_ocr_transition()` 词条守恒与单调不减校验、首次满 `+15` 教学遮罩自动跳过）与原生「批量强化」波次提速（20–40x；入池前五元组 OCR 核对、禁凭纯图标盲判），详见 [`references/adb-ops-templates.md`](./references/adb-ops-templates.md)。
 
 ---
 
@@ -94,29 +96,28 @@
 
 ---
 
-## 五、端到端实战闭环 SOP（刷本 → 抓包 → 清包 → 强化 → 敲铁重铸 → 配装）
+## 五、端到端最优 6 步流水线 SOP（清废胚 → 强化 → 敲铁炼制 → 重铸 → 一括配装 → 变换石后置）
 
-每次完整装备整理与练度提升周期，严格按以下 6 步推进，避免资源浪费与误删：
+> **前置准备**：开刷前用 `e7_cli.py sync-aes --json "<导出.json>" --dry-run` / `--apply` 同步安全自动整理参数；整理前在游戏内打开一次「装备保管箱」并用 `e7_cli.py capture` 抓包采数。
 
-1. **步骤 1｜开刷前同步安全自动整理参数（`sync-aes`）**
-   - 先执行 `e7_cli.py sync-aes --json "<最新导出.json>" --dry-run`（或指定 `--stage`），按当前 `AccountProfile` 阶段预览 `Combat.Combat.RepeatCombat*` 目标配置与差异；
-   - 核对无误后加 `--apply` 推送至 AutoEpicSeven，再开启无人值守刷本，确保刷本途中自动整理绝不误杀好胚。
-2. **步骤 2｜刷本/买装结束后全量抓包采数（`capture`）**
-   - 刷本与商店购装结束后，**先在游戏内打开一次「装备保管箱（仓库）」**让客户端加载完整仓库数据；
-   - 再执行 `e7_cli.py capture`（Windows 内置 `pktmon`，兼容虚拟网卡代理、零 Npcap），获取包含背包与保管箱的 100% 全量实时导出 JSON。
-3. **步骤 3｜分层审计与安全清仓（`audit` / `eval` → 确认授权 → 清理）**
-   - 运行 `e7_cli.py audit` 与 `e7_cli.py eval` 区分两类目标：
-     - **底层垃圾（+0 低分无速胚）**：核对明细并获用户明确授权后，按安全参数用游戏原生「快速选择」一键萃取（`clean-bag` / `clean-vault` 默认 `--dry-run`）；
-     - **高分/旧 `+15` 争议件与 UI 碰撞组**：**先在游戏内锁定所有救回件、高速件与边界件**，列出完整装备明细表获用户授权后，再逐件核对四元组（套装 + 部位 + 强化/等级 + 主/副词条）清理，回收强化粉、金币与炼制核心。
-4. **步骤 4｜先强现有库存高优胚并即时止损（`eval --single`）**
+每次完整装备整理与练度提升周期，严格按以下 6 步推进，最大化资源利用率并杜绝变换石提前浪费与旧 `+15` 误卖：
+
+1. **步骤 1｜先清 `+0` 废胚（不拆卖旧 `+15`）**
+   - 运行 `e7_cli.py audit` 与 `e7_cli.py eval` 列出待清理明细并获用户明确授权；
+   - **单件垃圾装金丝雀验证通过后再放量**，仅清理真正占格的 `+0` 废胚与已确认止损的半成品（`+3~+12`），回收强化粉、金币与炼制核心；已穿戴旧 `+15` 零占格默认原样保留，绝不轻易出售满级 `+15` 成品。
+2. **步骤 2｜全量强化库存高优神胚 / 赌速胚 / 半成品**
    - 优先强化当前库存中已筛选出的高优 `+0` 赌速胚（轨道 B）、绿灯红胚（轨道 A）与绿灯半成品；
-   - 强化至 `+3 / +6 / +9 / +12` 时，用 `e7_cli.py eval --single "..."` 1 秒判定继续、跨界保底还是立刻出售止损回粉。
-5. **步骤 5｜按短板集中敲铁、炼制与重铸 Lv85+15**
-   - 结合 `analyze` 输出的套装稀缺度与部位高速短板顺序，集中消耗材料敲铁与炼制右三件主属；
-   - 优先重铸 `recommend_reforge` 榜单中的优质 Lv85+15（基于 `estimate_reforged_lv90()` + `AccountProfile` 动态阈值 `reforged_es ≥ reforge_cull_es` 或高速保护，与 Fribbels 0 差异）。
-6. **步骤 6｜终版全量导出 + Fribbels 原生零冲突重配 + 同步状态**
-   - 全部强化与重铸完毕后，再次打开一次装备保管箱并执行 `capture` 生成终版全量导出 JSON；
-   - 通过 `fribbels` MCP（或 `E7_FRIBBELS_CTL`）调用原生 `backend.jar` 执行全员零冲突优化重配（严守 PvP/PvE 防拆装铁律），并同步更新账号状态文档。
+   - 每段（`+3 / +6 / +9 / +12`）用 `e7_cli.py eval --single "..."` 实时执行 v2.2 止损（10–20 件批强可用原生「批量强化」波次提速 20–40x，且严守 `adb-ops-templates.md` 零容错四重锁与入池前五元组 OCR 核对，严禁凭批量页纯图标盲判）。
+3. **步骤 3｜按强化后新缺口集中敲铁 / 炼制并连续强化**
+   - 结合强化后暴露的套装稀缺度与部位高速短板顺序，集中消耗材料敲铁与炼制右三件主属，并连续强化、即时止损。
+4. **步骤 4｜集中进钢铁工坊无损重铸达标 `Lv85+15`**
+   - 统一重铸 `recommend_reforge` 榜单中达标的 `Lv85+15` 优质成品（按 `estimate_reforged_lv90()` + `AccountProfile` 动态阈值 `reforged_es >= reforge_cull_es` 或高速/未知套保护，与 Fribbels 0 差异）。
+5. **步骤 5｜打开一次保管箱抓 1 次终版全量包 → Fribbels 原生一括最优配装**
+   - 全部强化与重铸完毕后，游戏内打开一次装备保管箱并执行 `capture` 生成终版全量导出 JSON；
+   - 经 `fribbels` MCP（或 `E7_FRIBBELS_CTL`）调用原生 `backend.jar` 全员一括最优零冲突配装；T0/T1 主力换装替换下来的二档 `+15` 成品优先**梯次下放给 PvE 工具人、远征/迷宫或 2 线/仓管角色作「零占格衣架」**，并同步账号状态文档。
+6. **步骤 6｜最后一步才动变换石（严守 `min_reserve` 底线）**
+   - 仅对最终配装器选入上场的高收益成品、严格在 `min_reserve` 预留底线（默认留 2 颗、`Speed` 留 3 颗）内用 `e7_cli.py mod` 与 `fribbels_optimize(use_substat_mods=True)` 点对点微调；
+   - **绝不在强化前消耗、绝不清空变换石库存**。
 
 ---
 

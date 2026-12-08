@@ -2084,5 +2084,87 @@ class TestUnifiedDriverSyncAesAndStatus(unittest.TestCase):
             self.assertIn("脱敏", proc_txt.stdout)
 
 
+class TestP15HangerCascadingAndOcrTransition(unittest.TestCase):
+    """v1.2.1：旧 +15 梯次下放与零占格衣架文案、audit 输出区分与强化 OCR 词条守恒校验。"""
+
+    def test_p15_verdict_distinguishes_equipped_hanger_vs_bag_cascade(self):
+        base_subs = [("AttackPercent", 20), ("HealthPercent", 15), ("DefensePercent", 14.5)]
+        bag_low = make_item(level=88, enhance=15, set_name="SpeedSet", gear="Ring", main_type="AttackPercent", subs=base_subs)
+        eq_low = make_item(level=88, enhance=15, set_name="SpeedSet", gear="Ring", main_type="AttackPercent", subs=base_subs, equipped_id="h_old")
+
+        res_bag = ge.evaluate_piece(bag_low)
+        res_eq = ge.evaluate_piece(eq_low)
+        self.assertTrue(res_bag["verdict"].startswith("❌"), res_bag["verdict"])
+        self.assertIn("优先梯次下放", res_bag["verdict"])
+        self.assertIn("溢出才可选出售", res_bag["verdict"])
+
+        self.assertTrue(res_eq["verdict"].startswith("❌"), res_eq["verdict"])
+        self.assertIn("已穿戴旧+15零占格", res_eq["verdict"])
+        self.assertIn("默认原样保留在角色身上不拆卖", res_eq["verdict"])
+
+    def test_audit_and_run_audit_separate_equipped_p15_hanger(self):
+        base_items = [
+            make_item(
+                level=90,
+                enhance=15,
+                set_name="SpeedSet",
+                gear=ge.ALL_SLOTS[i % len(ge.ALL_SLOTS)],
+                subs=[("AttackPercent", 40), ("Speed", 12)],
+                equipped_id="h1",
+            )
+            for i in range(120)
+        ]
+        bag_low = make_item(level=88, enhance=15, set_name="SpeedSet", gear="Ring", main_type="AttackPercent", subs=[("AttackPercent", 20), ("HealthPercent", 15), ("DefensePercent", 14.5)])
+        heroes = [{"id": "h1", "name": "Sigret"}]
+        rep = ge.audit_inventory(base_items + [bag_low], heroes=heroes)
+        self.assertEqual(len(rep["equipped_p15"]), 120)
+        self.assertIn(bag_low, rep["lv85_low_cull"])
+
+        cli = os.path.join(SCRIPT_DIR, "e7_cli.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            export_p = os.path.join(tmpdir, "export.json")
+            with open(export_p, "w", encoding="utf-8") as f:
+                json.dump({"heroes": heroes, "items": base_items + [bag_low]}, f)
+            proc = subprocess.run(
+                [sys.executable, cli, "audit", "--json", export_p],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("已穿戴 +15 成品: 120 件（零占格衣架，默认原样保留在角色身上不拆卖", proc.stdout)
+            self.assertIn("优先下放零占格衣架，实在溢出才可选出售", proc.stdout)
+
+    def test_validate_enhance_ocr_transition_guardrails(self):
+        before = [
+            {"type": "Speed", "value": 4},
+            {"type": "AttackPercent", "value": 8},
+            {"type": "CriticalHitChancePercent", "value": 5},
+            {"type": "CriticalHitDamagePercent", "value": 7},
+        ]
+        ok_after = [
+            {"type": "Speed", "value": 8},
+            {"type": "AttackPercent", "value": 8},
+            {"type": "CriticalHitChancePercent", "value": 5},
+            {"type": "CriticalHitDamagePercent", "value": 7},
+        ]
+        ok, errs = ge.validate_enhance_ocr_transition(before, ok_after, rank="Epic", before_enhance=0, after_enhance=3)
+        self.assertTrue(ok, errs)
+        self.assertEqual(errs, [])
+
+        # 漏读 1 条（如单位数速度 5 漏读导致红装仅剩 3 条）
+        missing_after = ok_after[1:]
+        ok_m, errs_m = ge.validate_enhance_ocr_transition(before, missing_after, rank="Epic", before_enhance=0, after_enhance=3)
+        self.assertFalse(ok_m)
+        self.assertTrue(any("违背守恒" in e for e in errs_m), errs_m)
+
+        # 数值倒退
+        drop_after = [{"type": "Speed", "value": 3}, *ok_after[1:]]
+        ok_d, errs_d = ge.validate_enhance_ocr_transition(before, drop_after, rank="Epic", before_enhance=0, after_enhance=3)
+        self.assertFalse(ok_d)
+        self.assertTrue(any("数值倒退" in e for e in errs_d), errs_d)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

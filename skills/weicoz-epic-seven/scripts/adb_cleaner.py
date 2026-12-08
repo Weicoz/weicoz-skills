@@ -24,9 +24,9 @@ _DEF = get_clean_defaults("mid_late")
 DEFAULT_CLEAN_MAX_SCORE, DEFAULT_CLEAN_HEROIC_SPD, DEFAULT_CLEAN_EPIC_SPD = _DEF["max_score"], _DEF["heroic_spd"], _DEF["epic_spd"]
 DEFAULT_CLEAN_FLAT_RIGHT, DEFAULT_CLEAN_SKIP_OTHERWORLD = _DEF["flat_right"], _DEF["skip_otherworld"]
 COORDS = {
-    "lobby_bag_btn": (1065, 36), "bag_equip_tab": (55, 190), "bag_vault_tab": (55, 660), "equip_manage_btn": (1192, 108),
-    "equip_arrange_btn": (1168, 170), "arrange_select_btn": (205, 108), "arrange_gear_btn": (310, 108), "arrange_sell_btn": (425, 108),
-    "arrange_extract_btn": (575, 108), "arrange_reset_btn": (808, 108), "arrange_cancel_btn": (1192, 108), "vault_manage_btn": (630, 148),
+    "lobby_bag_btn": (1065, 36), "bag_equip_tab": (55, 190), "bag_vault_tab": (55, 660), "equip_manage_btn": (1189, 107),
+    "equip_arrange_btn": (1172, 170), "arrange_select_btn": (210, 104), "arrange_gear_btn": (310, 108), "arrange_sell_btn": (425, 103),
+    "arrange_extract_btn": (576, 103), "arrange_reset_btn": (808, 108), "arrange_cancel_btn": (1188, 108), "vault_manage_btn": (630, 148),
     "vault_arrange_btn": (1192, 108), "vault_select_btn": (118, 108), "vault_gear_btn": (218, 108), "vault_sell_btn": (335, 108),
     "vault_extract_btn": (485, 108), "vault_close_btn": (1236, 36), "tab_quick_select": (860, 175), "back_btn": (40, 32),
     "score_slider": {22: (168, 323), 24: (304, 323), 26: (440, 323), 28: (575, 323), 30: (711, 323), 32: (847, 323)},
