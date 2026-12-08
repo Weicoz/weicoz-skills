@@ -42,11 +42,13 @@ try:
 except ImportError:
     np = None  # type: ignore
 
-EQUIP_SCHEMA_VERSION: str = "1.6"
+EQUIP_SCHEMA_VERSION: str = "1.6.1"
 CHECKPOINT_SCHEMA_VERSION: str = "1.6"
 CONFIRM_BUTTON_REQUIRED_KEYWORD: str = "更换装备"
 CONFIRM_BUTTON_FORBIDDEN_KEYWORDS: tuple[str, ...] = ("出售", "萃取", "删除", "天空石")
 MAX_HERO_LIST_PAGES: int = 10
+MAX_BUCKET_WALK_STEPS: int = 24
+HERO_WHEEL_STEP_NEXT_XY: tuple[int, int] = (1100, 335)
 MAX_GRID_PAGES: int = 3
 MAX_GRID_CELLS: int = 30
 RIGHT_SIDE_SLOTS: frozenset[str] = frozenset({"Necklace", "Ring", "Boots"})
@@ -110,7 +112,7 @@ HERO_FILTER_COORDS: dict[str, Any] = {
     "hero_title_roi": (60, 14, 290, 54),
     "manage_equip_btn_text_roi": (520, 662, 635, 702),
     "equipment_tab": (42, 172),
-    "manage_equip_btn": (575, 638),
+    "manage_equip_btn": (575, 665),
 }
 
 # 1280x720 管理装备页套装多选弹层坐标（多选不自动关闭：All -> 目标套装 -> (450, 100) 关闭）
@@ -272,6 +274,30 @@ _EXTRA_HERO_ZH: dict[str, str] = {
     "Savior Adin": "救援者艾庭",
     "Adin": "艾庭",
     "Mediator Kawerik": "协调者卡威利",
+    "Belian": "伯里安",
+    "Commander Pavel": "司令官帕贝尔",
+    "Yulha": "律荷",
+    "Charles": "查尔斯",
+    "Violet": "菲奥雷托",
+    "Emilia": "爱蜜莉雅",
+    "Ray": "雷伊",
+    "Apocalypse Ravi": "末日萝菲",
+    "General Purrgis": "大将法济斯",
+    "Sharun": "莎伦",
+    "Choux": "小泡芙",
+    "Lethe": "丽希",
+    "Lua": "路雅",
+    "Byblis": "维波里丝",
+}
+
+# 游戏内官方简中显示名与 Fribbels 译名通用别名兜底映射（支持单向/多别名匹配）
+HERO_ZH_ALIASES: dict[str, tuple[str, ...]] = {
+    "伯里安": ("伯里安", "贝莉安"),
+    "菲奥雷托": ("菲奥雷托", "维奥莱特"),
+    "维波里丝": ("维波里丝", "比布丽丝"),
+    "路雅": ("路雅", "露亚"),
+    "大将法济斯": ("大将法济斯", "大将法尔吉斯"),
+    "司令官帕贝尔": ("司令官帕贝尔", "指挥官帕贝尔"),
 }
 
 
@@ -877,19 +903,29 @@ def fuzzy_match_hero_name(ocr_text: str, target_zh: str) -> tuple[bool, float]:
 
 
 def verify_hero_title(title_text: str, target_zh: str) -> tuple[bool, float]:
-    """严格校验左上角英雄标题 ROI (60,14,290,54)，确保绝不给错英雄换装。"""
+    """严格校验清晰左上角英雄标题 ROI (60,14,290,54)，兼容官方简中别名与同音/形近单字误读。"""
     clean_ocr = _clean_ocr_text(title_text)
-    clean_tgt = _clean_ocr_text(target_zh)
-    if not clean_ocr or not clean_tgt:
+    raw_tgt = _clean_ocr_text(target_zh)
+    if not clean_ocr or not raw_tgt:
         return False, 0.0
-    if clean_tgt in clean_ocr:
-        return True, 1.0
-    sim = name_sim(clean_ocr, clean_tgt)
-    tlen = len(clean_tgt)
-    common_chars = sum(1 for ch in set(clean_tgt) if ch in clean_ocr)
-    if tlen >= 4:
-        return (sim >= 0.68 and common_chars >= tlen - 1), sim
-    return False, sim
+    candidates = HERO_ZH_ALIASES.get(raw_tgt, (raw_tgt,))
+    best_sim = 0.0
+    for cand in candidates:
+        clean_tgt = _clean_ocr_text(cand)
+        if not clean_tgt:
+            continue
+        if clean_tgt in clean_ocr:
+            return True, 1.0
+        sim = name_sim(clean_ocr, clean_tgt)
+        if sim > best_sim:
+            best_sim = sim
+        tlen = len(clean_tgt)
+        common_chars = sum(1 for ch in set(clean_tgt) if ch in clean_ocr)
+        if tlen >= 4 and sim >= 0.65 and common_chars >= tlen - 1:
+            return True, sim
+        if tlen == 3 and sim >= 0.65 and common_chars >= 2:
+            return True, sim
+    return False, best_sim
 
 
 def _set_name_candidates(set_key: str) -> tuple[str, ...]:
@@ -1739,10 +1775,13 @@ class EquipStateMachine:
         self.tap_log.append({"swipe": [list(start_xy), list(end_xy)], "label": label, "duration_ms": duration_ms})
         self.driver.swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s, label=label)
 
-    def _wait_until(self, pred: Callable[[], bool], *, timeout_s: float = 2.5, max_polls: int = 40) -> bool:
+    def _wait_until(self, pred: Callable[[], bool], *, timeout_s: float = 2.5, max_polls: int = 90) -> bool:
         assert self.driver is not None
         deadline = time.time() + timeout_s
-        for attempt in range(max_polls):
+        eff_polls = max_polls
+        if self.poll_interval_s > 0:
+            eff_polls = max(max_polls, int(timeout_s / max(self.poll_interval_s, 0.02)) + 10)
+        for attempt in range(eff_polls):
             self.driver.refresh_frame()
             if pred():
                 return True
@@ -1793,55 +1832,65 @@ class EquipStateMachine:
             self._safe_tap(HERO_FILTER_COORDS["drawer_btn"], "hero_filter_toggle_close", wait_s=0.25)
         return False
 
-    def _enter_equip_manager(self) -> bool:
+    def _ensure_sort_by_score(self) -> None:
         assert self.driver is not None
         sort_fn = getattr(self.driver, "read_sort_text", None)
+        if not callable(sort_fn):
+            return
+        # 等待管理装备右侧排序纯文字框渐显稳定（防刚入页时读到空串/残字误点排序下拉浪费 ~0.85s）
+        sort_txt = str(sort_fn() or "").strip()
+        if ("分数" not in sort_txt) and ("装备" not in sort_txt):
+            settled_txt = sort_txt
+
+            def _sort_settled() -> bool:
+                nonlocal settled_txt
+                settled_txt = str(sort_fn() or "").strip()
+                if "分数" in settled_txt or "装备" in settled_txt:
+                    return True
+                clean_cn = re.sub(r"[^\u4e00-\u9fff]", "", settled_txt)
+                return len(clean_cn) >= 2
+
+            self._wait_until(_sort_settled, timeout_s=0.45, max_polls=12)
+            sort_txt = settled_txt
+        if "分数" not in sort_txt and "装备" not in sort_txt:
+            self._safe_tap(EQUIP_COORDS["sort_dropdown"], "sort_dropdown_open", wait_s=0.28)
+            self._safe_tap(EQUIP_COORDS["sort_by_score"], "sort_by_score", wait_s=0.24)
+            self._safe_tap(EQUIP_COORDS["filter_popup_close_safe"], "sort_popup_close", wait_s=0.24)
+
+    def _enter_equip_manager(self) -> bool:
+        assert self.driver is not None
         btn_fn = getattr(self.driver, "read_manage_btn_text", None)
         if not callable(btn_fn):
             # 兼容轻量 Mock 驱动（无页面状态栏时沿用确定性直进）
             self._safe_tap(HERO_FILTER_COORDS["equipment_tab"], "hero_equipment_tab", wait_s=self.tap_wait_s)
             self._safe_tap(HERO_FILTER_COORDS["manage_equip_btn"], "hero_manage_equip", wait_s=self.tap_wait_s)
-            if callable(sort_fn):
-                sort_txt = str(sort_fn() or "")
-                if "分数" not in sort_txt and "装备" not in sort_txt:
-                    self._safe_tap(EQUIP_COORDS["sort_dropdown"], "sort_dropdown_open", wait_s=0.28)
-                    self._safe_tap(EQUIP_COORDS["sort_by_score"], "sort_by_score", wait_s=0.24)
-                    self._safe_tap(EQUIP_COORDS["filter_popup_close_safe"], "sort_popup_close", wait_s=0.24)
+            self._ensure_sort_by_score()
             return True
 
-        for _ in range(2):
-            self._safe_tap(HERO_FILTER_COORDS["manage_equip_btn"], "hero_manage_equip", wait_s=0.25)
-            ok = self._wait_until(lambda: "管理装备" in self._read_page_title(), timeout_s=3.5)
+        # 切人后轮盘居中动画约 0.25s 期间会吞掉「管理装备」首次点击，短等稳定再点避免 7.5s 重试
+        if self.tap_wait_s > 0:
+            time.sleep(0.25)
+        w_tap = 0.15 if self.tap_wait_s > 0 else 0.0
+        for attempt_idx in range(2):
+            self._safe_tap(HERO_FILTER_COORDS["manage_equip_btn"], "hero_manage_equip", wait_s=w_tap)
+            # 加载 1,500+ 装备管理页需 ~1.5-3.1s，严禁在加载中途补点（管理装备页同坐标为「推荐装备」按钮）
+            ok = self._wait_until(
+                lambda: "管理装备" in self._read_page_title(),
+                timeout_s=3.8,
+                max_polls=100,
+            )
             if ok:
-                if callable(sort_fn):
-                    sort_txt = str(sort_fn() or "")
-                    if "分数" not in sort_txt and "装备" not in sort_txt:
-                        self._safe_tap(EQUIP_COORDS["sort_dropdown"], "sort_dropdown_open", wait_s=0.28)
-                        self._safe_tap(EQUIP_COORDS["sort_by_score"], "sort_by_score", wait_s=0.24)
-                        self._safe_tap(EQUIP_COORDS["filter_popup_close_safe"], "sort_popup_close", wait_s=0.24)
+                # 标题刚出现时管理装备页仍处于 ~0.35s 淡入输入锁期，短等解锁后再查排序与点筛选栏
+                if self.tap_wait_s > 0:
+                    time.sleep(0.35)
+                    self.driver.refresh_frame()
+                self._ensure_sort_by_score()
                 return True
-            self._safe_tap(HERO_FILTER_COORDS["equipment_tab"], "hero_equipment_tab_retry", wait_s=0.35)
+            if attempt_idx == 0:
+                self._safe_tap(HERO_FILTER_COORDS["equipment_tab"], "hero_equipment_tab_retry", wait_s=0.25)
         return False
 
-    def _select_hero_with_filter(self, task: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-        """零惯性英雄选择：先判当前已选 -> 内置筛选 -> 固定 8 行批量 OCR -> 短名探针 -> 底部点卡 Tap-to-Advance。"""
-        assert self.driver is not None
-        attr = task.get("attribute")
-        role = task.get("role")
-        grade = task.get("grade")
-        name_zh = str(task.get("name_zh") or task.get("hero_name") or "")
-
-        if not self._ensure_on_hero_equip_tab():
-            return False, {"reason": "无法返回英雄装备页签"}
-
-        # 已在目标英雄页时跳过筛选（仅在真机页面可读时启用，避免误跳过离线桩）
-        if callable(getattr(self.driver, "read_manage_btn_text", None)):
-            self.driver.refresh_frame()
-            cur_hdr0 = self._read_page_title()
-            if name_sim(cur_hdr0, name_zh) >= 0.78:
-                return True, {"page": 0, "already_selected": True, "title_text": cur_hdr0}
-
-        # 1) 打开英雄页内置筛选抽屉并按 属性 + 职业 + 级别 精准过滤
+    def _apply_hero_filter_drawer(self, attr: str | None, role: str | None, grade: str | None) -> None:
         self._safe_tap(HERO_FILTER_COORDS["drawer_btn"], "hero_filter_open", wait_s=min(0.20, self.tap_wait_s + 0.12))
         self._safe_tap(HERO_FILTER_COORDS["attributes"]["all"], "hero_attr_all", wait_s=self.tap_wait_s)
         if attr and attr in HERO_FILTER_COORDS["attributes"]:
@@ -1857,18 +1906,81 @@ class EquipStateMachine:
 
         self._safe_tap(HERO_FILTER_COORDS["drawer_btn"], "hero_filter_close", wait_s=min(0.30, self.tap_wait_s + 0.22))
 
-        # 2) Tap-to-Advance 零惯性轮盘定位（严禁滑动英雄列表）
+    def _walk_small_bucket_by_title(
+        self,
+        name_zh: str,
+        *,
+        max_steps: int = MAX_BUCKET_WALK_STEPS,
+    ) -> tuple[bool, dict[str, Any]]:
+        """小桶 100% 召回兜底：单步点 (1100,335) 逐一居中并读 10ms 清晰左上角标题，零跳人零立绘干扰。"""
+        assert self.driver is not None
+        self.driver.refresh_frame()
+        prev_title = self._read_page_title()
+        ok0, sc0 = verify_hero_title(prev_title, name_zh)
+        if ok0:
+            return True, {"bucket_walk": True, "step": 0, "title_text": prev_title, "title_score": round(sc0, 3)}
+        seen_titles: set[str] = {prev_title} if prev_title else set()
+        same_streak = 0
+        w_step = 0.18 if self.tap_wait_s > 0 else 0.0
+
+        for step in range(1, max_steps + 1):
+            self._safe_tap(HERO_WHEEL_STEP_NEXT_XY, f"hero_bucket_walk:{name_zh}:s{step}", wait_s=w_step)
+            self.driver.refresh_frame()
+            ttl = self._read_page_title()
+            ok_t, sc_t = verify_hero_title(ttl, name_zh)
+            if ok_t:
+                return True, {
+                    "bucket_walk": True,
+                    "step": step,
+                    "title_text": ttl,
+                    "title_score": round(sc_t, 3),
+                }
+            if not ttl or ttl == prev_title:
+                same_streak += 1
+                if same_streak >= 2:
+                    break
+            else:
+                same_streak = 0
+                seen_titles.add(ttl)
+                prev_title = ttl
+        return False, {"bucket_walk_exhausted": True, "visited_count": len(seen_titles)}
+
+    def _select_hero_with_filter(self, task: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """零惯性 100% 召回选人：当前已选 -> 内置筛选+8行批量OCR -> 小桶逐行标题栏单步兜底 -> 全星级安全网。"""
+        assert self.driver is not None
+        attr = task.get("attribute")
+        role = task.get("role")
+        grade = task.get("grade")
+        name_zh = str(task.get("name_zh") or task.get("hero_name") or "")
+
+        if not self._ensure_on_hero_equip_tab():
+            return False, {"reason": "无法返回英雄装备页签"}
+
+        has_live_ui = callable(getattr(self.driver, "read_manage_btn_text", None))
+        if has_live_ui:
+            self.driver.refresh_frame()
+            cur_hdr0 = self._read_page_title()
+            ok0, sc0 = verify_hero_title(cur_hdr0, name_zh)
+            if ok0:
+                return True, {"page": 0, "already_selected": True, "title_text": cur_hdr0, "title_score": round(sc0, 3)}
+
+        # 1) 打开英雄页内置筛选抽屉并按 属性 + 职业 + 级别 精准过滤
+        self._apply_hero_filter_drawer(attr, role, grade)
+
+        # 2) 快速路径：Tap-to-Advance 固定 8 行批量 OCR（严禁滑动英雄列表）
         prev_sig: tuple[str, tuple[str, ...]] | None = None
         tol = int(HERO_FILTER_COORDS["hero_list_probe_tolerance_px"])
         probe_x = int(HERO_FILTER_COORDS["hero_list_probe_x"])
         probe_dy = int(HERO_FILTER_COORDS["hero_list_probe_y_offset"])
-        has_live_ui = callable(getattr(self.driver, "read_manage_btn_text", None))
+        advanced_pages = 0
 
         for page in range(MAX_HERO_LIST_PAGES):
             self.driver.refresh_frame()
             cur_hdr = self._read_page_title() if has_live_ui else ""
-            if has_live_ui and name_sim(cur_hdr, name_zh) >= 0.75:
-                return True, {"page": page, "title_text": cur_hdr, "matched_in_header": True}
+            if has_live_ui:
+                ok_h, sc_h = verify_hero_title(cur_hdr, name_zh)
+                if ok_h:
+                    return True, {"page": page, "title_text": cur_hdr, "matched_in_header": True, "title_score": round(sc_h, 3)}
 
             entries = self.driver.read_hero_list_entries()
             row_texts = tuple(str(e.get("text") or "").strip() for e in entries)
@@ -1905,7 +2017,7 @@ class EquipStateMachine:
                         ok_t, title_score = verify_hero_title(title_text, name_zh)
                         return ok_t
 
-                    ok_title = self._wait_until(_check_title, timeout_s=1.2, max_polls=15)
+                    ok_title = self._wait_until(_check_title, timeout_s=1.2, max_polls=20)
                 else:
                     self.driver.refresh_frame()
                     title_text = self.driver.read_hero_title_text()
@@ -1918,7 +2030,7 @@ class EquipStateMachine:
                         "title_score": round(title_score, 3),
                     }
 
-            # <=3 字短名盲区回退：探针点击未识别且已填充行并回读左上角标题
+            # <=3 字短名盲区探针（优先探测未识别行）
             if len(_clean_ocr_text(name_zh)) <= 3:
                 for ry in HERO_FILTER_COORDS["hero_list_probe_ys"]:
                     if any(abs(ry - iy) <= tol for iy in recognized_ys):
@@ -1958,11 +2070,27 @@ class EquipStateMachine:
                     break
             if adv_y is None:
                 break
+            advanced_pages += 1
             self._safe_tap(
                 (probe_x, adv_y),
                 f"hero_wheel_advance:p{page}:y{adv_y}",
                 wait_s=0.52 if self.tap_wait_s > 0 else 0.0,
             )
+
+        # 3) 100% 召回兜底：小桶内单步逐行点击 + 读清晰 10ms 左上角标题栏（先重套筛选回顶，绝不漏人）
+        if attr or role:
+            if advanced_pages > 0 or has_live_ui:
+                self._apply_hero_filter_drawer(attr, role, grade)
+            ok_walk, walk_meta = self._walk_small_bucket_by_title(name_zh)
+            if ok_walk:
+                return True, walk_meta
+            # 若带星级筛选未找到（如 5★/4★ 未升满或星级边际差异），放宽星级为 All 再单步兜底 1 次
+            if grade is not None:
+                self._apply_hero_filter_drawer(attr, role, None)
+                ok_walk2, walk_meta2 = self._walk_small_bucket_by_title(name_zh, max_steps=MAX_BUCKET_WALK_STEPS + 6)
+                if ok_walk2:
+                    walk_meta2["grade_relaxed"] = True
+                    return True, walk_meta2
 
         return False, {"reason": f"未在筛选列表找到并确认英雄「{name_zh}」"}
 

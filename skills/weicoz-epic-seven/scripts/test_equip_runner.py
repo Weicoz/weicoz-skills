@@ -597,6 +597,88 @@ class TestEquipRunner(unittest.TestCase):
         self.assertIn((415, 670), [xy for xy, _ in driver_fail.taps])
         self.assertNotIn((769, 529), [xy for xy, _ in driver_fail.taps])
 
+    def test_small_bucket_title_walk_recalls_garbled_list_ocr_and_aliases(self) -> None:
+        # 1) 验证标题校验别名与同音/单字误读容错
+        self.assertTrue(er.verify_hero_title("伯里安‧②", "伯里安")[0])
+        self.assertTrue(er.verify_hero_title("贝莉安", "伯里安")[0])
+        self.assertTrue(er.verify_hero_title("末日梦菲②", "末日萝菲")[0])
+        self.assertTrue(er.verify_hero_title("伯里女", "伯里安")[0])
+        self.assertFalse(er.verify_hero_title("赛娜②", "律荷")[0])
+
+        # 2) 右侧列表 OCR 全被暗色立绘干扰成 len>=2 乱码，触发小桶逐行单步点击 (1100,335) 读标题栏 100% 召回
+        weapon_ok = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
+        item_w = _make_item(
+            "aravi-w",
+            "Weapon",
+            "SpeedSet",
+            "Attack",
+            525,
+            [("Speed", 4), ("AttackPercent", 18), ("CriticalHitChancePercent", 12), ("CriticalHitDamagePercent", 7)],
+        )
+        task = {
+            "hero_id": "h-aravi",
+            "hero_name": "Apocalypse Ravi",
+            "name_zh": "末日萝菲",
+            "wave": "Wave2-T1",
+            "attribute": "dark",
+            "role": "warrior",
+            "grade": "6",
+            "changes": [er._normalize_target_item("Weapon", item_w)],
+        }
+        garbled_page = [
+            {"text": "暗影立绘乱码", "y": 263, "xy": (1100, 273), "mean": 75.0},
+            {"text": "暗影背景杂字", "y": 325, "xy": (1100, 335), "mean": 75.0},
+        ]
+        driver = FakeEquipDriver(
+            hero_entries_by_seq=[garbled_page, garbled_page],
+            hero_titles=["史瑞杰思?", "协调者卡威利（", "末日萝菲②"],
+            gear_cards=[weapon_ok],
+            confirm_texts=["更换装备"],
+            gold_texts=["619,695,945", "619,695,945"],
+        )
+        sm = er.EquipStateMachine(driver, [task], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        res = sm.run()
+        self.assertEqual(res["completed_count"], 1)
+        hm = res["completed"][0]["hero_match"]
+        self.assertTrue(hm.get("bucket_walk"))
+        self.assertEqual(hm.get("step"), 2)
+        walk_taps = [xy for xy, lb in driver.taps if lb.startswith("hero_bucket_walk:")]
+        self.assertEqual(walk_taps, [(1100, 335), (1100, 335)])
+
+    def test_enter_equip_manager_sort_settle_skips_false_dropdown(self) -> None:
+        self.assertEqual(er.HERO_FILTER_COORDS["manage_equip_btn"], (575, 665))
+
+        class LiveLikeDriver(FakeEquipDriver):
+            def __init__(self, page_titles: list[str], sort_texts: list[str]) -> None:
+                super().__init__()
+                self._pt = list(page_titles)
+                self._st = list(sort_texts)
+
+            def read_manage_btn_text(self) -> str:
+                return "推荐装备"
+
+            def read_page_title_text(self) -> str:
+                return self._pt.pop(0) if len(self._pt) > 1 else self._pt[0]
+
+            def read_sort_text(self) -> str:
+                return self._st.pop(0) if len(self._st) > 1 else self._st[0]
+
+        # 刚入管理装备时 sort_text 先为空串 '' 再淡入成 '装备分数' -> 等待稳定后跳过多余排序点击
+        d1 = LiveLikeDriver(["克劳乌②", "管理装备"], ["", "α", "装备分数"])
+        sm1 = er.EquipStateMachine(d1, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        self.assertTrue(sm1._enter_equip_manager())
+        labels1 = [lb for _, lb in d1.taps]
+        self.assertEqual(labels1, ["hero_manage_equip"])
+        self.assertNotIn("sort_dropdown_open", labels1)
+
+        # 若稳定后确实非装备分数（如 '强化等级'），则必须切回装备分数
+        d2 = LiveLikeDriver(["管理装备"], ["", "强化等级"])
+        sm2 = er.EquipStateMachine(d2, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        self.assertTrue(sm2._enter_equip_manager())
+        labels2 = [lb for _, lb in d2.taps]
+        self.assertIn("sort_dropdown_open", labels2)
+        self.assertIn("sort_by_score", labels2)
+
     def test_code_quality_and_hygiene(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
         for fname in ("equip_runner.py", "e7_cli.py", "test_equip_runner.py"):
