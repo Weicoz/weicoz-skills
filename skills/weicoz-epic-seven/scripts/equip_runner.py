@@ -22,11 +22,17 @@ import gear_eval as ge
 import reforge_runner as rf
 import regear_report as rr
 
-EQUIP_SCHEMA_VERSION: str = "1.0"
+EQUIP_SCHEMA_VERSION: str = "1.1"
 CHECKPOINT_SCHEMA_VERSION: str = "1.0"
 CONFIRM_BUTTON_REQUIRED_KEYWORD: str = "更换装备"
 CONFIRM_BUTTON_FORBIDDEN_KEYWORDS: tuple[str, ...] = ("出售", "萃取", "删除", "天空石")
 MAX_HERO_LIST_SWIPES: int = 3
+MAX_GRID_PAGES: int = 3
+MAX_GRID_CELLS: int = 30
+HERO_LIST_PROBE_YS: tuple[int, ...] = (263, 325, 387, 447, 507, 567, 145, 204)
+HERO_LIST_PROBE_X: int = 1100
+HERO_LIST_PROBE_Y_OFFSET: int = 10
+HERO_LIST_PROBE_TOLERANCE_PX: int = 22
 
 # 1280x720 国际服简中英雄页内置筛选抽屉实机标定坐标（Savior Adin 端到端金丝雀验证）
 HERO_FILTER_COORDS: dict[str, Any] = {
@@ -58,14 +64,21 @@ HERO_FILTER_COORDS: dict[str, Any] = {
         "4": (676, 390),
         "3": (743, 390),
     },
-    "hero_list_roi": (960, 120, 1265, 685),
+    "hero_list_roi": (970, 120, 1265, 635),
     "hero_list_rows": (
-        ((960, 145, 1265, 245), (1110, 195)),
-        ((960, 245, 1265, 345), (1110, 295)),
-        ((960, 345, 1265, 445), (1110, 395)),
-        ((960, 445, 1265, 545), (1110, 495)),
-        ((960, 545, 1265, 650), (1110, 595)),
+        ((970, 120, 1265, 180), (1100, 155)),
+        ((970, 180, 1265, 240), (1100, 214)),
+        ((970, 240, 1265, 300), (1100, 273)),
+        ((970, 300, 1265, 362), (1100, 335)),
+        ((970, 362, 1265, 422), (1100, 397)),
+        ((970, 422, 1265, 482), (1100, 457)),
+        ((970, 482, 1265, 542), (1100, 517)),
+        ((970, 542, 1265, 635), (1100, 577)),
     ),
+    "hero_list_probe_ys": HERO_LIST_PROBE_YS,
+    "hero_list_probe_x": HERO_LIST_PROBE_X,
+    "hero_list_probe_y_offset": HERO_LIST_PROBE_Y_OFFSET,
+    "hero_list_probe_tolerance_px": HERO_LIST_PROBE_TOLERANCE_PX,
     "hero_list_swipe_down": (1110, 580, 1110, 220, 350),
     "hero_title_roi": (55, 12, 360, 58),
     "equipment_tab": (42, 172),
@@ -95,7 +108,7 @@ EQUIP_SET_FILTER_COORDS: dict[str, tuple[int, int]] = {
     "TorrentSet": (528, 640),
 }
 
-# 1280x720 管理装备页主/副属性筛选弹层坐标（单击任意项自动关闭弹层）
+# 1280x720 管理装备页主/副属性筛选弹层坐标（实机验证不自动关闭，每次选中后必点安全空白区 (450,100) 关闭）
 EQUIP_STAT_FILTER_COORDS: dict[str, tuple[int, int]] = {
     "All": (697, 269),
     "HealthPercent": (1042, 269),
@@ -131,10 +144,12 @@ EQUIP_COORDS: dict[str, Any] = {
         "sub3": (1165, 166),
         "sub4": (1165, 213),
     },
-    "set_popup_close_safe": (300, 100),
+    "filter_popup_close_safe": (450, 100),
+    "set_popup_close_safe": (450, 100),
     "grid_xs": (780, 882, 984, 1086, 1188),
     "grid_ys": (310, 445, 580),
-    "gear_card_roi": (20, 140, 365, 680),
+    "grid_swipe_down": (984, 580, 984, 310, 350),
+    "gear_card_roi": (20, 215, 365, 560),
     "substat_rescan_roi": (220, 295, 360, 445),
     "reset_btn": (415, 670),
     "change_gear_btn": (1136, 670),
@@ -435,18 +450,80 @@ def _infer_hero_grade(
     return None
 
 
-def _normalize_target_item(slot: str, item: dict[str, Any]) -> dict[str, Any]:
-    main = item.get("main") if isinstance(item.get("main"), dict) else {}
-    main_type = str(main.get("type") or item.get("main_type") or "").strip()
-    main_val = main.get("value", item.get("main_value"))
-    subs_out: list[dict[str, Any]] = []
+def _safe_num(val: Any) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def order_substats_for_sub1(
+    item: dict[str, Any],
+    inventory_items: Iterable[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """按账号全量非保管箱同桶统计优化副属性顺序，选严格落后数最少的词条作 sub1（并列优先 Speed，再按数值降序）。"""
+    valid_subs: list[dict[str, Any]] = []
     for sub in item.get("substats") or ():
         if not isinstance(sub, dict):
             continue
         st = str(sub.get("type") or "").strip()
         if not st:
             continue
-        subs_out.append({"type": st, "value": sub.get("value"), "modified": bool(sub.get("modified", False))})
+        valid_subs.append({"type": st, "value": sub.get("value"), "modified": bool(sub.get("modified", False))})
+    if len(valid_subs) <= 1:
+        return valid_subs
+
+    gear = str(item.get("gear") or item.get("slot") or "").strip()
+    set_name = str(item.get("set") or "").strip()
+    main_obj = item.get("main") if isinstance(item.get("main"), dict) else {}
+    main_type = str(main_obj.get("type") or item.get("main_type") or "").strip()
+    sub_types = frozenset(s["type"] for s in valid_subs)
+
+    bucket_peers: list[dict[str, float]] = []
+    for it in inventory_items or ():
+        if not isinstance(it, dict) or ge.is_in_storage(it):
+            continue
+        it_gear = str(it.get("gear") or it.get("slot") or "").strip()
+        if it_gear != gear:
+            continue
+        if str(it.get("set") or "").strip() != set_name:
+            continue
+        it_main = it.get("main") if isinstance(it.get("main"), dict) else {}
+        it_main_type = str(it_main.get("type") or it.get("main_type") or "").strip()
+        if it_main_type != main_type:
+            continue
+        peer_map: dict[str, float] = {}
+        for ps in it.get("substats") or ():
+            if isinstance(ps, dict):
+                pst = str(ps.get("type") or "").strip()
+                if pst:
+                    peer_map[pst] = _safe_num(ps.get("value"))
+        if frozenset(peer_map.keys()) != sub_types:
+            continue
+        bucket_peers.append(peer_map)
+
+    ranked: list[tuple[tuple[int, int, float, int], dict[str, Any]]] = []
+    for idx, sub in enumerate(valid_subs):
+        st = sub["type"]
+        val = _safe_num(sub.get("value"))
+        strictly_ahead = sum(1 for pm in bucket_peers if pm.get(st, float("-inf")) > val)
+        key = (strictly_ahead, 0 if st == "Speed" else 1, -val, idx)
+        ranked.append((key, sub))
+    ranked.sort(key=lambda pair: pair[0])
+    return [sub for _, sub in ranked]
+
+
+def _normalize_target_item(
+    slot: str,
+    item: dict[str, Any],
+    inventory_items: Iterable[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    main = item.get("main") if isinstance(item.get("main"), dict) else {}
+    main_type = str(main.get("type") or item.get("main_type") or "").strip()
+    main_val = main.get("value", item.get("main_value"))
+    item_with_slot = dict(item)
+    item_with_slot.setdefault("gear", slot)
+    subs_out = order_substats_for_sub1(item_with_slot, inventory_items=inventory_items)
     return {
         "slot": slot,
         "id": str(item.get("id") or ""),
@@ -476,6 +553,7 @@ def build_equip_plan(
     merged_items.update(raw_items)
     merged_items.update(base_items)
     merged_items.update(plan_items)
+    non_storage_items = [it for it in merged_items.values() if not ge.is_in_storage(it)]
 
     _, base_heroes = rr._collect_hero_map(base_data)
     _, raw_heroes = rr._collect_hero_map(raw_data) if raw_data else ([], {})
@@ -516,7 +594,7 @@ def build_equip_plan(
             tgt_id = str(target_it.get("id") or "")
             if cur_id and tgt_id and cur_id == tgt_id:
                 continue
-            changes.append(_normalize_target_item(slot, target_it))
+            changes.append(_normalize_target_item(slot, target_it, inventory_items=non_storage_items))
         if not changes:
             continue
 
@@ -622,7 +700,7 @@ def verify_gear_card(
     *,
     rescan_text: str = "",
 ) -> dict[str, Any]:
-    """严格校验左侧装备详情卡 ROI (20,140,365,680) 的套装 + 主属性 + 全部副属性（支持 2x 重扫补全单位数）。"""
+    """严格校验左侧装备详情卡 ROI (20,215,365,560) 的套装 + 主属性 + 全部副属性（支持 2x 重扫补全单位数）。"""
     raw_card = str(card_text or "")
     compact_card = rf._compact_text(raw_card)
     raw_rescan = str(rescan_text or "")
@@ -1042,32 +1120,60 @@ class EquipStateMachine:
                         "title_text": title_text,
                         "title_score": round(title_score, 3),
                     }
+            # 短名盲区回退：遍历标准槽位行中 ±22px 内无已识别名字的行，点击 (1100, ry+10) 后回读左上角标题栏确认
+            recognized_ys = [
+                int(ent["xy"][1])
+                for ent in entries
+                if str(ent.get("text") or "").strip() and isinstance(ent.get("xy"), (list, tuple))
+            ]
+            tol = int(HERO_FILTER_COORDS["hero_list_probe_tolerance_px"])
+            probe_x = int(HERO_FILTER_COORDS["hero_list_probe_x"])
+            probe_dy = int(HERO_FILTER_COORDS["hero_list_probe_y_offset"])
+            for ry in HERO_FILTER_COORDS["hero_list_probe_ys"]:
+                if any(abs(y - ry) <= tol for y in recognized_ys):
+                    continue
+                self._safe_tap((probe_x, ry + probe_dy), f"hero_list_probe:{name_zh}:y{ry}", wait_s=0.5)
+                self.driver.refresh_frame()
+                title_text = self.driver.read_hero_title_text()
+                ok_title, title_score = verify_hero_title(title_text, name_zh)
+                if ok_title:
+                    self._safe_tap(HERO_FILTER_COORDS["equipment_tab"], "hero_equipment_tab", wait_s=0.4)
+                    self._safe_tap(HERO_FILTER_COORDS["manage_equip_btn"], "hero_manage_equip", wait_s=0.6)
+                    return True, {
+                        "page": page,
+                        "probe_fallback": True,
+                        "probe_y": ry,
+                        "title_text": title_text,
+                        "title_score": round(title_score, 3),
+                    }
             if page < MAX_HERO_LIST_SWIPES:
                 self._safe_swipe((swipe_sx, swipe_sy), (swipe_ex, swipe_ey), swipe_ms, "hero_list_swipe")
         return False, {"reason": f"未在筛选列表找到并确认英雄「{name_zh}」"}
 
     def _apply_slot_filters(self, item: dict[str, Any], *, set_sort: bool) -> None:
         slot = str(item["slot"])
+        close_safe = EQUIP_COORDS["filter_popup_close_safe"]
         self._safe_tap(EQUIP_COORDS["slot_tabs"][slot], f"slot_tab:{slot}", wait_s=0.35)
         if set_sort:
             self._safe_tap(EQUIP_COORDS["sort_dropdown"], "sort_dropdown_open", wait_s=0.35)
             self._safe_tap(EQUIP_COORDS["sort_by_score"], "sort_by_score", wait_s=0.35)
 
-        # 套装多选弹层：切换部位不重置套装，必须先点 All (179,166)，再点目标套装，最后点安全顶栏 (300,100) 关闭
+        # 套装多选弹层：切换部位不重置套装，必先点 All (179,166)，再点目标套装，再点安全空白区 (450,100) 关闭
         self._safe_tap(EQUIP_COORDS["filter_btns"]["set"], "filter_set_open", wait_s=0.35)
         self._safe_tap(EQUIP_SET_FILTER_COORDS["All"], "filter_set_all", wait_s=0.25)
         set_key = str(item.get("set") or "").strip()
         if set_key in EQUIP_SET_FILTER_COORDS:
             self._safe_tap(EQUIP_SET_FILTER_COORDS[set_key], f"filter_set:{set_key}", wait_s=0.25)
-        self._safe_tap(EQUIP_COORDS["set_popup_close_safe"], "filter_set_close", wait_s=0.35)
+        self._safe_tap(close_safe, "filter_set_close", wait_s=0.35)
 
-        # 主属性弹层（单击自动关闭）
+        # 主属性弹层：实机不自动关闭，选中后必点安全空白区 (450,100) 关闭
         main_type = str((item.get("main") or {}).get("type") or "").strip()
         self._safe_tap(EQUIP_COORDS["filter_btns"]["main"], "filter_main_open", wait_s=0.3)
         main_xy = EQUIP_STAT_FILTER_COORDS.get(main_type, EQUIP_STAT_FILTER_COORDS["All"])
-        self._safe_tap(main_xy, f"filter_main:{main_type or 'All'}", wait_s=0.3)
+        self._safe_tap(main_xy, f"filter_main:{main_type or 'All'}", wait_s=0.25)
+        self._safe_tap(close_safe, "filter_main_close", wait_s=0.3)
 
-        # 4 个副属性弹层（单击自动关闭；不足 4 条时清回 All）
+        # 4 个副属性弹层：实机不自动关闭，每选中 1 项必点安全空白区 (450,100) 关闭；不足 4 条时清回 All
         subs = [
             str(s.get("type") or "").strip()
             for s in (item.get("substats") or ())
@@ -1078,6 +1184,7 @@ class EquipStateMachine:
             st = subs[idx] if idx < len(subs) else ""
             sub_xy = EQUIP_STAT_FILTER_COORDS.get(st, EQUIP_STAT_FILTER_COORDS["All"])
             self._safe_tap(sub_xy, f"filter_{btn_key}:{st or 'All'}", wait_s=0.25)
+            self._safe_tap(close_safe, f"filter_{btn_key}_close", wait_s=0.25)
 
     def _find_and_select_slot_item(self, item: dict[str, Any], *, set_sort: bool) -> dict[str, Any]:
         assert self.driver is not None
@@ -1087,41 +1194,73 @@ class EquipStateMachine:
         last_verdict: dict[str, Any] = {}
         rescans_used = 0
         scanned = 0
+        swipe_sx, swipe_sy, swipe_ex, swipe_ey, swipe_ms = EQUIP_COORDS["grid_swipe_down"]
+        grid_ys = EQUIP_COORDS["grid_ys"]
+        seen_page_heads: set[str] = set()
 
-        for row_idx, y in enumerate(EQUIP_COORDS["grid_ys"]):
-            for col_idx, x in enumerate(EQUIP_COORDS["grid_xs"]):
-                scanned += 1
-                self._safe_tap((x, y), f"grid_cell:{item['slot']}:r{row_idx}c{col_idx}", wait_s=0.4)
-                self.driver.refresh_frame()
-                card_text = self.driver.read_gear_card_text()
-                verdict = verify_gear_card(card_text, item)
-                if not verdict["matched"] and verdict["needs_rescan"]:
-                    rescans_used += 1
-                    rescan_text = self.driver.rescan_substats_2x()
-                    verdict = verify_gear_card(card_text, item, rescan_text=rescan_text)
-                last_verdict = verdict
-                if verdict["matched"]:
-                    return {
-                        "matched": True,
-                        "slot": item["slot"],
-                        "item_id": item.get("id", ""),
-                        "cell": [x, y],
-                        "row": row_idx,
-                        "col": col_idx,
-                        "scanned": scanned,
-                        "rescans": rescans_used,
-                        "verdict": verdict,
-                    }
-                compact_cur = rf._compact_text(card_text)
-                if not compact_cur or (prev_card and compact_cur == prev_card):
-                    same_count += 1
-                    if same_count >= 2:
-                        break
-                else:
-                    same_count = 0
-                prev_card = compact_cur
-            if same_count >= 2:
+        for page_idx in range(MAX_GRID_PAGES):
+            if scanned >= MAX_GRID_CELLS:
                 break
+            page_rows = list(enumerate(grid_ys)) if page_idx == 0 else list(enumerate(grid_ys))[1:]
+            reached_end = False
+            first_card_of_page = ""
+
+            for row_idx, y in page_rows:
+                for col_idx, x in enumerate(EQUIP_COORDS["grid_xs"]):
+                    if scanned >= MAX_GRID_CELLS:
+                        reached_end = True
+                        break
+                    scanned += 1
+                    self._safe_tap((x, y), f"grid_cell:{item['slot']}:p{page_idx}r{row_idx}c{col_idx}", wait_s=0.4)
+                    self.driver.refresh_frame()
+                    card_text = self.driver.read_gear_card_text()
+                    verdict = verify_gear_card(card_text, item)
+                    if not verdict["matched"] and verdict["needs_rescan"]:
+                        rescans_used += 1
+                        rescan_text = self.driver.rescan_substats_2x()
+                        verdict = verify_gear_card(card_text, item, rescan_text=rescan_text)
+                    last_verdict = verdict
+                    if verdict["matched"]:
+                        return {
+                            "matched": True,
+                            "slot": item["slot"],
+                            "item_id": item.get("id", ""),
+                            "page": page_idx,
+                            "cell": [x, y],
+                            "row": row_idx,
+                            "col": col_idx,
+                            "scanned": scanned,
+                            "rescans": rescans_used,
+                            "verdict": verdict,
+                        }
+                    compact_cur = rf._compact_text(card_text)
+                    if not first_card_of_page and compact_cur:
+                        first_card_of_page = compact_cur
+                        if page_idx > 0 and first_card_of_page in seen_page_heads:
+                            reached_end = True
+                            break
+                    if not compact_cur or (prev_card and compact_cur == prev_card):
+                        same_count += 1
+                        if same_count >= 2:
+                            reached_end = True
+                            break
+                    else:
+                        same_count = 0
+                    prev_card = compact_cur
+                if reached_end:
+                    break
+
+            if first_card_of_page:
+                seen_page_heads.add(first_card_of_page)
+            if reached_end or scanned >= MAX_GRID_CELLS:
+                break
+            if page_idx + 1 < MAX_GRID_PAGES:
+                self._safe_swipe(
+                    (swipe_sx, swipe_sy),
+                    (swipe_ex, swipe_ey),
+                    swipe_ms,
+                    f"grid_swipe:{item['slot']}:p{page_idx + 1}",
+                )
 
         return {
             "matched": False,
