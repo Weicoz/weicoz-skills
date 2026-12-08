@@ -1,6 +1,6 @@
 {
   "_description": "weicoz-epic-seven 声明式多波次配装策略模板（零硬编码本机路径与个人账号；传给 e7_cli.py regear-plan --policy）",
-  "schema_version": "1.5",
+  "schema_version": "1.8",
   "title": "全员多波次配装透明审核方案",
   "exclude_storage": true,
   "forbid_autosave_overwrite": true,
@@ -159,11 +159,24 @@
     }
   },
   "blessing": {
+    "_note": "STOVE 官方公告 10773265 (2025-06-05) 与实证规则：实际仅 6 个祝福星座（5 属性 Boss 各 1 座 + 1 通用星座，每座 5 槽共 30 槽；通用星座可选跳过即 25 槽），噩梦仅需 2 级祝福 1600 分，祝福支持天空石重置（冷却 7 天）。启用前必须先实屏核对当季 6 座 30 槽的属性/职业/倍率图标后再填入 slots（未声明属性/职业将触发显式 WARN）。",
     "enabled": false,
-    "expected_slots": 60,
+    "expected_slots": 30,
+    "skip_universal": false,
+    "nightmare_min_es": 1600,
+    "reset_cooldown_days": 7,
     "max_item_gs": 71.9,
     "max_item_spd": 15,
-    "heroes": []
+    "slots": [
+      {
+        "constellation": "Aries",
+        "required_zodiac": "aries",
+        "required_attribute": "fire",
+        "required_role": "warrior",
+        "multiplier": 2,
+        "hero": ""
+      }
+    ]
   },
   "step6_mod_gems": {
     "enabled": true,

@@ -16,7 +16,7 @@ if SCRIPT_DIR not in sys.path:
 
 import gear_eval as ge
 
-REPORT_SCHEMA_VERSION: str = "1.5"
+REPORT_SCHEMA_VERSION: str = "1.8"
 DEFAULT_REPORT_TITLE: str = "《第七史诗》全员配装透明审核报告"
 MAX_HTML_BYTES: int = 512 * 1024
 
@@ -32,7 +32,13 @@ DEFAULT_ZERO_CRIT_MAX_CR: float = 35.0
 DEFAULT_AUTO_CRIT_MAX_CR: float = 40.0
 ZIO_TARGET_CR_MAX: float = 58.0
 CONSTELLATION_DPS_MIN_CR: float = 85.0
-DEFAULT_BLESSING_SLOTS: int = 60
+# STOVE 公告 10773265 (2025-06-05) 与最新实证：6 个祝福星座（5 属性 Boss 各 1 座 + 1 通用星座，每座 5 槽共 30 槽；通用星座可选跳过即 25 槽）
+DEFAULT_BLESSING_CONSTELLATION_COUNT: int = 6
+DEFAULT_BLESSING_SLOTS_PER_CONSTELLATION: int = 5
+DEFAULT_BLESSING_SLOTS: int = 30
+SKIP_UNIVERSAL_BLESSING_SLOTS: int = 25
+BLESSING_NIGHTMARE_MIN_ES: float = 1600.0
+BLESSING_RESET_COOLDOWN_DAYS: int = 7
 ABYSSAL_YUFINE_MIN_DEF: float = 2000.0
 ZIO_BONUS_CRIT: float = 50.0
 CORE_EHP_REGRESSION_RATIO: float = 0.15
@@ -163,6 +169,102 @@ _ELEMENT_ALIASES: dict[str, str] = {
     "暗": "dark",
     "暗系": "dark",
 }
+_ANY_CONSTRAINT_TOKENS: frozenset[str] = frozenset({"any", "all", "*", "不限", "任意", "无限制"})
+_HERO_CLASS_ALIASES: dict[str, str] = {
+    "warrior": "warrior",
+    "战士": "warrior",
+    "knight": "knight",
+    "骑士": "knight",
+    "assassin": "assassin",
+    "thief": "assassin",
+    "盗贼": "assassin",
+    "刺客": "assassin",
+    "ranger": "ranger",
+    "射手": "ranger",
+    "mage": "mage",
+    "魔导士": "mage",
+    "法师": "mage",
+    "manauser": "manauser",
+    "mana_user": "manauser",
+    "mana-user": "manauser",
+    "soulweaver": "manauser",
+    "soul_weaver": "manauser",
+    "soul-weaver": "manauser",
+    "soul weaver": "manauser",
+    "sw": "manauser",
+    "精灵师": "manauser",
+}
+_ZODIAC_ALIASES: dict[str, str] = {
+    "aries": "aries",
+    "ram": "aries",
+    "白羊座": "aries",
+    "白羊": "aries",
+    "牡羊座": "aries",
+    "牡羊": "aries",
+    "taurus": "taurus",
+    "bull": "taurus",
+    "金牛座": "taurus",
+    "金牛": "taurus",
+    "gemini": "gemini",
+    "twins": "gemini",
+    "双子座": "gemini",
+    "双子": "gemini",
+    "cancer": "cancer",
+    "crab": "cancer",
+    "巨蟹座": "cancer",
+    "巨蟹": "cancer",
+    "leo": "leo",
+    "lion": "leo",
+    "狮子座": "leo",
+    "狮子": "leo",
+    "virgo": "virgo",
+    "maiden": "virgo",
+    "处女座": "virgo",
+    "处女": "virgo",
+    "室女座": "virgo",
+    "室女": "virgo",
+    "libra": "libra",
+    "scales": "libra",
+    "天秤座": "libra",
+    "天秤": "libra",
+    "天平座": "libra",
+    "天平": "libra",
+    "scorpio": "scorpio",
+    "scorpion": "scorpio",
+    "scorpius": "scorpio",
+    "天蝎座": "scorpio",
+    "天蝎": "scorpio",
+    "sagittarius": "sagittarius",
+    "archer": "sagittarius",
+    "射手座": "sagittarius",
+    "射手": "sagittarius",
+    "人马座": "sagittarius",
+    "人马": "sagittarius",
+    "capricorn": "capricorn",
+    "capricornus": "capricorn",
+    "goat": "capricorn",
+    "摩羯座": "capricorn",
+    "摩羯": "capricorn",
+    "魔羯座": "capricorn",
+    "魔羯": "capricorn",
+    "山羊座": "capricorn",
+    "山羊": "capricorn",
+    "aquarius": "aquarius",
+    "waterbearer": "aquarius",
+    "water_bearer": "aquarius",
+    "water-bearer": "aquarius",
+    "water bearer": "aquarius",
+    "水瓶座": "aquarius",
+    "水瓶": "aquarius",
+    "宝瓶座": "aquarius",
+    "宝瓶": "aquarius",
+    "pisces": "pisces",
+    "fish": "pisces",
+    "fishes": "pisces",
+    "双鱼座": "pisces",
+    "双鱼": "pisces",
+}
+_CANONICAL_ZODIACS: frozenset[str] = frozenset(_ZODIAC_ALIASES.values())
 _TOT_GS_TEXT_RE = re.compile(
     r"(?:tot(?:al)?_?gs(?:_?delta)?|净总\s*GS|总\s*GS\s*差?)\s*[:=：]?\s*([+-]?\d+(?:\.\d+)?)",
     re.IGNORECASE,
@@ -834,26 +936,65 @@ def _normalize_element(raw: Any) -> str:
     return _ELEMENT_ALIASES.get(tok, tok)
 
 
-def _extract_herodata_elements(herodata: Any) -> dict[str, str]:
-    out: dict[str, str] = {}
+def _normalize_element_constraint(raw: Any) -> str:
+    tok = _norm_token(raw)
+    if not tok:
+        return ""
+    if tok in _ANY_CONSTRAINT_TOKENS:
+        return "any"
+    return _ELEMENT_ALIASES.get(tok, tok)
+
+
+def _normalize_hero_class(raw: Any) -> str:
+    tok = _norm_token(raw)
+    if not tok:
+        return ""
+    if tok in _ANY_CONSTRAINT_TOKENS:
+        return "any"
+    return _HERO_CLASS_ALIASES.get(tok, tok)
+
+
+def _normalize_zodiac(raw: Any) -> str:
+    tok = _norm_token(raw)
+    if not tok:
+        return ""
+    if tok in _ANY_CONSTRAINT_TOKENS:
+        return "any"
+    return _ZODIAC_ALIASES.get(tok, tok)
+
+
+def _extract_herodata_profiles(herodata: Any) -> dict[str, dict[str, str]]:
+    """从 Fribbels herodata 提取英雄的规范化属性/职业/星座档案（同时支持 dict 与 list 结构）。"""
+    out: dict[str, dict[str, str]] = {}
+
+    def _register(keys: Iterable[Any], meta: dict[str, Any]) -> None:
+        elem = _normalize_element(meta.get("attribute") or meta.get("element") or "")
+        role = _normalize_hero_class(meta.get("role") or meta.get("class") or meta.get("hero_class") or "")
+        zodiac = _normalize_zodiac(meta.get("zodiac") or meta.get("constellation") or meta.get("sign") or "")
+        if not (elem or role or zodiac):
+            return
+        prof = {"attribute": elem, "role": role, "zodiac": zodiac}
+        for key in keys:
+            kt = _norm_token(key)
+            if kt:
+                out[kt] = prof
+
     if isinstance(herodata, dict):
         for name, meta in herodata.items():
             if not isinstance(meta, dict):
                 continue
-            elem = _normalize_element(meta.get("attribute") or meta.get("element") or "")
-            if elem:
-                out[_norm_token(name)] = elem
-                if meta.get("name"):
-                    out[_norm_token(meta["name"])] = elem
+            _register((name, meta.get("name"), meta.get("code"), meta.get("id"), meta.get("_id")), meta)
     elif isinstance(herodata, list):
         for meta in herodata:
             if not isinstance(meta, dict):
                 continue
-            name = str(meta.get("name") or meta.get("id") or "").strip()
-            elem = _normalize_element(meta.get("attribute") or meta.get("element") or "")
-            if name and elem:
-                out[_norm_token(name)] = elem
+            _register((meta.get("name"), meta.get("code"), meta.get("id"), meta.get("_id")), meta)
     return out
+
+
+def _extract_herodata_elements(herodata: Any) -> dict[str, str]:
+    profiles = _extract_herodata_profiles(herodata)
+    return {k: v["attribute"] for k, v in profiles.items() if v.get("attribute")}
 
 
 def _parse_exemptions(
@@ -955,10 +1096,92 @@ def _extract_constellation_teams(constellations_data: Any) -> dict[str, list[dic
     return teams
 
 
+def _parse_blessing_slot_entry(
+    entry: Any,
+    *,
+    group_constellation: str = "",
+    group_zodiac: str = "",
+    group_attribute: str = "",
+    group_role: str = "",
+) -> dict[str, Any] | None:
+    if isinstance(entry, str):
+        h = entry.strip()
+        if not h:
+            return None
+        cname = group_constellation
+        zodiac_explicit = bool(group_zodiac)
+        req_zodiac = _normalize_zodiac(group_zodiac) if group_zodiac else ""
+        if not req_zodiac and cname:
+            norm_c = _normalize_zodiac(cname)
+            if norm_c in _CANONICAL_ZODIACS:
+                req_zodiac = norm_c
+        return {
+            "constellation": cname,
+            "hero": h,
+            "expected_es": None,
+            "multiplier": 1.0,
+            "required_zodiac": req_zodiac,
+            "zodiac_explicit": zodiac_explicit,
+            "required_attribute": _normalize_element_constraint(group_attribute),
+            "required_role": _normalize_hero_class(group_role),
+        }
+    if not isinstance(entry, dict):
+        return None
+    h = str(entry.get("hero") or entry.get("name") or "").strip()
+    if not h:
+        return None
+    cname = str(entry.get("constellation") or group_constellation or "").strip()
+    raw_zodiac = entry.get("required_zodiac")
+    if raw_zodiac is None or str(raw_zodiac).strip() == "":
+        raw_zodiac = entry.get("zodiac")
+    if (raw_zodiac is None or str(raw_zodiac).strip() == "") and group_zodiac:
+        raw_zodiac = group_zodiac
+    zodiac_explicit = bool(raw_zodiac is not None and str(raw_zodiac).strip() != "")
+    if zodiac_explicit:
+        req_zodiac = _normalize_zodiac(raw_zodiac)
+    else:
+        norm_c = _normalize_zodiac(cname) if cname else ""
+        req_zodiac = norm_c if norm_c in _CANONICAL_ZODIACS else ""
+    raw_attr = entry.get("required_attribute")
+    for k in ("attribute", "element", "required_element"):
+        if raw_attr is None or str(raw_attr).strip() == "":
+            raw_attr = entry.get(k)
+    if (raw_attr is None or str(raw_attr).strip() == "") and group_attribute:
+        raw_attr = group_attribute
+    raw_role = entry.get("required_role")
+    for k in ("role", "class", "required_class", "hero_class"):
+        if raw_role is None or str(raw_role).strip() == "":
+            raw_role = entry.get(k)
+    if (raw_role is None or str(raw_role).strip() == "") and group_role:
+        raw_role = group_role
+    exp_es = entry.get("expected_es")
+    if exp_es is None:
+        exp_es = entry.get("es")
+    raw_mult = entry.get("multiplier")
+    if raw_mult is None:
+        raw_mult = entry.get("score_multiplier")
+    mult = _safe_float(raw_mult, 1.0) if raw_mult is not None else 1.0
+    if mult <= 0.0:
+        mult = 1.0
+    return {
+        "constellation": cname,
+        "hero": h,
+        "expected_es": _safe_float(exp_es) if exp_es is not None else None,
+        "multiplier": mult,
+        "required_zodiac": req_zodiac,
+        "zodiac_explicit": zodiac_explicit,
+        "required_attribute": _normalize_element_constraint(raw_attr),
+        "required_role": _normalize_hero_class(raw_role),
+    }
+
+
 def _extract_blessing_slots(blessing_data: Any) -> tuple[list[dict[str, Any]], int, float | None]:
     if not isinstance(blessing_data, dict):
         return [], 0, None
-    expected_slots = _safe_int(blessing_data.get("expected_slots"), DEFAULT_BLESSING_SLOTS)
+    skip_universal = bool(blessing_data.get("skip_universal", False))
+    default_slots = SKIP_UNIVERSAL_BLESSING_SLOTS if skip_universal else DEFAULT_BLESSING_SLOTS
+    raw_expected = blessing_data.get("expected_slots")
+    expected_slots = _safe_int(raw_expected, default_slots) if raw_expected is not None else default_slots
     expected_total_es: float | None = None
     for tk in ("expected_total_es", "total_es"):
         if blessing_data.get(tk) is not None and not isinstance(blessing_data.get(tk), bool):
@@ -967,59 +1190,47 @@ def _extract_blessing_slots(blessing_data: Any) -> tuple[list[dict[str, Any]], i
     slots: list[dict[str, Any]] = []
     if isinstance(blessing_data.get("slots"), list):
         for entry in blessing_data["slots"]:
-            if isinstance(entry, str) and entry.strip():
-                slots.append({"constellation": "", "hero": entry.strip(), "expected_es": None})
-            elif isinstance(entry, dict):
-                h = str(entry.get("hero") or entry.get("name") or "").strip()
-                if h:
-                    exp_es = entry.get("expected_es")
-                    if exp_es is None:
-                        exp_es = entry.get("es")
-                    slots.append(
-                        {
-                            "constellation": str(entry.get("constellation") or ""),
-                            "hero": h,
-                            "expected_es": _safe_float(exp_es) if exp_es is not None else None,
-                        }
-                    )
+            parsed = _parse_blessing_slot_entry(entry)
+            if parsed is not None:
+                slots.append(parsed)
     elif isinstance(blessing_data.get("constellations"), list):
         for c_entry in blessing_data["constellations"]:
             if not isinstance(c_entry, dict):
                 continue
-            cname = str(c_entry.get("name") or c_entry.get("constellation") or "")
-            for h_entry in c_entry.get("heroes") or ():
-                if isinstance(h_entry, str) and h_entry.strip():
-                    slots.append({"constellation": cname, "hero": h_entry.strip(), "expected_es": None})
-                elif isinstance(h_entry, dict):
-                    h = str(h_entry.get("hero") or h_entry.get("name") or "").strip()
-                    if h:
-                        exp_es = h_entry.get("expected_es")
-                        if exp_es is None:
-                            exp_es = h_entry.get("es")
-                        slots.append(
-                            {
-                                "constellation": cname,
-                                "hero": h,
-                                "expected_es": _safe_float(exp_es) if exp_es is not None else None,
-                            }
-                        )
+            if c_entry.get("skip") or (skip_universal and c_entry.get("universal")):
+                continue
+            cname = str(c_entry.get("name") or c_entry.get("constellation") or "").strip()
+            g_zodiac = str(c_entry.get("required_zodiac") or c_entry.get("zodiac") or "").strip()
+            g_attr = str(
+                c_entry.get("required_attribute")
+                or c_entry.get("attribute")
+                or c_entry.get("element")
+                or c_entry.get("required_element")
+                or ""
+            ).strip()
+            g_role = str(
+                c_entry.get("required_role")
+                or c_entry.get("role")
+                or c_entry.get("class")
+                or c_entry.get("required_class")
+                or ""
+            ).strip()
+            group_entries = c_entry.get("slots") if isinstance(c_entry.get("slots"), list) else (c_entry.get("heroes") or ())
+            for h_entry in group_entries:
+                parsed = _parse_blessing_slot_entry(
+                    h_entry,
+                    group_constellation=cname,
+                    group_zodiac=g_zodiac,
+                    group_attribute=g_attr,
+                    group_role=g_role,
+                )
+                if parsed is not None:
+                    slots.append(parsed)
     elif isinstance(blessing_data.get("heroes"), list):
         for h_entry in blessing_data["heroes"]:
-            if isinstance(h_entry, str) and h_entry.strip():
-                slots.append({"constellation": "", "hero": h_entry.strip(), "expected_es": None})
-            elif isinstance(h_entry, dict):
-                h = str(h_entry.get("hero") or h_entry.get("name") or "").strip()
-                if h:
-                    exp_es = h_entry.get("expected_es")
-                    if exp_es is None:
-                        exp_es = h_entry.get("es")
-                    slots.append(
-                        {
-                            "constellation": str(h_entry.get("constellation") or ""),
-                            "hero": h,
-                            "expected_es": _safe_float(exp_es) if exp_es is not None else None,
-                        }
-                    )
+            parsed = _parse_blessing_slot_entry(h_entry)
+            if parsed is not None:
+                slots.append(parsed)
     return slots, expected_slots, expected_total_es
 
 
@@ -1979,32 +2190,46 @@ def audit_regear_plan(
                             )
                         )
 
-    # Check 12: 12 星座祝福 60 槽机械校验（60/60 实穿 6/6、0 重复、0 与作战队冲突、逐槽重算 ES 0 偏差）
+    # Check 12: 星座的祝福（STOVE 10773265：6 座×5 槽=30 槽，通用星座可选跳过；逐槽星座/属性/职业硬校验 + 6/6 实穿 + 0 重复 + 0 冲突 + 倍率加权 ES 重算）
     blessing_slots, expected_blessing_slots, expected_blessing_total_es = _extract_blessing_slots(blessing_data)
     blessing_hero_tokens: set[str] = set()
     blessing_audit: dict[str, Any] = {
         "enabled": bool(blessing_data),
         "slot_count": len(blessing_slots),
         "expected_slots": expected_blessing_slots if blessing_data else 0,
+        "nightmare_min_es": BLESSING_NIGHTMARE_MIN_ES,
         "recalculated_total_es": 0.0,
+        "recalculated_raw_total_es": 0.0,
+        "per_constellation_es": {},
+        "unverified_constraint_count": 0,
         "per_slot": [],
     }
     if isinstance(blessing_data, dict):
+        hd_profiles = _extract_herodata_profiles(effective_herodata)
         if len(blessing_slots) != expected_blessing_slots:
             p0.append(
                 _make_finding(
                     "P0",
                     "BLESSING_SLOT_COUNT_MISMATCH",
-                    f"12 星座祝福槽位数为 {len(blessing_slots)}/{expected_blessing_slots}，未满编",
+                    f"星座祝福（6 座 30 槽制）槽位数为 {len(blessing_slots)}/{expected_blessing_slots}，未满编",
                     details={"slot_count": len(blessing_slots), "expected_slots": expected_blessing_slots},
                 )
             )
         seen_blessing_heroes: set[str] = set()
         recalc_total = 0.0
+        recalc_raw_total = 0.0
+        per_const_es: dict[str, float] = {}
+        unverified_count = 0
+        warned_missing_herodata = False
         for bslot in blessing_slots:
             h_ref = bslot["hero"]
             h_tok = _norm_token(h_ref)
             cname = bslot["constellation"]
+            req_zodiac = bslot["required_zodiac"]
+            zodiac_explicit = bool(bslot.get("zodiac_explicit", False))
+            req_attr = bslot["required_attribute"]
+            req_role = bslot["required_role"]
+            mult = _safe_float(bslot.get("multiplier"), 1.0)
             ph_obj = plan_hero_by_key.get(h_tok)
             h_zh = _resolve_hero_zh(ph_obj or {"name": h_ref}, _lookup_hero_entry({"name": h_ref}, rat_map), zh_map)
             canon_tok = _norm_token(ph_obj.get("id") or ph_obj.get("name")) if ph_obj else h_tok
@@ -2016,7 +2241,7 @@ def audit_regear_plan(
                     _make_finding(
                         "P0",
                         "BLESSING_DUPLICATE_HERO",
-                        f"12 星座祝福槽出现重复英雄 {h_zh}({h_ref})",
+                        f"星座祝福槽出现重复英雄 {h_zh}({h_ref})",
                         hero=h_ref,
                         hero_zh=h_zh,
                         details={"constellation": cname},
@@ -2029,19 +2254,177 @@ def audit_regear_plan(
                     _make_finding(
                         "P0",
                         "BLESSING_CONSTELLATION_CONFLICT",
-                        f"12 星座祝福英雄 {h_zh}({h_ref}) 与 5 系星座作战队冲突",
+                        f"星座祝福英雄 {h_zh}({h_ref}) 与 5 系星座作战队冲突",
                         hero=h_ref,
                         hero_zh=h_zh,
                         details={"constellation": cname},
                     )
                 )
 
+            # 逐槽属性/职业声明完整度提醒：未声明属性或职业限制时显式 WARN
+            missing_dims: list[str] = []
+            missing_keys: list[str] = []
+            if not req_attr:
+                missing_dims.append("属性(required_attribute)")
+                missing_keys.append("required_attribute")
+            if not req_role:
+                missing_dims.append("职业(required_role)")
+                missing_keys.append("required_role")
+            if missing_dims:
+                unverified_count += 1
+                p2.append(
+                    _make_finding(
+                        "P2",
+                        "BLESSING_SLOT_CONSTRAINT_UNDECLARED",
+                        f"WARN：星座祝福槽 {cname or '#'}/{h_zh}({h_ref}) 未声明{'/'.join(missing_dims)}限制，"
+                        "须先实屏核验当季 6 座 30 槽属性与职业图标再填槽",
+                        hero=h_ref,
+                        hero_zh=h_zh,
+                        details={
+                            "constellation": cname,
+                            "missing_constraints": missing_keys,
+                            "requires_screen_verification": True,
+                        },
+                    )
+                )
+
+            # 结合 herodata 严格校验英雄真实星座 / 属性 / 职业（任一不符报 P0 阻断）
+            hero_prof: dict[str, str] = {}
+            if hd_profiles:
+                lookup_keys = [h_tok, canon_tok]
+                if ph_obj:
+                    lookup_keys.extend(
+                        [
+                            _norm_token(ph_obj.get("name")),
+                            _norm_token(ph_obj.get("code")),
+                            _norm_token(ph_obj.get("id")),
+                        ]
+                    )
+                for lk in lookup_keys:
+                    if lk and lk in hd_profiles:
+                        hero_prof = hd_profiles[lk]
+                        break
+            elif ph_obj:
+                inline_attr = _normalize_element(ph_obj.get("attribute") or ph_obj.get("element") or "")
+                inline_role = _normalize_hero_class(ph_obj.get("role") or ph_obj.get("class") or ph_obj.get("hero_class") or "")
+                inline_zodiac = _normalize_zodiac(ph_obj.get("zodiac") or ph_obj.get("constellation") or "")
+                if inline_attr or inline_role or inline_zodiac:
+                    hero_prof = {"attribute": inline_attr, "role": inline_role, "zodiac": inline_zodiac}
+
+            has_any_declared_constraint = (
+                (bool(req_zodiac) and req_zodiac != "any")
+                or (bool(req_attr) and req_attr != "any")
+                or (bool(req_role) and req_role != "any")
+            )
+            if has_any_declared_constraint and not hd_profiles and not hero_prof and not warned_missing_herodata:
+                warned_missing_herodata = True
+                p2.append(
+                    _make_finding(
+                        "P2",
+                        "BLESSING_HERODATA_MISSING",
+                        "WARN：未提供 herodata.json，无法对星座祝福槽声明的星座/属性/职业限制执行英雄元数据硬校验，请传入 --herodata",
+                        details={"slot_count": len(blessing_slots)},
+                    )
+                )
+
+            if req_zodiac and req_zodiac != "any" and (hd_profiles or hero_prof):
+                actual_zodiac = hero_prof.get("zodiac", "")
+                if actual_zodiac and actual_zodiac != req_zodiac:
+                    p0.append(
+                        _make_finding(
+                            "P0",
+                            "BLESSING_ZODIAC_MISMATCH",
+                            f"星座祝福槽 {cname or req_zodiac} 英雄 {h_zh}({h_ref}) 星座不符："
+                            f"槽位要求 {req_zodiac}，实际为 {actual_zodiac}",
+                            hero=h_ref,
+                            hero_zh=h_zh,
+                            details={
+                                "constellation": cname,
+                                "required_zodiac": req_zodiac,
+                                "actual_zodiac": actual_zodiac,
+                            },
+                        )
+                    )
+                elif not actual_zodiac:
+                    sev_z = "P1" if zodiac_explicit else "P2"
+                    target_list = p1 if zodiac_explicit else p2
+                    target_list.append(
+                        _make_finding(
+                            sev_z,
+                            "BLESSING_HERO_UNKNOWN_CONSTRAINT",
+                            f"星座祝福槽 {cname or req_zodiac} 英雄 {h_zh}({h_ref}) 在 herodata 中缺少星座(zodiac)元数据，无法确认是否满足 {req_zodiac}",
+                            hero=h_ref,
+                            hero_zh=h_zh,
+                            details={"constellation": cname, "constraint": "zodiac", "required_zodiac": req_zodiac},
+                        )
+                    )
+
+            if req_attr and req_attr != "any" and (hd_profiles or hero_prof):
+                actual_attr = hero_prof.get("attribute", "")
+                if actual_attr and actual_attr != req_attr:
+                    p0.append(
+                        _make_finding(
+                            "P0",
+                            "BLESSING_ATTRIBUTE_MISMATCH",
+                            f"星座祝福槽 {cname or req_zodiac} 英雄 {h_zh}({h_ref}) 属性不符："
+                            f"槽位要求 {req_attr}，实际为 {actual_attr}",
+                            hero=h_ref,
+                            hero_zh=h_zh,
+                            details={
+                                "constellation": cname,
+                                "required_attribute": req_attr,
+                                "actual_attribute": actual_attr,
+                            },
+                        )
+                    )
+                elif not actual_attr:
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "BLESSING_HERO_UNKNOWN_CONSTRAINT",
+                            f"星座祝福槽 {cname or req_zodiac} 英雄 {h_zh}({h_ref}) 在 herodata 中缺少属性(attribute)元数据，无法确认是否满足 {req_attr}",
+                            hero=h_ref,
+                            hero_zh=h_zh,
+                            details={"constellation": cname, "constraint": "attribute", "required_attribute": req_attr},
+                        )
+                    )
+
+            if req_role and req_role != "any" and (hd_profiles or hero_prof):
+                actual_role = hero_prof.get("role", "")
+                if actual_role and actual_role != req_role:
+                    p0.append(
+                        _make_finding(
+                            "P0",
+                            "BLESSING_ROLE_MISMATCH",
+                            f"星座祝福槽 {cname or req_zodiac} 英雄 {h_zh}({h_ref}) 职业不符："
+                            f"槽位要求 {req_role}，实际为 {actual_role}",
+                            hero=h_ref,
+                            hero_zh=h_zh,
+                            details={
+                                "constellation": cname,
+                                "required_role": req_role,
+                                "actual_role": actual_role,
+                            },
+                        )
+                    )
+                elif not actual_role:
+                    p1.append(
+                        _make_finding(
+                            "P1",
+                            "BLESSING_HERO_UNKNOWN_CONSTRAINT",
+                            f"星座祝福槽 {cname or req_zodiac} 英雄 {h_zh}({h_ref}) 在 herodata 中缺少职业(role)元数据，无法确认是否满足 {req_role}",
+                            hero=h_ref,
+                            hero_zh=h_zh,
+                            details={"constellation": cname, "constraint": "role", "required_role": req_role},
+                        )
+                    )
+
             if ph_obj is None:
                 p0.append(
                     _make_finding(
                         "P0",
                         "BLESSING_HERO_INCOMPLETE_GEAR",
-                        f"12 星座祝福英雄 {h_zh}({h_ref}) 缺失于方案中（未穿 6/6）",
+                        f"星座祝福英雄 {h_zh}({h_ref}) 缺失于方案中（未穿 6/6）",
                         hero=h_ref,
                         hero_zh=h_zh,
                         details={"constellation": cname, "equipped_count": 0},
@@ -2055,35 +2438,57 @@ def audit_regear_plan(
                     _make_finding(
                         "P0",
                         "BLESSING_HERO_INCOMPLETE_GEAR",
-                        f"12 星座祝福英雄 {h_zh} 仅穿戴 {len(peq)}/6 件装备（须 6/6 实穿）",
+                        f"星座祝福英雄 {h_zh} 仅穿戴 {len(peq)}/6 件装备（须 6/6 实穿）",
                         hero=str(ph_obj.get("name") or h_ref),
                         hero_zh=h_zh,
                         details={"constellation": cname, "equipped_count": len(peq)},
                     )
                 )
-            slot_es = round(sum(ge.est_ingame_es(it, rules=rules) for it in peq.values()), 1)
+            raw_es = round(sum(ge.est_ingame_es(it, rules=rules) for it in peq.values()), 1)
+            slot_es = round(raw_es * mult, 1)
+            recalc_raw_total = round(recalc_raw_total + raw_es, 1)
             recalc_total = round(recalc_total + slot_es, 1)
+            c_key = cname or req_zodiac or "unknown"
+            per_const_es[c_key] = round(per_const_es.get(c_key, 0.0) + slot_es, 1)
             blessing_audit["per_slot"].append(
-                {"constellation": cname, "hero": str(ph_obj.get("name") or h_ref), "hero_zh": h_zh, "es": slot_es}
+                {
+                    "constellation": cname,
+                    "required_zodiac": req_zodiac,
+                    "required_attribute": req_attr,
+                    "required_role": req_role,
+                    "multiplier": mult,
+                    "hero": str(ph_obj.get("name") or h_ref),
+                    "hero_zh": h_zh,
+                    "raw_es": raw_es,
+                    "es": slot_es,
+                }
             )
             if bslot["expected_es"] is not None and abs(slot_es - bslot["expected_es"]) > 0.5:
                 p1.append(
                     _make_finding(
                         "P1",
                         "BLESSING_ES_DRIFT",
-                        f"祝福槽 {cname}/{h_zh} 实算 ES={slot_es:.1f} 与声明 ES={bslot['expected_es']:.1f} 存在偏差",
+                        f"祝福槽 {cname}/{h_zh} 实算 ES={slot_es:.1f}（倍率×{mult:g}）与声明 ES={bslot['expected_es']:.1f} 存在偏差",
                         hero=str(ph_obj.get("name") or h_ref),
                         hero_zh=h_zh,
-                        details={"actual_es": slot_es, "expected_es": bslot["expected_es"]},
+                        details={
+                            "actual_es": slot_es,
+                            "raw_es": raw_es,
+                            "multiplier": mult,
+                            "expected_es": bslot["expected_es"],
+                        },
                     )
                 )
         blessing_audit["recalculated_total_es"] = recalc_total
+        blessing_audit["recalculated_raw_total_es"] = recalc_raw_total
+        blessing_audit["per_constellation_es"] = per_const_es
+        blessing_audit["unverified_constraint_count"] = unverified_count
         if expected_blessing_total_es is not None and abs(recalc_total - expected_blessing_total_es) > 0.5:
             p1.append(
                 _make_finding(
                     "P1",
                     "BLESSING_ES_DRIFT",
-                    f"12 星座祝福总分实算 {recalc_total:.1f} 与声明总分 {expected_blessing_total_es:.1f} 存在偏差",
+                    f"星座祝福总分实算 {recalc_total:.1f} 与声明总分 {expected_blessing_total_es:.1f} 存在偏差",
                     details={"actual_total_es": recalc_total, "expected_total_es": expected_blessing_total_es},
                 )
             )

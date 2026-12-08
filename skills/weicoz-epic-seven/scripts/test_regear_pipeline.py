@@ -78,6 +78,9 @@ class TestRegearPipelineAndCaptureIntegrity(unittest.TestCase):
             tpl = json.load(fh)
         val = rp.validate_policy(tpl)
         self.assertTrue(val["ok"], val["errors"])
+        self.assertEqual(tpl["blessing"]["expected_slots"], 30)
+        self.assertEqual(tpl["blessing"]["nightmare_min_es"], 1600)
+        self.assertEqual(tpl["blessing"]["reset_cooldown_days"], 7)
 
         with tempfile.TemporaryDirectory() as td:
             bad_out = os.path.join(td, "autosave.json")
@@ -211,6 +214,181 @@ class TestRegearPipelineAndCaptureIntegrity(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(json.loads(proc.stdout)["mode"], "dry-run")
+
+    def test_phase_b_blessing_30_slot_auto_selection_constraints_and_multiplier(self) -> None:
+        # 1) 策略校验：非法倍率阻断、缺属性/职业给实屏核验 WARN、skip_universal 默认 25 槽
+        bad_pol = {
+            "waves": [{"wave": 1, "heroes": [{"name": "Straze"}]}],
+            "blessing": {
+                "enabled": True,
+                "expected_slots": 1,
+                "slots": [
+                    {
+                        "constellation": "Aries",
+                        "required_attribute": "fire",
+                        "required_role": "warrior",
+                        "multiplier": 3,
+                    }
+                ],
+            },
+        }
+        bad_chk = rp.validate_policy(bad_pol)
+        self.assertFalse(bad_chk["ok"])
+        self.assertTrue(any("multiplier" in e for e in bad_chk["errors"]))
+
+        warn_pol = {
+            "waves": [{"wave": 1, "heroes": [{"name": "Straze"}]}],
+            "blessing": {
+                "enabled": True,
+                "skip_universal": True,
+                "constellations": [
+                    {"constellation": "Aries", "slots": [{"hero": "Abigail"}]},
+                    {"constellation": "Leo", "universal": True, "slots": [{"hero": "Alexa"}]},
+                ],
+            },
+        }
+        warn_chk = rp.validate_policy(warn_pol)
+        self.assertTrue(warn_chk["ok"], warn_chk["errors"])
+        self.assertEqual(warn_chk["summary"]["blessing_expected_slots"], 25)
+        self.assertEqual(warn_chk["summary"]["blessing_slot_count"], 1)
+        self.assertTrue(any("实屏核验" in w for w in warn_chk["warnings"]))
+
+        # 2) Phase B 槽位级 constellation/required_attribute/required_role/multiplier(1或2) 自动选人填槽
+        eq_wave1 = _full_6("w1-straze", spd=12)
+        eq_high_es = _full_6("bag-high", set_name="SpeedSet", spd=14)
+        eq_mid_es = _full_6("bag-mid", set_name="HealthSet", spd=10)
+        eq_low_es = _full_6("bag-low", set_name="HitSet", spd=6)
+        all_items = (
+            list(eq_wave1.values())
+            + list(eq_high_es.values())
+            + list(eq_mid_es.values())
+            + list(eq_low_es.values())
+        )
+        base_data = {
+            "heroes": [
+                {"id": "h-str", "name": "Straze", "atk": 4000, "hp": 11000, "def": 900, "spd": 220, "cr": 100, "cd": 280, "equipment": eq_wave1},
+                {"id": "h-abi", "name": "Abigail", "equipment": {}},
+                {"id": "h-ara", "name": "Aramintha", "equipment": {}},
+                {"id": "h-amid", "name": "Amid", "equipment": {}},
+                {"id": "h-alex", "name": "Alexa", "equipment": {}},
+            ],
+            "items": all_items,
+        }
+        herodata = {
+            "Straze": {"attribute": "dark", "role": "warrior", "zodiac": "ram", "rarity": 5},
+            "Abigail": {"attribute": "fire", "role": "warrior", "zodiac": "ram", "rarity": 5},
+            "Aramintha": {"attribute": "fire", "role": "mage", "zodiac": "twins", "rarity": 5},
+            "Amid": {"attribute": "ice", "role": "manauser", "zodiac": "bull", "rarity": 5},
+            "Alexa": {"attribute": "ice", "role": "assassin", "zodiac": "lion", "rarity": 3},
+        }
+        policy = {
+            "title": "6 座 30 槽 Phase B 自动选人测试",
+            "exclude_storage": True,
+            "pve_protected": ["Sigret"],
+            "waves": [
+                {
+                    "wave": 1,
+                    "heroes": [
+                        {
+                            "name": "Straze",
+                            "tier": "T0",
+                            "role": "atk_dps",
+                            "prefer_original_if_untouched": True,
+                        }
+                    ],
+                }
+            ],
+            "blessing": {
+                "enabled": True,
+                "expected_slots": 3,
+                "max_item_gs": 71.9,
+                "max_item_spd": 15,
+                "slots": [
+                    {
+                        "constellation": "Gemini",
+                        "required_attribute": "fire",
+                        "required_role": "mage",
+                        "multiplier": 1,
+                    },
+                    {
+                        "constellation": "Aries",
+                        "required_attribute": "fire",
+                        "required_role": "warrior",
+                        "multiplier": 2,
+                    },
+                    {
+                        "constellation": "Taurus",
+                        "required_attribute": "ice",
+                        "required_role": "soulweaver",
+                        "multiplier": 2,
+                    },
+                ],
+            },
+        }
+        res = rp.run_regear_pipeline(base_data, policy, raw_data=base_data, herodata=herodata, dry_run=False)
+        self.assertTrue(res["ok"], (res["audit"]["p0"], res["audit"]["p1"]))
+        self.assertEqual(res["verdict"], "PASS")
+        self.assertNotIn("BLESSING_SLOT_CONSTRAINT_UNDECLARED", {f["code"] for f in res["audit"]["p2"]})
+
+        b_slots = res["blessing"]["slots"]
+        self.assertEqual(len(b_slots), 3)
+        self.assertEqual(b_slots[0]["hero"], "Aramintha")
+        self.assertEqual(b_slots[1]["hero"], "Abigail")
+        self.assertEqual(b_slots[2]["hero"], "Amid")
+        self.assertTrue(all(s["auto_selected"] for s in b_slots))
+        # 2× 槽优先分配高 ES 剩余件，且 expected_es = 2 * raw_es
+        self.assertGreaterEqual(b_slots[1]["raw_es"], b_slots[0]["raw_es"])
+        self.assertGreaterEqual(b_slots[2]["raw_es"], b_slots[0]["raw_es"])
+        self.assertEqual(b_slots[1]["expected_es"], round(b_slots[1]["raw_es"] * 2.0, 1))
+        self.assertEqual(b_slots[0]["expected_es"], b_slots[0]["raw_es"])
+        self.assertEqual(res["blessing"]["unfilled_slots"], [])
+        self.assertIn("Aries", res["blessing"]["per_constellation_es"])
+
+        # 3) 显式指定不符槽位约束的英雄时 Fail-Closed 抛出 BLESSING_SLOT_CONSTRAINT_MISMATCH
+        bad_pin_cfg = {
+            "expected_slots": 1,
+            "slots": [
+                {
+                    "constellation": "Aries",
+                    "required_attribute": "fire",
+                    "required_role": "warrior",
+                    "multiplier": 2,
+                    "hero": "Alexa",
+                }
+            ],
+        }
+        with self.assertRaises(rp.RegearPipelineError) as ctx:
+            rp.fill_blessing_slots(
+                {"heroes": list(base_data["heroes"]), "items": list(all_items)},
+                list(eq_high_es.values()),
+                bad_pin_cfg,
+                set(),
+                herodata=herodata,
+            )
+        self.assertEqual(ctx.exception.code, "BLESSING_SLOT_CONSTRAINT_MISMATCH")
+
+        # 4) 无候选英雄匹配约束时记入 unfilled_slots
+        unfilled_cfg = {
+            "expected_slots": 1,
+            "slots": [
+                {
+                    "constellation": "Pisces",
+                    "required_attribute": "light",
+                    "required_role": "knight",
+                    "multiplier": 1,
+                }
+            ],
+        }
+        unfilled_res = rp.fill_blessing_slots(
+            {"heroes": list(base_data["heroes"]), "items": list(all_items)},
+            list(eq_high_es.values()),
+            unfilled_cfg,
+            set(),
+            herodata=herodata,
+        )
+        self.assertEqual(len(unfilled_res["slots"]), 0)
+        self.assertEqual(len(unfilled_res["unfilled_slots"]), 1)
+        self.assertEqual(unfilled_res["unfilled_slots"][0]["reason"], "NO_ELIGIBLE_HERO")
 
     def test_capture_pktmon_integrity_gates_and_cli_args(self) -> None:
         # 1) 0 英雄残包被 --min-heroes 拦截

@@ -1,6 +1,6 @@
 ---
 name: weicoz-epic-seven
-version: 1.7.0
+version: 1.8.0
 description: >-
   《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、14 项机械硬门禁审核、全自动零金币换装与 AES/Fribbels 统一驱动入口：
   以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持 pktmon 代理兼容抓包与完整性门禁、
@@ -9,7 +9,7 @@ description: >-
   用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸、多波次配装编排、透明审核确认与实机全自动换装。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.7.0）
+# 《第七史诗》统一操作与配装决策 SOP（v1.8.0）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 
@@ -25,8 +25,8 @@ description: >-
 | 全中文账号体检与重铸清单 | `scripts/e7_cli.py analyze` | 全简体中文英雄/套装诊断、一速上限、闲置极品与统一口径重铸清单（`estimate_reforged_lv90` + `AccountProfile` 零差异对齐 Fribbels），划出 PvE 保护名单 |
 | `+0~+15` 强化止损与 K1–K8 保底 | `scripts/e7_cli.py eval` | 批量复用 `evaluate_batch()`（位掩码 + 查表 O(1) 协同匹配）与 `AccountProfile` 校准、Lv85+15 重铸后评估、变换石潜能与稀缺保护，或 `--single [--stage early\|mid_late\|endgame]` 单件评估；细则见 `references/enhance-rules.md` |
 | 属性变换石潜能与 Top 改词条清单 | `scripts/e7_cli.py mod` | 区分 Lv90 重铸档与 Lv88/Lv85 未重铸档（均值 0.50、1–6 跳），严守禁洗速度、套装核心定位、扣源词条净收益门槛、已改装重洗门槛与 **库存预留底线 `min_reserve`**（默认留 2、速度留 3，严禁清零），联动 `fribbels_optimize(use_substat_mods=True)` |
-| 声明式多波次配装编排器 | `scripts/e7_cli.py regear-plan` + `scripts/regear_pipeline.py` | 声明式策略 JSON（模板 `references/regear-policy-template.json`）驱动：只读导出禁覆写 `autosave.json` → 波次顺序求解（`prefer_original_if_untouched`/`keep_if_worse`/`exclude_sets`/`pure_bag_only`/`max_item_gs`/0 保管箱/锁定 PvE 零改动断言）→ Phase B 严格后置 12 星座 60 槽祝福高分衣架自动填槽 → Step 6 严格 `totGS>=0` 定位契合变换石筛出 → 自动跑 14 项机械硬门禁，默认 `--dry-run` |
-| 配装 14 项机械硬门禁与透明审核报告 | `scripts/e7_cli.py regear-report` + `scripts/regear_report.py` | 0 Token 秒级执行 14 项机械硬门禁（0 冲突、PvE/3★4★ 保护、波次隔离、暴击/机制红线、主力低级装、高分闲置、Step 6 `KIT_PROTECTED_SOURCES`+`totGS>=0`+源/改/重复校验、保管箱 0 取出/护盾/纯背包隔离、机制套装硬冲突、5 系星座属性与克制暴击、12 星座 60 槽祝福 ES 重算、高分极品流向仓管与主力反降级/残留 Lv85 告警、`verdict=PASS\|NEEDS_FIX` 与 `--strict-exit`），输出 Orca/浏览器双兼容交互式 HTML 审核报告；SOP 见 `references/regear-review-checklist.md` |
+| 声明式多波次配装编排器 | `scripts/e7_cli.py regear-plan` + `scripts/regear_pipeline.py` | 声明式策略 JSON（模板 `references/regear-policy-template.json`）驱动：只读导出禁覆写 `autosave.json` → 波次顺序求解（`prefer_original_if_untouched`/`keep_if_worse`/`exclude_sets`/`pure_bag_only`/`max_item_gs`/0 保管箱/锁定 PvE 零改动断言）→ Phase B 严格后置 6 座 30 槽星座祝福（5 属性 Boss 各 1 座 + 1 通用星座可选跳过；须先实屏核对当季 30 槽属性/职业图标，支持槽位级 `constellation`/`required_attribute`/`required_role`/`multiplier`(1或2) 自动过滤选人填槽）→ Step 6 严格 `totGS>=0` 定位契合变换石筛出 → 自动跑 14 项机械硬门禁，默认 `--dry-run` |
+| 配装 14 项机械硬门禁与透明审核报告 | `scripts/e7_cli.py regear-report` + `scripts/regear_report.py` | 0 Token 秒级执行 14 项机械硬门禁（0 冲突、PvE/3★4★ 保护、波次隔离、暴击/机制红线、主力低级装、高分闲置、Step 6 `KIT_PROTECTED_SOURCES`+`totGS>=0`+源/改/重复校验、保管箱 0 取出/护盾/纯背包隔离、机制套装硬冲突、5 系星座属性与克制暴击、6 座 30 槽星座祝福逐槽星座/属性/职业 `herodata` 硬校验不符 P0 阻断、未声明属性/职业显式 WARN 与 1×/2× 倍率 ES 重算、高分极品流向仓管与主力反降级/残留 Lv85 告警、`verdict=PASS\|NEEDS_FIX` 与 `--strict-exit`），输出 Orca/浏览器双兼容交互式 HTML 审核报告；SOP 见 `references/regear-review-checklist.md` |
 | 高性能实机全自动换装状态机 | `scripts/e7_cli.py equip` + `scripts/equip_runner.py` | 1280×720 简中高性能引擎（全面复用 `e7_fast_driver.py`：`nemu_ipc` 11ms 内存直读 + 持久 `adb shell` 36ms 触控 + `ocr_line` 10ms 单行区 + 左卡 0.2ms 亮带切行批量 `ocr_lines`）：零惯性 Tap-to-Advance 英雄轮盘 + 100% 召回小桶 `(1100,335)` 单步标题栏兜底（含全星级回退与别名容错）+ `enter_s` 防截断/防误触优化（实机 74/74 英雄、357 槽、0 金币、0 失败）→ 状态化六重筛选；三重零风险硬门禁与双格式 checkpoint，默认 `--dry-run` |
 | 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 区分已穿戴旧 `+15`（零占格衣架默认保留不拆卖）与背包无主低分 `+15`（优先梯次下放，溢出才可选出售）、Lv90 重铸预估、K8 `+15` 保底、`<=Lv84` 旧装全覆盖、`locked`/`l` 锁保护、UI 碰撞告警、未知新套装兜底与 `herodata.json` 时效提醒 |
 | 背包 / 装备保管箱安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 统一复用 `e7_fast_driver.py` 共享内存截屏（自动降级 `adb_stream` → `adb_pull`）与持久 `adb shell` 触控 + `mCurrentFocus`/`mFocusedApp` 前台校验 + `1280x720` 校验 + 蓝光页签/保管箱视觉熔断 + 复选框二次回读 + `--confirm-xy` 范围校验 + `--stage` 动态读真源，默认 `--dry-run`；清包前须先锁紫+0 绿灯/稀缺边缘/未知新套（详见 `references/invariants-proof-report.md` I8） |
@@ -94,3 +94,4 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 9. **换装前强制透明 HTML 确认 + 独立只读子代理 7 维度对抗审查**：未经用户核对交互式 HTML 审核报告并逐角色确认，严禁实机拆穿装或消耗变换石；每次配装必须过 `regear-report` 确定性预审 + 独立只读子代理（Antigravity / Claude Code，不用 Codex）7 维度对抗审查，P0/P1 必收敛复审通过后方可交付确认，详见 `references/regear-review-checklist.md`。
 10. **钢铁工坊重铸确定性直达与最终确认弹窗全量识图铁律**：重铸必须按 `code` 前缀确定性路由（自动过滤 `eus*` 深渊/特殊不可重铸装、`otherworld=615`/`manifest=700`）、部位蓝光幂等检测 + 内置精准筛选直达第 1 格（禁止盲翻）、每件前顶栏在页守卫（同时含「钢铁工坊」与「重铸装备」防跨日切大厅）、点击确认前必先截屏对最终确认弹窗执行 `4/4` 全副词条 + 主属性名值 + `200` + 对应精髓全称 + `只能重铸1次` + 零禁词（`出售/萃取/删除/天空石`）全量识图核验，并以 `0.65s×6` 动态轮询完成页（详见 `references/adb-ops-templates.md` 第 6 节）。
 11. **实机执行逐人/逐批实时汇报铁律**：凡执行实机换装（`equip`）、打铁/重铸（`reforge`）或批量强化（`batch-enhance`），每完成 **1 名角色** 或 **1 批装备** 必须立即向用户输出一条实时进度反馈（包含完成明细、单人/单批耗时、金币/材料消耗与累计进度），严禁长时间静默跑完全程后才汇报；全部完成后再统一输出最终汇总报告与总耗时统计。
+12. **星座的祝福必须先实屏核对当季 6 座 30 槽限制再填槽**：据 STOVE 官方公告 10773265（2025-06-05）与实证，祝福面板仅有 **6 个祝福星座**（5 属性 Boss 各 1 座 + 1 通用星座，每座 5 槽共 **30 槽**；通用星座可选跳过即 25 槽），每槽带「星座 + 属性 + 职业」硬限制与 `1×/2×` 倍率，噩梦仅需 2 级祝福 `1600` 分，支持天空石重置（冷却 7 天）；规划与填槽前**必须先实屏核对当季 6 座 30 槽属性/职业图标**并填入槽位约束，严禁按已证伪的 12 星座 60 槽仅按星座盲填。

@@ -813,6 +813,193 @@ class TestRegearReportAudit(unittest.TestCase):
             self.assertEqual(payload["verdict"], "NEEDS_FIX")
             self.assertGreater(payload["p0_count"], 0)
 
+    def test_check12_blessing_30_slot_default_hard_constraints_and_warn(self) -> None:
+        self.assertEqual(rr.DEFAULT_BLESSING_SLOTS, 30)
+        self.assertEqual(rr.DEFAULT_BLESSING_CONSTELLATION_COUNT, 6)
+        self.assertEqual(rr.SKIP_UNIVERSAL_BLESSING_SLOTS, 25)
+        self.assertEqual(rr.BLESSING_NIGHTMARE_MIN_ES, 1600.0)
+
+        def _full_6(prefix: str) -> dict[str, dict]:
+            subs = [
+                {"type": "HealthPercent", "value": 12, "rolls": 2},
+                {"type": "DefensePercent", "value": 10, "rolls": 2},
+                {"type": "Speed", "value": 6, "rolls": 1},
+                {"type": "EffectivenessPercent", "value": 8, "rolls": 1},
+            ]
+            return {
+                slot: _make_item(f"{prefix}-{slot}", gear=slot, level=90, enhance=15, substats=subs)
+                for slot in ("Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots")
+            }
+
+        eq_ok = _full_6("abigail")
+        eq_sw = _full_6("amid")
+        eq_bad_z = _full_6("aramintha")
+        eq_bad_a = _full_6("amiki")
+        eq_bad_r = _full_6("arunka")
+        all_items = (
+            list(eq_ok.values())
+            + list(eq_sw.values())
+            + list(eq_bad_z.values())
+            + list(eq_bad_a.values())
+            + list(eq_bad_r.values())
+        )
+        plan = {
+            "heroes": [
+                _make_hero("h-abi", "Abigail", eq_ok),
+                _make_hero("h-amid", "Amid", eq_sw),
+                _make_hero("h-ara", "Aramintha", eq_bad_z),
+                _make_hero("h-ami", "Amiki", eq_bad_a),
+                _make_hero("h-aru", "Arunka", eq_bad_r),
+            ],
+            "items": all_items,
+        }
+        # Fribbels 真实字段格式：zodiac=ram/bull/twins/scorpion, role=warrior/manauser/mage
+        herodata = {
+            "Abigail": {"attribute": "fire", "role": "warrior", "zodiac": "ram"},
+            "Amid": {"attribute": "ice", "role": "manauser", "zodiac": "bull"},
+            "Aramintha": {"attribute": "fire", "role": "mage", "zodiac": "twins"},
+            "Amiki": {"attribute": "ice", "role": "warrior", "zodiac": "scorpion"},
+            "Arunka": {"attribute": "wind", "role": "warrior", "zodiac": "scorpion"},
+        }
+
+        # 1) 默认 expected_slots=30（未传 expected_slots 时按 30 槽校验），skip_universal=True 默认 25 槽
+        res_def = rr.audit_regear_plan(
+            plan,
+            plan,
+            pve_protected=[],
+            herodata=herodata,
+            blessing_data={
+                "slots": [
+                    {
+                        "constellation": "Aries",
+                        "required_attribute": "fire",
+                        "required_role": "warrior",
+                        "hero": "Abigail",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(res_def["stats"]["blessing_audit"]["expected_slots"], 30)
+        self.assertIn("BLESSING_SLOT_COUNT_MISMATCH", {f["code"] for f in res_def["p0"]})
+
+        res_skip_u = rr.audit_regear_plan(
+            plan,
+            plan,
+            pve_protected=[],
+            herodata=herodata,
+            blessing_data={
+                "skip_universal": True,
+                "constellations": [
+                    {
+                        "constellation": "Aries",
+                        "slots": [
+                            {
+                                "required_attribute": "fire",
+                                "required_role": "warrior",
+                                "hero": "Abigail",
+                            }
+                        ],
+                    },
+                    {
+                        "constellation": "Taurus",
+                        "universal": True,
+                        "slots": [
+                            {
+                                "required_attribute": "ice",
+                                "required_role": "soulweaver",
+                                "hero": "Amid",
+                            }
+                        ],
+                    },
+                ],
+            },
+        )
+        self.assertEqual(res_skip_u["stats"]["blessing_audit"]["expected_slots"], 25)
+        self.assertEqual(res_skip_u["stats"]["blessing_audit"]["slot_count"], 1)
+
+        # 2) 全量声明且匹配（含中文/别名 + 2× 倍率）：0 P0、0 P1、0 未声明 WARN，倍率 ES 精确重算
+        raw_es_ok = round(sum(rr.ge.est_ingame_es(it) for it in eq_ok.values()), 1)
+        raw_es_sw = round(sum(rr.ge.est_ingame_es(it) for it in eq_sw.values()), 1)
+        expected_total = round(raw_es_ok * 2.0 + raw_es_sw * 1.0, 1)
+        res_pass = rr.audit_regear_plan(
+            plan,
+            plan,
+            pve_protected=[],
+            herodata=herodata,
+            blessing_data={
+                "expected_slots": 2,
+                "total_es": expected_total,
+                "slots": [
+                    {
+                        "constellation": "白羊座",
+                        "required_attribute": "火",
+                        "required_role": "战士",
+                        "multiplier": 2,
+                        "hero": "Abigail",
+                        "expected_es": round(raw_es_ok * 2.0, 1),
+                    },
+                    {
+                        "constellation": "Taurus",
+                        "element": "ice",
+                        "class": "SoulWeaver",
+                        "multiplier": 1,
+                        "hero": "Amid",
+                        "expected_es": raw_es_sw,
+                    },
+                ],
+            },
+        )
+        self.assertEqual(res_pass["verdict"], "PASS", (res_pass["p0"], res_pass["p1"]))
+        self.assertEqual(res_pass["stats"]["blessing_audit"]["recalculated_total_es"], expected_total)
+        self.assertEqual(res_pass["stats"]["blessing_audit"]["unverified_constraint_count"], 0)
+        self.assertNotIn("BLESSING_SLOT_CONSTRAINT_UNDECLARED", {f["code"] for f in res_pass["p2"]})
+
+        # 3) 星座 / 属性 / 职业任一不符均报 P0 阻断；未声明属性或职业给显式 WARN (P2)
+        res_fail = rr.audit_regear_plan(
+            plan,
+            plan,
+            pve_protected=[],
+            herodata=herodata,
+            blessing_data={
+                "expected_slots": 4,
+                "slots": [
+                    {
+                        "constellation": "Aries",
+                        "required_attribute": "fire",
+                        "required_role": "mage",
+                        "hero": "Aramintha",
+                    },
+                    {
+                        "constellation": "Scorpio",
+                        "required_attribute": "fire",
+                        "required_role": "warrior",
+                        "hero": "Amiki",
+                    },
+                    {
+                        "constellation": "Scorpio",
+                        "required_attribute": "wind",
+                        "required_role": "mage",
+                        "hero": "Arunka",
+                    },
+                    {
+                        "constellation": "Aries",
+                        "hero": "Abigail",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(res_fail["verdict"], "NEEDS_FIX")
+        p0_pairs = {(f["hero"], f["code"]) for f in res_fail["p0"]}
+        self.assertIn(("Aramintha", "BLESSING_ZODIAC_MISMATCH"), p0_pairs)
+        self.assertIn(("Amiki", "BLESSING_ATTRIBUTE_MISMATCH"), p0_pairs)
+        self.assertIn(("Arunka", "BLESSING_ROLE_MISMATCH"), p0_pairs)
+        warn_findings = [f for f in res_fail["p2"] if f["code"] == "BLESSING_SLOT_CONSTRAINT_UNDECLARED"]
+        self.assertEqual(len(warn_findings), 1)
+        self.assertEqual(warn_findings[0]["hero"], "Abigail")
+        self.assertIn("WARN", warn_findings[0]["message"])
+        self.assertIn("实屏核验", warn_findings[0]["message"])
+        self.assertEqual(res_fail["stats"]["blessing_audit"]["unverified_constraint_count"], 1)
+
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("regear_report.py", "test_regear_report.py"):
             path = os.path.join(SCRIPT_DIR, fname)

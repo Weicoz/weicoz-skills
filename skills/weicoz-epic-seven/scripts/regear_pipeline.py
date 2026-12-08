@@ -16,10 +16,11 @@ if SCRIPT_DIR not in sys.path:
 import gear_eval as ge
 import regear_report as rr
 
-PIPELINE_SCHEMA_VERSION: str = "1.5"
+PIPELINE_SCHEMA_VERSION: str = "1.8"
 FORBIDDEN_SAVE_BASENAMES: frozenset[str] = frozenset({"autosave.json"})
 DEFAULT_BLESSING_MAX_GS: float = 71.9
 DEFAULT_BLESSING_MAX_SPD: float = 15.0
+VALID_BLESSING_MULTIPLIERS: frozenset[int] = frozenset({1, 2})
 
 
 class RegearPipelineError(RuntimeError):
@@ -99,18 +100,24 @@ def validate_policy(policy: Any) -> dict[str, Any]:
     blessing_cfg = policy.get("blessing")
     blessing_enabled = False
     blessing_heroes_count = 0
+    blessing_expected_slots = rr.DEFAULT_BLESSING_SLOTS
     if isinstance(blessing_cfg, dict) and blessing_cfg.get("enabled"):
         blessing_enabled = True
-        b_heroes = blessing_cfg.get("heroes") or []
-        if not isinstance(b_heroes, list):
-            errors.append("blessing.heroes 必须为列表")
-        else:
-            blessing_heroes_count = len(b_heroes)
-            exp_slots = rr._safe_int(blessing_cfg.get("expected_slots"), rr.DEFAULT_BLESSING_SLOTS)
-            if blessing_heroes_count != exp_slots:
-                warnings.append(
-                    f"blessing.heroes 数量为 {blessing_heroes_count}，与 expected_slots={exp_slots} 不一致"
-                )
+        b_specs, blessing_expected_slots, b_errors = _collect_blessing_slot_specs(blessing_cfg)
+        errors.extend(b_errors)
+        blessing_heroes_count = len(b_specs)
+        if not b_errors and blessing_heroes_count != blessing_expected_slots:
+            warnings.append(
+                f"blessing 槽位数为 {blessing_heroes_count}，与 expected_slots={blessing_expected_slots} 不一致"
+            )
+        undeclared_cnt = sum(
+            1 for sp in b_specs if not sp.get("required_attribute") or not sp.get("required_role")
+        )
+        if undeclared_cnt > 0:
+            warnings.append(
+                f"blessing 有 {undeclared_cnt} 个槽位未声明属性(required_attribute)或职业(required_role)限制，"
+                "须先实屏核验当季 6 座 30 槽属性与职业图标再填槽"
+            )
 
     return {
         "ok": len(errors) == 0,
@@ -123,6 +130,8 @@ def validate_policy(policy: Any) -> dict[str, Any]:
             "pve_protected_count": len(policy.get("pve_protected") or ()),
             "blessing_enabled": blessing_enabled,
             "blessing_heroes_count": blessing_heroes_count,
+            "blessing_slot_count": blessing_heroes_count,
+            "blessing_expected_slots": blessing_expected_slots if blessing_enabled else 0,
         },
     }
 
@@ -313,15 +322,278 @@ def solve_hero_build(
     return solved, "solved"
 
 
+def _parse_blessing_multiplier(raw: Any, label: str, errors: list[str]) -> int:
+    if raw is None or raw == "":
+        return 1
+    if isinstance(raw, bool):
+        errors.append(f"{label} 的 multiplier 必须为 1 或 2，收到 {raw!r}")
+        return 1
+    try:
+        fval = float(raw)
+    except (TypeError, ValueError):
+        errors.append(f"{label} 的 multiplier 必须为 1 或 2，收到 {raw!r}")
+        return 1
+    ival = int(round(fval))
+    if abs(fval - ival) > 1e-6 or ival not in VALID_BLESSING_MULTIPLIERS:
+        errors.append(f"{label} 的 multiplier 必须为 1 或 2，收到 {raw!r}")
+        return 1
+    return ival
+
+
+def _collect_blessing_slot_specs(
+    blessing_cfg: dict[str, Any],
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """解析 6 座 30 槽星座祝福配置（支持 slots / constellations / heroes 三种格式与 1×/2× 倍率）。"""
+    errors: list[str] = []
+    skip_universal = bool(blessing_cfg.get("skip_universal", False))
+    default_slots = rr.SKIP_UNIVERSAL_BLESSING_SLOTS if skip_universal else rr.DEFAULT_BLESSING_SLOTS
+    raw_expected = blessing_cfg.get("expected_slots")
+    expected_slots = rr._safe_int(raw_expected, default_slots) if raw_expected is not None else default_slots
+
+    specs: list[dict[str, Any]] = []
+
+    def _append_slot(
+        entry: Any,
+        *,
+        group_constellation: str = "",
+        group_zodiac: str = "",
+        group_attribute: str = "",
+        group_role: str = "",
+        label: str = "",
+    ) -> None:
+        idx = len(specs)
+        loc = label or f"blessing.slots[{idx}]"
+        if isinstance(entry, str):
+            h_name = entry.strip()
+            cname = group_constellation
+            zodiac_explicit = bool(group_zodiac)
+            req_zodiac = rr._normalize_zodiac(group_zodiac) if group_zodiac else ""
+            if not req_zodiac and cname:
+                nc = rr._normalize_zodiac(cname)
+                if nc in rr._CANONICAL_ZODIACS:
+                    req_zodiac = nc
+            specs.append(
+                {
+                    "slot_index": idx,
+                    "constellation": cname,
+                    "required_zodiac": req_zodiac,
+                    "zodiac_explicit": zodiac_explicit,
+                    "required_attribute": rr._normalize_element_constraint(group_attribute),
+                    "required_role": rr._normalize_hero_class(group_role),
+                    "multiplier": 1,
+                    "hero": h_name,
+                }
+            )
+            return
+        if not isinstance(entry, dict):
+            errors.append(f"{loc} 必须为对象或英雄名字符串")
+            return
+        h_name = str(entry.get("hero") or entry.get("name") or "").strip()
+        cname = str(entry.get("constellation") or group_constellation or "").strip()
+        raw_zodiac = entry.get("required_zodiac")
+        if raw_zodiac is None or str(raw_zodiac).strip() == "":
+            raw_zodiac = entry.get("zodiac")
+        if (raw_zodiac is None or str(raw_zodiac).strip() == "") and group_zodiac:
+            raw_zodiac = group_zodiac
+        zodiac_explicit = bool(raw_zodiac is not None and str(raw_zodiac).strip() != "")
+        if zodiac_explicit:
+            req_zodiac = rr._normalize_zodiac(raw_zodiac)
+        else:
+            nc = rr._normalize_zodiac(cname) if cname else ""
+            req_zodiac = nc if nc in rr._CANONICAL_ZODIACS else ""
+        raw_attr = entry.get("required_attribute")
+        for k in ("attribute", "element", "required_element"):
+            if raw_attr is None or str(raw_attr).strip() == "":
+                raw_attr = entry.get(k)
+        if (raw_attr is None or str(raw_attr).strip() == "") and group_attribute:
+            raw_attr = group_attribute
+        raw_role = entry.get("required_role")
+        for k in ("role", "class", "required_class", "hero_class"):
+            if raw_role is None or str(raw_role).strip() == "":
+                raw_role = entry.get(k)
+        if (raw_role is None or str(raw_role).strip() == "") and group_role:
+            raw_role = group_role
+        raw_mult = entry.get("multiplier")
+        if raw_mult is None:
+            raw_mult = entry.get("score_multiplier")
+        mult = _parse_blessing_multiplier(raw_mult, loc, errors)
+        specs.append(
+            {
+                "slot_index": idx,
+                "constellation": cname,
+                "required_zodiac": req_zodiac,
+                "zodiac_explicit": zodiac_explicit,
+                "required_attribute": rr._normalize_element_constraint(raw_attr),
+                "required_role": rr._normalize_hero_class(raw_role),
+                "multiplier": mult,
+                "hero": h_name,
+            }
+        )
+
+    if "slots" in blessing_cfg and blessing_cfg.get("slots") is not None:
+        raw_slots = blessing_cfg.get("slots")
+        if not isinstance(raw_slots, list):
+            errors.append("blessing.slots 必须为列表")
+        else:
+            for i, entry in enumerate(raw_slots):
+                _append_slot(entry, label=f"blessing.slots[{i}]")
+    elif "constellations" in blessing_cfg and blessing_cfg.get("constellations") is not None:
+        raw_consts = blessing_cfg.get("constellations")
+        if not isinstance(raw_consts, list):
+            errors.append("blessing.constellations 必须为列表")
+        else:
+            for ci, c_entry in enumerate(raw_consts):
+                if not isinstance(c_entry, dict):
+                    errors.append(f"blessing.constellations[{ci}] 必须为对象")
+                    continue
+                if c_entry.get("skip") or (skip_universal and c_entry.get("universal")):
+                    continue
+                cname = str(c_entry.get("constellation") or c_entry.get("name") or "").strip()
+                g_zodiac = str(c_entry.get("required_zodiac") or c_entry.get("zodiac") or "").strip()
+                g_attr = str(
+                    c_entry.get("required_attribute")
+                    or c_entry.get("attribute")
+                    or c_entry.get("element")
+                    or c_entry.get("required_element")
+                    or ""
+                ).strip()
+                g_role = str(
+                    c_entry.get("required_role")
+                    or c_entry.get("role")
+                    or c_entry.get("class")
+                    or c_entry.get("required_class")
+                    or ""
+                ).strip()
+                group_items = c_entry.get("slots") if "slots" in c_entry else c_entry.get("heroes")
+                if not isinstance(group_items, list):
+                    errors.append(f"blessing.constellations[{ci}] 缺少 slots/heroes 列表")
+                    continue
+                for si, s_entry in enumerate(group_items):
+                    _append_slot(
+                        s_entry,
+                        group_constellation=cname,
+                        group_zodiac=g_zodiac,
+                        group_attribute=g_attr,
+                        group_role=g_role,
+                        label=f"blessing.constellations[{ci}].slots[{si}]",
+                    )
+    elif "heroes" in blessing_cfg and blessing_cfg.get("heroes") is not None:
+        raw_heroes = blessing_cfg.get("heroes")
+        if not isinstance(raw_heroes, list):
+            errors.append("blessing.heroes 必须为列表")
+        else:
+            for i, entry in enumerate(raw_heroes):
+                _append_slot(entry, label=f"blessing.heroes[{i}]")
+
+    return specs, expected_slots, errors
+
+
+def _extract_herodata_rarities(herodata: Any) -> dict[str, int]:
+    out: dict[str, int] = {}
+    if isinstance(herodata, dict):
+        for name, meta in herodata.items():
+            if not isinstance(meta, dict):
+                continue
+            r = rr._safe_int(meta.get("rarity"), 0)
+            if r > 0:
+                for k in (name, meta.get("name"), meta.get("code"), meta.get("id")):
+                    kt = rr._norm_token(k)
+                    if kt:
+                        out[kt] = r
+    elif isinstance(herodata, list):
+        for meta in herodata:
+            if not isinstance(meta, dict):
+                continue
+            r = rr._safe_int(meta.get("rarity"), 0)
+            if r > 0:
+                for k in (meta.get("name"), meta.get("code"), meta.get("id")):
+                    kt = rr._norm_token(k)
+                    if kt:
+                        out[kt] = r
+    return out
+
+
+def _resolve_hero_blessing_profile(
+    h_obj: dict[str, Any] | None,
+    h_name: str,
+    hd_profiles: dict[str, dict[str, str]],
+) -> dict[str, str]:
+    keys = [rr._norm_token(h_name)]
+    if h_obj is not None:
+        keys.extend(
+            [
+                rr._norm_token(h_obj.get("name")),
+                rr._norm_token(h_obj.get("code")),
+                rr._norm_token(h_obj.get("id")),
+            ]
+        )
+    prof: dict[str, str] = {"zodiac": "", "attribute": "", "role": ""}
+    for k in keys:
+        if k and k in hd_profiles:
+            prof.update({pk: pv for pk, pv in hd_profiles[k].items() if pv})
+            break
+    if h_obj is not None:
+        if not prof["zodiac"]:
+            prof["zodiac"] = rr._normalize_zodiac(h_obj.get("zodiac") or h_obj.get("constellation") or "")
+        if not prof["attribute"]:
+            prof["attribute"] = rr._normalize_element(h_obj.get("attribute") or h_obj.get("element") or "")
+        if not prof["role"]:
+            prof["role"] = rr._normalize_hero_class(h_obj.get("role") or h_obj.get("class") or h_obj.get("hero_class") or "")
+    return prof
+
+
+def _check_profile_against_slot(
+    prof: dict[str, str],
+    spec: dict[str, Any],
+    *,
+    strict_missing: bool,
+) -> list[str]:
+    mismatches: list[str] = []
+    req_z = spec.get("required_zodiac") or ""
+    if req_z and req_z != "any":
+        actual_z = prof.get("zodiac", "")
+        if actual_z:
+            if actual_z != req_z:
+                mismatches.append(f"星座要求 {req_z}，实际 {actual_z}")
+        elif strict_missing:
+            mismatches.append(f"缺少星座(zodiac)元数据，要求 {req_z}")
+    req_a = spec.get("required_attribute") or ""
+    if req_a and req_a != "any":
+        actual_a = prof.get("attribute", "")
+        if actual_a:
+            if actual_a != req_a:
+                mismatches.append(f"属性要求 {req_a}，实际 {actual_a}")
+        elif strict_missing:
+            mismatches.append(f"缺少属性(attribute)元数据，要求 {req_a}")
+    req_r = spec.get("required_role") or ""
+    if req_r and req_r != "any":
+        actual_r = prof.get("role", "")
+        if actual_r:
+            if actual_r != req_r:
+                mismatches.append(f"职业要求 {req_r}，实际 {actual_r}")
+        elif strict_missing:
+            mismatches.append(f"缺少职业(role)元数据，要求 {req_r}")
+    return mismatches
+
+
 def fill_blessing_slots(
     plan_data: dict[str, Any],
     available_items: list[dict[str, Any]],
     blessing_cfg: dict[str, Any],
     locked_hero_tokens: set[str],
     *,
+    herodata: dict[str, Any] | list[dict[str, Any]] | None = None,
     rules: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Phase B：严格后置 12 星座 60 槽祝福高分衣架自动填槽（0 冲突、不抢高分/高速极品、重算精确 ES）。"""
+    """Phase B：严格后置 6 座 30 槽星座祝福高分衣架自动填槽（支持槽位级星座/属性/职业/1×2×倍率过滤选人、0 冲突、重算加权 ES）。"""
+    slot_specs, expected_slots, cfg_errors = _collect_blessing_slot_specs(blessing_cfg)
+    if cfg_errors:
+        raise RegearPipelineError(
+            "INVALID_BLESSING_CONFIG",
+            "Phase B 星座祝福配置非法：" + "；".join(cfg_errors),
+            {"errors": cfg_errors},
+        )
+
     heroes_list = [h for h in (plan_data.get("heroes") or ()) if isinstance(h, dict)]
     hero_by_tok: dict[str, dict[str, Any]] = {}
     for h in heroes_list:
@@ -330,9 +602,11 @@ def fill_blessing_slots(
             if tok:
                 hero_by_tok[tok] = h
 
+    hd_profiles = rr._extract_herodata_profiles(herodata)
+    hd_rarities = _extract_herodata_rarities(herodata)
+
     max_gs = rr._safe_float(blessing_cfg.get("max_item_gs"), DEFAULT_BLESSING_MAX_GS)
     max_spd = rr._safe_float(blessing_cfg.get("max_item_spd"), DEFAULT_BLESSING_MAX_SPD)
-    expected_slots = rr._safe_int(blessing_cfg.get("expected_slots"), rr.DEFAULT_BLESSING_SLOTS)
 
     by_slot: dict[str, list[dict[str, Any]]] = {s: [] for s in ge.ALL_SLOTS}
     for it in available_items:
@@ -351,32 +625,137 @@ def fill_blessing_slots(
         )
 
     plan_items_idx = rr._index_items(plan_data)
-    used_ids: set[str] = set()
-    slots_out: list[dict[str, Any]] = []
-    total_es = 0.0
+    used_hero_tokens: set[str] = set()
+    resolved_slots: list[dict[str, Any]] = []
+    pending_auto_slots: list[dict[str, Any]] = []
+    unfilled_slots: list[dict[str, Any]] = []
 
-    for entry in blessing_cfg.get("heroes") or ():
-        if isinstance(entry, str):
-            h_name, cname = entry.strip(), ""
-        elif isinstance(entry, dict):
-            h_name = str(entry.get("hero") or entry.get("name") or "").strip()
-            cname = str(entry.get("constellation") or "")
-        else:
-            continue
+    # 1) 先校验并锁定显式指定英雄的槽位
+    for spec in slot_specs:
+        h_name = str(spec.get("hero") or "").strip()
         if not h_name:
+            pending_auto_slots.append(spec)
             continue
         h_tok = rr._norm_token(h_name)
-        if h_tok in locked_hero_tokens:
+        h_obj = hero_by_tok.get(h_tok)
+        canon_tok = rr._norm_token(h_obj.get("id") or h_obj.get("name")) if h_obj else h_tok
+        if h_tok in locked_hero_tokens or canon_tok in locked_hero_tokens:
             raise RegearPipelineError(
                 "BLESSING_LOCKED_HERO_CONFLICT",
                 f"Phase B 祝福英雄 {h_name} 与已锁定战斗/PvE/星座作战英雄冲突",
-                {"hero": h_name},
+                {"hero": h_name, "constellation": spec["constellation"]},
             )
-        h_obj = hero_by_tok.get(h_tok)
+        if h_tok in used_hero_tokens or canon_tok in used_hero_tokens:
+            raise RegearPipelineError(
+                "BLESSING_DUPLICATE_HERO",
+                f"Phase B 祝福英雄 {h_name} 在多个祝福槽位中重复出现",
+                {"hero": h_name, "constellation": spec["constellation"]},
+            )
+        prof = _resolve_hero_blessing_profile(h_obj, h_name, hd_profiles)
+        mismatches = _check_profile_against_slot(prof, spec, strict_missing=False)
+        if mismatches:
+            raise RegearPipelineError(
+                "BLESSING_SLOT_CONSTRAINT_MISMATCH",
+                f"Phase B 祝福槽 {spec['constellation'] or spec['slot_index']} 英雄 {h_name} 不满足槽位限制："
+                + "；".join(mismatches),
+                {
+                    "hero": h_name,
+                    "constellation": spec["constellation"],
+                    "required_zodiac": spec["required_zodiac"],
+                    "required_attribute": spec["required_attribute"],
+                    "required_role": spec["required_role"],
+                    "actual_profile": prof,
+                },
+            )
         if h_obj is None:
             h_obj = {"id": f"blessing-{h_tok}", "name": h_name, "equipment": {}}
             plan_data.setdefault("heroes", []).append(h_obj)
             hero_by_tok[h_tok] = h_obj
+            canon_tok = rr._norm_token(h_obj["id"])
+        used_hero_tokens.add(h_tok)
+        used_hero_tokens.add(canon_tok)
+        resolved_slots.append({**spec, "hero_obj": h_obj, "hero_name": str(h_obj.get("name") or h_name), "auto_selected": False})
+
+    # 2) 按 MRV（最少候选槽优先）+ 2× 倍率优先为未指定英雄的槽位自动过滤选人
+    if pending_auto_slots:
+        remaining_specs = list(pending_auto_slots)
+
+        def _eligible_heroes_for(sp: dict[str, Any]) -> list[dict[str, Any]]:
+            cands: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for h_obj in heroes_list:
+                h_name = str(h_obj.get("name") or h_obj.get("id") or "").strip()
+                if not h_name:
+                    continue
+                ht = rr._norm_token(h_name)
+                ct = rr._norm_token(h_obj.get("id") or h_name)
+                if ct in seen_ids or ht in locked_hero_tokens or ct in locked_hero_tokens:
+                    continue
+                if ht in used_hero_tokens or ct in used_hero_tokens:
+                    continue
+                prof = _resolve_hero_blessing_profile(h_obj, h_name, hd_profiles)
+                if _check_profile_against_slot(prof, sp, strict_missing=True):
+                    continue
+                seen_ids.add(ct)
+                cands.append(h_obj)
+            cands.sort(
+                key=lambda ho: (
+                    0 if len(rr._extract_hero_equipment(ho, plan_items_idx)) == 0 else 1,
+                    -(
+                        hd_rarities.get(rr._norm_token(ho.get("name")), 0)
+                        or hd_rarities.get(rr._norm_token(ho.get("code")), 0)
+                        or rr._safe_int(ho.get("rarity"), 0)
+                    ),
+                    rr._norm_token(ho.get("name") or ho.get("id")),
+                )
+            )
+            return cands
+
+        while remaining_specs:
+            scored = [(_eligible_heroes_for(sp), sp) for sp in remaining_specs]
+            scored.sort(key=lambda pair: (len(pair[0]), -pair[1]["multiplier"], pair[1]["slot_index"]))
+            best_cands, chosen_spec = scored[0]
+            remaining_specs.remove(chosen_spec)
+            if not best_cands:
+                unfilled_slots.append(
+                    {
+                        "slot_index": chosen_spec["slot_index"],
+                        "constellation": chosen_spec["constellation"],
+                        "required_zodiac": chosen_spec["required_zodiac"],
+                        "required_attribute": chosen_spec["required_attribute"],
+                        "required_role": chosen_spec["required_role"],
+                        "multiplier": chosen_spec["multiplier"],
+                        "reason": "NO_ELIGIBLE_HERO",
+                    }
+                )
+                continue
+            picked_hero = best_cands[0]
+            p_name = str(picked_hero.get("name") or picked_hero.get("id") or "").strip()
+            used_hero_tokens.add(rr._norm_token(p_name))
+            used_hero_tokens.add(rr._norm_token(picked_hero.get("id") or p_name))
+            resolved_slots.append({**chosen_spec, "hero_obj": picked_hero, "hero_name": p_name, "auto_selected": True})
+
+    # 3) 按倍率降序（2× 槽优先拿高 ES 剩余件）逐槽填装 6 件
+    resolved_slots.sort(key=lambda item: (-item["multiplier"], item["slot_index"]))
+    used_ids: set[str] = set()
+    slots_out_by_idx: list[tuple[int, dict[str, Any]]] = []
+    total_es = 0.0
+    raw_total_es = 0.0
+    per_const_es: dict[str, float] = {}
+
+    for rslot in resolved_slots:
+        h_obj = rslot["hero_obj"]
+        h_name = rslot["hero_name"]
+        cname = rslot["constellation"]
+        mult = rslot["multiplier"]
+
+        # 清理该英雄此前穿戴的旧件归属，避免后续 Check #1 归属不一致
+        prev_eq = rr._extract_hero_equipment(h_obj, plan_items_idx)
+        for old_it in prev_eq.values():
+            oid = str(old_it.get("id") or "")
+            if oid and oid in plan_items_idx:
+                plan_items_idx[oid]["equippedById"] = None
+                plan_items_idx[oid]["equippedByName"] = None
 
         assigned: dict[str, dict[str, Any]] = {}
         for slot in ge.ALL_SLOTS:
@@ -394,21 +773,38 @@ def fill_blessing_slots(
                     plan_items_idx[cid]["equippedById"] = str(h_obj.get("id") or "")
                     plan_items_idx[cid]["equippedByName"] = str(h_obj.get("name") or "")
         h_obj["equipment"] = assigned
-        slot_es = round(sum(ge.est_ingame_es(it, rules=rules) for it in assigned.values()), 1)
-        total_es = round(total_es + slot_es, 1)
-        slots_out.append(
-            {
-                "constellation": cname,
-                "hero": str(h_obj.get("name") or h_name),
-                "equipped_count": len(assigned),
-                "expected_es": slot_es,
-            }
-        )
+        raw_es = round(sum(ge.est_ingame_es(it, rules=rules) for it in assigned.values()), 1)
+        weighted_es = round(raw_es * mult, 1)
+        raw_total_es = round(raw_total_es + raw_es, 1)
+        total_es = round(total_es + weighted_es, 1)
+        ckey = cname or rslot["required_zodiac"] or "unknown"
+        per_const_es[ckey] = round(per_const_es.get(ckey, 0.0) + weighted_es, 1)
+        slot_record: dict[str, Any] = {
+            "constellation": cname,
+            "required_zodiac": rslot["required_zodiac"],
+            "required_attribute": rslot["required_attribute"],
+            "required_role": rslot["required_role"],
+            "multiplier": mult,
+            "hero": h_name,
+            "auto_selected": rslot["auto_selected"],
+            "equipped_count": len(assigned),
+            "raw_es": raw_es,
+            "expected_es": weighted_es,
+        }
+        slots_out_by_idx.append((rslot["slot_index"], slot_record))
+
+    slots_out_by_idx.sort(key=lambda pair: pair[0])
+    slots_out = [pair[1] for pair in slots_out_by_idx]
 
     return {
         "expected_slots": expected_slots,
+        "skip_universal": bool(blessing_cfg.get("skip_universal", False)),
+        "nightmare_min_es": rr.BLESSING_NIGHTMARE_MIN_ES,
         "total_es": total_es,
+        "raw_total_es": raw_total_es,
+        "per_constellation_es": per_const_es,
         "slots": slots_out,
+        "unfilled_slots": unfilled_slots,
         "used_item_ids": sorted(used_ids),
     }
 
@@ -645,10 +1041,14 @@ def run_regear_pipeline(
             for mem in members:
                 locked_hero_tokens.add(rr._norm_token(mem["hero"]))
 
-    # Phase B：严格后置 12 星座 60 槽祝福高分衣架自动填槽
+    # Phase B：严格后置 6 座 30 槽星座祝福高分衣架自动填槽（支持槽位级星座/属性/职业/1×2×倍率过滤选人）
     blessing_data_for_audit: dict[str, Any] | None = None
     blessing_cfg = policy.get("blessing")
     if isinstance(blessing_cfg, dict) and blessing_cfg.get("enabled"):
+        effective_herodata = herodata
+        if effective_herodata is None:
+            meta_hd, _ = ge.load_fribbels_meta(fribbels_dir)
+            effective_herodata = meta_hd if meta_hd else None
         # 收集当前所有未穿戴且非保管箱的剩余件
         currently_equipped: set[str] = set()
         for h_obj in plan_data.get("heroes") or ():
@@ -665,6 +1065,7 @@ def run_regear_pipeline(
             remaining_items,
             blessing_cfg,
             locked_hero_tokens,
+            herodata=effective_herodata,
             rules=rules,
         )
 

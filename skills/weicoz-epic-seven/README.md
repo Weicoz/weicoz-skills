@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.7.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.8.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -99,8 +99,8 @@
       - **部位蓝光幂等检测 + 内置精准筛选直达（禁止盲翻）**：检测部位图标底部蓝光条（`y=172..180, x±20` Blue 均值 `> 85.0`）避免重复点击反选关闭；复用 `bag_finder` 套装与属性坐标执行精准筛选与副属性降序直达第 1 格（默认仅校前 8 格，仅降级回退允许最多 4 页翻页去重），全批次结束自动重置回 `All` 并恢复按装备分数排序 `(1055, 445)`；
       - **在页守卫 + 最终确认弹窗 `4/4` 全量识图核验 + 动态轮询**：每件前及批次重置前校验顶栏同时含「钢铁工坊」与「重铸装备」（防 18:00 跨日重置签到切回大厅盲点）；精髓读取后移至点选网格有预览之后；预览页强校 `85→90 + 主属 + 4/4 副属`，最终确认弹窗先截屏强校 `只能重铸1次 + 200 + 对应精髓全称 + 零禁词（出售/萃取/删除/天空石）+ 主属名值 + 4/4 全副词条`（消除 85/90 图标角标漏读误拦）；确认后以 `0.65s × 6` 动态轮询「完成重铸」。
     - **全链路机械化硬门禁与声明式多波次配装编排（v1.5.0）**：
-      - `scripts/regear_report.py` 扩展至 **14 项确定性机械硬门禁**（0 Token 秒级拦截历史 P0/P1）：新增 Check #8 变换石真实 `total_gs_delta>=0` + `KIT_PROTECTED_SOURCES` + 源存在/未改/目标不重复校验、Check #9 保管箱 0 取出/护盾 0 借用/纯背包隔离（`GS<=68`）、Check #10 机制套装硬冲突（AoE 禁穿透/零暴禁暴击套与 CR 上限/必暴半暴红线）、Check #11 5 系星座属性 `herodata` 0 错配与 6/6 实穿及克制输出 `CR>=85%`、Check #12 12 星座 60 槽祝福满编/0 重复/0 冲突/逐槽 ES 0 偏差重算、Check #13 高分极品（`GS>=72`/`SPD>=16`）流向仓管告警 + 核心主力 EHP/输出反降级 + Wave 1–3 残留 Lv85 可重铸件告警（支持显式豁免如 `Harsetti:Boots`），输出结构化 `verdict=PASS|NEEDS_FIX` 并支持 `--strict-exit`；
-      - `scripts/regear_pipeline.py` + `references/regear-policy-template.json` + `e7_cli.py regear-plan`（默认 `--dry-run`）：声明式策略驱动的多波次配装编排器，严禁覆盖 `autosave.json`，支持 `prefer_original_if_untouched` / `keep_if_worse` / `exclude_sets` / `pure_bag_only` / `max_item_gs` / 0 保管箱过滤 / PvE 零改动硬断言 / Phase B 严格后置 12 星座 60 槽祝福填槽 / Step 6 严格 `totGS>=0` 变换石筛出 / 自动 14 项机械自检；
+      - `scripts/regear_report.py` 扩展至 **14 项确定性机械硬门禁**（0 Token 秒级拦截历史 P0/P1）：新增 Check #8 变换石真实 `total_gs_delta>=0` + `KIT_PROTECTED_SOURCES` + 源存在/未改/目标不重复校验、Check #9 保管箱 0 取出/护盾 0 借用/纯背包隔离（`GS<=68`）、Check #10 机制套装硬冲突（AoE 禁穿透/零暴禁暴击套与 CR 上限/必暴半暴红线）、Check #11 5 系星座属性 `herodata` 0 错配与 6/6 实穿及克制输出 `CR>=85%`、Check #12 星座祝福满编/0 重复/0 冲突/逐槽 ES 0 偏差重算（初版误设 12 座 60 槽，已于 v1.8.0 修正为官方 6 座 30 槽逐槽硬校验）、Check #13 高分极品（`GS>=72`/`SPD>=16`）流向仓管告警 + 核心主力 EHP/输出反降级 + Wave 1–3 残留 Lv85 可重铸件告警（支持显式豁免如 `Harsetti:Boots`），输出结构化 `verdict=PASS|NEEDS_FIX` 并支持 `--strict-exit`；
+      - `scripts/regear_pipeline.py` + `references/regear-policy-template.json` + `e7_cli.py regear-plan`（默认 `--dry-run`）：声明式策略驱动的多波次配装编排器，严禁覆盖 `autosave.json`，支持 `prefer_original_if_untouched` / `keep_if_worse` / `exclude_sets` / `pure_bag_only` / `max_item_gs` / 0 保管箱过滤 / PvE 零改动硬断言 / Phase B 严格后置星座祝福填槽（已于 v1.8.0 升级为 6 座 30 槽逐槽约束选人填槽） / Step 6 严格 `totGS>=0` 变换石筛出 / 自动 14 项机械自检；
       - `scripts/capture_pktmon.py` + `e7_cli.py capture` 新增 `--min-heroes`（默认 1，全量推荐 100）与 `--expect-lv90-ids` 机械完整性门禁，防止登录段 TCP 丢包解出 0 英雄残包或漏验重铸结果。
     - **实机全自动换装确定性状态机（v1.5.1）**：
       - `scripts/equip_runner.py` + `e7_cli.py equip`（默认 `--dry-run`，`--allow-paid-gold` 默认 `False`）：将 1280×720 国际服简中全量标定与救援者艾庭（Savior Adin）5/5 部位同屏第 1 行全中、0 金币实耗金丝雀验证流程固化为确定性状态机；
@@ -125,6 +125,10 @@
       - **四大实机脚本统一接入（100% 兼容接口与安全门禁）**：`equip_runner.py` 消重瘦身直接复用驱动与视觉金币守卫；`reforge_runner.py` 接入内存直读 + 持久 `adb` + 单行/亮带批量 OCR（单件提速目标 80s→12–18s），低置信/缺字段自动回退 `ocr_full` 且绝不放松确认弹窗 100% 核验红线（`只能重铸1次` + `Lv85→90` + 主属 + `4/4` 副属 + 精髓全称 + `200` + `0` 禁词）；`batch_enhancer.py` 替换单次 `adb` 进程为 `PersistentAdbShell` 并复用高速截屏与分级 CPU OCR 句柄（保持 `+3/+6/+9/+12` 必检止损不变）；`adb_cleaner.py` 复用共享内存截屏与持久 `adb` 触控（保持全部清包/保管箱红队安全参数与二次弹窗停驻不变）；
       - **强化 `capture_pktmon.py` 默认登录等待**：依据 2026-12-08 实测（`22/12` 偶发早停丢登录包、`18/22` 稳定抓全 304 英雄 / 298KB），将 `--boot-wait` 默认调为 `18`、`--lobby-wait` 默认调为 `22`，并在 `am force-stop` 后固定等 `3s` 防 TCP 半开流干扰（保留命令行显式覆盖）；
       - **固化「实机执行逐人/逐批实时汇报铁律」**：凡执行实机换装、打铁/重铸或批量强化，每完成 1 名角色或 1 批装备立即输出一条实时进度反馈（明细/耗时/金币消耗/累计进度），收尾统一输出最终汇总报告与耗时统计。
+    - **修正「星座的祝福」官方 6 座 30 槽与逐槽硬校验规则（v1.8.0）**：
+      - **官方实证纠偏（STOVE 公告 10773265, 2025-06-05）**：废除历史错误前提（12 星座×5 槽=60 槽、仅按图鉴星座分组、无属性/职业校验）；确认祝福面板实际仅有 **6 个祝福星座**（5 属性 Boss 各 1 座 + 1 通用星座，每座 5 槽共 **30 槽**；通用星座可选跳过即 25 槽），每个槽位各自拥有「**星座 + 属性 + 职业**」硬限制与 `1×/2×` 倍率，噩梦仅需 2 级祝福 `1600` 分，支持天空石重置（冷却 7 天）；
+      - **`regear_report.py` Check #12 硬校验升级**：`DEFAULT_BLESSING_SLOTS` 改为 `30`（向后兼容显式 `expected_slots` 与 `skip_universal`）；当槽位声明 `required_zodiac`/`constellation`、`required_attribute`/`element`、`required_role`/`class` 时，结合 `herodata.json`（兼容 Fribbels `ram/bull/...` 星座键与 `assassin/manauser` 职业键及中英文别名）严格校验英雄真实星座/属性/职业，任一不符报 **P0 阻断**；若槽位未声明属性/职业限制则给出显式 **WARN**（`BLESSING_SLOT_CONSTRAINT_UNDECLARED`，提示必须先实屏核验当季 6 座 30 槽属性与职业图标再填槽），并按 `1×/2×` 倍率加权重算逐槽与分星座 ES；
+      - **`regear_pipeline.py` Phase B `fill_blessing_slots` 升级**：默认 6 座×5 槽=30 槽（支持 `slots` / `constellations` / `heroes` 三种格式与 `skip_universal` 跳过通用星座），支持槽位级 `constellation`/`required_attribute`/`required_role`/`multiplier`(1或2) 按 MRV 最少候选 + `2×` 倍率优先自动过滤选人并优先为 `2×` 槽分配高 ES 剩余装备，同步更新 `references/regear-policy-template.json` 至 schema `1.8`。
 
 ---
 
@@ -246,6 +250,9 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 5. **实机执行逐人/逐批实时汇报铁律（硬红线）**
    - 凡执行实机换装（`equip`）、打铁/重铸（`reforge`）或批量强化（`batch-enhance`），每完成 **1 名角色** 或 **1 批装备** 必须立即输出一条实时进度反馈（包含完成明细、本轮耗时、金币/精髓消耗与累计进度），不得长时间静默跑完全程后才统一回报；
    - 全部批次结束后再统一输出最终汇总报告与总耗时统计（含分阶段耗时与审计文件落盘路径）。
+6. **星座的祝福先实屏核对当季 6 座 30 槽再填槽（硬红线）**
+   - 依 STOVE 官方公告 10773265（2025-06-05）与实证，祝福面板为 **6 座×5 槽=30 槽**（5 属性 Boss 各 1 座 + 1 通用星座，通用星座可选跳过即 25 槽），每槽带「星座 + 属性 + 职业」硬限制与 `1×/2×` 倍率，噩梦仅需 2 级祝福 `1600` 分且支持天空石重置（冷却 7 天）；
+   - 启用 Phase B 填槽或运行 `regear-report --blessing-json` 前，**必须先实屏核对当季 6 座 30 槽的属性/职业/倍率图标**并写入策略 `slots`；严禁沿用旧版 12 星座 60 槽假设或跳过属性/职业核验盲填。
 
 ---
 
