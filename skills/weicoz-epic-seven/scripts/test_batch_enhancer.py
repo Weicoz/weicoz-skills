@@ -98,6 +98,7 @@ class FakeBatchEnhanceDriver:
         faults: dict[tuple[int, int], str] | None = None,
         rescan_recover_faults: set[tuple[int, int]] | None = None,
         use_real_icon_rois: bool = True,
+        occlude_during_delay: bool = False,
     ) -> None:
         self.trajectories = copy.deepcopy(card_trajectories)
         self.templates = templates
@@ -115,6 +116,7 @@ class FakeBatchEnhanceDriver:
         self.faults = dict(faults or {})
         self.rescan_recover_faults = set(rescan_recover_faults or set())
         self.use_real_icon_rois = use_real_icon_rois
+        self.occlude_during_delay = occlude_during_delay
 
         self.taps: list[tuple[tuple[int, int], str]] = []
         self.refresh_count = 0
@@ -186,6 +188,14 @@ class FakeBatchEnhanceDriver:
             self.refresh_frame()
         return bool(self.selected[slot])
 
+    def read_card_enhance_text(self, slot: int) -> str:
+        if self._pending_target_stage is not None and self.occlude_during_delay:
+            return ""
+        stg = self.current_stage[slot]
+        if self.faults.get((slot, stg)) == "timeout":
+            return f"+{max(0, stg - 3)}"
+        return f"+{stg}"
+
     def _build_sub_rows(self, slot: int, stg: int) -> list[dict[str, Any]]:
         snap = self.trajectories[slot][stg]
         base_subs = {s["type"]: float(s["value"]) for s in self.trajectories[slot][min(self.trajectories[slot])]["substats"]}
@@ -203,6 +213,17 @@ class FakeBatchEnhanceDriver:
         return rows
 
     def read_card(self, slot: int) -> dict[str, Any]:
+        if self._pending_target_stage is not None and self.occlude_during_delay:
+            return {
+                "slot": slot,
+                "selected": self.selected[slot],
+                "enhance_text": "",
+                "score_text": "",
+                "sub_rows": [
+                    {"row_index": i, "icon_roi": [[10] * 17 for _ in range(17)], "text": ""}
+                    for i in range(4)
+                ],
+            }
         stg = self.current_stage[slot]
         snap = self.trajectories[slot][stg]
         rows = self._build_sub_rows(slot, stg)
@@ -348,30 +369,49 @@ class TestBatchGeometryAndSelection(unittest.TestCase):
         for slot in range(16):
             self.assertFalse(be.is_card_selected(base, slot), f"未选中槽位 {slot} 误判为选中")
 
-        # 绿色高亮边框 -> True
-        img_green = copy.deepcopy(base)
+        # 实机标定四边亮青蓝外框（亮青白核 + 青蓝光晕）-> True
+        img_cyan = copy.deepcopy(base)
         xl, yt, xr, yb = be.get_slot_geometry(1)["bbox"]
         for x in range(xl, xr + 1):
-            img_green[yt][x] = (40, 210, 60)
-            img_green[yb][x] = (40, 210, 60)
-        self.assertTrue(be.is_card_selected(img_green, 1))
-        self.assertFalse(be.is_card_selected(img_green, 0))
+            img_cyan[yt - 1][x] = (5, 70, 108)
+            img_cyan[yt][x] = (216, 245, 254)
+            img_cyan[yt + 1][x] = (5, 72, 112)
+            img_cyan[yb - 1][x] = (7, 74, 114)
+            img_cyan[yb][x] = (216, 245, 254)
+            img_cyan[yb + 1][x] = (8, 73, 109)
+        for y in range(yt, yb + 1):
+            img_cyan[y][xl] = (31, 95, 131)
+            img_cyan[y][xl + 1] = (217, 246, 255)
+            img_cyan[y][xl + 2] = (5, 72, 112)
+            img_cyan[y][xr] = (16, 83, 123)
+            img_cyan[y][xr + 1] = (217, 246, 255)
+            img_cyan[y][xr + 2] = (4, 68, 104)
+        self.assertTrue(be.is_card_selected(img_cyan, 1))
+        self.assertFalse(be.is_card_selected(img_cyan, 0))
+        self.assertFalse(be.is_card_selected(img_cyan, 2))
 
-        # 卡片内绿色对勾 -> True
-        img_chk = copy.deepcopy(base)
-        xl2, yt2, _, _ = be.get_slot_geometry(5)["bbox"]
-        for dy in range(12, 34):
-            for dx in range(12, 34):
-                img_chk[yt2 + dy][xl2 + dx] = (45, 200, 65)
-        self.assertTrue(be.is_card_selected(img_chk, 5))
+        # 仅单边出现青蓝噪声 -> False（必须多边一致命中）
+        img_single = copy.deepcopy(base)
+        xl2, yt2, xr2, _ = be.get_slot_geometry(2)["bbox"]
+        for x in range(xl2, xr2 + 1):
+            img_single[yt2][x] = (216, 245, 254)
+        self.assertFalse(be.is_card_selected(img_single, 2))
 
-        # 金色高亮边框 -> True
-        img_gold = copy.deepcopy(base)
-        xl3, yt3, xr3, yb3 = be.get_slot_geometry(2)["bbox"]
-        for x in range(xl3, xr3 + 1):
-            img_gold[yt3][x] = (230, 185, 50)
-            img_gold[yb3][x] = (230, 185, 50)
-        self.assertTrue(be.is_card_selected(img_gold, 2))
+        # 回归测试：未选中卡左侧装备缩略图区塞入亮绿/亮金/亮青蓝 24x24 色块，必须依然返回 False
+        for color_name, rgb_val in (
+            ("bright_green", (40, 210, 60)),
+            ("bright_gold", (230, 185, 50)),
+            ("bright_cyan", (20, 240, 255)),
+        ):
+            img_thumb = copy.deepcopy(base)
+            xl3, yt3, _, _ = be.get_slot_geometry(5)["bbox"]
+            for dy in range(18, 42):
+                for dx in range(14, 38):
+                    img_thumb[yt3 + dy][xl3 + dx] = rgb_val
+            self.assertFalse(
+                be.is_card_selected(img_thumb, 5),
+                f"左侧缩略图塞入 {color_name} 24x24 色块被误判为选中态",
+            )
 
     def test_parse_substat_line_and_edge_cases(self) -> None:
         r1 = be.parse_substat_line("16 (+11) (3)")
@@ -579,6 +619,149 @@ class TestBatchEnhanceStateMachine(unittest.TestCase):
         self.assertEqual(ns.max_stage, 12)
         self.assertTrue(ns.stop_on_yellow)
 
+    def test_dry_run_never_taps_even_with_refund_popup_active(self) -> None:
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        drv = FakeBatchEnhanceDriver({0: t0}, templates=self.templates)
+        drv.popup_active = True
+        sm = be.BatchEnhanceStateMachine(
+            [m0], drv, max_stage=9, dry_run=True, templates=self.templates, poll_interval_s=0.0,
+        )
+        rep = sm.run()
+        self.assertEqual(rep["mode"], "dry-run")
+        self.assertEqual(drv.taps, [])
+        self.assertEqual(rep["refund_popups_closed"], 0)
+        self.assertTrue(drv.popup_active)
+        self.assertGreaterEqual(len(rep["warnings"]), 1)
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+            sm._safe_tap((100, 100), label="illegal")
+        self.assertEqual(ctx.exception.code, "DRY_RUN_VIOLATION")
+
+    def test_icon_threshold_floor_enforced(self) -> None:
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        drv = FakeBatchEnhanceDriver({0: t0}, templates=self.templates)
+        for bad_kwargs in (
+            {"min_icon_score": 0.84, "min_icon_margin": 0.15},
+            {"min_icon_score": 0.85, "min_icon_margin": 0.14},
+            {"min_icon_score": 0.50, "min_icon_margin": 0.05},
+            {"min_icon_score": float("nan"), "min_icon_margin": 0.15},
+            {"min_icon_score": True, "min_icon_margin": 0.15},
+        ):
+            with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+                be.BatchEnhanceStateMachine(
+                    [m0], drv, dry_run=True, templates=self.templates, **bad_kwargs,
+                )
+            self.assertEqual(ctx.exception.code, "ICON_THRESHOLD_VIOLATION")
+
+        # 构造后篡改属性也必须在匹配入口拦截
+        sm = be.BatchEnhanceStateMachine(
+            [m0], drv, dry_run=True, templates=self.templates, min_icon_score=0.85, min_icon_margin=0.15,
+        )
+        sm.min_icon_score = 0.70
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx2:
+            sm._match_row_icon(0, 0, {"icon_base": "Speed", "icon_score": 0.99, "icon_margin": 0.50})
+        self.assertEqual(ctx2.exception.code, "ICON_THRESHOLD_VIOLATION")
+
+    def test_animation_occlusion_two_frames_then_settle_succeeds(self) -> None:
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        sleeps: list[float] = []
+        drv = FakeBatchEnhanceDriver(
+            {0: t0},
+            templates=self.templates,
+            settle_delay_polls={3: 2},
+            occlude_during_delay=True,
+        )
+        sm = be.BatchEnhanceStateMachine(
+            [m0], drv, max_stage=6, dry_run=False, templates=self.templates,
+            max_settle_polls=6, poll_interval_s=0.1, post_settle_wait_s=0.25,
+            sleep_fn=sleeps.append,
+        )
+        rep = sm.run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(drv.enhance_counts[0], [3, 6])
+        self.assertIn(0.25, sleeps)
+        self.assertEqual(sleeps.count(0.1), 2)
+
+        # 兼容无 read_card_enhance_text 方法的驱动：前 2 帧动画遮挡返回坏图标+空文本，第 3 帧落定仍成功
+        class _LegacyDriverWrapper:
+            def __init__(self, inner: FakeBatchEnhanceDriver) -> None:
+                self._inner = inner
+
+            def verify_environment(self) -> None:
+                return self._inner.verify_environment()
+
+            def refresh_frame(self) -> str:
+                return self._inner.refresh_frame()
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+                self._inner.tap(xy, wait_s=wait_s, label=label)
+
+            def has_refund_popup(self) -> bool:
+                return self._inner.has_refund_popup()
+
+            def read_card_selected(self, slot: int, *, refresh: bool = True) -> bool:
+                return self._inner.read_card_selected(slot, refresh=refresh)
+
+            def read_card(self, slot: int) -> dict[str, Any]:
+                return self._inner.read_card(slot)
+
+            def rescan_substat_row_2x(self, slot: int, row_index: int) -> str:
+                return self._inner.rescan_substat_row_2x(slot, row_index)
+
+        inner2 = FakeBatchEnhanceDriver(
+            {0: t0}, templates=self.templates, settle_delay_polls={3: 2}, occlude_during_delay=True,
+        )
+        rep2 = be.BatchEnhanceStateMachine(
+            [m0], _LegacyDriverWrapper(inner2), max_stage=3, dry_run=False,
+            templates=self.templates, max_settle_polls=5, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep2["status"], "completed")
+        self.assertEqual(inner2.enhance_counts[0], [3])
+
+    def test_mixed_initial_enhance_levels_0_and_6_stop_at_3_then_continue_to_9(self) -> None:
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=3)
+        m1, t1_full = _make_good_epic_trajectory(1, drop_at=None)
+        m1["enhance"] = 6
+        m1["substats"] = copy.deepcopy(t1_full[6]["substats"])
+        t1 = {k: v for k, v in t1_full.items() if k >= 6}
+
+        drv = FakeBatchEnhanceDriver({0: t0, 1: t1}, templates=self.templates)
+        sm = be.BatchEnhanceStateMachine(
+            [m0, m1], drv, max_stage=15, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+        )
+        rep = sm.run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(drv.enhance_counts[0], [3])
+        self.assertEqual(drv.enhance_counts[1], [9, 12, 15])
+        stage_taps = [lbl for _, lbl in drv.taps if lbl.startswith("select_stage:")]
+        self.assertEqual(
+            stage_taps,
+            ["select_stage:+3", "select_stage:+9", "select_stage:+12", "select_stage:+15"],
+        )
+
+        # 若仍有 +3 激活卡，直接跳 +9 必须依然被守卫拦截
+        m_a, t_a = _make_good_epic_trajectory(0, drop_at=None)
+        m_a["enhance"] = 3
+        m_a["substats"] = copy.deepcopy(t_a[3]["substats"])
+        sm_guard = be.BatchEnhanceStateMachine(
+            [m_a, m1], dry_run=True, templates=self.templates, poll_interval_s=0.0,
+        )
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+            sm_guard._assert_single_step_transition(9)
+        self.assertEqual(ctx.exception.code, "STAGE_TRANSITION_ERROR")
+
+    def test_rare_blue_gear_rejected_in_registry(self) -> None:
+        base_meta, _ = _make_good_epic_trajectory(0, drop_at=None)
+        for rare_token in ("Rare", "rare", "蓝", "蓝装", "稀有"):
+            bad = copy.deepcopy(base_meta)
+            bad["rank"] = rare_token
+            bad["substats"] = bad["substats"][:2]
+            with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+                be.normalize_registry_entry(bad)
+            self.assertEqual(ctx.exception.code, "REGISTRY_CONFLICT")
+            with self.assertRaises(be.BatchEnhanceSafetyError) as ctx2:
+                be.BatchEnhanceStateMachine([bad], dry_run=True, templates=self.templates)
+            self.assertEqual(ctx2.exception.code, "REGISTRY_CONFLICT")
+
 
 class TestEngineeringRefinements(unittest.TestCase):
     @classmethod
@@ -671,6 +854,81 @@ class TestEngineeringRefinements(unittest.TestCase):
         self.assertEqual(ctx_c.exception.code, "PARSE_ERROR")
         self.assertEqual(len(drv_c.rescan_calls), 1)
         self.assertEqual(drv_c.enhance_counts[0], [3])
+
+    def test_pponnxcr_text_parser_and_cpu_backend_adapter(self) -> None:
+        self.assertEqual(
+            be._extract_pponnxcr_text([{"text": "16 (+11) (3)", "score": 0.96}]),
+            "16 (+11) (3)",
+        )
+        self.assertEqual(
+            be._extract_pponnxcr_text([{"text": "low_noise", "score": 0.2}, {"text": "7%", "score": 0.99}]),
+            "7%",
+        )
+        self.assertEqual(be._extract_pponnxcr_text(("8%", 0.92)), "8%")
+        self.assertEqual(be._extract_pponnxcr_text(("8%", 0.10)), "")
+
+        class _FakeBox:
+            def __init__(self, ocr_text: str, score: float) -> None:
+                self.ocr_text = ocr_text
+                self.score = score
+
+        self.assertEqual(be._extract_pponnxcr_text([_FakeBox("+15", 0.99)]), "+15")
+
+        # 模拟 pponnxcr 模块加载与纯 CPU provider 强制锁定 + ocr_single_line 回退
+        class _FakePred:
+            def __init__(self) -> None:
+                self._provs = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+            def get_providers(self) -> list[str]:
+                return list(self._provs)
+
+            def set_providers(self, provs: list[str]) -> None:
+                self._provs = list(provs)
+
+        class _FakeComp:
+            def __init__(self) -> None:
+                self.predictor = _FakePred()
+
+        class _FakeTextSystem:
+            def __init__(self, lang: str) -> None:
+                self.lang = lang
+                self.text_detector = _FakeComp()
+                self.text_recognizer = _FakeComp()
+                self.calls = 0
+
+            def detect_and_ocr(self, _img: Any) -> list[dict[str, Any]]:
+                self.calls += 1
+                if self.calls == 1:
+                    return [{"text": "23% (+16%) (2)", "score": 0.94}]
+                return []
+
+            def ocr_single_line(self, _img: Any) -> tuple[str, float]:
+                return ("7%", 0.95)
+
+        fake_mod = type(sys)("pponnxcr")
+        created_sys: list[_FakeTextSystem] = []
+
+        def _make_ts(lang: str) -> _FakeTextSystem:
+            ts = _FakeTextSystem(lang)
+            created_sys.append(ts)
+            return ts
+
+        fake_mod.TextSystem = _make_ts  # type: ignore[attr-defined]
+        be.reset_shared_cpu_ocr()
+        try:
+            with mock.patch.dict(sys.modules, {"pponnxcr": fake_mod}):
+                with mock.patch.object(be, "_load_bgr_array", return_value="dummy_img"):
+                    eng = be.get_shared_cpu_ocr()
+                    self.assertEqual(eng.backend_name, "pponnxcr-cpu")
+                    self.assertEqual(created_sys[0].lang, "zhs")
+                    self.assertEqual(created_sys[0].text_detector.predictor.get_providers(), ["CPUExecutionProvider"])
+                    self.assertEqual(created_sys[0].text_recognizer.predictor.get_providers(), ["CPUExecutionProvider"])
+                    self.assertEqual(eng.recognize_path("a.png"), "23% (+16%) (2)")
+                    # detect_and_ocr 返回空时自动回退 ocr_single_line
+                    self.assertEqual(eng.recognize_path("b.png"), "7%")
+                    self.assertEqual(be.get_shared_cpu_ocr_init_count(), 1)
+        finally:
+            be.reset_shared_cpu_ocr()
 
 
 class TestBatchEnhancerProperties(unittest.TestCase):

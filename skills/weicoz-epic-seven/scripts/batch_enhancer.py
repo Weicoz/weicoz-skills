@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import re
 import struct
@@ -13,6 +15,8 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
+logger = logging.getLogger(__name__)
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
@@ -22,6 +26,8 @@ import bag_finder as bf
 import gear_eval as ge
 
 STAGES: tuple[int, ...] = (3, 6, 9, 12, 15)
+MIN_ICON_SCORE_FLOOR: float = 0.85
+MIN_ICON_MARGIN_FLOOR: float = 0.15
 
 # 1280x720 国际服简体中文原生「批量强化」实机标定坐标（严禁包含出售/萃取坐标）
 BATCH_COORDS: dict[str, Any] = {
@@ -84,10 +90,8 @@ _RANK_ALIASES = {
     "紫": "Heroic",
     "英雄": "Heroic",
     "heroic": "Heroic",
-    "蓝": "Rare",
-    "稀有": "Rare",
-    "rare": "Rare",
 }
+_REJECTED_RARE_TOKENS = frozenset({"rare", "蓝", "蓝装", "稀有"})
 _GEAR_ALIASES = {
     **{v: k for k, v in ge.GEAR_ZH.items()},
     "铠甲": "Armor",
@@ -377,9 +381,98 @@ _SHARED_CPU_OCR: CpuOcrEngine | None = None
 _SHARED_CPU_OCR_INIT_COUNT: int = 0
 
 
+def _extract_pponnxcr_text(raw: Any, *, min_score: float = 0.5) -> str:
+    """统一解析 pponnxcr detect_and_ocr / ocr_single_line 各类返回格式（对象、字典、二元组）。"""
+    if raw is None:
+        return ""
+    if (
+        isinstance(raw, (tuple, list))
+        and len(raw) == 2
+        and isinstance(raw[0], str)
+        and isinstance(raw[1], (int, float))
+    ):
+        txt = raw[0].strip()
+        return txt if txt and float(raw[1]) >= min_score else ""
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    parts: list[str] = []
+    for item in items:
+        txt = ""
+        score = 1.0
+        if isinstance(item, dict):
+            raw_txt = item.get("text") if "text" in item else item.get("ocr_text", "")
+            txt = str(raw_txt or "").strip()
+            score = float(item.get("score", 1.0))
+        elif isinstance(item, (tuple, list)) and len(item) >= 2 and isinstance(item[0], str):
+            txt = item[0].strip()
+            if isinstance(item[1], (int, float)):
+                score = float(item[1])
+        elif hasattr(item, "ocr_text") or hasattr(item, "text"):
+            raw_txt = getattr(item, "ocr_text", None)
+            if raw_txt is None:
+                raw_txt = getattr(item, "text", "")
+            txt = str(raw_txt or "").strip()
+            score = float(getattr(item, "score", 1.0))
+        elif isinstance(item, str):
+            txt = item.strip()
+        if txt and score >= min_score:
+            parts.append(txt)
+    return " ".join(parts)
+
+
+def _ensure_pponnxcr_cpu_only(engine: Any) -> None:
+    """确保 pponnxcr 子推理会话仅使用 CPUExecutionProvider，绝不占用 GPU 显存。"""
+    for attr in ("text_detector", "text_recognizer", "text_classifier"):
+        comp = getattr(engine, attr, None)
+        if comp is None:
+            continue
+        pred = getattr(comp, "predictor", None) or getattr(comp, "session", None)
+        if pred is None or not hasattr(pred, "get_providers"):
+            continue
+        providers = list(pred.get_providers())
+        if providers != ["CPUExecutionProvider"] and hasattr(pred, "set_providers"):
+            pred.set_providers(["CPUExecutionProvider"])
+
+
+def _load_bgr_array(path: str) -> Any:
+    """将本地 PNG 读入为 3 通道 BGR numpy 数组（兼容 Windows Unicode 路径与灰度 PNG）。"""
+    import numpy as np  # type: ignore
+
+    try:
+        import cv2  # type: ignore
+
+        buf = np.fromfile(path, dtype=np.uint8)
+        img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if img is not None:
+            return img
+    except ImportError:
+        pass
+    rgb_rows = decode_png_rgb(path)
+    arr = np.array(rgb_rows, dtype=np.uint8)
+    return arr[:, :, ::-1].copy()
+
+
 def _build_default_cpu_ocr() -> CpuOcrEngine:
-    """惰性构建纯 CPU 本地 OCR（优先 RapidOCR CPUExecutionProvider，其次 PaddleOCR CPU）。"""
-    # 强制屏蔽 CUDA 设备可见性初始化逻辑仅在加载 CPU OCR 时生效，不抢 GPU 显存
+    """惰性构建纯 CPU 本地 OCR（优先 pponnxcr CPU，其次 RapidOCR CPU / PaddleOCR CPU）。"""
+    try:
+        import pponnxcr  # type: ignore
+
+        engine = pponnxcr.TextSystem("zhs")
+        _ensure_pponnxcr_cpu_only(engine)
+
+        def _run_pponnxcr(path: str) -> str:
+            img = _load_bgr_array(path)
+            if hasattr(engine, "detect_and_ocr"):
+                text = _extract_pponnxcr_text(engine.detect_and_ocr(img))
+                if text:
+                    return text
+            if hasattr(engine, "ocr_single_line"):
+                return _extract_pponnxcr_text(engine.ocr_single_line(img))
+            return ""
+
+        return CpuOcrEngine("pponnxcr-cpu", _run_pponnxcr)
+    except ImportError:
+        pass
+
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
@@ -418,7 +511,7 @@ def _build_default_cpu_ocr() -> CpuOcrEngine:
 
     raise BatchEnhanceSafetyError(
         "ENVIRONMENT_ERROR",
-        "未检测到可用本地 CPU OCR 后端（rapidocr_onnxruntime / paddleocr），请安装或注入 ocr_fn",
+        "未检测到可用本地 CPU OCR 后端（pponnxcr / rapidocr_onnxruntime / paddleocr），请安装或注入 ocr_fn",
     )
 
 
@@ -448,26 +541,25 @@ def _pixel_at(rgb_img: Any, x: int, y: int) -> tuple[int, int, int]:
     return int(px[0]), int(px[1]), int(px[2])
 
 
-def _is_green_check_pixel(r: int, g: int, b: int) -> bool:
-    return g > 140 and (g - r) > 30 and (g - b) > 35
-
-
-def _is_highlighted_border_pixel(r: int, g: int, b: int) -> bool:
-    is_green = g > 130 and (g - r) > 25 and (g - b) > 25
-    is_gold = r > 170 and g > 140 and b < 100
-    is_bright = r > 140 and g > 140 and b > 140
-    return is_green or is_gold or is_bright
+def _is_cyan_border_pixel(r: int, g: int, b: int) -> bool:
+    """判定批量强化选中态的青蓝发光外框像素（亮青白核或青蓝光晕，严格排除绿/金/白/灰）。"""
+    is_bright_core = b >= 180 and g >= 165 and b >= g and (b - r) >= 20
+    is_cyan_glow = b >= 80 and g >= 55 and b > g and (b - r) >= 45 and (g - r) >= 25
+    return is_bright_core or is_cyan_glow
 
 
 def is_card_selected(rgb_img: Any, slot: int) -> bool:
-    """基于 1280x720 实机边框与勾选标记特征，判断批量强化卡片是否处于选中（勾选）态。
+    """基于 1280x720 实机四条外边框窄带青蓝发光特征，判断卡片是否处于选中态。
 
-    未选中实测基线：边框均值 RGB≈(48,50,56)、峰值<=67、无绿勾像素；
-    选中态特征：卡片四边高亮框（绿/金/白亮边）或复选框/角标出现绿色对勾像素。
+    严禁扫描卡片内部与左侧装备缩略图区；仅采四边外框 3px 窄带：
+    - 上边 y ∈ [yt-1..yt+1], x ∈ [xl+16..xr-16]
+    - 下边 y ∈ [yb-1..yb+1], x ∈ [xl+16..xr-16]
+    - 左边 x ∈ [xl..xl+2],   y ∈ [yt+16..yb-16]
+    - 右边 x ∈ [xr..xr+2],   y ∈ [yt+16..yb-16]
+    至少 3 条边一致命中亮青蓝外框（青蓝像素占比 >=25% 且均值 B-R >=12）才判 True。
     """
     geo = get_slot_geometry(slot)
     xl, yt, xr, yb = geo["bbox"]
-    lx0, ly0, lx1, ly1 = geo["lock_btn_bbox"]
     h = len(rgb_img)
     w = len(rgb_img[0]) if h else 0
     if h <= yb or w <= xr:
@@ -476,37 +568,26 @@ def is_card_selected(rgb_img: Any, slot: int) -> bool:
             f"图像尺寸 {w}x{h} 小于槽位 {slot} 边界 ({xr},{yb})",
         )
 
-    border_samples: list[tuple[int, int, int]] = []
-    for x in range(xl + 16, xr - 15, 4):
-        for y in (yt, max(0, yt - 1), min(h - 1, yt + 1)):
-            if not (lx0 - 2 <= x <= lx1 + 2 and ly0 - 2 <= y <= ly1 + 2):
-                border_samples.append(_pixel_at(rgb_img, x, y))
-        for y in (yb, max(0, yb - 1), min(h - 1, yb + 1)):
-            border_samples.append(_pixel_at(rgb_img, x, y))
-    for y in range(yt + 16, yb - 15, 4):
-        for x in (xl, max(0, xl - 1), min(w - 1, xl + 1)):
-            border_samples.append(_pixel_at(rgb_img, x, y))
-        for x in (xr, max(0, xr - 1), min(w - 1, xr + 1)):
-            if not (lx0 - 2 <= x <= lx1 + 2 and ly0 - 2 <= y <= ly1 + 2):
-                border_samples.append(_pixel_at(rgb_img, x, y))
+    top_ys = tuple(y for y in (yt - 1, yt, yt + 1) if 0 <= y < h)
+    bot_ys = tuple(y for y in (yb - 1, yb, yb + 1) if 0 <= y < h)
+    lft_xs = tuple(x for x in (xl, xl + 1, xl + 2) if 0 <= x < w)
+    rgt_xs = tuple(x for x in (xr, xr + 1, xr + 2) if 0 <= x < w)
 
-    if border_samples:
-        hi_count = sum(1 for r, g, b in border_samples if _is_highlighted_border_pixel(r, g, b))
-        mean_lum = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in border_samples) / len(border_samples)
-        if mean_lum >= 105.0 or (hi_count / len(border_samples)) >= 0.15:
-            return True
-
-    green_hits = 0
-    for y in range(yt + 4, yb - 3, 3):
-        for x in range(xl + 4, xr - 3, 4):
-            if lx0 - 2 <= x <= lx1 + 2 and ly0 - 2 <= y <= ly1 + 2:
-                continue
-            r, g, b = _pixel_at(rgb_img, x, y)
-            if _is_green_check_pixel(r, g, b):
-                green_hits += 1
-                if green_hits >= 12:
-                    return True
-    return False
+    edge_bands = (
+        [_pixel_at(rgb_img, x, y) for y in top_ys for x in range(xl + 16, xr - 15, 2)],
+        [_pixel_at(rgb_img, x, y) for y in bot_ys for x in range(xl + 16, xr - 15, 2)],
+        [_pixel_at(rgb_img, x, y) for x in lft_xs for y in range(yt + 16, yb - 15, 2)],
+        [_pixel_at(rgb_img, x, y) for x in rgt_xs for y in range(yt + 16, yb - 15, 2)],
+    )
+    matched_edges = 0
+    for samples in edge_bands:
+        if not samples:
+            continue
+        cyan_ratio = sum(1 for r, g, b in samples if _is_cyan_border_pixel(r, g, b)) / len(samples)
+        mean_b_minus_r = sum(b - r for r, _, b in samples) / len(samples)
+        if cyan_ratio >= 0.25 and mean_b_minus_r >= 12.0:
+            matched_edges += 1
+    return matched_edges >= 3
 
 
 def parse_substat_line(text: str) -> dict[str, Any]:
@@ -577,12 +658,41 @@ def parse_official_score(text: str) -> float:
 
 def _normalize_rank(raw: str) -> str:
     s = str(raw or "").strip()
-    if s in ("Epic", "Heroic", "Rare"):
+    if s in ("Epic", "Heroic"):
         return s
+    if s.lower() in _REJECTED_RARE_TOKENS:
+        raise BatchEnhanceSafetyError(
+            "REGISTRY_CONFLICT",
+            f"批量强化明确拒收蓝装 (Rare): '{raw}'（仅支持红装 Epic / 紫装 Heroic）",
+        )
     out = _RANK_ALIASES.get(s) or _RANK_ALIASES.get(s.lower())
     if not out:
         raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"不支持的装备品质: '{raw}'")
     return out
+
+
+def _validate_icon_thresholds(min_icon_score: float, min_icon_margin: float) -> tuple[float, float]:
+    """硬锁图标模板匹配安全阈值下限，严禁任何调用方静默放宽。"""
+    if isinstance(min_icon_score, bool) or isinstance(min_icon_margin, bool):
+        raise BatchEnhanceSafetyError("ICON_THRESHOLD_VIOLATION", "图标匹配阈值必须为数值，禁止布尔值")
+    try:
+        score = float(min_icon_score)
+        margin = float(min_icon_margin)
+    except (TypeError, ValueError) as exc:
+        raise BatchEnhanceSafetyError("ICON_THRESHOLD_VIOLATION", f"非法图标匹配阈值: {exc}") from exc
+    if not math.isfinite(score) or score < MIN_ICON_SCORE_FLOOR:
+        raise BatchEnhanceSafetyError(
+            "ICON_THRESHOLD_VIOLATION",
+            f"禁止放宽图标匹配分数下限: min_icon_score={score} < {MIN_ICON_SCORE_FLOOR}",
+            {"min_icon_score": score, "floor": MIN_ICON_SCORE_FLOOR},
+        )
+    if not math.isfinite(margin) or margin < MIN_ICON_MARGIN_FLOOR:
+        raise BatchEnhanceSafetyError(
+            "ICON_THRESHOLD_VIOLATION",
+            f"禁止放宽图标匹配间隔下限: min_icon_margin={margin} < {MIN_ICON_MARGIN_FLOOR}",
+            {"min_icon_margin": margin, "floor": MIN_ICON_MARGIN_FLOOR},
+        )
+    return score, margin
 
 
 def _normalize_gear(raw: str) -> str:
@@ -823,6 +933,13 @@ class AdbBatchEnhanceDriver:
         assert self._rgb_cache is not None
         return is_card_selected(self._rgb_cache, slot)
 
+    def read_card_enhance_text(self, slot: int) -> str:
+        """从当前已缓存单帧仅读取槽位强化等级徽章文本（供动画轮询期轻量校验）。"""
+        if not self._frame_path or self._gray_cache is None:
+            self.refresh_frame()
+        geo = get_slot_geometry(slot)
+        return self._ocr_roi(geo["enhance_badge_roi"])
+
     def read_card(self, slot: int) -> dict[str, Any]:
         """从当前已缓存单帧读取指定槽位卡片（不重复抓帧），并保留纯数字 ROI 避开 17x17 图标。"""
         if not self._frame_path or self._rgb_cache is None or self._gray_cache is None:
@@ -886,10 +1003,11 @@ class BatchEnhanceStateMachine:
         max_stage: int = 15,
         stop_on_yellow: bool = False,
         dry_run: bool = True,
-        min_icon_score: float = 0.85,
-        min_icon_margin: float = 0.15,
+        min_icon_score: float = MIN_ICON_SCORE_FLOOR,
+        min_icon_margin: float = MIN_ICON_MARGIN_FLOOR,
         max_settle_polls: int = 20,
         poll_interval_s: float = 0.25,
+        post_settle_wait_s: float | None = None,
         templates: dict[str, Any] | None = None,
         rules: dict[str, Any] | None = None,
         profile: ge.AccountProfile | None = None,
@@ -900,6 +1018,7 @@ class BatchEnhanceStateMachine:
                 "STAGE_TRANSITION_ERROR",
                 f"非法目标阶段 max_stage={max_stage}（仅允许 {STAGES}）",
             )
+        valid_score, valid_margin = _validate_icon_thresholds(min_icon_score, min_icon_margin)
         if not registry:
             raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", "入池登记表不能为空")
         seen: set[int] = set()
@@ -920,10 +1039,14 @@ class BatchEnhanceStateMachine:
         self.max_stage = max_stage
         self.stop_on_yellow = stop_on_yellow
         self.dry_run = dry_run
-        self.min_icon_score = min_icon_score
-        self.min_icon_margin = min_icon_margin
+        self.min_icon_score = valid_score
+        self.min_icon_margin = valid_margin
         self.max_settle_polls = max(1, int(max_settle_polls))
         self.poll_interval_s = max(0.0, float(poll_interval_s))
+        if post_settle_wait_s is None:
+            self.post_settle_wait_s = 0.0 if self.poll_interval_s == 0.0 else max(0.3, self.poll_interval_s)
+        else:
+            self.post_settle_wait_s = max(0.0, float(post_settle_wait_s))
         self.rules = rules if rules is not None else ge.load_gear_rules()
         self.profile = profile if profile is not None else ge.AccountProfile.for_stage(stage, rules=self.rules)
         self.templates = templates if templates is not None else bf.load_stat_icons()
@@ -931,7 +1054,19 @@ class BatchEnhanceStateMachine:
         self.audit_steps: list[dict[str, Any]] = []
         self.refund_popups_closed: int = 0
         self.rescans: list[dict[str, Any]] = []
+        self.warnings: list[str] = []
         self._last_executed_stage: int | None = None
+
+    def _safe_tap(self, xy: tuple[int, int], *, wait_s: float = 0.5, label: str = "") -> None:
+        """所有触控的唯一出口：dry_run=True 下硬熔断禁止任何点击泄漏。"""
+        if self.dry_run:
+            raise BatchEnhanceSafetyError(
+                "DRY_RUN_VIOLATION",
+                f"dry_run 模式下禁止发送任何点击: xy={xy}, label={label}",
+                {"xy": xy, "label": label},
+            )
+        assert self.driver is not None
+        self.driver.tap(xy, wait_s=wait_s, label=label)
 
     def _is_stop_verdict(self, verdict: str) -> bool:
         if verdict.startswith("❌"):
@@ -943,7 +1078,7 @@ class BatchEnhanceStateMachine:
             return 4
         if rank == "Heroic":
             return 4 if enh >= 12 else 3
-        return 2
+        raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"不支持的装备品质: '{rank}'")
 
     def _try_rescan_row(self, slot: int, row_index: int, reason: str) -> str | None:
         """触发单行纯数字 ROI 2x 放大留白重扫（单行至多 1 次），无能力时返回 None。"""
@@ -962,19 +1097,20 @@ class BatchEnhanceStateMachine:
         return rescanned
 
     def _match_row_icon(self, slot: int, row_index: int, row: dict[str, Any]) -> tuple[str, float, float]:
+        min_score, min_margin = _validate_icon_thresholds(self.min_icon_score, self.min_icon_margin)
         if "icon_roi" in row and row["icon_roi"] is not None:
             icon_base, sc, mg = bf.match_stat_icon(
                 row["icon_roi"],
                 self.templates,
-                min_score=self.min_icon_score,
-                min_margin=self.min_icon_margin,
+                min_score=min_score,
+                min_margin=min_margin,
             )
             return icon_base, sc, mg
         if "icon_base" in row:
             icon_base = str(row["icon_base"] or "UNKNOWN").strip()
             sc = float(row.get("icon_score", 1.0))
             mg = float(row.get("icon_margin", 1.0))
-            if icon_base == "UNKNOWN" or sc < self.min_icon_score or mg < self.min_icon_margin:
+            if icon_base == "UNKNOWN" or sc < min_score or mg < min_margin:
                 return "UNKNOWN", sc, mg
             return icon_base, sc, mg
         raise BatchEnhanceSafetyError(
@@ -1233,7 +1369,7 @@ class BatchEnhanceStateMachine:
             return
         geo = get_slot_geometry(slot)
         for attempt in (1, 2):
-            self.driver.tap(geo["toggle_xy"], wait_s=0.45, label=f"deselect:slot={slot}:try={attempt}")
+            self._safe_tap(geo["toggle_xy"], wait_s=0.45, label=f"deselect:slot={slot}:try={attempt}")
             still_selected = self._read_selected_compat(slot, refresh=True)
             if not still_selected:
                 return
@@ -1265,70 +1401,135 @@ class BatchEnhanceStateMachine:
     def _dismiss_refund_popup_if_present(self) -> bool:
         assert self.driver is not None
         if self.driver.has_refund_popup():
-            self.driver.tap(BATCH_COORDS["refund_popup_close"], wait_s=0.4, label="close_refund_popup")
+            if self.dry_run:
+                msg = "dry_run 模式下检测到经验溢出返还弹窗，已记录告警并严禁点击关闭"
+                self.warnings.append(msg)
+                logger.warning(msg)
+                return False
+            self._safe_tap(BATCH_COORDS["refund_popup_close"], wait_s=0.4, label="close_refund_popup")
             self.refund_popups_closed += 1
             self.driver.refresh_frame()
             return True
         return False
 
-    def _wait_for_stage_settle(self, active_slots: list[int], target_stage: int) -> dict[int, dict[str, Any]]:
-        """门禁 2：单帧批读轮询确认所有激活卡落定到 +target_stage，自动关返还弹窗，超时 Fail-Closed。"""
+    def _read_card_enhance_for_poll(self, slot: int) -> int | None:
+        """轮询动画期仅读取等级徽章（容忍瞬态遮挡/空读，返回 None 表示尚未稳定）。"""
         assert self.driver is not None
-        last_seen: dict[int, int] = {}
+        badge_fn = getattr(self.driver, "read_card_enhance_text", None)
+        if callable(badge_fn):
+            try:
+                return parse_enhance_level(str(badge_fn(slot) or ""))
+            except BatchEnhanceSafetyError:
+                return None
+        raw_obs = self.driver.read_card(slot)
+        if "enhance" in raw_obs and raw_obs["enhance"] is not None:
+            try:
+                lv = int(raw_obs["enhance"])
+            except (TypeError, ValueError):
+                return None
+            return lv if 0 <= lv <= 15 else None
+        if "enhance_text" in raw_obs:
+            try:
+                return parse_enhance_level(str(raw_obs["enhance_text"]))
+            except BatchEnhanceSafetyError:
+                return None
+        return None
+
+    def _wait_for_stage_settle(self, active_slots: list[int], target_stage: int) -> dict[int, dict[str, Any]]:
+        """门禁 2：轮询期仅校验等级徽章（容忍动画瞬态遮挡），全批落定后静置并做单帧严格全卡解析。"""
+        assert self.driver is not None
+        last_seen: dict[int, int | None] = {}
+        settled_ok = False
         for poll in range(1, self.max_settle_polls + 1):
-            # 每轮仅抓 1 帧，同帧内完成所有激活卡读取与 8 图标模板匹配
             self.driver.refresh_frame()
             self._dismiss_refund_popup_if_present()
-            parsed_map: dict[int, dict[str, Any]] = {}
             all_settled = True
             for slot in active_slots:
-                raw_obs = self.driver.read_card(slot)
-                parsed = self._parse_observed_card(slot, raw_obs, allow_rescan=True)
-                parsed_map[slot] = parsed
-                last_seen[slot] = parsed["enhance"]
-                if parsed["enhance"] < target_stage:
+                lv = self._read_card_enhance_for_poll(slot)
+                if lv is None:
+                    last_seen.setdefault(slot, None)
                     all_settled = False
-                elif parsed["enhance"] > target_stage:
+                    continue
+                last_seen[slot] = lv
+                if lv < target_stage:
+                    all_settled = False
+                elif lv > target_stage:
                     raise BatchEnhanceSafetyError(
                         "STAGE_TRANSITION_ERROR",
-                        f"槽位 {slot} 强化等级越过目标 +{target_stage}（实读 +{parsed['enhance']}），中止",
-                        {"slot": slot, "expected": target_stage, "actual": parsed["enhance"]},
+                        f"槽位 {slot} 强化等级越过目标 +{target_stage}（实读 +{lv}），中止",
+                        {"slot": slot, "expected": target_stage, "actual": lv},
                     )
             if all_settled:
-                return parsed_map
+                settled_ok = True
+                break
             if poll < self.max_settle_polls and self.poll_interval_s > 0:
                 self.sleep_fn(self.poll_interval_s)
-        raise BatchEnhanceSafetyError(
-            "STAGE_SETTLE_TIMEOUT",
-            f"轮询 {self.max_settle_polls} 次后仍有激活卡未落定到 +{target_stage}: {last_seen}",
-            {"target_stage": target_stage, "last_seen": last_seen},
-        )
+        if not settled_ok:
+            raise BatchEnhanceSafetyError(
+                "STAGE_SETTLE_TIMEOUT",
+                f"轮询 {self.max_settle_polls} 次后仍有激活卡未落定到 +{target_stage}: {last_seen}",
+                {"target_stage": target_stage, "last_seen": last_seen},
+            )
+
+        if self.post_settle_wait_s > 0:
+            self.sleep_fn(self.post_settle_wait_s)
+        self.driver.refresh_frame()
+        self._dismiss_refund_popup_if_present()
+        parsed_map: dict[int, dict[str, Any]] = {}
+        for slot in active_slots:
+            raw_obs = self.driver.read_card(slot)
+            parsed = self._parse_observed_card(slot, raw_obs, allow_rescan=True)
+            if parsed["enhance"] > target_stage:
+                raise BatchEnhanceSafetyError(
+                    "STAGE_TRANSITION_ERROR",
+                    f"槽位 {slot} 强化等级越过目标 +{target_stage}（实读 +{parsed['enhance']}），中止",
+                    {"slot": slot, "expected": target_stage, "actual": parsed["enhance"]},
+                )
+            if parsed["enhance"] < target_stage:
+                raise BatchEnhanceSafetyError(
+                    "STAGE_SETTLE_TIMEOUT",
+                    f"槽位 {slot} 落定后单帧复读未达 +{target_stage}（实读 +{parsed['enhance']}）",
+                    {"slot": slot, "expected": target_stage, "actual": parsed["enhance"]},
+                )
+            parsed_map[slot] = parsed
+        return parsed_map
 
     def _assert_single_step_transition(self, target_stage: int) -> None:
-        """门禁 1：硬性单步状态机守卫，严禁跳段或倒退。"""
+        """门禁 1：硬性单步状态机守卫；允许混合初始等级推进至最小下一需求阶段，严禁任意激活卡跳级或倒退。"""
         if target_stage not in STAGES or target_stage > self.max_stage:
             raise BatchEnhanceSafetyError(
                 "STAGE_TRANSITION_ERROR",
                 f"禁止跳转到阶段 +{target_stage}（max_stage=+{self.max_stage}）",
             )
-        if self._last_executed_stage is not None:
-            prev_idx = STAGES.index(self._last_executed_stage)
-            cur_idx = STAGES.index(target_stage)
-            if cur_idx != prev_idx + 1:
-                raise BatchEnhanceSafetyError(
-                    "STAGE_TRANSITION_ERROR",
-                    f"禁止跳段推进：上次 +{self._last_executed_stage} -> 本次 +{target_stage}",
-                )
+        if self._last_executed_stage is not None and target_stage <= self._last_executed_stage:
+            raise BatchEnhanceSafetyError(
+                "STAGE_TRANSITION_ERROR",
+                f"禁止倒退或重复推进：上次 +{self._last_executed_stage} -> 本次 +{target_stage}",
+            )
+        pending_next: list[int] = []
         for slot, st in self.states.items():
             if not st.active:
                 continue
+            next_valid = next((s for s in STAGES if s > st.enhance), None)
+            if next_valid is not None and next_valid <= self.max_stage:
+                pending_next.append(next_valid)
             if st.enhance < target_stage:
-                next_valid = next((s for s in STAGES if s > st.enhance), None)
                 if next_valid != target_stage:
                     raise BatchEnhanceSafetyError(
                         "STAGE_TRANSITION_ERROR",
                         f"槽位 {slot} 当前 +{st.enhance}，下一步必须为 +{next_valid}，严禁直跳 +{target_stage}",
                     )
+        if not pending_next:
+            raise BatchEnhanceSafetyError(
+                "STAGE_TRANSITION_ERROR",
+                f"当前无待强化激活卡，禁止推进至 +{target_stage}",
+            )
+        min_required_stage = min(pending_next)
+        if target_stage != min_required_stage:
+            raise BatchEnhanceSafetyError(
+                "STAGE_TRANSITION_ERROR",
+                f"禁止跳段推进：当前激活卡最小下一阶段为 +{min_required_stage}，严禁直跳 +{target_stage}",
+            )
 
     def _record_card_eval(
         self,
@@ -1423,6 +1624,7 @@ class BatchEnhanceStateMachine:
             "stop_on_yellow": self.stop_on_yellow,
             "refund_popups_closed": self.refund_popups_closed,
             "rescans": list(self.rescans),
+            "warnings": list(self.warnings),
             "active_remaining": sum(1 for st in self.states.values() if st.active),
             "stopped_count": sum(1 for st in self.states.values() if not st.active),
             "steps": self.audit_steps,
@@ -1485,13 +1687,12 @@ class BatchEnhanceStateMachine:
             self._assert_single_step_transition(target_stage)
             self._verify_selection_before_enhance(to_enhance, target_stage)
 
-            assert self.driver is not None
-            self.driver.tap(
+            self._safe_tap(
                 BATCH_COORDS["stage_buttons"][target_stage],
                 wait_s=0.4,
                 label=f"select_stage:+{target_stage}",
             )
-            self.driver.tap(
+            self._safe_tap(
                 BATCH_COORDS["enhance_btn"],
                 wait_s=0.8,
                 label=f"confirm_enhance:+{target_stage}",
