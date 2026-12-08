@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.1.1）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.2.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -73,7 +73,10 @@
   - **属性变换石（上级变换石）双表精算（`mod_gem` v2.2）**：
     - 严格拆分 **`reforged_greater_ranges`**（Lv90）与 **`unreforged_greater_ranges`**（Lv88 不可重铸 & Lv85 未重铸）双表并补齐 `rolls=1..6`（与 Fribbels `constants.js` 零漂移对齐），采用均值 `expected_roll_quality = 0.50` 杜绝乐观虚高；
     - **禁洗速度 + 尊重套装核心定位 + 净收益门槛**：默认禁止洗入速度（除非显式 `allow_speed_target=True`）、禁止洗掉未锁定速度与套装核心属性（命中套不洗命中、抗性套不洗抗性、暴击/毁灭套不洗双暴）；需同时满足 `effective_gs_gain ≥ 4.0` 且 `net_total_gs_delta ≥ -2.0`（已改装重洗额外要求 `≥ +3.0`，速度重洗需 `≥ +1.5` 速）；
-    - **过滤止损垃圾与紫+0**：止损装、`<=Lv84` 旧装与紫装 `+0` 一律禁止推荐与高潜能标记；`+9/+12` 仅过黄/绿线且 `rolls == 1` 给潜力提示，`rolls == 2` 仅限 `+15` 高分/高速主力件；联动 `fribbels_optimize(use_substat_mods=True)` 自动求解最优变换石组合。
+    - **过滤止损垃圾、紫+0 与库存预留底线（`min_reserve`）**：止损装、`<=Lv84` 旧装与紫装 `+0` 一律禁止推荐与高潜能标记；`+9/+12` 仅过黄/绿线且 `rolls == 1` 给潜力提示，`rolls == 2` 仅限 `+15` 高分/高速主力件；批量推荐支持 `gem_inventory` + `min_reserve` 库存底线保护（规则默认每类留 2 颗、`Speed` 留 3 颗，严禁清零），联动 `fribbels_optimize(use_substat_mods=True)` 自动求解最优变换石组合。
+  - **v1.2.0 工程强化（性能、瘦身、属性测试与形式化验证）**：
+    - **热路径加速**：`gear_eval.py` 引入 11-bit 位掩码 + 256 项预编译协同查表 + `evaluate_batch()` 批量引擎；`adb_cleaner.py` 集成零硬编码 MuMu 12 `nemu_ipc` 共享内存截屏适配层（自动降级 `adb_stream` → `adb_pull`）；`capture_pktmon.py:SET_MAP` 补齐 `set_might`→`FervorSet`、`set_weak`→`WeakeningSet`。
+    - **形式化验证与修复闭环**：修复 I11 紫装 `+9→+12` 满跳暴伤舍入断崖（`heroic.yellow["12"]`: `66.0→65.5`）、I13/I8-1 `+0` 稀缺套 Step 11 低分无协同倒挂、以及 `audit_inventory` 在 `ref_spd==12` 时的静默漏桶；详见 [`references/invariants-proof-report.md`](./references/invariants-proof-report.md)。
 
 ---
 
@@ -86,6 +89,8 @@
 | **`early`（前中期）** | `Extract` | **`24`** | `≥ 3` | `≥ 3` | `false` | `true` |
 | **`mid_late`（中后期）** | `Extract` | **`24`** | `≥ 3` | `≥ 3` | `false` | `true` |
 | **`endgame`（大后期）** | `Extract` | **`26`** | `≥ 4` | `≥ 3` | `false` | `true` |
+
+> **原生 UI 安全提醒（I8 形式化验证结论）**：游戏原生「快速选择」对红/紫装共用同一条 `EquipmentScore` 滑块且无套装排除项。使用原生快速选择一键清 `+0` 垃圾前，请先锁定以下四类边界件：紫装 `+0` 绿灯胚（ES 21–25）、大后期紫装武/头 3 速赌速胚、稀缺套 1.0 ES 容差边缘件、以及版本新增未知套装。已知普通/充裕套 Lv85+0 红装已通过 I8 证明零误伤。
 
 ---
 
@@ -130,6 +135,8 @@
 | `E7_FRIBBELS_API_URL` | Fribbels 解包接口地址 | 可选，留空使用官方公开端点 |
 | `E7_EXPORT_JSON` | 最新实时导出 JSON 默认路径 | `analyze`/`eval`/`audit`/`sync-aes` 通用默认输入 |
 | `E7_ADB_PATH` / `E7_ADB_SERIAL` | 模拟器 `adb` 路径与设备序列号 | 纯 ADB 操作与清包入口 |
+| `E7_NEMU_FOLDER` / `E7_NEMU_INSTANCE_ID` | MuMu 12 安装目录与多开实例号（默认 `0`） | 启用 `external_renderer_ipc.dll` 共享内存极速截屏（约 5 ms/帧） |
+| `E7_CAPTURE_BACKEND` | 截屏通道策略 | `auto`（默认：`nemu_ipc` → `adb_stream` → `adb_pull`）或显式指定 |
 | `E7_PACKAGE_NAME` | 游戏包名 | 国际服默认 `com.stove.epic7.google` |
 | `E7_PKTMON_COMP_ID` | Windows `pktmon` 网卡组件 ID | 留空先用 `capture --list-nics` 查询 |
 | `E7_LOG_DIR` | 清包截图与预演日志目录 | 默认当前目录 `e7_logs/` |
@@ -178,15 +185,21 @@ python "$CLI" clean-vault --dry-run
 
 ---
 
-## 八、验证与回归测试（`weicoz-verify`）
+## 八、验证、基准与形式化证明（`weicoz-verify`）
 
 ```powershell
 # 1) 字节码编译检查
-python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/capture_pktmon.py
+python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
 
-# 2) 全量单元测试（含 gear_rules.json 加载、E7_GEAR_RULES_PATH 覆盖、golden_cases.json 47 条 0 漂移回归、mod_gem 双表、sync-aes 与 adb_cleaner 安全熔断）
+# 2) 全量单元测试 + 18 类历史 Bug 属性测试（77 项，纯标准库零依赖）
 python -m unittest discover -s skills/weicoz-epic-seven/scripts -p "test_*.py" -v
 
-# 3) 仓库级 Skill 结构与开源卫生校验
+# 3) 隐式不变量形式化验证（I1–I14，50,000 trials）
+python skills/weicoz-epic-seven/scripts/verify_invariants.py --trials 50000
+
+# 4) 可复现性能基准测试（通过 --json 传入导出 JSON，零硬编码路径）
+python skills/weicoz-epic-seven/scripts/bench_e7.py --json "<export.json>" --runs 11
+
+# 5) 仓库级 Skill 结构与开源卫生校验
 STRICT_HYGIENE=1 bash scripts/validate-skills.sh --no-links
 ```
