@@ -435,6 +435,80 @@ class TestSynergyClustersAndSingleFlat(unittest.TestCase):
         self.assertTrue(res_sc["verdict"].startswith("⚠️"), res_sc["verdict"])
         self.assertIn("稀缺套观察", res_sc["verdict"])
 
+    def test_post_track_b_miss_synergy_checks_epic_and_heroic(self):
+        # 1) 红装 +3/+6 赌速失手且无固值四不像（暴%+命%+抗%+攻%，无跨界/K8）-> 普通套必止损，稀缺/未知套观察
+        for enh, subs in (
+            (3, [("EffectivenessPercent", 8), ("EffectResistancePercent", 8), ("AttackPercent", 14), ("CriticalHitChancePercent", 5)]),
+            (6, [("EffectivenessPercent", 8), ("EffectResistancePercent", 8), ("AttackPercent", 14), ("CriticalHitChancePercent", 10)]),
+        ):
+            it_split = make_item(
+                enhance=enh,
+                set_name="SpeedSet",
+                gear="Boots",
+                main_type="Speed",
+                subs=subs,
+            )
+            res_norm = ge.evaluate_piece(it_split, set_counts={"SpeedSet": 200})
+            self.assertTrue(res_norm["verdict"].startswith("❌"), res_norm["verdict"])
+            self.assertIn("四不像", res_norm["verdict"])
+
+            it_scar = dict(it_split, set="TorrentSet")
+            res_scar = ge.evaluate_piece(it_scar, set_counts={"TorrentSet": 15})
+            self.assertTrue(res_scar["verdict"].startswith("⚠️"), res_scar["verdict"])
+            self.assertIn("稀缺套观察", res_scar["verdict"])
+
+            it_unk = dict(it_split, set="FutureUnknownSet")
+            res_unk = ge.evaluate_piece(it_unk, set_counts={"FutureUnknownSet": 1})
+            self.assertTrue(res_unk["verdict"].startswith("⚠️"), res_unk["verdict"])
+            self.assertIn("未知新套装", res_unk["verdict"])
+
+        # 2) 红装 +3/+6 具备 3 条同向协同（防%+爆伤%+速）+ 1 条未跳抗性 -> p0_syn=True，绝不误杀
+        it_coh3_plus1 = make_item(
+            enhance=6,
+            set_name="PenetrationSet",
+            gear="Helmet",
+            main_type="Health",
+            subs=[
+                ("DefensePercent", 15),
+                ("CriticalHitDamagePercent", 14),
+                ("Speed", 4),
+                ("EffectResistancePercent", 6),
+            ],
+        )
+        res_coh = ge.evaluate_piece(it_coh3_plus1, set_counts={"PenetrationSet": 200})
+        self.assertTrue(res_coh["verdict"].startswith("✅"), res_coh["verdict"])
+
+        # 3) 紫装 +3/+6 赌速失手（含固值或 3 条未同向协同）-> 普通套止损，稀缺套观察
+        it_h_uncoh = make_item(
+            rank="Heroic",
+            enhance=6,
+            set_name="SpeedSet",
+            gear="Armor",
+            main_type="Defense",
+            subs=[("HealthPercent", 14), ("CriticalHitChancePercent", 9), ("EffectResistancePercent", 8)],
+        )
+        res_h_norm = ge.evaluate_piece(it_h_uncoh, set_counts={"SpeedSet": 200})
+        self.assertTrue(res_h_norm["verdict"].startswith("❌"), res_h_norm["verdict"])
+        self.assertIn("紫装+6", res_h_norm["verdict"])
+
+        it_h_scar = dict(it_h_uncoh, set="TorrentSet")
+        res_h_scar = ge.evaluate_piece(it_h_scar, set_counts={"TorrentSet": 15})
+        self.assertTrue(res_h_scar["verdict"].startswith("⚠️"), res_h_scar["verdict"])
+        self.assertIn("稀缺套观察", res_h_scar["verdict"])
+
+        # 4) 紫装 +9 10 速高基速半成品（词条偏散、未达 12 速轨道 B）-> 保护为 ⚠️黄灯观望，绝不误杀
+        it_h_p9_10spd = make_item(
+            rank="Heroic",
+            enhance=9,
+            set_name="SpeedSet",
+            gear="Weapon",
+            main_type="Attack",
+            subs=[("Speed", 10), ("EffectivenessPercent", 8), ("EffectResistancePercent", 8)],
+        )
+        res_h_p9 = ge.evaluate_piece(it_h_p9_10spd, set_counts={"SpeedSet": 200})
+        self.assertTrue(res_h_p9["verdict"].startswith("⚠️"), res_h_p9["verdict"])
+        self.assertIn("高基速10速", res_h_p9["verdict"])
+
     def test_heroic_plus0_non_track_b_synergy_and_no_flat(self):
         # 85 紫装 +0 非赌速：含固定值拦截
         it_flat = make_item(

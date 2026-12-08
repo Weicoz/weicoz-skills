@@ -1059,7 +1059,7 @@ class BatchEnhanceStateMachine:
         *,
         stage: str = "mid_late",
         max_stage: int = 15,
-        stop_on_yellow: bool = False,
+        stop_on_yellow: bool = True,
         dry_run: bool = True,
         min_icon_score: float = MIN_ICON_SCORE_FLOOR,
         min_icon_margin: float = MIN_ICON_MARGIN_FLOOR,
@@ -1953,13 +1953,19 @@ class BatchEnhanceStateMachine:
 
 def format_audit_summary(report: dict[str, Any]) -> str:
     """将状态机审计报告格式化为简明中文汇总表。"""
+    yellow_note = (
+        "开启（默认停手，需显式 --allow-yellow 才放行黄灯）"
+        if report["stop_on_yellow"]
+        else "关闭（已通过 --allow-yellow 放行黄灯）"
+    )
     lines = [
         f"=== 原生「批量强化」逐阶段状态机报告 [{report['mode'].upper()}] ===",
         (
             f"状态: {report['status']} | 账号阶段: {report['account_stage']} | "
-            f"目标上限: +{report['max_stage']} | 黄灯停手: {report['stop_on_yellow']} | "
-            f"关闭返还弹窗: {report['refund_popups_closed']} 次 | 2x重扫: {len(report.get('rescans', []))} 次"
+            f"目标上限: +{report['max_stage']} | 关闭返还弹窗: {report['refund_popups_closed']} 次 | "
+            f"2x重扫: {len(report.get('rescans', []))} 次"
         ),
+        f"黄灯停手: {yellow_note}",
         f"剩余激活: {report['active_remaining']} 件 | 已止损剔除: {report['stopped_count']} 件",
         "",
         "| 槽位 | 装备 | 等级/品质 | 终态 | 状态 | 末次判定 |",
@@ -2004,12 +2010,15 @@ def run_batch_enhance(args: Any) -> int:
                 serial=serial,
                 out_dir=str(getattr(args, "out_dir", "") or ""),
             )
+        allow_yellow = bool(getattr(args, "allow_yellow", False))
+        explicit_stop_yellow = bool(getattr(args, "stop_on_yellow", False))
+        stop_on_yellow = True if explicit_stop_yellow else (not allow_yellow)
         sm = BatchEnhanceStateMachine(
             registry,
             driver=driver,
             stage=str(getattr(args, "stage", "mid_late") or "mid_late"),
             max_stage=int(getattr(args, "max_stage", 15)),
-            stop_on_yellow=bool(getattr(args, "stop_on_yellow", False)),
+            stop_on_yellow=stop_on_yellow,
             dry_run=dry_run,
             rules=rules,
         )

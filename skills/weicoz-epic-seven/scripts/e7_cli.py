@@ -113,7 +113,8 @@ def build_parser() -> argparse.ArgumentParser:
     pbe.add_argument("--registry", default="", help="入池装备元数据登记表 JSON 路径")
     pbe.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="mid_late")
     pbe.add_argument("--max-stage", type=int, choices=[3, 6, 9, 12, 15], default=15)
-    pbe.add_argument("--stop-on-yellow", action="store_true")
+    pbe.add_argument("--stop-on-yellow", action="store_true", help="遇 ⚠️黄灯观望 自动停手（默认已开启，同传时优先于 --allow-yellow）")
+    pbe.add_argument("--allow-yellow", action="store_true", help="显式放行 ⚠️黄灯观望 继续强化（默认黄灯自动停手）")
     for f in ("--adb", "--serial", "--out-dir", "--rules"):
         pbe.add_argument(f, default="")
     pbe.add_argument("--dry-run", action="store_true")

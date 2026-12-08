@@ -1448,8 +1448,11 @@ def _eval_batch_core(
                     set_lbl = set_zh.get(sn, sn) if sn in set_zh else f"未知新套装:{sn}(请核对版本更新)"
                     verdict = f"❌止损(套装与主属强冲突：{set_lbl}配{STAT_ZH.get(mt, mt)}且无4速赌速，建议{disp})"
             else:
-                p0_syn = p0_lut[lk_key][nf8] if stage == 0 else False
-                tk = (rank, lv >= 88, stage, scarcity, p0_syn, sn in relaxed_p0, gear == "Boots" and mt == "Speed")
+                p0_syn = p0_lut[lk_key][nf8] if stage in (0, 3, 6, 9, 12) else False
+                tk = (
+                    rank, lv >= 88, stage, scarcity,
+                    p0_syn if stage == 0 else False, sn in relaxed_p0, gear == "Boots" and mt == "Speed",
+                )
                 if (cuts := ta_get(tk)) is None:
                     gc, yc = _track_a_cuts(rank, lv, stage, gear, sn, mt, scarcity, d0, p0_syn, b)
                     cuts = ta_cache[tk] = (gc, yc, _round(yc - scar_tol, 1))
@@ -1479,6 +1482,20 @@ def _eval_batch_core(
                 elif rank == "Heroic" and stage == 0 and (fcnt >= 1 or not c3_lut[lk_key][nf8]):
                     why = "含固定值副词条" if fcnt >= 1 else "3条副词条未同向协同"
                     verdict = f"❌止损(紫装+0非赌速{why}，建议{disp})"
+                elif (
+                    rank == "Heroic" and stage in (3, 6, 9)
+                    and (fcnt >= 1 or not c3_lut[lk_key][nf8])
+                    and not arch and not has_k8
+                ):
+                    if scarcity == "unknown":
+                        verdict = f"⚠️稀缺套观察(未知新套装:{sn}(请核对版本更新)+{stage}紫装词条偏散，人工复核)"
+                    elif scarcity == "scarce" and es >= y_scar:
+                        verdict = f"⚠️稀缺套观察(紫装+{stage}无赌速且词条偏散，人工复核)"
+                    elif stage == 9 and spd >= 10:
+                        verdict = f"⚠️黄灯观望(紫装+9高基速{int(spd)}速，词条偏散，人工复核)"
+                    else:
+                        why = "含固定值副词条" if fcnt >= 1 else "3条副词条未同向协同"
+                        verdict = f"❌止损(紫装+{stage}未达赌速线且{why}，建议{disp})"
                 elif single_flat_fail:
                     lvt = "85" if lv == 85 else f"Lv{lv}"
                     if stage == 0:
@@ -1501,6 +1518,13 @@ def _eval_batch_core(
                         verdict = "⚠️稀缺套观察(词条偏散，人工复核)"
                     else:
                         verdict = f"❌止损(无固值词条分裂四不像，建议{disp})"
+                elif rank == "Epic" and stage in (3, 6, 9, 12) and fcnt == 0 and not p0_syn and not arch and not has_k8:
+                    if scarcity == "unknown":
+                        verdict = f"⚠️稀缺套观察(未知新套装:{sn}(请核对版本更新)+{stage}词条偏散，人工复核)"
+                    elif scarcity == "scarce" and es >= y_scar:
+                        verdict = f"⚠️稀缺套观察(+{stage}无赌速且词条分裂，人工复核)"
+                    else:
+                        verdict = f"❌止损(+{stage}无赌速且无固值词条分裂四不像，建议{disp})"
                 elif es >= g_cut:
                     verdict = f"✅绿灯继续强(估ES={es} >= +{stage}绿线{g_cut}){mod_tag}"
                 elif es >= y_cut:

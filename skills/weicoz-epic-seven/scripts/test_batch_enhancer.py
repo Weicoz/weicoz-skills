@@ -583,6 +583,18 @@ class TestBatchEnhanceStateMachine(unittest.TestCase):
             3: {"substats": s3, "official_score": 36},
             6: {"substats": s6, "official_score": 48},
         }
+        # 默认不传 stop_on_yellow -> 默认开启黄灯停手并自动取消勾选
+        drv_default = FakeBatchEnhanceDriver({0: traj}, templates=self.templates)
+        rep_default = be.BatchEnhanceStateMachine(
+            [meta], drv_default, max_stage=6, dry_run=False,
+            templates=self.templates, poll_interval_s=0.0,
+        ).run()
+        self.assertTrue(rep_default["stop_on_yellow"])
+        self.assertEqual(rep_default["status"], "completed_all_stopped")
+        self.assertEqual(drv_default.enhance_counts[0], [3])
+        self.assertFalse(drv_default.selected[0])
+        self.assertIn("--allow-yellow", be.format_audit_summary(rep_default))
+
         drv_stop = FakeBatchEnhanceDriver({0: traj}, templates=self.templates)
         rep_stop = be.BatchEnhanceStateMachine(
             [meta], drv_stop, max_stage=6, stop_on_yellow=True, dry_run=False,
@@ -652,14 +664,35 @@ class TestBatchEnhanceStateMachine(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["max_stage"], 9)
+            self.assertTrue(payload["stop_on_yellow"])
             self.assertEqual(len(payload["cards"]), 2)
 
+            # --allow-yellow 显式放行黄灯；与 --stop-on-yellow 同传时后者优先 Fail-Closed
+            proc_allow = subprocess.run(
+                [
+                    sys.executable, cli_path, "batch-enhance",
+                    "--registry", reg_path, "--allow-yellow", "--dry-run", "--json-out",
+                ],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            self.assertFalse(json.loads(proc_allow.stdout)["stop_on_yellow"])
+
+            proc_both = subprocess.run(
+                [
+                    sys.executable, cli_path, "batch-enhance",
+                    "--registry", reg_path, "--allow-yellow", "--stop-on-yellow", "--dry-run", "--json-out",
+                ],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            self.assertTrue(json.loads(proc_both.stdout)["stop_on_yellow"])
+
         ns = e7_cli.build_parser().parse_args([
-            "batch-enhance", "--registry", "reg.json", "--max-stage", "12", "--stop-on-yellow", "--dry-run",
+            "batch-enhance", "--registry", "reg.json", "--max-stage", "12", "--allow-yellow", "--dry-run",
         ])
         self.assertEqual(ns.cmd, "batch-enhance")
         self.assertEqual(ns.max_stage, 12)
-        self.assertTrue(ns.stop_on_yellow)
+        self.assertTrue(ns.allow_yellow)
+        self.assertFalse(ns.stop_on_yellow)
 
     def test_dry_run_never_taps_even_with_refund_popup_active(self) -> None:
         m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
