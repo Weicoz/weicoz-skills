@@ -175,7 +175,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-code-review`](skills/weicoz-code-review/) | 1.7.0 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查；装有 open-code-review（`ocr`）时大档追加语言规则清单，`WEICOZ_CR_OCR=1` 时由 agy（Gemini）读 ocr delegate 选出的范围与规则做跨家审查，无需配置 ocr 模型（Claude Code 需先运行 `scripts/install-agents.sh`） |
 | [`weicoz-ask`](skills/weicoz-ask/) | 1.0.0 | 全部自研 skill 的总导航：脚本现读 README 分组与各 SKILL.md，按关键词找该用哪个 weicoz skill；开发流程下一步交给 weicoz-ask-dev |
 | [`weicoz-ask-dev`](skills/weicoz-ask-dev/) | 1.3.1 | 这套开发 skill 的导航：脚本读仓库状态判断当前节点（未建仓、验证未接入、实现中、待合并、待实现、空闲），再说明该用哪个 skill；覆盖 Matt 主流程与 weicoz 外挂、Web 与小游戏分支、委派 |
-| [`weicoz-verify`](skills/weicoz-verify/) | 1.5.1 | 通用验证约定：唯一结论行、快检与全检两档、修复上限、评分配置防改、证据留存、接入方式（含先观察后强制的硬门禁）、四级验证状态、证据与防自评；按项目类型选适配器（Cocos、Web、自建）；Web 适配器 web-verify.mjs |
+| [`weicoz-verify`](skills/weicoz-verify/) | 1.8.0 | 通用验证约定：唯一结论行、秒级/快检/全检三档、修复上限、评分配置防改、证据留存、合并与上传门禁、四级验证状态、防自评与分层 UX 审查（客观 UX 体检清单、量化体验指标留证与深度设计评审委派）；按项目类型选适配器（Cocos、Web、自建）；Web 适配器 web-verify.mjs |
 | [`weicoz-govern`](skills/weicoz-govern/) | 1.2.1 | 长期项目定期体检：AGENTS.md 体积、零断言端到端流程与缺功能地图、文档死链与疑似过期、孤儿测试与假测试、worktree 清理候选；规则严进常删，删除前必须列清单确认（retro 的补充） |
 | [`weicoz-implement-verified`](skills/weicoz-implement-verified/) | 1.4.0 | 照 Matt implement / implement-spec 原文执行，前置测试频率纪律，收尾必跑全检，审查用 weicoz-code-review，收尾跑项目验证命令交证据 |
 | [`weicoz-app-review-preflight`](skills/weicoz-app-review-preflight/) | 1.3.1 | App Store（iOS）与应用宝（安卓，重点适配 uni-app）多仓联合 AI 上架预审：自动探测并按需拉取安装缺失工具、6 轨全量扫描（配置/条件编译双端对立冲突/图标 Alpha/隐私正文与权限交叉核验/IPA/APK/ASC/隐私/纯视觉 UI，真机优先委派 `weicoz-pinky-phone`）、Skeptic 反证、多轨聚合与强制原因证据输出 |

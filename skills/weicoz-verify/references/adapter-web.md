@@ -67,7 +67,7 @@ export default async ({ page, baseUrl, step, shot, viewport, unverified }) => {
 
 ## 联系图
 
-全部截图按文件名排序，拼成 `temp/web-verify/contact.png`，脚本打印一行路径。看图按 `visual-checklist.md`。`temp/` 不入库：项目 `.gitignore` 没有时补一行。
+全部截图按文件名排序，拼成 `temp/web-verify/contact.png`，脚本打印一行路径。看图按 `visual-checklist.md`；全检触及界面交互改动时，同步按 `ux-checklist.md` 核验客观 UX 项并抄录关键体验指标。`temp/` 不入库：项目 `.gitignore` 没有时补一行。
 
 ## 接进项目 AGENTS.md
 
