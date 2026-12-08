@@ -252,6 +252,14 @@ class FakeBatchEnhanceDriver:
                     "score_text": str(int(snap.get("official_score", 30 + stg * 3))),
                     "sub_rows": rows,
                 }
+            elif fault == "plus_only_badge":
+                return {
+                    "slot": slot,
+                    "selected": self.selected[slot],
+                    "enhance_text": "+",
+                    "score_text": str(int(snap.get("official_score", 30 + stg * 3))),
+                    "sub_rows": rows,
+                }
             elif fault == "timeout":
                 prev_stg = max(0, stg - 3)
                 return {
@@ -268,6 +276,16 @@ class FakeBatchEnhanceDriver:
             "score_text": str(int(snap.get("official_score", 30 + stg * 3))),
             "sub_rows": rows,
         }
+
+    def rescan_enhance_badge_2x(self, slot: int) -> str:
+        self.rescan_calls.append((slot, -1))
+        stg = self.current_stage[slot]
+        if (slot, stg) in self.rescan_recover_faults:
+            return f"t{stg}" if stg > 0 else ""
+        fault = self.faults.get((slot, stg))
+        if fault == "plus_only_badge":
+            return "+"
+        return ""
 
     def rescan_substat_row_2x(self, slot: int, row_index: int) -> str:
         self.rescan_calls.append((slot, row_index))
@@ -867,6 +885,49 @@ class TestBatchEnhanceStateMachine(unittest.TestCase):
         with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_after3:
             sm0._parse_observed_card(0, obs_after3, allow_rescan=False, allow_empty_plus0=False)
         self.assertEqual(ctx_after3.exception.code, "PARSE_ERROR")
+
+    def test_enhance_badge_prefix_variants_and_2x_rescan_recovery(self) -> None:
+        # 1) 常见 '+' 形近前缀（t/T/＋/十）准确解析，孤立前缀与越界严格抛 PARSE_ERROR
+        self.assertEqual(be.parse_enhance_level("t6"), 6)
+        self.assertEqual(be.parse_enhance_level("T12"), 12)
+        self.assertEqual(be.parse_enhance_level("＋9"), 9)
+        self.assertEqual(be.parse_enhance_level("十15"), 15)
+        self.assertEqual(be.parse_enhance_level("+3"), 3)
+        self.assertEqual(be.parse_enhance_level("MAX"), 15)
+        for bad_badge in ("+", "＋", "t", "T", "十", "", "刀", "+16", "t99"):
+            with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
+                be.parse_enhance_level(bad_badge)
+            self.assertEqual(ctx.exception.code, "PARSE_ERROR")
+
+        # 2) 原尺寸读出 '+' 时自动触发 2x 重扫并借 't6' 救回 +6，且记入 rescans 审计日志
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        drv_ok = FakeBatchEnhanceDriver(
+            {0: t0},
+            templates=self.templates,
+            faults={(0, 6): "plus_only_badge"},
+            rescan_recover_faults={(0, 6)},
+        )
+        rep_ok = be.BatchEnhanceStateMachine(
+            [m0], drv_ok, max_stage=6, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep_ok["status"], "completed")
+        self.assertEqual(drv_ok.enhance_counts[0], [3, 6])
+        badge_rescans = [r for r in rep_ok["rescans"] if r.get("target") == "enhance_badge"]
+        self.assertEqual(len(badge_rescans), 1)
+        self.assertEqual(badge_rescans[0]["result"], "t6")
+
+        # 3) 2x 重扫后仍为 '+' -> 严格 Fail-Closed 抛 PARSE_ERROR
+        drv_fail = FakeBatchEnhanceDriver(
+            {0: t0},
+            templates=self.templates,
+            faults={(0, 6): "plus_only_badge"},
+        )
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_fail:
+            be.BatchEnhanceStateMachine(
+                [m0], drv_fail, max_stage=9, dry_run=False, templates=self.templates, poll_interval_s=0.0,
+            ).run()
+        self.assertEqual(ctx_fail.exception.code, "PARSE_ERROR")
+        self.assertEqual(drv_fail.enhance_counts[0], [3, 6])
 
     def test_refund_popup_whitespace_split_ocr_detection(self) -> None:
         for spaced_text in ("获得 奖励", "获  得\t奖\n励", "点击 关闭", "点 击\u3000关 闭"):

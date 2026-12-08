@@ -80,7 +80,8 @@ _SUBSTAT_RE = re.compile(
     r"(?:\s*[（(]\s*\+\s*(\d+(?:\.\d+)?)\s*([%％])?\s*[）)]"
     r"\s*[（(]\s*(\d+)\s*[）)])?\s*$"
 )
-_ENHANCE_RE = re.compile(r"\+?\s*(\d{1,2})")
+_ENHANCE_RE = re.compile(r"^\s*[+＋tT十]?\s*(\d{1,2})\s*$")
+_BADGE_HINT_RE = re.compile(r"[+＋tT十\d]")
 _SCORE_RE = re.compile(r"(\d+(?:\.\d+)?)")
 
 _RANK_ALIASES = {
@@ -631,11 +632,11 @@ def parse_substat_line(text: str) -> dict[str, Any]:
 
 
 def parse_enhance_level(text: str) -> int:
-    """解析卡片强化等级徽章文本（'+0'..'+15' 或 'MAX'/'最大强化'）。"""
+    """解析卡片强化等级徽章文本（'+0'..'+15'，兼容 [+＋tT十] 形近前缀或 'MAX'/'最大强化'）。"""
     raw = str(text or "").strip()
     if raw.upper() in ("MAX", "最大强化"):
         return 15
-    m = _ENHANCE_RE.search(raw)
+    m = _ENHANCE_RE.match(raw)
     if not m:
         raise BatchEnhanceSafetyError("PARSE_ERROR", f"无法解析卡片强化等级: '{raw}'")
     lv = int(m.group(1))
@@ -974,6 +975,16 @@ class AdbBatchEnhanceDriver:
             "sub_rows": sub_rows,
         }
 
+    def rescan_enhance_badge_2x(self, slot: int) -> str:
+        """从当前缓存帧裁剪强化等级徽章 ROI，做 2x 放大 + 灰阶增强 + 四周留白后复用 CPU OCR 重扫 1 次。"""
+        if self._gray_cache is None:
+            self.refresh_frame()
+        assert self._gray_cache is not None
+        geo = get_slot_geometry(slot)
+        raw_roi = _crop_2d(self._gray_cache, geo["enhance_badge_roi"])
+        upscaled = preprocess_numeric_roi_2x(raw_roi, scale=2, pad=12, bg_value=0)
+        return self._ocr_gray_2d(upscaled)
+
     def rescan_substat_row_2x(self, slot: int, row_index: int) -> str:
         """从当前缓存帧裁剪单行纯数字 ROI，做 2x 放大 + 灰阶增强 + 四周留白后复用 CPU OCR 重扫 1 次。"""
         if self._gray_cache is None:
@@ -1090,6 +1101,23 @@ class BatchEnhanceStateMachine:
             return 4 if enh >= 12 else 3
         raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"不支持的装备品质: '{rank}'")
 
+    def _try_rescan_badge(self, slot: int, reason: str) -> str | None:
+        """触发强化等级徽章 ROI 2x 放大留白重扫（单卡单次），无能力时返回 None。"""
+        if self.driver is None:
+            return None
+        rescan_fn = getattr(self.driver, "rescan_enhance_badge_2x", None)
+        if not callable(rescan_fn):
+            return None
+        rescanned = str(rescan_fn(slot) or "").strip()
+        self.rescans.append({
+            "slot": slot,
+            "row_index": -1,
+            "target": "enhance_badge",
+            "reason": reason,
+            "result": rescanned,
+        })
+        return rescanned
+
     def _try_rescan_row(self, slot: int, row_index: int, reason: str) -> str | None:
         """触发单行纯数字 ROI 2x 放大留白重扫（单行至多 1 次），无能力时返回 None。"""
         if self.driver is None:
@@ -1148,21 +1176,41 @@ class BatchEnhanceStateMachine:
             raw_enh_text = str(obs["enhance_text"] or "").strip()
             is_badge_absent = (
                 raw_enh_text.upper() not in ("MAX", "最大强化")
-                and not re.search(r"[+\d]", raw_enh_text)
+                and not _BADGE_HINT_RE.search(raw_enh_text)
             )
             if is_badge_absent:
                 if allow_empty_plus0 and self._last_executed_stage is None and st.meta["enhance"] == 0:
                     enh = 0
                     inferred_empty_plus0 = True
                 else:
-                    raise BatchEnhanceSafetyError(
-                        "PARSE_ERROR",
-                        f"槽位 {slot} 强化等级徽章缺失/无效 ('{raw_enh_text}') 且不满足阶段 0 +0 豁免条件"
-                        f"（allow_empty_plus0={allow_empty_plus0}, meta_enhance=+{st.meta['enhance']}）",
-                        {"slot": slot, "raw_enhance_text": raw_enh_text, "meta_enhance": st.meta["enhance"]},
-                    )
+                    retry_badge = self._try_rescan_badge(slot, "badge_absent") if allow_rescan else None
+                    if retry_badge:
+                        obs["enhance_text"] = retry_badge
+                        enh = parse_enhance_level(retry_badge)
+                    else:
+                        raise BatchEnhanceSafetyError(
+                            "PARSE_ERROR",
+                            f"槽位 {slot} 强化等级徽章缺失/无效 ('{raw_enh_text}') 且不满足阶段 0 +0 豁免条件"
+                            f"（allow_empty_plus0={allow_empty_plus0}, meta_enhance=+{st.meta['enhance']}）",
+                            {
+                                "slot": slot,
+                                "raw_enhance_text": raw_enh_text,
+                                "meta_enhance": st.meta["enhance"],
+                            },
+                        )
             else:
-                enh = parse_enhance_level(raw_enh_text)
+                try:
+                    enh = parse_enhance_level(raw_enh_text)
+                except BatchEnhanceSafetyError:
+                    if allow_rescan:
+                        retry_badge = self._try_rescan_badge(slot, "badge_parse_error")
+                        if retry_badge:
+                            obs["enhance_text"] = retry_badge
+                            enh = parse_enhance_level(retry_badge)
+                        else:
+                            raise
+                    else:
+                        raise
         else:
             raise BatchEnhanceSafetyError("PARSE_ERROR", f"槽位 {slot} 缺少强化等级读数")
 
@@ -1472,13 +1520,21 @@ class BatchEnhanceStateMachine:
         return False
 
     def _read_card_enhance_for_poll(self, slot: int) -> int | None:
-        """轮询动画期仅读取等级徽章（容忍瞬态遮挡/空读，返回 None 表示尚未稳定）。"""
+        """轮询动画期仅读取等级徽章（含前导残缺时 2x 重扫兜底，容忍瞬态遮挡返回 None）。"""
         assert self.driver is not None
         badge_fn = getattr(self.driver, "read_card_enhance_text", None)
         if callable(badge_fn):
+            raw_txt = str(badge_fn(slot) or "").strip()
             try:
-                return parse_enhance_level(str(badge_fn(slot) or ""))
+                return parse_enhance_level(raw_txt)
             except BatchEnhanceSafetyError:
+                if raw_txt and _BADGE_HINT_RE.search(raw_txt):
+                    retry_txt = self._try_rescan_badge(slot, "poll_badge_parse_error")
+                    if retry_txt:
+                        try:
+                            return parse_enhance_level(retry_txt)
+                        except BatchEnhanceSafetyError:
+                            return None
                 return None
         raw_obs = self.driver.read_card(slot)
         if "enhance" in raw_obs and raw_obs["enhance"] is not None:
