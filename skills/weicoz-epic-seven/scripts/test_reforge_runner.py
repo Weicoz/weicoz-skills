@@ -18,6 +18,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import bag_finder as bf
 import e7_cli
 import reforge_runner as rr
 
@@ -39,6 +40,7 @@ class FakeReforgeDriver:
         require_selection_for_essence: bool = False,
         remove_on_confirm: bool = False,
         page_step: int = 8,
+        initial_active_slot: str | None = None,
     ) -> None:
         self.cards_by_hunt_slot = {k: list(v) for k, v in cards_by_hunt_slot.items()}
         self.essence_by_hunt = dict(essence_by_hunt)
@@ -52,7 +54,8 @@ class FakeReforgeDriver:
         self.remove_on_confirm = remove_on_confirm
         self.page_step = max(1, int(page_step))
         self.current_hunt = "wyvern"
-        self.current_slot = "Weapon"
+        self.current_slot = initial_active_slot or "Weapon"
+        self.active_slot: str | None = initial_active_slot
         self.current_grid_idx = -1
         self.scroll_offset = 0
         self.has_selection = not require_selection_for_essence
@@ -88,7 +91,13 @@ class FakeReforgeDriver:
             self.has_selection = not self.require_selection_for_essence
             return
         if xy in self._slot_by_xy:
-            self.current_slot = self._slot_by_xy[xy]
+            clicked = self._slot_by_xy[xy]
+            # 模拟实机部位 tab toggle 行为：重复点已激活部位会取消过滤
+            if self.active_slot == clicked:
+                self.active_slot = None
+            else:
+                self.active_slot = clicked
+                self.current_slot = clicked
             self.current_grid_idx = -1
             self.scroll_offset = 0
             self.has_selection = not self.require_selection_for_essence
@@ -159,6 +168,9 @@ class FakeReforgeDriver:
         if self.stage == "done":
             return self.done_text
         return ""
+
+    def get_active_slot_tab(self) -> str | None:
+        return self.active_slot
 
 
 class TestReforgeRunner(unittest.TestCase):
@@ -622,7 +634,7 @@ class TestReforgeRunner(unittest.TestCase):
         ]
         target_card = "Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17"
 
-        # 1) 每次下滑步进 4 格（重叠 1 行），第 3 页命中目标且去重不重复解析
+        # 1) 降级回退模式（use_builtin_filter=False）：每次下滑步进 4 格，第 3 页命中目标且去重不重复解析
         drv_p3 = FakeReforgeDriver(
             cards_by_hunt_slot={("wyvern", "Weapon"): decoy_cards + [target_card]},
             essence_by_hunt={"wyvern": 1200},
@@ -630,11 +642,13 @@ class TestReforgeRunner(unittest.TestCase):
             require_selection_for_essence=True,
             page_step=4,
         )
-        rep_p3 = rr.ReforgeStateMachine([t1], drv_p3, dry_run=False, poll_interval_s=0.0).run()
+        rep_p3 = rr.ReforgeStateMachine(
+            [t1], drv_p3, dry_run=False, use_builtin_filter=False, poll_interval_s=0.0,
+        ).run()
         self.assertEqual(rep_p3["executed_count"], 1)
         self.assertEqual(len(drv_p3.swipes), 2)
 
-        # 2) 目标在第 5 页之外（>4 页上限）：最多翻页 3 次（共扫 4 页）后停止
+        # 2) 降级回退模式目标在第 5 页之外（>4 页上限）：最多翻页 3 次（共扫 4 页）后停止
         many_decoys = [
             f"Lv.85 -> Lv.90 暴击套 攻击力 装备分数 75->83 速度 6->7 项{i}"
             for i in range(40)
@@ -645,11 +659,13 @@ class TestReforgeRunner(unittest.TestCase):
             require_selection_for_essence=True,
             page_step=8,
         )
-        rep_cap = rr.ReforgeStateMachine([t1], drv_cap, dry_run=False, poll_interval_s=0.0).run()
+        rep_cap = rr.ReforgeStateMachine(
+            [t1], drv_cap, dry_run=False, use_builtin_filter=False, poll_interval_s=0.0,
+        ).run()
         self.assertEqual(rep_cap["executed_count"], 0)
         self.assertEqual(len(drv_cap.swipes), rr.MAX_GRID_PAGES - 1)
 
-        # 3) 刚好 1 满页（8 件）无后续新装：翻第 2 页发现全为重复预览立即停止，仅滑 1 次
+        # 3) 降级回退模式刚好 1 满页（8 件）无后续新装：翻第 2 页发现全为重复预览立即停止，仅滑 1 次
         exact_one_page = [
             f"Lv.85 -> Lv.90 暴击套 攻击力 装备分数 75->83 速度 6->7 满页{i}"
             for i in range(8)
@@ -660,8 +676,21 @@ class TestReforgeRunner(unittest.TestCase):
             require_selection_for_essence=True,
             page_step=8,
         )
-        rr.ReforgeStateMachine([t1], drv_dup_stop, dry_run=False, poll_interval_s=0.0).run()
+        rr.ReforgeStateMachine(
+            [t1], drv_dup_stop, dry_run=False, use_builtin_filter=False, poll_interval_s=0.0,
+        ).run()
         self.assertEqual(len(drv_dup_stop.swipes), 1)
+
+        # 4) 默认精准筛选模式（use_builtin_filter=True）严禁盲翻多页：即使有 16 件也仅校验前 8 格（0 次滑动）
+        drv_no_blind = FakeReforgeDriver(
+            cards_by_hunt_slot={("wyvern", "Weapon"): many_decoys[:16], ("manifest", "Weapon"): []},
+            essence_by_hunt={"wyvern": 1200, "manifest": 1200},
+            require_selection_for_essence=True,
+            page_step=8,
+        )
+        rep_nb = rr.ReforgeStateMachine([t1], drv_no_blind, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(rep_nb["executed_count"], 0)
+        self.assertEqual(drv_no_blind.swipes, [])
 
         # 4) code 以 eal 开头的炼制/转换装直接归入 manifest，普通讨伐装仍归原讨伐
         self.assertTrue(rr.is_manifest_gear_code("eal1_weapon_01"))
@@ -707,6 +736,155 @@ class TestReforgeRunner(unittest.TestCase):
             by_id = {p["id"]: p for p in plan_eal}
             self.assertEqual(by_id["eal-speed-ring"]["hunt"], "manifest")
             self.assertEqual(by_id["hunt-speed-ring"]["hunt"], "wyvern")
+
+    def test_slot_tab_blue_glow_detection_and_idempotent_switching(self) -> None:
+        # 1) 纯像素验证：全未激活（Blue≈26）返回 None；单部位底部蓝光条 Blue≈225 返回对应部位
+        rgb = [[(15, 20, 26) for _ in range(1280)] for _ in range(200)]
+        self.assertIsNone(rr.detect_active_slot_tab(rgb))
+        self.assertAlmostEqual(rr.slot_tab_blue_mean(rgb, 950), 26.0, places=1)
+
+        # 点亮 Helmet (x=1005) 底部蓝光条 y=172..180, x-20..x+20 -> Blue=225
+        for y in range(172, 181):
+            for x in range(1005 - 20, 1005 + 21):
+                rgb[y][x] = (30, 160, 225)
+        self.assertAlmostEqual(rr.slot_tab_blue_mean(rgb, 1005), 225.0, places=1)
+        self.assertEqual(rr.detect_active_slot_tab(rgb), "Helmet")
+
+        # 边界阈值校验：85.0 判定未激活，86.0 判定激活
+        rgb_edge = [[(10, 10, 25) for _ in range(1280)] for _ in range(200)]
+        for y in range(172, 181):
+            for x in range(1178 - 20, 1178 + 21):
+                rgb_edge[y][x] = (10, 10, 85)
+        self.assertIsNone(rr.detect_active_slot_tab(rgb_edge))
+        for y in range(172, 181):
+            for x in range(1178 - 20, 1178 + 21):
+                rgb_edge[y][x] = (10, 10, 86)
+        self.assertEqual(rr.detect_active_slot_tab(rgb_edge), "Ring")
+
+        # 2) 状态机幂等切换：Weapon 已激活时不重复点 (950, 158)，避免 toggle 关闭部位过滤；换到 Helmet 才点 (1005, 158)
+        t_wp1 = self._sample_target("rf-w1", "wyvern")
+        t_wp2 = self._sample_target("rf-w2", "wyvern")
+        t_wp2["must_tokens"] = ["速度套", "18"]
+        t_helm = self._sample_target("rf-h1", "wyvern")
+        t_helm["gear"] = "Helmet"
+        t_helm["main"] = "Health"
+        t_helm["must_tokens"] = ["速度套", "生命值"]
+
+        drv = FakeReforgeDriver(
+            cards_by_hunt_slot={
+                ("wyvern", "Weapon"): [
+                    "Lv.85 -> Lv.90 速度套 攻击力 装备分数 86->96 速度 14->17",
+                    "Lv.85 -> Lv.90 速度套 攻击力 装备分数 88->98 速度 15->18",
+                ],
+                ("wyvern", "Helmet"): [
+                    "Lv.85 -> Lv.90 速度套 生命值 装备分数 87->97 速度 13->16",
+                ],
+            },
+            essence_by_hunt={"wyvern": 2000},
+            gold=5000000,
+            initial_active_slot="Weapon",
+        )
+        rep = rr.ReforgeStateMachine([t_wp1, t_wp2, t_helm], drv, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(rep["executed_count"], 3)
+        slot_taps = [(xy, lbl) for xy, lbl in drv.taps if lbl.startswith("slot_tab:")]
+        # Weapon 原本已激活 -> 前 2 件 Weapon 均 0 次点 slot_tab，仅切到 Helmet 时点击 1 次
+        self.assertEqual(slot_taps, [(rr.REFORGE_COORDS["slot_tabs"]["Helmet"], "slot_tab:Helmet")])
+        self.assertEqual(drv.active_slot, "Helmet")
+
+    def test_precision_filter_sequence_substat_picker_and_batch_reset(self) -> None:
+        # 1) 最具区分度副属性选择：速度>=5 选 Speed，否则按强化跳数/数值最高
+        self.assertEqual(
+            rr.select_discriminative_substat(
+                {"substats": [{"type": "Speed", "value": 5, "rolls": 1}, {"type": "AttackPercent", "value": 28, "rolls": 4}]}
+            ),
+            "Speed",
+        )
+        self.assertEqual(
+            rr.select_discriminative_substat(
+                {
+                    "substats": [
+                        {"type": "Speed", "value": 4, "rolls": 1},
+                        {"type": "EffectResistancePercent", "value": 25, "rolls": 4},
+                        {"type": "HealthPercent", "value": 14, "rolls": 2},
+                    ]
+                }
+            ),
+            "EffectResistancePercent",
+        )
+
+        # 2) 验证完整内置精准筛选器点击序列与全批次结束重置（All + 按装备分数排序 (1055, 445)）
+        target = {
+            "id": "rf-filter-seq",
+            "hunt": "banshee",
+            "fallback_hunt": "manifest",
+            "set": "CounterSet",
+            "gear": "Ring",
+            "main": "HealthPercent",
+            "es_before": 87.0,
+            "reforged_es": 98.0,
+            "spd_before": 0,
+            "reforged_spd": 0,
+            "must_tokens": ["生命值", "25%"],
+            "substats": [
+                {"type": "EffectResistancePercent", "value": 25, "rolls": 4},
+                {"type": "DefensePercent", "value": 12, "rolls": 2},
+            ],
+        }
+        card = "Lv.85 -> Lv.90 生命值 25% 装备分数 87->98"
+        drv = FakeReforgeDriver(
+            cards_by_hunt_slot={("banshee", "Ring"): [card]},
+            essence_by_hunt={"banshee": 1200},
+            gold=3000000,
+            require_selection_for_essence=True,
+        )
+        rep = rr.ReforgeStateMachine([target], drv, dry_run=False, poll_interval_s=0.0).run()
+        self.assertEqual(rep["executed_count"], 1)
+        self.assertEqual(drv.swipes, [])
+
+        # 校验精准筛选点击序列完全符合实机标定坐标
+        filter_taps = [
+            xy for xy, lbl in drv.taps if lbl.startswith(("filter_", "sort_by_"))
+        ]
+        expected_filter_seq = [
+            (200, 300),
+            (200, 300),
+            (1197, 107),
+            (630, 229),
+            (719, 166),
+            bf.SET_FILTER_COORDS["CounterSet"],
+            (580, 183),
+            (630, 322),
+            (720, 384),
+            bf.STAT_FILTER_COORDS["HealthPercent"],
+            (580, 276),
+            (630, 462),
+            (720, 384),
+            bf.STAT_FILTER_COORDS["EffectResistancePercent"],
+            (580, 368),
+            (1054, 310),
+            (1197, 107),
+        ]
+        self.assertEqual(filter_taps, expected_filter_seq)
+
+        # 校验全批次结束后重置筛选器回 All + 恢复按装备分数排序 (1055, 445)
+        reset_taps = [xy for xy, lbl in drv.taps if lbl.startswith("reset_")]
+        expected_reset_seq = [
+            (200, 300),
+            (200, 300),
+            (1197, 107),
+            (630, 229),
+            (719, 166),
+            (580, 183),
+            (630, 322),
+            (720, 384),
+            (580, 276),
+            (630, 462),
+            (720, 384),
+            (580, 368),
+            (1055, 445),
+            (1197, 107),
+        ]
+        self.assertEqual(reset_taps, expected_reset_seq)
 
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("reforge_runner.py", "test_reforge_runner.py"):

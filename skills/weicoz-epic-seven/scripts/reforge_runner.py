@@ -16,6 +16,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import adb_cleaner as ac
+import bag_finder as bf
 import batch_enhancer as be
 import gear_eval as ge
 
@@ -28,6 +29,10 @@ DEFAULT_MIN_ESSENCE_RESERVE: int = 400
 REFORGE_ESSENCE_COST: int = 200
 REFORGE_GOLD_COST: int = 350000
 MAX_GRID_PAGES: int = 4
+SLOT_GLOW_Y_RANGE: tuple[int, int] = (172, 180)
+SLOT_GLOW_HALF_WIDTH: int = 20
+SLOT_GLOW_BLUE_THRESHOLD: float = 85.0
+DISCRIMINATIVE_SPEED_MIN: float = 5.0
 CONFIRM_POPUP_KEYWORD: str = "只能重铸1次"
 DONE_POPUP_KEYWORD: str = "完成重铸"
 
@@ -53,10 +58,19 @@ REFORGE_COORDS: dict[str, Any] = {
         "Ring": (1178, 158),
         "Boots": (1235, 158),
     },
-    "filter_btn": (1145, 92),
-    "substat_filter_btn": (650, 450),
-    "substat_speed": (1035, 425),
-    "sort_by_substat": (1035, 297),
+    "blank_left": (200, 300),
+    "filter_btn": (1197, 107),
+    "filter_set_dropdown": (630, 229),
+    "filter_set_all": bf.SET_FILTER_COORDS["All"],
+    "filter_set_close": (580, 183),
+    "filter_main_dropdown": (630, 322),
+    "filter_main_all": bf.STAT_FILTER_COORDS["All"],
+    "filter_main_close": (580, 276),
+    "filter_sub_dropdown": (630, 462),
+    "filter_sub_all": bf.STAT_FILTER_COORDS["All"],
+    "filter_sub_close": (580, 368),
+    "sort_by_substat": (1054, 310),
+    "sort_by_score": (1055, 445),
     "grid_xs": (950, 1040, 1130, 1220),
     "grid_ys": (230, 355),
     "grid_swipe_down": (1085, 430, 1085, 210, 350),
@@ -379,6 +393,102 @@ def is_manifest_gear_code(code: Any) -> bool:
     return str(code or "").strip().lower().startswith("eal")
 
 
+def slot_tab_blue_mean(rgb: list[list[tuple[int, int, int]]], slot_x: int) -> float:
+    """计算部位图标底部蓝光条（y=172..180, x-20..x+20）的 Blue 通道均值（RGB[2] 即 BGR[0]）。"""
+    h = len(rgb)
+    w = len(rgb[0]) if h else 0
+    if h == 0 or w == 0:
+        return 0.0
+    y0 = max(0, SLOT_GLOW_Y_RANGE[0])
+    y1 = min(h, SLOT_GLOW_Y_RANGE[1] + 1)
+    x0 = max(0, int(slot_x) - SLOT_GLOW_HALF_WIDTH)
+    x1 = min(w, int(slot_x) + SLOT_GLOW_HALF_WIDTH + 1)
+    if y0 >= y1 or x0 >= x1:
+        return 0.0
+    total_b = 0.0
+    count = 0
+    for y in range(y0, y1):
+        row = rgb[y]
+        for x in range(x0, x1):
+            total_b += float(row[x][2])
+            count += 1
+    return total_b / count if count else 0.0
+
+
+def detect_active_slot_tab(
+    rgb: list[list[tuple[int, int, int]]],
+    threshold: float = SLOT_GLOW_BLUE_THRESHOLD,
+) -> str | None:
+    """检测当前激活的部位过滤 tab（实测未激活 25-27，激活态 ~225.2；Blue 均值 > 85.0 判定激活）。"""
+    best_slot: str | None = None
+    best_mean = 0.0
+    for slot, (sx, _) in REFORGE_COORDS["slot_tabs"].items():
+        mean_b = slot_tab_blue_mean(rgb, sx)
+        if mean_b > best_mean:
+            best_mean = mean_b
+            best_slot = slot
+    return best_slot if best_mean > float(threshold) else None
+
+
+def select_discriminative_substat(target: dict[str, Any]) -> str:
+    """为内置副属性筛选挑选最具区分度副词条：速度>=5 选 Speed，否则选强化跳数/数值最高副属性。"""
+    substats = target.get("substats") or []
+    valid_subs: list[dict[str, Any]] = []
+    for sub in substats:
+        if not isinstance(sub, dict):
+            continue
+        st = str(sub.get("type", "") or "").strip()
+        if st and st != "All" and st in bf.STAT_FILTER_COORDS:
+            valid_subs.append(sub)
+    for sub in valid_subs:
+        if sub.get("type") == "Speed" and float(sub.get("value", 0) or 0) >= DISCRIMINATIVE_SPEED_MIN:
+            return "Speed"
+    if not valid_subs:
+        spd_before = float(target.get("spd_before", 0) or 0)
+        if spd_before >= DISCRIMINATIVE_SPEED_MIN:
+            return "Speed"
+        return ""
+
+    def _rank_key(sub: dict[str, Any]) -> tuple[int, float]:
+        st = str(sub.get("type", ""))
+        val = float(sub.get("value", 0) or 0)
+        rolls = int(sub.get("rolls", 0) or 0)
+        if st == "Speed":
+            weighted = val * 2.0
+        elif st == "CriticalHitChancePercent":
+            weighted = val * 1.6
+        elif st == "CriticalHitDamagePercent":
+            weighted = val * 1.14
+        elif st in _PCT_STATS:
+            weighted = val
+        else:
+            weighted = val / 10.0
+        return (rolls, weighted)
+
+    best = max(valid_subs, key=_rank_key)
+    return str(best.get("type", ""))
+
+
+def build_reforge_filter_plan(target: dict[str, Any]) -> dict[str, Any]:
+    """根据目标装备构建钢铁工坊重铸页精准筛选计划（复用 bag_finder 套装与属性坐标）。"""
+    raw_set = str(target.get("set", "") or "").strip()
+    raw_main = str(target.get("main", "") or "").strip()
+    set_key = raw_set if raw_set in bf.SET_FILTER_COORDS and raw_set != "All" else ""
+    main_key = raw_main if raw_main in bf.STAT_FILTER_COORDS and raw_main != "All" else ""
+    sub_key = select_discriminative_substat(target)
+    set_missing = bool(raw_set) and not set_key
+    main_missing = bool(raw_main) and not main_key
+    can_filter = bool(set_key or main_key or sub_key)
+    fully_narrowed = can_filter and not set_missing and not main_missing
+    return {
+        "set_key": set_key,
+        "main_key": main_key,
+        "sub_key": sub_key,
+        "can_filter": can_filter,
+        "fully_narrowed": fully_narrowed,
+    }
+
+
 def _normalize_hunt(raw: str, set_name: str = "", code: str = "") -> str:
     if is_manifest_gear_code(code):
         return "manifest"
@@ -573,6 +683,9 @@ class ReforgeDriver(Protocol):
     def read_popup_text(self) -> str:
         ...
 
+    def get_active_slot_tab(self) -> str | None:
+        ...
+
 
 class AdbReforgeDriver:
     """复用 adb_cleaner 与 batch_enhancer CPU OCR 单例的真实钢铁工坊重铸驱动。"""
@@ -590,6 +703,7 @@ class AdbReforgeDriver:
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self._ocr_fn = ocr_fn
         self._frame_path = ""
+        self._rgb_cache: list[list[tuple[int, int, int]]] | None = None
         self._gray_cache: list[list[int]] | None = None
         self._frame_seq = 0
 
@@ -613,6 +727,7 @@ class AdbReforgeDriver:
         if (w, h) != ac.EXPECTED_RESOLUTION:
             raise ReforgeSafetyError("ENVIRONMENT_ERROR", f"截屏实际尺寸为 {w}x{h}，非 1280x720，已中止")
         self._frame_path = shot_path
+        self._rgb_cache = rgb
         self._gray_cache = [
             [int(round(0.299 * r + 0.587 * g + 0.114 * b)) for r, g, b in row]
             for row in rgb
@@ -665,6 +780,13 @@ class AdbReforgeDriver:
     def read_popup_text(self) -> str:
         return self._ocr_roi(REFORGE_COORDS["popup_roi"])
 
+    def get_active_slot_tab(self) -> str | None:
+        if not self._frame_path or self._rgb_cache is None:
+            self.refresh_frame()
+        if self._rgb_cache is None:
+            return None
+        return detect_active_slot_tab(self._rgb_cache)
+
 
 class ReforgeStateMachine:
     """钢铁工坊无损重铸 5 重门禁状态机（默认 dry_run=True，0 不可逆点击）。"""
@@ -684,6 +806,7 @@ class ReforgeStateMachine:
         max_done_polls: int = 8,
         poll_interval_s: float = 0.3,
         max_grid_pages: int = MAX_GRID_PAGES,
+        use_builtin_filter: bool = True,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         es_min, spd_min = validate_reforge_thresholds(min_reforged_es, min_reforged_spd)
@@ -700,7 +823,9 @@ class ReforgeStateMachine:
         self.max_done_polls = max(1, int(max_done_polls))
         self.poll_interval_s = max(0.0, float(poll_interval_s))
         self.max_grid_pages = max(1, min(MAX_GRID_PAGES, int(max_grid_pages)))
+        self.use_builtin_filter = bool(use_builtin_filter)
         self.sleep_fn = sleep_fn
+        self._filter_dirty = False
         self.executed: list[dict[str, Any]] = []
         self.skipped_reserve: list[dict[str, Any]] = []
         self.skipped_not_found: list[dict[str, Any]] = []
@@ -760,16 +885,109 @@ class ReforgeStateMachine:
             return False
         return True
 
+    def _select_slot_tab_idempotent(self, target_slot: str) -> bool:
+        """部位栏幂等切换：仅当当前蓝光激活部位 != 目标部位时点击，防重复点击反选关闭。"""
+        assert self.driver is not None
+        self.driver.refresh_frame()
+        detect_fn = getattr(self.driver, "get_active_slot_tab", None)
+        active_slot = detect_fn() if callable(detect_fn) else None
+        if active_slot == target_slot:
+            return False
+        self._safe_tap(REFORGE_COORDS["slot_tabs"][target_slot], wait_s=0.4, label=f"slot_tab:{target_slot}")
+        return True
+
+    def _apply_reforge_filter(self, target: dict[str, Any]) -> tuple[bool, bool]:
+        """按目标装备执行内置精准筛选器序列，返回 (filter_applied, allow_paging_fallback)。"""
+        if not self.use_builtin_filter:
+            return False, True
+        fplan = build_reforge_filter_plan(target)
+        if not fplan["can_filter"]:
+            return False, True
+
+        blank = REFORGE_COORDS["blank_left"]
+        self._safe_tap(blank, wait_s=0.2, label="filter_clear_popup_1")
+        self._safe_tap(blank, wait_s=0.2, label="filter_clear_popup_2")
+        self._safe_tap(REFORGE_COORDS["filter_btn"], wait_s=0.35, label="filter_drawer_open")
+
+        # 套装筛选：下拉 -> All -> 目标套装 -> 点标题关弹层
+        self._safe_tap(REFORGE_COORDS["filter_set_dropdown"], wait_s=0.3, label="filter_set_dropdown")
+        self._safe_tap(REFORGE_COORDS["filter_set_all"], wait_s=0.25, label="filter_set_all")
+        if fplan["set_key"]:
+            self._safe_tap(
+                bf.SET_FILTER_COORDS[fplan["set_key"]],
+                wait_s=0.25,
+                label=f"filter_set:{fplan['set_key']}",
+            )
+        self._safe_tap(REFORGE_COORDS["filter_set_close"], wait_s=0.25, label="filter_set_close")
+
+        # 主能力值筛选：下拉 -> All -> 目标主属 -> 点标题关弹层
+        self._safe_tap(REFORGE_COORDS["filter_main_dropdown"], wait_s=0.3, label="filter_main_dropdown")
+        self._safe_tap(REFORGE_COORDS["filter_main_all"], wait_s=0.25, label="filter_main_all")
+        if fplan["main_key"]:
+            self._safe_tap(
+                bf.STAT_FILTER_COORDS[fplan["main_key"]],
+                wait_s=0.25,
+                label=f"filter_main:{fplan['main_key']}",
+            )
+        self._safe_tap(REFORGE_COORDS["filter_main_close"], wait_s=0.25, label="filter_main_close")
+
+        # 副能力值筛选：下拉 -> All -> 最具区分度副属 -> 点标题关弹层
+        self._safe_tap(REFORGE_COORDS["filter_sub_dropdown"], wait_s=0.3, label="filter_sub_dropdown")
+        self._safe_tap(REFORGE_COORDS["filter_sub_all"], wait_s=0.25, label="filter_sub_all")
+        if fplan["sub_key"]:
+            self._safe_tap(
+                bf.STAT_FILTER_COORDS[fplan["sub_key"]],
+                wait_s=0.25,
+                label=f"filter_sub:{fplan['sub_key']}",
+            )
+        self._safe_tap(REFORGE_COORDS["filter_sub_close"], wait_s=0.25, label="filter_sub_close")
+
+        # 排序：按所选副属性降序使目标直达第 1 格；无副属性筛选时回退按装备分数排序
+        if fplan["sub_key"]:
+            self._safe_tap(REFORGE_COORDS["sort_by_substat"], wait_s=0.3, label="sort_by_substat")
+        else:
+            self._safe_tap(REFORGE_COORDS["sort_by_score"], wait_s=0.3, label="sort_by_score")
+        self._safe_tap(REFORGE_COORDS["filter_btn"], wait_s=0.35, label="filter_drawer_close")
+        self._filter_dirty = True
+        return True, not fplan["fully_narrowed"]
+
+    def _reset_reforge_filter(self) -> None:
+        """全批次结束后重置重铸筛选器回 All 并恢复按装备分数排序 (1055, 445)。"""
+        if not self._filter_dirty or self.dry_run or self.driver is None:
+            return
+        blank = REFORGE_COORDS["blank_left"]
+        self._safe_tap(blank, wait_s=0.2, label="reset_clear_popup_1")
+        self._safe_tap(blank, wait_s=0.2, label="reset_clear_popup_2")
+        self._safe_tap(REFORGE_COORDS["filter_btn"], wait_s=0.35, label="reset_drawer_open")
+
+        self._safe_tap(REFORGE_COORDS["filter_set_dropdown"], wait_s=0.3, label="reset_set_dropdown")
+        self._safe_tap(REFORGE_COORDS["filter_set_all"], wait_s=0.25, label="reset_set_all")
+        self._safe_tap(REFORGE_COORDS["filter_set_close"], wait_s=0.25, label="reset_set_close")
+
+        self._safe_tap(REFORGE_COORDS["filter_main_dropdown"], wait_s=0.3, label="reset_main_dropdown")
+        self._safe_tap(REFORGE_COORDS["filter_main_all"], wait_s=0.25, label="reset_main_all")
+        self._safe_tap(REFORGE_COORDS["filter_main_close"], wait_s=0.25, label="reset_main_close")
+
+        self._safe_tap(REFORGE_COORDS["filter_sub_dropdown"], wait_s=0.3, label="reset_sub_dropdown")
+        self._safe_tap(REFORGE_COORDS["filter_sub_all"], wait_s=0.25, label="reset_sub_all")
+        self._safe_tap(REFORGE_COORDS["filter_sub_close"], wait_s=0.25, label="reset_sub_close")
+
+        self._safe_tap(REFORGE_COORDS["sort_by_score"], wait_s=0.3, label="reset_sort_by_score")
+        self._safe_tap(REFORGE_COORDS["filter_btn"], wait_s=0.35, label="reset_drawer_close")
+        self._filter_dirty = False
+
     def _scan_hunt_tab_for_target(
         self,
         hunt: str,
         target: dict[str, Any],
     ) -> tuple[str, int, dict[str, Any] | None]:
-        """切到指定精髓页签 + 部位页签，点选网格有预览后再查精髓预留线，并支持最多 4 页翻页去重。"""
+        """切精髓页签 + 部位蓝光幂等切换 + 内置精准筛选直达前 8 格（仅降级回退允许翻页）。"""
         assert self.driver is not None
         reserve_min = validate_essence_reserve(self.min_essence_reserve)
         self._safe_tap(REFORGE_COORDS["hunt_tabs"][hunt], wait_s=0.5, label=f"hunt_tab:{hunt}")
-        self._safe_tap(REFORGE_COORDS["slot_tabs"][target["gear"]], wait_s=0.4, label=f"slot_tab:{target['gear']}")
+        self._select_slot_tab_idempotent(target["gear"])
+        _, allow_paging = self._apply_reforge_filter(target)
+        pages_limit = self.max_grid_pages if allow_paging else 1
 
         seen_previews: set[str] = set()
         essence_checked = False
@@ -778,7 +996,7 @@ class ReforgeStateMachine:
         grid_ys = REFORGE_COORDS["grid_ys"]
         sx1, sy1, sx2, sy2, s_dur = REFORGE_COORDS["grid_swipe_down"]
 
-        for page_idx in range(self.max_grid_pages):
+        for page_idx in range(pages_limit):
             page_new_previews = 0
             last_cell_has_preview = False
             for r_idx, gy in enumerate(grid_ys):
@@ -813,7 +1031,7 @@ class ReforgeStateMachine:
                         return "matched", avail, prev
             if page_new_previews == 0 or not last_cell_has_preview:
                 break
-            if page_idx + 1 < self.max_grid_pages:
+            if page_idx + 1 < pages_limit:
                 swiped = self._safe_swipe(
                     (sx1, sy1),
                     (sx2, sy2),
@@ -1038,6 +1256,7 @@ class ReforgeStateMachine:
             if not matched and not saw_reserve_low:
                 self.skipped_not_found.append({"id": target["id"], "hunts_tried": hunts_to_try})
 
+        self._reset_reforge_filter()
         rep = self._build_report("completed")
         self.persist_audit(rep)
         return rep
