@@ -1,15 +1,15 @@
 ---
 name: weicoz-epic-seven
-version: 1.5.0
+version: 1.5.1
 description: >-
-  《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、14 项机械硬门禁审核与 AES/Fribbels 统一驱动入口：
+  《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、14 项机械硬门禁审核、全自动零金币换装与 AES/Fribbels 统一驱动入口：
   以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持 pktmon 代理兼容抓包与完整性门禁、
   全中文账号体检与 AccountProfile 成长自适应、+0/+3/+6/+9/+12 双轨强化止损与 K1–K8 跨界保底、
-  regear-plan 多波次策略编排与 regear-report 14 项机械硬门禁审核报告、sync-aes 安全同步自动整理参数、driver-status 脱敏体检、纯 ADB 安全清仓及权威攻略交叉核实。
-  用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸、多波次配装编排与透明审核确认。
+  regear-plan 多波次策略编排、regear-report 14 项机械硬门禁审核报告、equip 英雄/管理装备内置筛选全自动换装（三重零风险硬门禁）、sync-aes 安全同步自动整理参数、driver-status 脱敏体检、纯 ADB 安全清仓及权威攻略交叉核实。
+  用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸、多波次配装编排、透明审核确认与实机全自动换装。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.5.0）
+# 《第七史诗》统一操作与配装决策 SOP（v1.5.1）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 
@@ -26,6 +26,7 @@ description: >-
 | 属性变换石潜能与 Top 改词条清单 | `scripts/e7_cli.py mod` | 区分 Lv90 重铸档与 Lv88/Lv85 未重铸档（均值 0.50、1–6 跳），严守禁洗速度、套装核心定位、扣源词条净收益门槛、已改装重洗门槛与 **库存预留底线 `min_reserve`**（默认留 2、速度留 3，严禁清零），联动 `fribbels_optimize(use_substat_mods=True)` |
 | 声明式多波次配装编排器 | `scripts/e7_cli.py regear-plan` + `scripts/regear_pipeline.py` | 声明式策略 JSON（模板 `references/regear-policy-template.json`）驱动：只读导出禁覆写 `autosave.json` → 波次顺序求解（`prefer_original_if_untouched`/`keep_if_worse`/`exclude_sets`/`pure_bag_only`/`max_item_gs`/0 保管箱/锁定 PvE 零改动断言）→ Phase B 严格后置 12 星座 60 槽祝福高分衣架自动填槽 → Step 6 严格 `totGS>=0` 定位契合变换石筛出 → 自动跑 14 项机械硬门禁，默认 `--dry-run` |
 | 配装 14 项机械硬门禁与透明审核报告 | `scripts/e7_cli.py regear-report` + `scripts/regear_report.py` | 0 Token 秒级执行 14 项机械硬门禁（0 冲突、PvE/3★4★ 保护、波次隔离、暴击/机制红线、主力低级装、高分闲置、Step 6 `KIT_PROTECTED_SOURCES`+`totGS>=0`+源/改/重复校验、保管箱 0 取出/护盾/纯背包隔离、机制套装硬冲突、5 系星座属性与克制暴击、12 星座 60 槽祝福 ES 重算、高分极品流向仓管与主力反降级/残留 Lv85 告警、`verdict=PASS\|NEEDS_FIX` 与 `--strict-exit`），输出 Orca/浏览器双兼容交互式 HTML 审核报告；SOP 见 `references/regear-review-checklist.md` |
+| 实机全自动换装状态机 | `scripts/e7_cli.py equip` + `scripts/equip_runner.py` | 1280×720 简中实机标定（Savior Adin 5/5 同屏第 1 行全中金丝雀验证）：英雄页属性/职业/星级内置筛选 + 列表 OCR 模糊匹配与左上角标题强校验 → 管理装备页六重同屏内置筛选（部位 + 装备分数排序 + 套装必先 `All` 复位 + 安全顶栏关闭 + 主属 + 4 副属）+ 左卡校验与 `(220,295,360,445)` 2× 放大留白重扫；三重零风险硬门禁（任一部位失败即重置跳过、确认按钮「更换装备」0 非零金币硬锁与确认后顶栏 0 消耗核对、每英雄持久化 checkpoint 断点续跑），默认 `--dry-run` |
 | 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 区分已穿戴旧 `+15`（零占格衣架默认保留不拆卖）与背包无主低分 `+15`（优先梯次下放，溢出才可选出售）、Lv90 重铸预估、K8 `+15` 保底、`<=Lv84` 旧装全覆盖、`locked`/`l` 锁保护、UI 碰撞告警、未知新套装兜底与 `herodata.json` 时效提醒 |
 | 背包 / 装备保管箱安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 支持 MuMu 12 `nemu_ipc` 共享内存截屏（自动降级 `adb_stream` → `adb_pull`）+ `mCurrentFocus`/`mFocusedApp` 前台校验 + `1280x720` 校验 + 蓝光页签/保管箱视觉熔断 + 复选框二次回读 + `--confirm-xy` 范围校验 + `--stage` 动态读真源，默认 `--dry-run`；清包前须先锁紫+0 绿灯/稀缺边缘/未知新套（详见 `references/invariants-proof-report.md` I8） |
 | 背包内置筛选与详细视图找装 | `scripts/e7_cli.py find-bag` + `scripts/bag_finder.py` | 导出 1280×720 实机标定筛选坐标、详细视图 4×4 网格几何与 `references/stat_icons/*.png` 8 大属性 `17×17` 灰度模板（OpenCV/NumPy/纯标准库 ZNCC，不达阈值 Fail-Closed 返回 `UNKNOWN` 回读右侧中文卡），默认 `--dry-run` |
@@ -69,6 +70,7 @@ python "$CLI" mod --json "<export.json>"
 python "$CLI" audit --json "<export.json>"
 python "$CLI" regear-plan --policy "<policy.json>" --base "<base.json>" --raw "<raw.json>" --dry-run
 python "$CLI" regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --rationales "<rationales.json>" --out-html "<review.html>" --out-audit-json "<audit.json>" --strict-exit
+python "$CLI" equip --base "<base.json>" --plan "<plan.json>" --herodata "<herodata.json>" --locale-zh "<zh.json>" --waves "1" --checkpoint "<equip_ckpt.json>" --dry-run
 python "$CLI" clean-bag --dry-run
 python "$CLI" clean-vault --dry-run
 python "$CLI" find-bag --set 速度套 --main 速度 --sub 暴击率% --view detail --dry-run

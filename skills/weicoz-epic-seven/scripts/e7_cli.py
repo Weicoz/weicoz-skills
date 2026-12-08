@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """weicoz-epic-seven 统一 CLI 总入口。
 
-支持 capture / analyze / eval / mod / audit / regear-report / regear-plan / clean-bag / clean-vault /
+支持 capture / analyze / eval / mod / audit / regear-report / regear-plan / equip / clean-bag / clean-vault /
 find-bag / select-batch / batch-enhance / reforge / vault-move / sync-aes / driver-status。
 """
 from __future__ import annotations
@@ -27,6 +27,7 @@ from bag_finder import run_find_bag
 from batch_enhancer import run_batch_enhance
 from batch_selector import run_select_batch
 from capture_pktmon import run_capture
+from equip_runner import run_equip_cli
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
 from reforge_runner import DEFAULT_MIN_ESSENCE_RESERVE, DEFAULT_MIN_REFORGED_ES, DEFAULT_MIN_REFORGED_SPD, run_reforge
 from regear_pipeline import run_regear_plan_cli
@@ -135,6 +136,27 @@ def build_parser() -> argparse.ArgumentParser:
     prp.add_argument("--strict-exit", action="store_true", help="执行模式下自检存在 P0/P1 返回非零退出码（1）")
     prp.add_argument("--json-out", action="store_true")
 
+    peq = sub.add_parser("equip", help="实机全自动换装状态机（英雄内置筛选+管理装备六重筛选+三重门禁，默认 --dry-run）")
+    peq.add_argument("--base", default="", help="改前基准 Fribbels JSON 路径（留空读 E7_EXPORT_JSON）")
+    peq.add_argument("--plan", default="", help="改后目标配装方案 Fribbels JSON 路径")
+    peq.add_argument("--raw", default="", help="可选未过滤原始导出 JSON（补充英雄星级与装备元数据）")
+    peq.add_argument("--herodata", default="", help="可选 Fribbels herodata.json 路径（解析属性/职业筛选）")
+    peq.add_argument("--locale-zh", default="", help="可选官方简体中文英雄译名表 JSON 路径")
+    peq.add_argument("--fribbels-dir", default="", help="可选 Fribbels 安装目录（自动加载简体中文译名）")
+    peq.add_argument("--waves", default="", help="可选波次过滤（如 '1,2' 或 'Wave 1'）")
+    peq.add_argument("--checkpoint", default="", help="断点续跑 checkpoint JSON 路径（每完成 1 人自动落盘）")
+    peq.add_argument(
+        "--allow-paid-gold",
+        action="store_true",
+        default=False,
+        help="显式允许消耗金币换装（默认 False，严格 0 金币硬锁）",
+    )
+    for f in ("--adb", "--serial", "--out-dir", "--audit-log", "--wave-label"):
+        peq.add_argument(f, default="")
+    peq.add_argument("--dry-run", action="store_true")
+    peq.add_argument("--execute", action="store_true")
+    peq.add_argument("--json-out", action="store_true")
+
     _add_clean_args(sub.add_parser("clean-bag", help="纯 ADB 安全清理装备背包"), with_already=True)
     _add_clean_args(sub.add_parser("clean-vault", help="纯 ADB 安全清理装备保管箱"))
 
@@ -241,6 +263,7 @@ def main() -> int:
         "mod": lambda: run_mod(a.json, a.single, a.fribbels_dir, a.top, a.min_enhance),
         "regear-report": lambda: run_regear_report(a),
         "regear-plan": lambda: run_regear_plan_cli(a),
+        "equip": lambda: run_equip_cli(a),
         "clean-bag": lambda: run_clean_bag(a),
         "clean-vault": lambda: run_clean_vault(a),
         "find-bag": lambda: run_find_bag(a),
