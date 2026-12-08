@@ -1059,6 +1059,92 @@ class TestBatchEnhanceStateMachine(unittest.TestCase):
         sm_def = be.BatchEnhanceStateMachine([m_stop], drv_glow, dry_run=True, templates=self.templates)
         self.assertGreaterEqual(sm_def.post_settle_wait_s, 1.5)
 
+    def test_audit_persistence_completed_aborted_and_cli_flags(self) -> None:
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        m1, t1 = _make_good_epic_trajectory(1, drop_at=3)
+        with tempfile.TemporaryDirectory() as td:
+            # 1) 正常完成：仅指定 out_dir 时自动落盘 batch_audit_<ts>.json + .md
+            out_ok = os.path.join(td, "wave_ok")
+            drv_ok = FakeBatchEnhanceDriver({0: t0, 1: t1}, templates=self.templates)
+            sm_ok = be.BatchEnhanceStateMachine(
+                [m0, m1], drv_ok, max_stage=9, dry_run=False,
+                wave_label="wave2-speed-lv88", out_dir=out_ok,
+                templates=self.templates, poll_interval_s=0.0,
+            )
+            rep_ok = sm_ok.run()
+            self.assertIsNotNone(sm_ok.last_audit_files)
+            assert sm_ok.last_audit_files is not None
+            jpath, mpath = sm_ok.last_audit_files
+            self.assertTrue(os.path.isfile(jpath))
+            self.assertTrue(os.path.isfile(mpath))
+            with open(jpath, encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["schema_version"], "1.0")
+            self.assertEqual(saved["rule_version"], ge.RULE_VERSION)
+            self.assertTrue(saved["timestamp_iso"])
+            self.assertIsInstance(saved["duration_s"], float)
+            self.assertEqual(saved["wave_label"], "wave2-speed-lv88")
+            self.assertEqual(saved["status"], "completed")
+            self.assertEqual(len(saved["steps"]), len(rep_ok["steps"]))
+            with open(mpath, encoding="utf-8") as f:
+                md_text = f.read()
+            self.assertIn("wave2-speed-lv88", md_text)
+
+            # 2) 中途触发 BatchEnhanceSafetyError 熔断时必须保底落盘 status='aborted' + error + 已完成 steps/cards
+            abort_json = os.path.join(td, "aborted_wave.json")
+            drv_ab = FakeBatchEnhanceDriver(
+                {0: t0}, templates=self.templates, faults={(0, 6): "unknown_icon"},
+            )
+            sm_ab = be.BatchEnhanceStateMachine(
+                [m0], drv_ab, max_stage=12, dry_run=False,
+                wave_label="wave-abort-test", audit_log=abort_json,
+                templates=self.templates, poll_interval_s=0.0,
+            )
+            with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_ab:
+                sm_ab.run()
+            self.assertEqual(ctx_ab.exception.code, "ICON_RECOGNITION_FAILED")
+            self.assertTrue(os.path.isfile(abort_json))
+            self.assertTrue(os.path.isfile(os.path.join(td, "aborted_wave.md")))
+            with open(abort_json, encoding="utf-8") as f:
+                ab_data = json.load(f)
+            self.assertEqual(ab_data["status"], "aborted")
+            self.assertEqual(ab_data["wave_label"], "wave-abort-test")
+            self.assertEqual(ab_data["error"]["code"], "ICON_RECOGNITION_FAILED")
+            self.assertIn("message", ab_data["error"])
+            self.assertIn("details", ab_data["error"])
+            # 熔断发生在 +6，阶段 0 初审与 +3 阶段已完成步骤均必须完整保留
+            phases = [(s["phase"], s["stage"]) for s in ab_data["steps"]]
+            self.assertIn(("initial_eval", 0), phases)
+            self.assertIn(("enhance_stage", 3), phases)
+            self.assertEqual(ab_data["cards"][0]["final_enhance"], 3)
+
+            # 3) CLI --audit-log 与 --wave-label 绑定验证（子进程 dry-run）
+            reg_path = os.path.join(td, "reg.json")
+            cli_audit = os.path.join(td, "cli_audit.json")
+            with open(reg_path, "w", encoding="utf-8") as f:
+                json.dump({"cards": [m0, m1]}, f, ensure_ascii=False)
+            cli_path = os.path.join(SCRIPT_DIR, "e7_cli.py")
+            proc = subprocess.run(
+                [
+                    sys.executable, cli_path, "batch-enhance",
+                    "--registry", reg_path, "--audit-log", cli_audit,
+                    "--wave-label", "cli-wave-9", "--dry-run", "--json-out",
+                ],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            cli_payload = json.loads(proc.stdout)
+            self.assertEqual(cli_payload["wave_label"], "cli-wave-9")
+            self.assertEqual(cli_payload["schema_version"], "1.0")
+            self.assertTrue(os.path.isfile(cli_audit))
+            self.assertTrue(os.path.isfile(os.path.join(td, "cli_audit.md")))
+
+        ns = e7_cli.build_parser().parse_args([
+            "batch-enhance", "--registry", "reg.json",
+            "--audit-log", "out.json", "--wave-label", "wave-x", "--dry-run",
+        ])
+        self.assertEqual(ns.audit_log, "out.json")
+        self.assertEqual(ns.wave_label, "wave-x")
+
     def test_refund_popup_whitespace_split_ocr_detection(self) -> None:
         for spaced_text in ("获得 奖励", "获  得\t奖\n励", "点击 关闭", "点 击\u3000关 闭"):
             drv = be.AdbBatchEnhanceDriver(

@@ -13,6 +13,7 @@ import tempfile
 import time
 import zlib
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Callable, Protocol
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ MIN_ICON_SCORE_FLOOR: float = 0.85
 MIN_ICON_MARGIN_FLOOR: float = 0.15
 MAX_GREAT_SUCCESS_OVERFLOW: int = 3
 DEFAULT_POST_SETTLE_WAIT_S: float = 1.5
+AUDIT_SCHEMA_VERSION: str = "1.0"
 
 # 1280x720 国际服简体中文原生「批量强化」实机标定坐标（严禁包含出售/萃取坐标）
 BATCH_COORDS: dict[str, Any] = {
@@ -1066,6 +1068,9 @@ class BatchEnhanceStateMachine:
         max_settle_polls: int = 20,
         poll_interval_s: float = 0.25,
         post_settle_wait_s: float | None = None,
+        wave_label: str = "",
+        audit_log: str = "",
+        out_dir: str = "",
         templates: dict[str, Any] | None = None,
         rules: dict[str, Any] | None = None,
         profile: ge.AccountProfile | None = None,
@@ -1115,6 +1120,11 @@ class BatchEnhanceStateMachine:
         self.refund_popups_closed: int = 0
         self.rescans: list[dict[str, Any]] = []
         self.warnings: list[str] = []
+        self.wave_label: str = str(wave_label or "").strip()
+        self.audit_log: str = str(audit_log or "").strip()
+        self.out_dir: str = str(out_dir or "").strip()
+        self.last_audit_files: tuple[str, str] | None = None
+        self._run_started_mono: float | None = None
         self._last_executed_stage: int | None = None
 
     def _safe_tap(self, xy: tuple[int, int], *, wait_s: float = 0.5, label: str = "") -> None:
@@ -1803,7 +1813,7 @@ class BatchEnhanceStateMachine:
             st.substats = parsed["substats"]
             st.official_score = parsed["official_score"]
 
-    def _build_report(self, status: str) -> dict[str, Any]:
+    def _build_report(self, status: str, *, error: dict[str, Any] | None = None) -> dict[str, Any]:
         cards_summary = []
         for slot in sorted(self.states):
             st = self.states[slot]
@@ -1828,7 +1838,18 @@ class BatchEnhanceStateMachine:
                     for s in st.substats
                 ],
             })
-        return {
+        elapsed = (
+            round(max(0.0, time.monotonic() - self._run_started_mono), 2)
+            if self._run_started_mono is not None
+            else 0.0
+        )
+        rule_ver = str(self.rules.get("rule_version") or ge.RULE_VERSION)
+        report: dict[str, Any] = {
+            "schema_version": AUDIT_SCHEMA_VERSION,
+            "rule_version": rule_ver,
+            "timestamp_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "duration_s": elapsed,
+            "wave_label": self.wave_label,
             "mode": "dry-run" if self.dry_run else "execute",
             "status": status,
             "account_stage": self.profile.stage,
@@ -1842,9 +1863,39 @@ class BatchEnhanceStateMachine:
             "steps": self.audit_steps,
             "cards": cards_summary,
         }
+        if error is not None:
+            report["error"] = dict(error)
+        return report
+
+    def persist_audit(self, report: dict[str, Any]) -> tuple[str, str] | None:
+        """将完整审计报告落盘至 --audit-log 或 --out-dir（未指定时不写任何目录）。"""
+        paths = resolve_audit_paths(audit_log=self.audit_log, out_dir=self.out_dir)
+        if paths is None:
+            return None
+        written = write_audit_report(report, paths[0], paths[1])
+        self.last_audit_files = written
+        return written
+
+    def _finish_report(self, status: str) -> dict[str, Any]:
+        report = self._build_report(status)
+        self.persist_audit(report)
+        return report
 
     def run(self) -> dict[str, Any]:
-        """执行完整逐阶段批量强化状态机；dry_run=True 时严格 0 点击。"""
+        """执行完整逐阶段批量强化状态机；dry_run=True 时严格 0 点击，任何熔断均保底落盘审计。"""
+        self._run_started_mono = time.monotonic()
+        self.last_audit_files = None
+        try:
+            return self._run_inner()
+        except BatchEnhanceSafetyError as exc:
+            aborted = self._build_report(
+                "aborted",
+                error={"code": exc.code, "message": str(exc), "details": dict(exc.details)},
+            )
+            self.persist_audit(aborted)
+            raise
+
+    def _run_inner(self) -> dict[str, Any]:
         if not self.dry_run:
             if self.driver is None:
                 raise BatchEnhanceSafetyError("ENVIRONMENT_ERROR", "execute 模式必须提供 BatchEnhanceDriver")
@@ -1880,10 +1931,10 @@ class BatchEnhanceStateMachine:
         })
 
         if self.dry_run:
-            return self._build_report("dry_run_planned")
+            return self._finish_report("dry_run_planned")
 
         if not any(st.active for st in self.states.values()):
-            return self._build_report("completed_all_stopped")
+            return self._finish_report("completed_all_stopped")
 
         # 单步严格推进 +3 -> +6 -> +9 -> +12 -> +15
         for target_stage in STAGES:
@@ -1914,28 +1965,39 @@ class BatchEnhanceStateMachine:
             # 单帧批读轮询等待所有激活卡落定 +target_stage
             settled = self._wait_for_stage_settle(to_enhance, target_stage)
 
-            step_records = []
-            for slot in to_enhance:
-                st = self.states[slot]
-                # 门禁 3：词条守恒与单调不减校验（异常时 2x 单行重扫兜底，仍失败 Fail-Closed）
-                cur = self._validate_transition_with_rescan(st, settled[slot])
-                st.enhance = cur["enhance"]
-                st.substats = cur["substats"]
-                st.official_score = cur["official_score"]
+            step_records: list[dict[str, Any]] = []
+            try:
+                for slot in to_enhance:
+                    st = self.states[slot]
+                    # 门禁 3：词条守恒与单调不减校验（异常时 2x 单行重扫兜底，仍失败 Fail-Closed）
+                    cur = self._validate_transition_with_rescan(st, settled[slot])
+                    st.enhance = cur["enhance"]
+                    st.substats = cur["substats"]
+                    st.official_score = cur["official_score"]
 
-                # 门禁 4：v2.2 强制止损评估（按实读等级评估，兼容大成功提前满 +15）
-                ev = self._evaluate_card(st)
-                if self._is_stop_verdict(ev["verdict"]):
-                    st.active = False
-                    st.stopped_at_stage = st.enhance
-                    if st.enhance < 15:
-                        self._deselect_and_verify(slot, st.enhance)
-                    action = "deselected" if st.enhance < 15 else "stopped_at_15"
-                elif st.enhance >= 15:
-                    action = "completed_15"
-                else:
-                    action = "keep"
-                step_records.append(self._record_card_eval(slot, st.enhance, ev, action))
+                    # 门禁 4：v2.2 强制止损评估（按实读等级评估，兼容大成功提前满 +15）
+                    ev = self._evaluate_card(st)
+                    if self._is_stop_verdict(ev["verdict"]):
+                        st.active = False
+                        st.stopped_at_stage = st.enhance
+                        if st.enhance < 15:
+                            self._deselect_and_verify(slot, st.enhance)
+                        action = "deselected" if st.enhance < 15 else "stopped_at_15"
+                    elif st.enhance >= 15:
+                        action = "completed_15"
+                    else:
+                        action = "keep"
+                    step_records.append(self._record_card_eval(slot, st.enhance, ev, action))
+            except BatchEnhanceSafetyError:
+                if step_records:
+                    self.audit_steps.append({
+                        "phase": "enhance_stage_partial",
+                        "stage": target_stage,
+                        "enhanced_slots": to_enhance,
+                        "active_after": sum(1 for st in self.states.values() if st.active),
+                        "cards": step_records,
+                    })
+                raise
 
             self.audit_steps.append({
                 "phase": "enhance_stage",
@@ -1946,9 +2008,47 @@ class BatchEnhanceStateMachine:
             })
 
             if not any(st.active for st in self.states.values()):
-                return self._build_report("completed_all_stopped")
+                return self._finish_report("completed_all_stopped")
 
-        return self._build_report("completed")
+        return self._finish_report("completed")
+
+
+def resolve_audit_paths(
+    *,
+    audit_log: str = "",
+    out_dir: str = "",
+    now: datetime | None = None,
+) -> tuple[str, str] | None:
+    """解析审计落盘路径（优先 --audit-log，其次 --out-dir 自动命名；均未提供返回 None）。"""
+    explicit = str(audit_log or "").strip()
+    if explicit:
+        stem, ext = os.path.splitext(explicit)
+        md_path = f"{stem}.md" if ext.lower() == ".json" else f"{explicit}.md"
+        return explicit, md_path
+    base_dir = str(out_dir or "").strip()
+    if base_dir:
+        ts_tag = (now or datetime.now().astimezone()).strftime("%Y%m%d-%H%M%S")
+        stem = os.path.join(base_dir, f"batch_audit_{ts_tag}")
+        return f"{stem}.json", f"{stem}.md"
+    return None
+
+
+def write_audit_report(report: dict[str, Any], json_path: str, md_path: str = "") -> tuple[str, str]:
+    """将审计报告写入指定 JSON 与同名 Markdown 汇总文件（仅写授权目标路径）。"""
+    jdir = os.path.dirname(os.path.abspath(json_path))
+    if jdir:
+        os.makedirs(jdir, exist_ok=True)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+    if not md_path:
+        stem, ext = os.path.splitext(json_path)
+        md_path = f"{stem}.md" if ext.lower() == ".json" else f"{json_path}.md"
+    mdir = os.path.dirname(os.path.abspath(md_path))
+    if mdir:
+        os.makedirs(mdir, exist_ok=True)
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(format_audit_summary(report) + "\n")
+    return json_path, md_path
 
 
 def format_audit_summary(report: dict[str, Any]) -> str:
@@ -1958,19 +2058,29 @@ def format_audit_summary(report: dict[str, Any]) -> str:
         if report["stop_on_yellow"]
         else "关闭（已通过 --allow-yellow 放行黄灯）"
     )
+    wave_lbl = str(report.get("wave_label") or "").strip()
+    wave_seg = f" | 波次: {wave_lbl}" if wave_lbl else ""
     lines = [
         f"=== 原生「批量强化」逐阶段状态机报告 [{report['mode'].upper()}] ===",
         (
-            f"状态: {report['status']} | 账号阶段: {report['account_stage']} | "
-            f"目标上限: +{report['max_stage']} | 关闭返还弹窗: {report['refund_popups_closed']} 次 | "
-            f"2x重扫: {len(report.get('rescans', []))} 次"
+            f"状态: {report['status']} | 规则: {report.get('rule_version', ge.RULE_VERSION)} | "
+            f"账号阶段: {report['account_stage']} | 目标上限: +{report['max_stage']}{wave_seg}"
+        ),
+        (
+            f"时间: {report.get('timestamp_iso', '')} | 耗时: {report.get('duration_s', 0.0)}s | "
+            f"关闭返还弹窗: {report['refund_popups_closed']} 次 | 2x重扫: {len(report.get('rescans', []))} 次"
         ),
         f"黄灯停手: {yellow_note}",
         f"剩余激活: {report['active_remaining']} 件 | 已止损剔除: {report['stopped_count']} 件",
+    ]
+    if report.get("error"):
+        err = report["error"]
+        lines.append(f"熔断异常: [{err.get('code', 'ERROR')}] {err.get('message', '')}")
+    lines.extend([
         "",
         "| 槽位 | 装备 | 等级/品质 | 终态 | 状态 | 末次判定 |",
         "| :---: | :--- | :---: | :---: | :---: | :--- |",
-    ]
+    ])
     for card in report.get("cards", []):
         st_txt = "保留" if card["active"] else f"止损@+{card['stopped_at_stage']}"
         gear_label = f"{card['set_zh']}·{card['gear_zh']}"
@@ -1992,6 +2102,14 @@ def run_batch_enhance(args: Any) -> int:
     if not registry_path:
         print("错误：必须通过 --registry <json> 提供批量强化入池登记表。", file=sys.stderr)
         return 2
+    out_dir = str(getattr(args, "out_dir", "") or "").strip()
+    audit_log = str(getattr(args, "audit_log", "") or "").strip()
+    wave_label = str(getattr(args, "wave_label", "") or "").strip()
+    allow_yellow = bool(getattr(args, "allow_yellow", False))
+    explicit_stop_yellow = bool(getattr(args, "stop_on_yellow", False))
+    stop_on_yellow = True if explicit_stop_yellow else (not allow_yellow)
+    sm: BatchEnhanceStateMachine | None = None
+    t0 = time.monotonic()
     try:
         registry = load_registry(registry_path)
         rules_path = str(getattr(args, "rules", "") or "").strip() or None
@@ -2002,17 +2120,14 @@ def run_batch_enhance(args: Any) -> int:
             driver = AdbBatchEnhanceDriver(
                 adb=str(getattr(args, "adb", "") or ""),
                 serial=serial,
-                out_dir=str(getattr(args, "out_dir", "") or ""),
+                out_dir=out_dir,
             )
         elif serial and any(not c.get("substats") for c in registry):
             driver = AdbBatchEnhanceDriver(
                 adb=str(getattr(args, "adb", "") or ""),
                 serial=serial,
-                out_dir=str(getattr(args, "out_dir", "") or ""),
+                out_dir=out_dir,
             )
-        allow_yellow = bool(getattr(args, "allow_yellow", False))
-        explicit_stop_yellow = bool(getattr(args, "stop_on_yellow", False))
-        stop_on_yellow = True if explicit_stop_yellow else (not allow_yellow)
         sm = BatchEnhanceStateMachine(
             registry,
             driver=driver,
@@ -2020,10 +2135,47 @@ def run_batch_enhance(args: Any) -> int:
             max_stage=int(getattr(args, "max_stage", 15)),
             stop_on_yellow=stop_on_yellow,
             dry_run=dry_run,
+            wave_label=wave_label,
+            audit_log=audit_log,
+            out_dir=out_dir,
             rules=rules,
         )
         report = sm.run()
-    except (BatchEnhanceSafetyError, ValueError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as exc:
+    except BatchEnhanceSafetyError as exc:
+        if sm is None or sm.last_audit_files is None:
+            paths = resolve_audit_paths(audit_log=audit_log, out_dir=out_dir)
+            if paths is not None:
+                fallback = (
+                    sm._build_report(
+                        "aborted",
+                        error={"code": exc.code, "message": str(exc), "details": dict(exc.details)},
+                    )
+                    if sm is not None
+                    else {
+                        "schema_version": AUDIT_SCHEMA_VERSION,
+                        "rule_version": ge.RULE_VERSION,
+                        "timestamp_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "duration_s": round(max(0.0, time.monotonic() - t0), 2),
+                        "wave_label": wave_label,
+                        "mode": "dry-run" if dry_run else "execute",
+                        "status": "aborted",
+                        "account_stage": str(getattr(args, "stage", "mid_late") or "mid_late"),
+                        "max_stage": int(getattr(args, "max_stage", 15)),
+                        "stop_on_yellow": stop_on_yellow,
+                        "refund_popups_closed": 0,
+                        "rescans": [],
+                        "warnings": [],
+                        "active_remaining": 0,
+                        "stopped_count": 0,
+                        "steps": [],
+                        "cards": [],
+                        "error": {"code": exc.code, "message": str(exc), "details": dict(exc.details)},
+                    }
+                )
+                write_audit_report(fallback, paths[0], paths[1])
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    except (ValueError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
     if getattr(args, "json_out", False):
