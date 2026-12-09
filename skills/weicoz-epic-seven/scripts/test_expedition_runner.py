@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""skills/weicoz-epic-seven/scripts/expedition_runner.py v1.0.0 完整离线单元测试。"""
+"""skills/weicoz-epic-seven/scripts/expedition_runner.py v1.1.0 完整离线单元测试（镜像实机 1280x720 UI）。"""
 from __future__ import annotations
 
 import argparse
@@ -22,20 +22,79 @@ if SCRIPT_DIR not in sys.path:
 import expedition_runner as er
 
 
-def _make_frame(w: int = 1280, h: int = 720, *, highlight_roi: tuple[int, int, int, int] | None = None) -> Any:
-    """生成 1280x720 离线测试帧（可选在指定 ROI 渲染高亮像素）。"""
+def _blank_frame(w: int = 1280, h: int = 720, fill: tuple[int, int, int] = (20, 20, 20)) -> Any:
+    """生成 1280x720 BGR 像素帧。"""
     if er.np is not None:
         img = er.np.zeros((h, w, 3), dtype=er.np.uint8)
-        if highlight_roi is not None:
-            x1, y1, x2, y2 = highlight_roi
-            img[y1 + 2:y2 - 2, x1 + 2:x2 - 2] = (50, 210, 230)  # BGR 亮金
+        img[:, :] = fill
         return img
-    frame = [[(0, 0, 0) for _ in range(w)] for _ in range(h)]
-    if highlight_roi is not None:
-        x1, y1, x2, y2 = highlight_roi
-        for y in range(y1 + 2, y2 - 2):
-            for x in range(x1 + 2, x2 - 2):
-                frame[y][x] = (50, 210, 230)
+    return [[fill for _ in range(w)] for _ in range(h)]
+
+
+def _paint_rect(frame: Any, roi: tuple[int, int, int, int], bgr: tuple[int, int, int]) -> None:
+    x1, y1, x2, y2 = int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3])
+    if er.np is not None and isinstance(frame, er.np.ndarray):
+        frame[y1:y2, x1:x2] = bgr
+    else:
+        for y in range(y1, y2):
+            row = frame[y]
+            for x in range(x1, x2):
+                row[x] = bgr
+
+
+def _make_stamina_modal_frame(
+    *,
+    selected_side: str = "left",
+    draw_leaf_icon: bool = True,
+) -> Any:
+    """渲染实机 1280x720 行动力不足弹窗真实像素缓冲（左卡黄框/右卡黄框/绿叶图标）。"""
+    frame = _blank_frame(fill=(25, 25, 25))
+    sc = er.EXP_STAMINA_COORDS
+    yellow_bgr = (35, 195, 245)  # 暖金亮黄选中边框
+    green_leaf_bgr = (55, 195, 65)  # 绿叶图标 (g > r+15 & g > b+15)
+    blue_skystone_bgr = (220, 140, 80)  # 天空石蓝紫色
+
+    if selected_side == "left":
+        _paint_rect(frame, sc["leif_border_roi"], yellow_bgr)
+    elif selected_side == "right":
+        _paint_rect(frame, sc["skystone_border_roi"], yellow_bgr)
+    elif selected_side == "both":
+        _paint_rect(frame, sc["leif_border_roi"], yellow_bgr)
+        _paint_rect(frame, sc["skystone_border_roi"], yellow_bgr)
+
+    if draw_leaf_icon:
+        _paint_rect(frame, (410, 340, 445, 385), green_leaf_bgr)
+    else:
+        _paint_rect(frame, (410, 340, 445, 385), blue_skystone_bgr)
+    return frame
+
+
+def _make_prep_frame(*, selected_team: int = 1) -> Any:
+    """渲染实机 1280x720 准备战斗页：5 个侧边栏全有白字像素，仅选中槽位有暖金高亮框。"""
+    frame = _blank_frame(fill=(22, 24, 30))
+    slots = er.EXP_PREP_COORDS["team_slots"]
+    white_text_bgr = (225, 225, 225)
+    gold_sel_bgr = (35, 190, 240)
+    for tid, (cx, cy) in slots.items():
+        # 所有 5 个未选中/选中标签都有白色文字像素（严防把白字误判为选中）
+        _paint_rect(frame, (cx - 20, cy - 8, cx + 60, cy + 8), white_text_bgr)
+        if tid == selected_team:
+            _paint_rect(frame, (cx - 45, cy - 18, cx + 95, cy - 12), gold_sel_bgr)
+            _paint_rect(frame, (cx - 45, cy + 12, cx + 95, cy + 18), gold_sel_bgr)
+    return frame
+
+
+def _make_battle_frame(*, auto_on: bool = False, loading_black: bool = False) -> Any:
+    """渲染战斗画面（loading_black=True 为纯黑加载屏；auto_on=False 绘制银白色 OFF 图标）。"""
+    if loading_black:
+        return _blank_frame(fill=(0, 0, 0))
+    frame = _blank_frame(fill=(45, 55, 65))
+    roi = er.EXP_BATTLE_COORDS["auto_battle_roi"]
+    cx1, cy1, cx2, cy2 = roi[0] + 15, roi[1] + 15, roi[2] - 15, roi[3] - 15
+    if auto_on:
+        _paint_rect(frame, (cx1, cy1, cx2, cy2), (40, 195, 240))  # 暖金高亮 ON
+    else:
+        _paint_rect(frame, (cx1, cy1, cx2, cy2), (210, 215, 220))  # 银白未激活 OFF（严禁误判为 ON）
     return frame
 
 
@@ -54,7 +113,7 @@ def _near(pt: tuple[int, int], target: tuple[int, int], tol: int = 24) -> bool:
 
 
 class FakeExpeditionSimulator:
-    """可编程离线远征状态机驱动桩，模拟完整地图/招募/房间/备战/体力弹窗/战斗/结算/领奖页面流。"""
+    """镜像实机 1280x720 远征页面的离线状态机驱动桩（含真实像素缓冲与无中文字体力弹窗）。"""
 
     def __init__(
         self,
@@ -65,37 +124,70 @@ class FakeExpeditionSimulator:
         lag_drops: dict[str, int] | None = None,
         room_sweep_ready: bool = False,
         auto_initially_off: bool = False,
+        loading_black_polls: int = 0,
         battle_polls_before_settle: int = 1,
+        settle_steps: int = 1,
+        settle_lands_on: str = "recruit",
         battle_damage: int = 1_250_000,
         battle_outcome: str = "胜利",
+        prep_unavailable_on_attempt: int = 0,
+        initial_team_selected: int = 1,
+        custom_sidebar_names: dict[int, str] | None = None,
+        skystones: int = 21547,
+        leifs: int = 1416,
+        semi_transparent_claim_modal: bool = True,
+        disconnect_before_settle: bool = False,
+        abort_after_runs: int = 0,
     ) -> None:
         self.map_slots = map_slots or {
             "slot_tl": {"name": "痛苦的追随者莫洛伊", "count": "3"},
             "slot_tr": {"name": "绝望的史托玛库斯", "count": "2"},
             "slot_bm": {"name": "破灭的巨灵", "count": "1"},
         }
-        # recruit_script[boss_id] = list of refresh states;
-        # each state = {"private_p1": [...], "private_p2": [...], "public_p1": [...], "public_p2": [...]}
         self.recruit_script = recruit_script or {}
         self.stamina_triggers = list(stamina_triggers or [])
         self.lag_drops = dict(lag_drops or {})
         self.room_sweep_ready = room_sweep_ready
         self.auto_initially_off = auto_initially_off
+        self.loading_black_polls = loading_black_polls
         self.battle_polls_before_settle = battle_polls_before_settle
+        self.settle_steps = max(1, int(settle_steps))
+        self.settle_lands_on = settle_lands_on
         self.battle_damage = battle_damage
         self.battle_outcome = battle_outcome
+        self.prep_unavailable_on_attempt = prep_unavailable_on_attempt
+        self.initial_team_selected = initial_team_selected
+        self.custom_sidebar_names = custom_sidebar_names or {
+            1: "队伍1",
+            2: "队伍2",
+            3: "队伍3",
+            4: "队伍4",
+            5: "光远征",
+        }
+        self.skystones = skystones
+        self.leifs = leifs
+        self.semi_transparent_claim_modal = semi_transparent_claim_modal
+        self.disconnect_before_settle = disconnect_before_settle
+        self.abort_after_runs = abort_after_runs
+        self.refresh_cooldown_text: str = ""
+        self.recruit_leaks_claim_all: bool = True
 
         self.state: str = "map"
         self.current_boss: str = ""
         self.current_tab: str = "private"
         self.current_page: int = 0
         self.refresh_idx_by_boss: dict[str, int] = {}
-        self.selected_team: int = 0
+        self.selected_team: int = initial_team_selected
         self.auto_enabled: bool = not auto_initially_off
+        self.loading_poll_count: int = 0
         self.battle_poll_count: int = 0
+        self.settle_step_idx: int = 0
         self.start_battle_attempts: int = 0
+        self.completed_battles: int = 0
         self.active_stamina_case: dict[str, Any] | None = None
-        self.stamina_leif_selected: bool = False
+        self.stamina_selected_side: str = "left"
+        self.unavailable_overlay_on_room: bool = False
+        self.unavailable_from_prep: bool = False
         self.claim_step: int = 0
 
         self.taps: list[tuple[tuple[int, int], str]] = []
@@ -119,13 +211,21 @@ class FakeExpeditionSimulator:
         return list(st.get(key) or [])
 
     def snap(self) -> Any:
+        if self.state == "prep":
+            return _make_prep_frame(selected_team=self.selected_team)
+        if self.state == "stamina_popup":
+            case = self.active_stamina_case or {}
+            draw_leaf = bool(case.get("draw_leaf_icon", True))
+            return _make_stamina_modal_frame(selected_side=self.stamina_selected_side, draw_leaf_icon=draw_leaf)
         if self.state == "room" and self.room_sweep_ready:
-            return _make_frame(highlight_roi=er.EXP_ROOM_COORDS["sweep_roi"])
+            fr = _blank_frame(fill=(30, 30, 35))
+            _paint_rect(fr, er.EXP_ROOM_COORDS["sweep_roi"], (50, 210, 230))
+            return fr
+        if self.state == "loading":
+            return _make_battle_frame(auto_on=False, loading_black=True)
         if self.state == "battle":
-            if self.auto_enabled:
-                return _make_frame(highlight_roi=er.EXP_BATTLE_COORDS["auto_battle_roi"])
-            return _make_frame()
-        return _make_frame()
+            return _make_battle_frame(auto_on=self.auto_enabled, loading_black=False)
+        return _blank_frame(fill=(30, 35, 45))
 
     def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
         _ = wait_s
@@ -150,9 +250,10 @@ class FakeExpeditionSimulator:
             return
 
         if self.state == "claim_modal":
-            self.claim_step += 1
-            if self.claim_step >= 1:
-                self.state = "map"
+            if _near(pt, (640, 560), tol=80):
+                self.claim_step += 1
+                if self.claim_step >= 1:
+                    self.state = "map"
             return
 
         if self.state == "recruit":
@@ -178,7 +279,9 @@ class FakeExpeditionSimulator:
                     if self._consume_lag_drop("recruit_to_room"):
                         return
                     rows = self._get_current_rows()
-                    if idx < len(rows) and rows[idx].get("race_full"):
+                    if idx < len(rows) and (rows[idx].get("race_full") or rows[idx].get("already_joined")):
+                        self.unavailable_overlay_on_room = bool(rows[idx].get("overlay_on_room", False))
+                        self.unavailable_from_prep = False
                         self.state = "room_unavailable"
                     else:
                         self.state = "room"
@@ -186,14 +289,18 @@ class FakeExpeditionSimulator:
             return
 
         if self.state == "room_unavailable":
-            self.state = "recruit"
+            self.state = "prep" if self.unavailable_from_prep else (
+                "room" if self.unavailable_overlay_on_room else "recruit"
+            )
+            self.unavailable_from_prep = False
+            self.unavailable_overlay_on_room = False
             return
 
         if self.state == "room":
             if _near(pt, er.EXP_ROOM_COORDS["prep_battle_btn"]):
                 if self._consume_lag_drop("room_to_prep"):
                     return
-                self.selected_team = 0
+                self.selected_team = self.initial_team_selected
                 self.state = "prep"
                 return
             if _near(pt, er.EXP_ROOM_COORDS["sweep_btn"]):
@@ -205,10 +312,15 @@ class FakeExpeditionSimulator:
             return
 
         if self.state == "sweep_confirm":
-            self.state = "settle"
+            if _near(pt, (748, 460), tol=60):
+                self.settle_step_idx = 0
+                self.state = "settle"
             return
 
         if self.state == "prep":
+            if _near(pt, er.EXP_PREP_COORDS["back_btn"]):
+                self.state = "room"
+                return
             for tid, slot_xy in er.EXP_PREP_COORDS["team_slots"].items():
                 if _near(pt, slot_xy):
                     if self._consume_lag_drop("select_team"):
@@ -219,30 +331,47 @@ class FakeExpeditionSimulator:
                 if self._consume_lag_drop("prep_to_battle"):
                     return
                 self.start_battle_attempts += 1
+                if self.abort_after_runs > 0 and self.completed_battles >= self.abort_after_runs:
+                    raise er.ExpeditionSafetyError("SIMULATED_MIDRUN_ABORT", "模拟中途安全中止")
+                if self.prep_unavailable_on_attempt and self.start_battle_attempts == self.prep_unavailable_on_attempt:
+                    self.unavailable_from_prep = True
+                    self.state = "room_unavailable"
+                    return
                 if self.stamina_triggers:
                     trig = self.stamina_triggers[0]
                     if self.start_battle_attempts >= int(trig.get("on_attempt", 1)):
                         self.active_stamina_case = self.stamina_triggers.pop(0)
-                        self.stamina_leif_selected = False
+                        self.stamina_selected_side = str(self.active_stamina_case.get("initial_side", "left"))
                         self.state = "stamina_popup"
                         return
                 self.auto_enabled = not self.auto_initially_off
+                self.loading_poll_count = 0
                 self.battle_poll_count = 0
-                self.state = "battle"
+                self.settle_step_idx = 0
+                self.state = "loading" if self.loading_black_polls > 0 else "battle"
                 return
             return
 
         if self.state == "stamina_popup":
-            if _near(pt, (490, 355)):
-                self.stamina_leif_selected = True
+            case = self.active_stamina_case or {}
+            if _near(pt, er.EXP_STAMINA_COORDS["leif_card_tap"]):
+                if not case.get("stuck_on_right", False):
+                    self.stamina_selected_side = str(case.get("after_left_tap_side", "left"))
                 return
-            if _near(pt, (532, 520)):
+            if _near(pt, er.EXP_STAMINA_COORDS["cancel_btn"]):
+                if self._consume_lag_drop("stamina_cancel"):
+                    return
                 self.active_stamina_case = None
                 self.state = "prep"
                 return
-            if _near(pt, (748, 520)):
-                self.active_stamina_case = None
-                self.state = "prep"
+            if _near(pt, er.EXP_STAMINA_COORDS["buy_btn"]):
+                if case.get("steal_skystones", False):
+                    self.skystones -= 30
+                else:
+                    self.leifs = max(0, self.leifs - 1)
+                if not case.get("refuse_close_after_buy", False):
+                    self.active_stamina_case = None
+                    self.state = "prep"
                 return
             return
 
@@ -253,12 +382,14 @@ class FakeExpeditionSimulator:
             return
 
         if self.state == "settle":
-            if _near(pt, er.EXP_SETTLE_COORDS["confirm_btn"]) or _near(pt, er.EXP_SETTLE_COORDS["leave_btn"]):
+            self.settle_step_idx += 1
+            if self.settle_step_idx >= self.settle_steps:
                 if self._consume_lag_drop("settle_exit"):
+                    self.settle_step_idx -= 1
                     return
-                # 消耗当前房间的模拟行，避免重复进入同一场（若脚本还有下一刷新则推进）
-                self.state = "recruit"
-                return
+                self.completed_battles += 1
+                self.state = self.settle_lands_on
+            return
 
     def swipe(
         self,
@@ -271,10 +402,7 @@ class FakeExpeditionSimulator:
         _ = (duration_ms, wait_s)
         self.swipes.append(((int(start_xy[0]), int(start_xy[1])), (int(end_xy[0]), int(end_xy[1])), label))
         if self.state == "recruit":
-            if end_xy[1] < start_xy[1]:
-                self.current_page = 1
-            else:
-                self.current_page = 0
+            self.current_page = 1 if end_xy[1] < start_xy[1] else 0
 
     def keyevent_back(self, wait_s: float = 0.8, label: str = "") -> None:
         _ = wait_s
@@ -286,6 +414,10 @@ class FakeExpeditionSimulator:
 
     def ocr_line(self, box: tuple[int, int, int, int], img: Any = None) -> str:
         _ = img
+        if tuple(box) == tuple(er.EXP_PREP_COORDS["top_skystone_roi"]):
+            return f"{self.skystones:,}"
+        if tuple(box) == tuple(er.EXP_RECRUIT_COORDS["refresh_cooldown_roi"]):
+            return self.refresh_cooldown_text
         if self.state == "map":
             for slot_name, sc in er.EXP_MAP_COORDS["slots"].items():
                 if tuple(box) == tuple(sc["name_roi"]):
@@ -315,97 +447,135 @@ class FakeExpeditionSimulator:
     ) -> list[dict[str, Any]]:
         _ = (img, crop)
         if self.state == "map":
-            return [_box("查看全部结果", 865, 665), _box("我的通缉传单", 1115, 665)]
+            return [_box("查看全部结果", 861, 665), _box("我的通缉传单", 1115, 665)]
         if self.state == "claim_modal":
-            return [_box("远征奖励", 640, 200), _box("全部领取", 640, 615)]
+            boxes = [_box("远征奖励", 640, 220), _box("全部领取", 640, 560)]
+            if self.semi_transparent_claim_modal:
+                boxes.extend([_box("查看全部结果", 861, 665), _box("我的通缉传单", 1115, 665)])
+            return boxes
         if self.state == "recruit":
-            return [
-                _box("非公开招募", 555, 102),
-                _box("公开招募", 735, 102),
-                _box("进行中", 910, 102),
-                _box("重新整理", 1105, 155),
+            boxes = [
+                _box("非公开招募", 712, 102),
+                _box("公开招募", 936, 102),
+                _box("进行中", 1162, 102),
+                _box("重新整理", 1177, 156),
             ]
+            if self.recruit_leaks_claim_all:
+                boxes.append(_box("查看全部结果", 861, 665))
+            if not self._get_current_rows():
+                boxes.append(_box("没有招募中的远征队", 900, 380))
+            return boxes
         if self.state == "room_unavailable":
-            return [_box("人数已满无法参与", 640, 340), _box("确认", 640, 460)]
+            boxes = [_box("已参加该远征队，无法再次参与", 640, 340), _box("确认", 640, 460)]
+            if self.unavailable_overlay_on_room:
+                boxes.extend([_box("远征队参与现状", 640, 120), _box("准备战斗", 1148, 659)])
+            return boxes
         if self.state == "room":
-            boxes = [_box("远征队参与现状", 640, 120), _box("准备战斗", 1150, 668)]
+            boxes = [_box("远征队参与现状", 640, 120), _box("准备战斗", 1148, 659)]
             if self.room_sweep_ready:
-                boxes.extend([_box("赛季最高伤害 1,800,000", 640, 560), _box("扫荡", 965, 668)])
+                boxes.extend([_box("赛季最高伤害 1,800,000", 640, 560), _box("扫荡", 1000, 660)])
             else:
-                boxes.append(_box("无法扫荡", 965, 668))
+                boxes.append(_box("无法扫荡", 1000, 660))
             return boxes
         if self.state == "sweep_confirm":
-            return [_box("使用扫荡", 640, 260), _box("确认", 748, 460), _box("取消", 532, 460)]
+            return [
+                _box("是否消耗行动力进行扫荡", 640, 320),
+                _box("确认", 748, 460),
+                _box("取消", 532, 460),
+            ]
         if self.state == "prep":
-            boxes = [_box("战斗开始", 1110, 668), _box("队伍配置", 300, 80)]
-            if self.selected_team > 0:
-                boxes.append(_box(f"远征队{self.selected_team}", 260, 85))
+            # 真实镜像：左侧 5 个槽位标签同时在屏（含自定义改名「光远征」）
+            boxes = [_box("战斗开始", 1110, 668)]
+            for tid, (sx, sy) in er.EXP_PREP_COORDS["team_slots"].items():
+                boxes.append(_box(self.custom_sidebar_names.get(tid, f"队伍{tid}"), sx, sy))
+            title_name = self.custom_sidebar_names.get(self.selected_team, f"队伍{self.selected_team}")
+            boxes.append(_box(title_name, 310, 85))
             return boxes
         if self.state == "stamina_popup":
+            # 完全镜像实机 exp_stamina_modal.png：无「生命之叶」/「天空石」中文文字！
             case = self.active_stamina_case or {}
-            kind = case.get("kind", "normal_leif")
+            kind = case.get("kind", "live_dual_card")
             if kind == "skystone_only":
                 return [
-                    _box("行动力不足", 640, 180),
-                    _box("消耗30天空石恢复行动力", 640, 340),
-                    _box("使用天空石", 748, 520),
-                    _box("取消", 532, 520),
+                    _box("行动力不足", 640, 160),
+                    _box("消耗30天空石购买", 640, 360),
+                    _box("取消", 530, 550),
+                    _box("购买", 745, 550),
                 ]
             if kind == "forbidden_confirm":
-                if not self.stamina_leif_selected:
-                    return [
-                        _box("恢复行动力", 640, 180),
-                        _box("生命之叶", 490, 355),
-                        _box("购买", 748, 520),
-                        _box("取消", 532, 520),
-                    ]
                 return [
-                    _box("恢复行动力", 640, 180),
-                    _box("生命之叶", 490, 355),
-                    _box("前往商城礼包", 748, 520),
-                    _box("取消", 532, 520),
+                    _box("行动力不足", 640, 160),
+                    _box("1", 495, 340),
+                    _box("80", 545, 370),
+                    _box(f"持有：{self.leifs}", 495, 415),
+                    _box("30", 785, 340),
+                    _box("60", 835, 370),
+                    _box(f"持有：{self.skystones}", 785, 415),
+                    _box("取消", 530, 550),
+                    _box("前往商城礼包", 745, 550),
                 ]
-            if kind == "no_leif_garbled":
+            if kind == "left_card_60_mismatch":
                 return [
-                    _box("行动力不足", 640, 180),
-                    _box("未知道具", 490, 355),
-                    _box("确认", 748, 520),
-                    _box("取消", 532, 520),
+                    _box("行动力不足", 640, 160),
+                    _box("30", 495, 340),
+                    _box("60", 545, 370),
+                    _box(f"持有：{self.leifs}", 495, 415),
+                    _box("取消", 530, 550),
+                    _box("购买", 745, 550),
                 ]
-            if kind == "leif_depleted":
+            if kind == "missing_left_holding":
                 return [
-                    _box("行动力不足", 640, 180),
-                    _box("生命之叶 (0)", 490, 355),
-                    _box("使用", 748, 520),
-                    _box("取消", 532, 520),
+                    _box("行动力不足", 640, 160),
+                    _box("1", 495, 340),
+                    _box("80", 545, 370),
+                    _box("30", 785, 340),
+                    _box("60", 835, 370),
+                    _box(f"持有：{self.skystones}", 785, 415),
+                    _box("取消", 530, 550),
+                    _box("购买", 745, 550),
                 ]
+            leif_count = int(case.get("leif_held", self.leifs))
             return [
-                _box("恢复行动力", 640, 180),
-                _box("生命之叶", 490, 355),
-                _box("天空石", 810, 355),
-                _box("使用", 748, 520),
-                _box("取消", 532, 520),
+                _box("行动力不足", 640, 160),
+                _box("1", 495, 340),
+                _box("80", 545, 370),
+                _box(f"持有：{leif_count}", 495, 415),
+                _box("30", 785, 340),
+                _box("60", 835, 370),
+                _box(f"持有：{self.skystones}", 785, 415),
+                _box("取消", 530, 550),
+                _box("购买", 745, 550),
             ]
+        if self.state == "loading":
+            self.loading_poll_count += 1
+            if self.loading_poll_count >= self.loading_black_polls:
+                self.state = "battle"
+            return []
         if self.state == "battle":
             self.battle_poll_count += 1
+            if self.disconnect_before_settle and self.battle_poll_count == 1:
+                return [_box("网络连接不稳定，请重新连接", 640, 320), _box("确认", 640, 560)]
             if self.battle_poll_count > self.battle_polls_before_settle:
                 self.state = "settle"
-                return [
-                    _box("战斗结果", 640, 140),
-                    _box(self.battle_outcome, 640, 220),
-                    _box(f"伤害量 {self.battle_damage:,}", 640, 340),
-                    _box("确认", 1150, 665),
-                ]
-            auto_txt = "AUTO:ON" if self.auto_enabled else "AUTO:OFF"
-            return [_box(auto_txt, 1105, 42), _box("回合", 200, 42)]
+                return self._build_settle_boxes()
+            return [_box("AUTO", 1105, 42), _box("回合", 200, 42)]
         if self.state == "settle":
+            return self._build_settle_boxes()
+        return []
+
+    def _build_settle_boxes(self) -> list[dict[str, Any]]:
+        if self.settle_step_idx < self.settle_steps - 1:
             return [
                 _box("战斗结果", 640, 140),
                 _box(self.battle_outcome, 640, 220),
                 _box(f"伤害量 {self.battle_damage:,}", 640, 340),
-                _box("确认", 1150, 665),
             ]
-        return []
+        return [
+            _box("战斗结果", 640, 140),
+            _box(self.battle_outcome, 640, 220),
+            _box(f"伤害量 {self.battle_damage:,}", 640, 340),
+            _box("离开", 126, 665),
+        ]
 
     def verify_env(self) -> dict[str, Any]:
         return {"resolution": "1280x720", "capture_backend": "fake", "ok": True}
@@ -415,108 +585,91 @@ class FakeExpeditionSimulator:
 
 
 class TestExpeditionPolicyAndParsers(unittest.TestCase):
-    def test_coordinate_invariants_and_overrides(self) -> None:
+    def test_coordinate_invariants_and_live_stamina_calibration(self) -> None:
         inv = er.verify_expedition_coordinate_invariants()
         self.assertTrue(inv["ok"], f"坐标不变量校验失败: {inv['errors']}")
         self.assertFalse(er.ALLOW_SKYSTONE_HARD_LOCK)
-        # 核验关键实机标定坐标
-        self.assertEqual(er.EXP_MAP_COORDS["slots"]["slot_tl"]["tap"], (450, 225))
-        self.assertEqual(er.EXP_MAP_COORDS["slots"]["slot_tr"]["tap"], (950, 225))
-        self.assertEqual(er.EXP_MAP_COORDS["slots"]["slot_bm"]["tap"], (785, 535))
-        self.assertEqual(er.EXP_MAP_COORDS["claim_all_btn"], (865, 665))
-        self.assertEqual(er.EXP_RECRUIT_COORDS["tab_private"], (555, 102))
-        self.assertEqual(er.EXP_RECRUIT_COORDS["tab_public"], (735, 102))
-        self.assertEqual(er.EXP_RECRUIT_COORDS["refresh_btn"], (1105, 155))
-        self.assertEqual(er.EXP_RECRUIT_COORDS["row_ys"], (240, 355, 470, 585))
-        self.assertEqual(er.EXP_ROOM_COORDS["sweep_btn"], (965, 668))
-        self.assertEqual(er.EXP_ROOM_COORDS["prep_battle_btn"], (1150, 668))
-        self.assertEqual(er.EXP_PREP_COORDS["team_slots"][5], (68, 342))
-        self.assertEqual(er.EXP_PREP_COORDS["start_battle_btn"], (1110, 668))
+        # 实机 1280x720 体力弹窗标定坐标核验
+        self.assertEqual(er.EXP_STAMINA_COORDS["title_roi"], (500, 130, 780, 190))
+        self.assertEqual(er.EXP_STAMINA_COORDS["leif_card_tap"], (495, 372))
+        self.assertEqual(er.EXP_STAMINA_COORDS["leif_card_roi"], (380, 305, 610, 440))
+        self.assertEqual(er.EXP_STAMINA_COORDS["leif_border_roi"], (420, 303, 570, 315))
+        self.assertEqual(er.EXP_STAMINA_COORDS["leif_icon_roi"], (395, 325, 465, 405))
+        self.assertEqual(er.EXP_STAMINA_COORDS["skystone_card_tap"], (785, 372))
+        self.assertEqual(er.EXP_STAMINA_COORDS["skystone_card_roi"], (665, 305, 895, 440))
+        self.assertEqual(er.EXP_STAMINA_COORDS["skystone_border_roi"], (705, 303, 855, 315))
+        self.assertEqual(er.EXP_STAMINA_COORDS["cancel_btn"], (530, 550))
+        self.assertEqual(er.EXP_STAMINA_COORDS["buy_btn"], (745, 550))
+        # 实机招募页与房间页精确坐标核验
+        self.assertEqual(er.EXP_MAP_COORDS["claim_all_btn"], (861, 665))
+        self.assertEqual(er.EXP_RECRUIT_COORDS["tab_private"], (712, 102))
+        self.assertEqual(er.EXP_RECRUIT_COORDS["tab_public"], (936, 102))
+        self.assertEqual(er.EXP_RECRUIT_COORDS["tab_ongoing"], (1162, 102))
+        self.assertEqual(er.EXP_RECRUIT_COORDS["refresh_btn"], (1177, 156))
+        self.assertEqual(er.EXP_RECRUIT_COORDS["refresh_cooldown_roi"], (1050, 140, 1240, 175))
+        self.assertEqual(er.EXP_RECRUIT_COORDS["enter_btn_x"], 1185)
+        self.assertEqual(er.EXP_RECRUIT_COORDS["row_ys"], (250, 365, 480, 595))
+        self.assertEqual(er.EXP_ROOM_COORDS["sweep_btn"], (1000, 660))
+        self.assertEqual(er.EXP_ROOM_COORDS["prep_battle_btn"], (1148, 659))
+        self.assertEqual(er.EXP_ROOM_COORDS["friend_sweep_count_roi"], (948, 569, 1260, 599))
 
         ov = er.resolve_expedition_coords({"map": {"claim_all_btn": [860, 660]}})
         self.assertEqual(ov["map"]["claim_all_btn"], (860, 660))
-
         with self.assertRaises(ValueError):
-            er.resolve_expedition_coords({"map": {"claim_all_btn": [1999, 100]}})
+            er.resolve_expedition_coords({"stamina": {"buy_btn": [1999, 550]}})
 
-    def test_boss_aliases_and_team_map(self) -> None:
+    def test_boss_aliases_single_char_exact_only_and_team_map(self) -> None:
         self.assertEqual(er.DEFAULT_BOSS_TEAM_MAP, {"moroi": 5, "symaqus": 3, "gigantes": 4, "pherus": 2, "lich": 1})
         self.assertEqual(er.normalize_boss_id("痛苦的追随者莫洛伊"), "moroi")
+        self.assertEqual(er.normalize_boss_id("莫落伊"), "moroi")
         self.assertEqual(er.normalize_boss_id("绝望的史托玛库斯"), "symaqus")
         self.assertEqual(er.normalize_boss_id("绝望的斯托玛库斯"), "symaqus")
         self.assertEqual(er.normalize_boss_id("破灭的巨灵"), "gigantes")
+        self.assertEqual(er.normalize_boss_id("破灭的互灵"), "gigantes")
+        self.assertEqual(er.normalize_boss_id("破灭的"), "gigantes")
         self.assertEqual(er.normalize_boss_id("毁灭的吉甘特斯"), "gigantes")
         self.assertEqual(er.normalize_boss_id("凶恶的佩鲁斯"), "pherus")
-        self.assertEqual(er.normalize_boss_id("布鲁塔尔佩鲁斯"), "pherus")
         self.assertEqual(er.normalize_boss_id("破灭的里奇"), "lich")
-        self.assertEqual(er.normalize_boss_id("蓝色古木里奇"), "lich")
+        self.assertEqual(er.parse_refresh_cooldown_seconds("剩余时间：4秒"), 4.0)
+        self.assertIsNone(er.parse_refresh_cooldown_seconds("重新整理"))
+        # P2-10: 单字属性别名仅精确匹配，严禁子串误匹配噪点 OCR
+        self.assertEqual(er.normalize_boss_id("光"), "moroi")
+        self.assertEqual(er.normalize_boss_id("水"), "symaqus")
+        self.assertEqual(er.normalize_boss_id("暗"), "gigantes")
+        self.assertEqual(er.normalize_boss_id("闪光碎片"), "")
+        self.assertEqual(er.normalize_boss_id("暗黑森林"), "")
+        self.assertEqual(er.normalize_boss_id("水晶商店"), "")
 
         tmap = er.parse_team_map("moroi=1,绝望的史托玛库斯=2")
         self.assertEqual(tmap["moroi"], 1)
         self.assertEqual(tmap["symaqus"], 2)
-        self.assertEqual(tmap["gigantes"], 4)
-
-        tmap_json = er.parse_team_map('{"gigantes": 5}')
-        self.assertEqual(tmap_json["gigantes"], 5)
-
         with self.assertRaises(ValueError):
             er.parse_team_map("moroi=9")
-        with self.assertRaises(ValueError):
-            er.parse_team_map("unknown_boss=1")
 
-    def test_levels_and_recruit_selection_filters(self) -> None:
-        self.assertEqual(er.parse_levels("1,2,3"), (1, 2, 3))
-        self.assertEqual(er.parse_levels("3, 2"), (2, 3))
-        with self.assertRaises(ValueError):
-            er.parse_levels("1,4")
-
-        self.assertEqual(er.parse_recruit_level("阶段:3"), 3)
-        self.assertEqual(er.parse_recruit_level("阶段 2"), 2)
-        self.assertEqual(er.parse_recruit_level("1阶段"), 1)
-        self.assertEqual(er.parse_recruit_members("(5/8)"), (5, 8))
+    def test_row_whitelist_and_blacklist(self) -> None:
+        # P1-4: 白名单优先，enter_raw 必须含「入场」且不命中黑名单
+        self.assertFalse(er.is_row_unavailable("阶段:3", "(5/8)", "入场"))
         self.assertTrue(er.is_row_unavailable("阶段:3", "(8/8)", "入场"))
-        self.assertTrue(er.is_row_unavailable("阶段:2", "(3/8)", "不可入场"))
-        self.assertFalse(er.is_row_unavailable("阶段:2", "(3/8)", "入场"))
+        self.assertTrue(er.is_row_unavailable("阶段:3", "(5/8)", "已参加"))
+        self.assertTrue(er.is_row_unavailable("阶段:3", "(5/8)", "战斗中"))
+        self.assertTrue(er.is_row_unavailable("阶段:3", "(5/8)", "查看结果"))
+        self.assertTrue(er.is_row_unavailable("阶段:3", "(5/8)", "已讨伐"))
+        self.assertTrue(er.is_row_unavailable("阶段:3", "(5/8)", "不可入场"))
+        self.assertTrue(er.is_row_unavailable("阶段:3", "(5/8)", ""))
 
-        rows = [
-            {"page": 0, "row_index": 0, "level": 3, "members_current": 8, "members_max": 8, "unavailable": True},
-            {"page": 0, "row_index": 1, "level": 1, "members_current": 2, "members_max": 8, "unavailable": False},
-            {"page": 0, "row_index": 2, "level": 3, "members_current": 5, "members_max": 8, "unavailable": False},
-            {"page": 0, "row_index": 3, "level": 2, "members_current": 1, "members_max": 8, "unavailable": False},
-        ]
-        # 默认按列表顺序挑首个未满有效房（row 1, level 1）
-        first_pick = er.select_best_recruit_candidate(rows, allowed_levels=(1, 2, 3), prefer_high_level=False)
-        self.assertIsNotNone(first_pick)
-        self.assertEqual(first_pick["row_index"], 1)
-
-        # 开启 --prefer-high-level 时优先挑高阶段（row 2, level 3）
-        high_pick = er.select_best_recruit_candidate(rows, allowed_levels=(1, 2, 3), prefer_high_level=True)
-        self.assertIsNotNone(high_pick)
-        self.assertEqual(high_pick["row_index"], 2)
-        self.assertEqual(high_pick["level"], 3)
-
-        # 仅允许阶段 2 时精准过滤（row 3, level 2）
-        lv2_pick = er.select_best_recruit_candidate(rows, allowed_levels=(2,), prefer_high_level=True)
-        self.assertIsNotNone(lv2_pick)
-        self.assertEqual(lv2_pick["row_index"], 3)
-
-    def test_skystone_hard_lock_and_leif_dual_confirmation(self) -> None:
+    def test_skystone_hard_lock_and_bool_rejection(self) -> None:
         with self.assertRaises(er.ExpeditionSafetyError) as ctx:
             er.assert_expedition_safety_policy(allow_skystone=True)
         self.assertEqual(ctx.exception.code, "SKYSTONE_FORBIDDEN")
 
-        for bad_key in ("use_skystone", "buy_skystone", "allow_skystone", "refill_with_skystone"):
-            with self.assertRaises(er.ExpeditionSafetyError) as ctx_cfg:
-                er.assert_expedition_safety_policy(raw_config={bad_key: True})
-            self.assertEqual(ctx_cfg.exception.code, "SKYSTONE_FORBIDDEN")
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx_bool1:
+            er.assert_expedition_safety_policy(max_leifs=True, confirm_max_leifs=True)
+        self.assertEqual(ctx_bool1.exception.code, "INVALID_LEIF_LIMIT")
 
-        # 默认 0 叶子
-        zero = er.assert_expedition_safety_policy()
-        self.assertEqual(zero["max_leifs"], 0)
-        self.assertEqual(zero["leif_guard"], "HARD_LOCKED_ZERO")
-        self.assertFalse(zero["allow_skystone"])
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx_bool2:
+            er.assert_expedition_safety_policy(max_leifs=False)
+        self.assertEqual(ctx_bool2.exception.code, "INVALID_LEIF_LIMIT")
 
-        # >0 缺少双标或不一致强拦截
         with self.assertRaises(er.ExpeditionSafetyError) as ctx_miss:
             er.assert_expedition_safety_policy(max_leifs=3)
         self.assertEqual(ctx_miss.exception.code, "LEIF_SECOND_CHECK_REQUIRED")
@@ -525,240 +678,89 @@ class TestExpeditionPolicyAndParsers(unittest.TestCase):
             er.assert_expedition_safety_policy(max_leifs=3, confirm_max_leifs=2)
         self.assertEqual(ctx_mis.exception.code, "LEIF_CONFIRM_MISMATCH")
 
-        with self.assertRaises(er.ExpeditionSafetyError) as ctx_neg:
-            er.assert_expedition_safety_policy(max_leifs=-1)
-        self.assertEqual(ctx_neg.exception.code, "INVALID_LEIF_LIMIT")
-
-        ok = er.assert_expedition_safety_policy(max_leifs=3, confirm_max_leifs=3)
-        self.assertEqual(ok["max_leifs"], 3)
+        ok = er.assert_expedition_safety_policy(max_leifs=2, confirm_max_leifs=2)
+        self.assertEqual(ok["max_leifs"], 2)
         self.assertEqual(ok["leif_guard"], "EXPLICIT_DUAL_CONFIRMED")
+
+    def test_team_slot_relative_highlight_with_custom_name_no_false_positive(self) -> None:
+        slots = er.EXP_PREP_COORDS["team_slots"]
+        # 5 个标签全在屏（含自定义改名「光远征」），当前仅 1 队高亮
+        frame_t1 = _make_prep_frame(selected_team=1)
+        all_sidebar_boxes = [
+            _box("战斗开始", 1110, 668),
+            _box("队伍1", 68, 102),
+            _box("队伍2", 68, 162),
+            _box("队伍3", 68, 222),
+            _box("队伍4", 68, 282),
+            _box("光远征", 68, 342),
+            _box("队伍1", 310, 85),
+        ]
+        # 绝不能因为左侧有「队伍3」或「光远征」白字就误判 3/5 队已选中！
+        self.assertTrue(er.is_team_slot_highlighted(frame_t1, all_sidebar_boxes, 1, slots, custom_team_names={5: "光远征"}))
+        self.assertFalse(er.is_team_slot_highlighted(frame_t1, all_sidebar_boxes, 3, slots, custom_team_names={5: "光远征"}))
+        self.assertFalse(er.is_team_slot_highlighted(frame_t1, all_sidebar_boxes, 5, slots, custom_team_names={5: "光远征"}))
+
+        # 切换到 5 队「光远征」后，5 队暖金像素唯一显著高于其他 4 队 -> 放行！
+        frame_t5 = _make_prep_frame(selected_team=5)
+        boxes_t5 = list(all_sidebar_boxes[:-1]) + [_box("光远征", 310, 85)]
+        self.assertTrue(er.is_team_slot_highlighted(frame_t5, boxes_t5, 5, slots, custom_team_names={5: "光远征"}))
+        self.assertFalse(er.is_team_slot_highlighted(frame_t5, boxes_t5, 1, slots, custom_team_names={5: "光远征"}))
+
+    def test_auto_battle_rejects_silver_white_off_icon(self) -> None:
+        roi = er.EXP_BATTLE_COORDS["auto_battle_roi"]
+        off_frame = _make_battle_frame(auto_on=False)
+        on_frame = _make_battle_frame(auto_on=True)
+        boxes = [_box("AUTO", 1105, 42)]
+        self.assertFalse(er.is_auto_battle_enabled(off_frame, boxes, roi))
+        self.assertTrue(er.is_auto_battle_enabled(on_frame, boxes, roi))
+
+    def test_disconnect_modal_not_misclassified_as_settlement(self) -> None:
+        disc_boxes = [_box("网络连接不稳定，请重新连接", 640, 320), _box("确认", 640, 560)]
+        st = er.detect_settlement_state(disc_boxes)
+        self.assertFalse(st["settled"])
+        self.assertTrue(st["network_error"])
+
+        bare_confirm = [_box("提示", 640, 300), _box("确认", 640, 560)]
+        st2 = er.detect_settlement_state(bare_confirm)
+        self.assertFalse(st2["settled"])
+
+        real_settle = [_box("战斗结果", 640, 140), _box("伤害量 1,234,567", 640, 340), _box("离开", 126, 665)]
+        st3 = er.detect_settlement_state(real_settle)
+        self.assertTrue(st3["settled"])
+        self.assertEqual(st3["damage"], 1_234_567)
 
     def test_dry_run_strict_zero_clicks(self) -> None:
         sim = FakeExpeditionSimulator()
-        runner = er.ExpeditionRunner(
-            sim,
-            dry_run=True,
-            bosses="moroi,symaqus,gigantes",
-            levels="1,2,3",
-            prefer_high_level=True,
-            max_runs=10,
-        )
+        runner = er.ExpeditionRunner(sim, dry_run=True, bosses="moroi,symaqus,gigantes", max_runs=5)
         res = runner.run()
         self.assertTrue(res["ok"])
         self.assertEqual(res["mode"], "dry_run")
         self.assertEqual(res["actions_executed"], 0)
         self.assertEqual(sim.taps, [])
-        self.assertEqual(sim.swipes, [])
-        self.assertEqual(res["team_map"]["moroi"], 5)
-        self.assertEqual(res["team_map"]["symaqus"], 3)
-        self.assertEqual(res["team_map"]["gigantes"], 4)
-        self.assertFalse(res["safety"]["allow_skystone"])
-        self.assertEqual(res["safety"]["max_leifs"], 0)
-
         with self.assertRaises(er.ExpeditionSafetyError) as ctx:
-            runner._safe_tap((100, 100), "forbidden_in_dry_run")
+            runner._safe_tap((100, 100), "illegal")
         self.assertEqual(ctx.exception.code, "DRY_RUN_VIOLATION")
-        with self.assertRaises(er.ExpeditionSafetyError) as ctx2:
-            runner._safe_swipe((100, 500), (100, 200), "forbidden_swipe")
-        self.assertEqual(ctx2.exception.code, "DRY_RUN_VIOLATION")
-        with self.assertRaises(er.ExpeditionSafetyError) as ctx3:
-            runner._safe_back("forbidden_back")
-        self.assertEqual(ctx3.exception.code, "DRY_RUN_VIOLATION")
 
 
-class TestExpeditionMapAndRecruitFlow(unittest.TestCase):
-    def test_dynamic_3_boss_map_parsing_shuffled_slots_and_skip_maxed(self) -> None:
-        sim = FakeExpeditionSimulator(
-            map_slots={
-                "slot_tl": {"name": "破灭的巨灵", "count": "2"},
-                "slot_tr": {"name": "痛苦的追随者莫洛伊", "count": "2000/2000"},
-                "slot_bm": {"name": "绝望的斯托玛库斯", "count": "1"},
-            }
-        )
-        runner = er.ExpeditionRunner(sim, dry_run=False, skip_maxed=True, sleep_fn=lambda _: None)
-        detected = runner.scan_expedition_map()
-        self.assertEqual(set(detected.keys()), {"gigantes", "moroi", "symaqus"})
-        self.assertEqual(detected["gigantes"]["slot"], "slot_tl")
-        self.assertEqual(detected["gigantes"]["tap"], (450, 225))
-        self.assertEqual(detected["gigantes"]["team_id"], 4)
-        self.assertEqual(detected["moroi"]["slot"], "slot_tr")
-        self.assertEqual(detected["moroi"]["team_id"], 5)
-        self.assertTrue(detected["moroi"]["is_maxed"])
-        self.assertEqual(detected["symaqus"]["slot"], "slot_bm")
-        self.assertEqual(detected["symaqus"]["team_id"], 3)
+class TestExpeditionLiveStaminaTripleLock(unittest.TestCase):
+    """完全还原实机 exp_stamina_modal.png（无中文生命之叶/天空石字样 + 真实像素缓冲）的 3 重硬锁测试。"""
 
-        queue = runner._resolve_target_boss_queue(detected)
-        self.assertEqual([b["boss_id"] for b in queue], ["gigantes", "symaqus"])
-
-    def test_private_priority_public_fallback_refresh_skip_full_and_high_level(self) -> None:
-        recruit_script = {
-            "moroi": [
-                # Refresh 0: 非公开全满/不可入场，公开为空 -> 触发刷新
-                {
-                    "private_p1": [
-                        {"level": "阶段:3", "members": "(8/8)", "enter": "入场"},
-                        {"level": "阶段:2", "members": "(4/8)", "enter": "不可入场"},
-                    ],
-                    "public_p1": [],
-                },
-                # Refresh 1: 非公开为空，公开含 8/8、阶段1、阶段3 -> prefer_high_level 应挑阶段 3
-                {
-                    "private_p1": [],
-                    "public_p1": [
-                        {"level": "阶段:3", "members": "(8/8)", "enter": "入场"},
-                        {"level": "阶段:1", "members": "(2/8)", "enter": "入场"},
-                        {"level": "阶段:3", "members": "(4/8)", "enter": "入场"},
-                    ],
-                },
-            ]
-        }
-        sim = FakeExpeditionSimulator(recruit_script=recruit_script)
-        logs: list[str] = []
-        runner = er.ExpeditionRunner(
-            sim,
-            dry_run=False,
-            bosses="moroi",
-            levels="1,2,3",
-            prefer_high_level=True,
-            max_runs=1,
-            max_refreshes=3,
-            refresh_wait_s=0.0,
-            battle_poll_interval_s=0.0,
-            transition_poll_s=0.0,
-            tap_wait_s=0.0,
-            progress_cb=logs.append,
-            sleep_fn=lambda _: None,
-        )
-        res = runner.run()
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["runs_completed"], 1)
-        self.assertEqual(res["runs"][0]["boss_id"], "moroi")
-        self.assertEqual(res["runs"][0]["team_id"], 5)
-        self.assertEqual(res["runs"][0]["level"], 3)
-        self.assertEqual(res["runs"][0]["source_tab"], "public")
-        # 校验先点非公开，再点公开，再点刷新
-        labels = [lbl for _, lbl in sim.taps]
-        self.assertIn("recruit_tab_private", labels)
-        self.assertIn("recruit_tab_public", labels)
-        self.assertIn("recruit_refresh_1", labels)
-        self.assertIn("prep_select_team_5", labels)
-        self.assertTrue(any("[远征战报 #1/1]" in line for line in logs))
-
-    def test_page2_scroll_scan_when_page1_all_full(self) -> None:
-        recruit_script = {
-            "symaqus": [
-                {
-                    "private_p1": [
-                        {"level": "阶段:3", "members": "(8/8)", "enter": "入场"},
-                        {"level": "阶段:3", "members": "(8/8)", "enter": "入场"},
-                        {"level": "阶段:2", "members": "(8/8)", "enter": "入场"},
-                        {"level": "阶段:1", "members": "(8/8)", "enter": "入场"},
-                    ],
-                    "private_p2": [
-                        {"level": "阶段:2", "members": "(3/8)", "enter": "入场"},
-                    ],
-                }
-            ]
-        }
-        sim = FakeExpeditionSimulator(recruit_script=recruit_script)
-        runner = er.ExpeditionRunner(
-            sim,
-            dry_run=False,
-            bosses="symaqus",
-            max_runs=1,
-            max_refreshes=1,
-            refresh_wait_s=0.0,
-            battle_poll_interval_s=0.0,
-            transition_poll_s=0.0,
-            tap_wait_s=0.0,
-            sleep_fn=lambda _: None,
-        )
-        res = runner.run()
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["runs_completed"], 1)
-        self.assertEqual(res["runs"][0]["boss_id"], "symaqus")
-        self.assertEqual(res["runs"][0]["team_id"], 3)
-        self.assertEqual(res["runs"][0]["source_tab"], "private")
-        self.assertEqual(res["runs"][0]["level"], 2)
-        self.assertGreaterEqual(len(sim.swipes), 1)
-
-    def test_boss_rotation_and_periodic_claim_all(self) -> None:
-        # moroi 首领无房（耗尽刷新），自动轮转到 symaqus（队 3）与 gigantes（队 4）
-        recruit_script = {
-            "moroi": [{"private_p1": [], "public_p1": []}],
-            "symaqus": [
-                {"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []},
-            ],
-            "gigantes": [
-                {"private_p1": [{"level": "阶段:2", "members": "(1/8)", "enter": "入场"}], "public_p1": []},
-            ],
-        }
-        sim = FakeExpeditionSimulator(recruit_script=recruit_script)
-        runner = er.ExpeditionRunner(
-            sim,
-            dry_run=False,
-            bosses="moroi,symaqus,gigantes",
-            max_runs=4,
-            max_refreshes=1,
-            refresh_wait_s=0.0,
-            claim_interval=2,
-            battle_poll_interval_s=0.0,
-            transition_poll_s=0.0,
-            tap_wait_s=0.0,
-            sleep_fn=lambda _: None,
-        )
-        res = runner.run()
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["stop_reason"], "MAX_RUNS_REACHED")
-        self.assertEqual(res["runs_completed"], 4)
-        self.assertEqual(res["claim_all_count"], 2)
-        claim_taps = [pt for pt, lbl in sim.taps if lbl == "map_claim_all_results"]
-        self.assertEqual(claim_taps, [(865, 665), (865, 665)])
-        self.assertTrue(all(r["team_id"] == 3 for r in res["runs"]))
-
-
-class TestExpeditionStaminaAndSafetyGates(unittest.TestCase):
-    def _single_room_script(self) -> dict[str, Any]:
+    def _single_room(self) -> dict[str, Any]:
         return {
             "moroi": [
                 {"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []}
             ]
         }
 
-    def test_zero_leifs_default_cancels_and_stops_out_of_stamina(self) -> None:
+    def test_live_modal_triple_lock_allows_leif_then_stops_at_limit(self) -> None:
         sim = FakeExpeditionSimulator(
-            recruit_script=self._single_room_script(),
-            stamina_triggers=[{"on_attempt": 1, "kind": "normal_leif"}],
-        )
-        runner = er.ExpeditionRunner(
-            sim,
-            dry_run=False,
-            bosses="moroi",
-            max_runs=3,
-            max_leifs=0,
-            refresh_wait_s=0.0,
-            battle_poll_interval_s=0.0,
-            transition_poll_s=0.0,
-            tap_wait_s=0.0,
-            sleep_fn=lambda _: None,
-        )
-        res = runner.run()
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["stop_reason"], "OUT_OF_STAMINA")
-        self.assertTrue(res["out_of_stamina"])
-        self.assertEqual(res["leifs_used"], 0)
-        self.assertEqual(res["runs_completed"], 0)
-        labels = [lbl for _, lbl in sim.taps]
-        self.assertIn("stamina_cancel_zero_leifs", labels)
-        self.assertFalse(any("stamina_confirm_leif" in lbl for lbl in labels))
-
-    def test_leif_refill_allowed_then_stops_at_max_leifs_limit(self) -> None:
-        sim = FakeExpeditionSimulator(
-            recruit_script=self._single_room_script(),
+            recruit_script=self._single_room(),
             stamina_triggers=[
-                {"on_attempt": 1, "kind": "normal_leif"},
-                {"on_attempt": 3, "kind": "normal_leif"},
+                {"on_attempt": 1, "kind": "live_dual_card", "initial_side": "right", "after_left_tap_side": "left"},
+                {"on_attempt": 3, "kind": "live_dual_card", "initial_side": "left", "after_left_tap_side": "left"},
             ],
+            skystones=21547,
+            leifs=1416,
         )
         runner = er.ExpeditionRunner(
             sim,
@@ -776,45 +778,23 @@ class TestExpeditionStaminaAndSafetyGates(unittest.TestCase):
         res = runner.run()
         self.assertTrue(res["ok"])
         self.assertEqual(res["stop_reason"], "LEIF_LIMIT_REACHED")
-        self.assertTrue(res["out_of_stamina"])
         self.assertEqual(res["leifs_used"], 1)
         self.assertEqual(res["runs_completed"], 1)
-        self.assertEqual(res["runs"][0]["leifs_used_this_run"], 1)
-        labels = [lbl for _, lbl in sim.taps]
-        self.assertIn("stamina_select_leif", labels)
-        self.assertIn("stamina_confirm_leif_1", labels)
-        self.assertIn("stamina_cancel_leif_limit", labels)
+        self.assertEqual(res["skystones_before"], 21547)
+        self.assertEqual(res["skystones_after"], 21547)
+        # 校验显式点击了左卡 (495,372) 与购买 (745,550)，且第 2 次触顶点击了取消 (530,550)
+        tap_dict = {lbl: pt for pt, lbl in sim.taps}
+        self.assertEqual(tap_dict["stamina_select_leif_card"], (495, 372))
+        self.assertEqual(tap_dict["stamina_buy_leif_1"], (745, 550))
+        self.assertEqual(tap_dict["stamina_cancel_leif_limit"], (530, 550))
 
-    def test_skystone_only_popup_blocked_even_with_leif_budget(self) -> None:
+    def test_right_card_default_selected_when_leif_zero_refuses_buy_and_cancels(self) -> None:
         sim = FakeExpeditionSimulator(
-            recruit_script=self._single_room_script(),
-            stamina_triggers=[{"on_attempt": 1, "kind": "skystone_only"}],
-        )
-        runner = er.ExpeditionRunner(
-            sim,
-            dry_run=False,
-            bosses="moroi",
-            max_runs=2,
-            max_leifs=5,
-            confirm_max_leifs=5,
-            refresh_wait_s=0.0,
-            battle_poll_interval_s=0.0,
-            transition_poll_s=0.0,
-            tap_wait_s=0.0,
-            sleep_fn=lambda _: None,
-        )
-        with self.assertRaises(er.ExpeditionSafetyError) as ctx:
-            runner.run()
-        self.assertEqual(ctx.exception.code, "SKYSTONE_POPUP_BLOCKED")
-        self.assertEqual(runner.leifs_used, 0)
-        labels = [lbl for _, lbl in sim.taps]
-        self.assertIn("stamina_cancel_skystone_blocked", labels)
-        self.assertFalse(any("stamina_confirm" in lbl for lbl in labels))
-
-    def test_forbidden_confirm_button_blocked(self) -> None:
-        sim = FakeExpeditionSimulator(
-            recruit_script=self._single_room_script(),
-            stamina_triggers=[{"on_attempt": 1, "kind": "forbidden_confirm"}],
+            recruit_script=self._single_room(),
+            stamina_triggers=[
+                {"on_attempt": 1, "kind": "live_dual_card", "leif_held": 0, "initial_side": "right"},
+            ],
+            leifs=0,
         )
         runner = er.ExpeditionRunner(
             sim,
@@ -829,81 +809,169 @@ class TestExpeditionStaminaAndSafetyGates(unittest.TestCase):
             tap_wait_s=0.0,
             sleep_fn=lambda _: None,
         )
-        with self.assertRaises(er.ExpeditionSafetyError) as ctx:
-            runner.run()
-        self.assertEqual(ctx.exception.code, "SKYSTONE_CONFIRM_BLOCKED")
-        self.assertEqual(runner.leifs_used, 0)
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["stop_reason"], "LEIFS_DEPLETED")
+        self.assertEqual(res["leifs_used"], 0)
         labels = [lbl for _, lbl in sim.taps]
-        self.assertIn("stamina_cancel_forbidden_confirm", labels)
+        self.assertIn("stamina_cancel_leifs_depleted", labels)
+        self.assertFalse(any("stamina_buy_leif" in lbl for lbl in labels))
 
-    def test_missing_leif_card_fail_closed_and_leif_depleted_graceful_stop(self) -> None:
-        sim_miss = FakeExpeditionSimulator(
-            recruit_script=self._single_room_script(),
-            stamina_triggers=[{"on_attempt": 1, "kind": "no_leif_garbled"}],
-        )
-        runner_miss = er.ExpeditionRunner(
-            sim_miss,
-            dry_run=False,
-            bosses="moroi",
-            max_runs=1,
-            max_leifs=2,
-            confirm_max_leifs=2,
-            refresh_wait_s=0.0,
-            battle_poll_interval_s=0.0,
-            transition_poll_s=0.0,
-            tap_wait_s=0.0,
-            sleep_fn=lambda _: None,
-        )
-        with self.assertRaises(er.ExpeditionSafetyError) as ctx:
-            runner_miss.run()
-        self.assertEqual(ctx.exception.code, "STAMINA_LEIF_NOT_FOUND")
-        self.assertEqual(runner_miss.leifs_used, 0)
-
-        sim_dep = FakeExpeditionSimulator(
-            recruit_script=self._single_room_script(),
-            stamina_triggers=[{"on_attempt": 1, "kind": "leif_depleted"}],
-        )
-        runner_dep = er.ExpeditionRunner(
-            sim_dep,
-            dry_run=False,
-            bosses="moroi",
-            max_runs=1,
-            max_leifs=2,
-            confirm_max_leifs=2,
-            refresh_wait_s=0.0,
-            battle_poll_interval_s=0.0,
-            transition_poll_s=0.0,
-            tap_wait_s=0.0,
-            sleep_fn=lambda _: None,
-        )
-        res_dep = runner_dep.run()
-        self.assertTrue(res_dep["ok"])
-        self.assertEqual(res_dep["stop_reason"], "LEIFS_DEPLETED")
-        self.assertEqual(res_dep["leifs_used"], 0)
-
-
-class TestExpeditionLagBattleSweepReportsAndCLI(unittest.TestCase):
-    def _single_room_script(self) -> dict[str, Any]:
-        return {
-            "gigantes": [
-                {"private_p1": [{"level": "阶段:3", "members": "(3/8)", "enter": "入场"}], "public_p1": []}
-            ]
-        }
-
-    def test_lag_retry_succeeds_and_auto_battle_enabled(self) -> None:
+    def test_border_stuck_on_right_skystone_card_triggers_visual_lock_abort(self) -> None:
+        # 即使左卡持有>0，如果点击左卡后黄框仍停留在右卡天空石 -> 像素硬锁拦截！
         sim = FakeExpeditionSimulator(
-            recruit_script=self._single_room_script(),
-            lag_drops={"map_to_recruit": 1, "room_to_prep": 2, "select_team": 1},
-            auto_initially_off=True,
-            battle_polls_before_settle=2,
-            battle_damage=1_480_000,
+            recruit_script=self._single_room(),
+            stamina_triggers=[
+                {"on_attempt": 1, "kind": "live_dual_card", "initial_side": "right", "stuck_on_right": True},
+            ],
         )
         runner = er.ExpeditionRunner(
             sim,
             dry_run=False,
-            bosses="gigantes",
+            bosses="moroi",
             max_runs=1,
-            max_lag_retries=2,
+            max_leifs=2,
+            confirm_max_leifs=2,
+            refresh_wait_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+            runner.run()
+        self.assertEqual(ctx.exception.code, "SKYSTONE_SELECTION_DETECTED")
+        self.assertEqual(runner.leifs_used, 0)
+        labels = [lbl for _, lbl in sim.taps]
+        self.assertIn("stamina_cancel_border_lock_failed", labels)
+        self.assertFalse(any("stamina_buy_leif" in lbl for lbl in labels))
+
+    def test_missing_green_leaf_icon_and_60_mismatch_blocked(self) -> None:
+        sim_icon = FakeExpeditionSimulator(
+            recruit_script=self._single_room(),
+            stamina_triggers=[
+                {"on_attempt": 1, "kind": "live_dual_card", "draw_leaf_icon": False},
+            ],
+        )
+        r_icon = er.ExpeditionRunner(
+            sim_icon,
+            dry_run=False,
+            bosses="moroi",
+            max_runs=1,
+            max_leifs=2,
+            confirm_max_leifs=2,
+            refresh_wait_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx1:
+            r_icon.run()
+        self.assertEqual(ctx1.exception.code, "STAMINA_LEAF_ICON_MISMATCH")
+        self.assertEqual(r_icon.leifs_used, 0)
+
+        sim_60 = FakeExpeditionSimulator(
+            recruit_script=self._single_room(),
+            stamina_triggers=[
+                {"on_attempt": 1, "kind": "left_card_60_mismatch"},
+            ],
+        )
+        r_60 = er.ExpeditionRunner(
+            sim_60,
+            dry_run=False,
+            bosses="moroi",
+            max_runs=1,
+            max_leifs=2,
+            confirm_max_leifs=2,
+            refresh_wait_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx2:
+            r_60.run()
+        self.assertEqual(ctx2.exception.code, "STAMINA_LEFT_CARD_MISMATCH")
+        self.assertEqual(r_60.leifs_used, 0)
+
+    def test_post_buy_skystone_decrease_aborts_immediately(self) -> None:
+        sim = FakeExpeditionSimulator(
+            recruit_script=self._single_room(),
+            stamina_triggers=[
+                {"on_attempt": 1, "kind": "live_dual_card", "steal_skystones": True},
+            ],
+            skystones=21547,
+        )
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            bosses="moroi",
+            max_runs=2,
+            max_leifs=2,
+            confirm_max_leifs=2,
+            refresh_wait_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+            runner.run()
+        self.assertEqual(ctx.exception.code, "SKYSTONE_DECREASED_ABORT")
+        self.assertEqual(runner.skystones_before, 21547)
+        self.assertEqual(runner.skystones_after, 21517)
+        self.assertEqual(runner.leifs_used, 0)
+
+    def test_zero_leifs_default_and_cancel_close_retry(self) -> None:
+        sim = FakeExpeditionSimulator(
+            recruit_script=self._single_room(),
+            stamina_triggers=[{"on_attempt": 1, "kind": "live_dual_card"}],
+            lag_drops={"stamina_cancel": 1},
+        )
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            bosses="moroi",
+            max_runs=2,
+            max_leifs=0,
+            refresh_wait_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["stop_reason"], "OUT_OF_STAMINA")
+        self.assertEqual(res["leifs_used"], 0)
+        labels = [lbl for _, lbl in sim.taps]
+        self.assertIn("stamina_cancel_zero_leifs", labels)
+        self.assertIn("stamina_cancel_zero_leifs_retry1", labels)
+
+
+class TestExpeditionFlowRecoveryBattleAndAudit(unittest.TestCase):
+    def test_room_unavailable_from_recruit_overlay_skips_dead_row_and_refreshes_no_loop(self) -> None:
+        # Row 0 抢满/已参加且半透明覆盖在房间页上方 -> 跳到 Row 1 成功进战，绝不死循环点 Row 0
+        recruit_script = {
+            "moroi": [
+                {
+                    "private_p1": [
+                        {
+                            "level": "阶段:3",
+                            "members": "(3/8)",
+                            "enter": "入场",
+                            "already_joined": True,
+                            "overlay_on_room": True,
+                        },
+                        {"level": "阶段:2", "members": "(2/8)", "enter": "入场"},
+                    ],
+                    "public_p1": [],
+                }
+            ]
+        }
+        sim = FakeExpeditionSimulator(recruit_script=recruit_script)
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            bosses="moroi",
+            max_runs=1,
+            max_unavailable_retries=3,
             refresh_wait_s=0.0,
             battle_poll_interval_s=0.0,
             transition_poll_s=0.0,
@@ -913,98 +981,175 @@ class TestExpeditionLagBattleSweepReportsAndCLI(unittest.TestCase):
         res = runner.run()
         self.assertTrue(res["ok"])
         self.assertEqual(res["runs_completed"], 1)
-        self.assertEqual(res["lag_retries"], 4)
-        self.assertEqual(res["runs"][0]["team_id"], 4)
-        self.assertEqual(res["runs"][0]["damage"], 1_480_000)
-        self.assertEqual(res["runs"][0]["outcome"], "VICTORY")
+        self.assertEqual(res["runs"][0]["level"], 2)
         labels = [lbl for _, lbl in sim.taps]
-        self.assertIn("battle_enable_auto", labels)
-        self.assertIn("room_prep_battle_gigantes_retry2", labels)
+        self.assertIn("recruit_enter_lv3", labels)
+        self.assertIn("room_unavailable_confirm", labels)
+        self.assertIn("recruit_enter_lv2", labels)
 
-    def test_lag_timeout_fail_closed_without_blind_clicks(self) -> None:
+    def test_room_unavailable_from_prep_recovers_back_to_recruit_without_desync(self) -> None:
+        # 准备页点「战斗开始」后触发 ROOM_UNAVAILABLE -> 关闭弹窗 -> 从准备页安全退回招募页再刷新重进
+        recruit_script = {
+            "moroi": [
+                {"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []},
+                {"private_p1": [{"level": "阶段:3", "members": "(1/8)", "enter": "入场"}], "public_p1": []},
+            ]
+        }
         sim = FakeExpeditionSimulator(
-            recruit_script=self._single_room_script(),
-            lag_drops={"map_to_recruit": 10},
+            recruit_script=recruit_script,
+            prep_unavailable_on_attempt=1,
+        )
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            bosses="moroi",
+            max_runs=1,
+            max_refreshes=2,
+            refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["runs_completed"], 1)
+        labels = [lbl for _, lbl in sim.taps]
+        self.assertIn("prep_recover_back", labels)
+        self.assertIn("room_recover_back", labels)
+        self.assertIn("recruit_refresh_after_unavailable", labels)
+
+    def test_no_double_tap_on_battle_start_during_black_loading_and_multistep_settle(self) -> None:
+        recruit_script = {
+            "gigantes": [
+                {"private_p1": [{"level": "阶段:3", "members": "(3/8)", "enter": "入场"}], "public_p1": []}
+            ]
+        }
+        sim = FakeExpeditionSimulator(
+            recruit_script=recruit_script,
+            loading_black_polls=4,
+            auto_initially_off=True,
+            disconnect_before_settle=True,
+            battle_polls_before_settle=2,
+            settle_steps=2,
+            settle_lands_on="room",
         )
         runner = er.ExpeditionRunner(
             sim,
             dry_run=False,
             bosses="gigantes",
             max_runs=1,
-            max_lag_retries=2,
             refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            battle_load_timeout_s=15.0,
             transition_poll_s=0.0,
             tap_wait_s=0.0,
             sleep_fn=lambda _: None,
         )
-        with self.assertRaises(er.ExpeditionSafetyError) as ctx:
-            runner.run()
-        self.assertEqual(ctx.exception.code, "ENTER_RECRUIT_TIMEOUT")
-        self.assertEqual(runner.lag_retries, 2)
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["runs_completed"], 1)
+        self.assertEqual(res["runs"][0]["team_id"], 4)
+        # 严格校验离开准备页后绝未重按 (1110, 668)
+        start_taps = [lbl for _, lbl in sim.taps if lbl.startswith("prep_start_battle")]
+        self.assertEqual(len(start_taps), 1)
         labels = [lbl for _, lbl in sim.taps]
-        # 严格 3 次点击（首点 + 2 次重试），绝不盲点后续招募页或房间页
-        self.assertEqual(labels, ["map_open_gigantes", "map_open_gigantes_retry1", "map_open_gigantes_retry2"])
+        self.assertIn("battle_enable_auto", labels)
+        self.assertIn("settle_advance_center_1", labels)
+        self.assertIn("settle_exit_step_2", labels)
+        self.assertIn("settle_room_back_to_recruit", labels)
 
-    def test_allow_sweep_disabled_by_default_and_enabled_when_ready(self) -> None:
-        # 默认关闭扫荡：即使扫荡亮起也走准备战斗
-        sim_off = FakeExpeditionSimulator(recruit_script=self._single_room_script(), room_sweep_ready=True)
-        r_off = er.ExpeditionRunner(
-            sim_off,
+    def test_semi_transparent_claim_modal_and_boss_rotation(self) -> None:
+        recruit_script = {
+            "moroi": [{"private_p1": [], "public_p1": []}],
+            "symaqus": [
+                {"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []},
+            ],
+        }
+        sim = FakeExpeditionSimulator(
+            recruit_script=recruit_script,
+            semi_transparent_claim_modal=True,
+        )
+        runner = er.ExpeditionRunner(
+            sim,
             dry_run=False,
-            bosses="gigantes",
-            max_runs=1,
-            allow_sweep=False,
+            bosses="moroi,symaqus",
+            max_runs=2,
+            max_refreshes=1,
+            claim_interval=2,
             refresh_wait_s=0.0,
             battle_poll_interval_s=0.0,
             transition_poll_s=0.0,
             tap_wait_s=0.0,
             sleep_fn=lambda _: None,
         )
-        res_off = r_off.run()
-        self.assertFalse(res_off["runs"][0]["sweep_used"])
-        self.assertFalse(any("room_sweep" in lbl for _, lbl in sim_off.taps))
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["runs_completed"], 2)
+        self.assertEqual(res["claim_all_count"], 1)
+        labels = [lbl for _, lbl in sim.taps]
+        # 半透明弹窗透出底层地图字样时仍必须点击弹窗内「全部领取」而非提前退出
+        self.assertIn("claim_all_step_1", labels)
 
-        # 显式开启 --allow-sweep 且扫荡亮起+有赛季最高伤害 -> 走扫荡 (965, 668)
-        sim_on = FakeExpeditionSimulator(recruit_script=self._single_room_script(), room_sweep_ready=True)
-        r_on = er.ExpeditionRunner(
-            sim_on,
+    def test_recruit_drawer_leaking_claim_all_not_misread_as_map_and_cooldown_waits(self) -> None:
+        recruit_script = {
+            "moroi": [
+                {"private_p1": [], "public_p1": []},
+                {"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []},
+            ]
+        }
+        sim = FakeExpeditionSimulator(recruit_script=recruit_script)
+        sim.refresh_cooldown_text = "剩余时间：4秒"
+        sim.recruit_leaks_claim_all = True
+        sleeps: list[float] = []
+        runner = er.ExpeditionRunner(
+            sim,
             dry_run=False,
-            bosses="gigantes",
+            bosses="moroi",
             max_runs=1,
-            allow_sweep=True,
+            max_refreshes=2,
             refresh_wait_s=0.0,
             battle_poll_interval_s=0.0,
             transition_poll_s=0.0,
             tap_wait_s=0.0,
-            sleep_fn=lambda _: None,
+            sleep_fn=sleeps.append,
         )
-        res_on = r_on.run()
-        self.assertTrue(res_on["ok"])
-        self.assertTrue(res_on["runs"][0]["sweep_used"])
-        self.assertEqual(res_on["runs"][0]["outcome"], "SWEEP_DONE")
-        sweep_taps = [pt for pt, lbl in sim_on.taps if lbl == "room_sweep_gigantes"]
-        self.assertEqual(sweep_taps, [(965, 668)])
+        # 校验招募抽屉页透出暗态「查看全部结果」时，绝不误判为地图页
+        runner._last_boxes = [
+            _box("非公开招募", 712, 102),
+            _box("查看全部结果", 861, 665),
+            _box("没有招募中的远征队", 900, 380),
+        ]
+        self.assertFalse(runner._is_on_map_page())
+        self.assertTrue(runner._is_on_recruit_page())
 
-    def test_reports_checkpoint_resume_and_cli_hooks(self) -> None:
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["runs_completed"], 1)
+        # 冷却 4 秒被等待（4.3s），且点击了实机校准刷新坐标 (1177, 156)
+        self.assertTrue(any(s >= 4.0 for s in sleeps), f"未等待刷新冷却: {sleeps}")
+        refresh_taps = [pt for pt, lbl in sim.taps if lbl == "recruit_refresh_1"]
+        self.assertEqual(refresh_taps, [(1177, 156)])
+
+    def test_midrun_exception_preserves_consumed_leifs_in_audit_and_rejects_json_bool(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            out_dir = os.path.join(tmp, "exp_out")
+            out_dir = os.path.join(tmp, "audit_out")
             audit_json = os.path.join(out_dir, "audit.json")
-            ckpt_path = os.path.join(out_dir, "expedition_checkpoint.json")
-
-            # 通过标准 register_subparser + run_cli 注入桩执行
-            root_parser = argparse.ArgumentParser()
-            sub = root_parser.add_subparsers(dest="cmd", required=True)
+            root = argparse.ArgumentParser()
+            sub = root.add_subparsers(dest="cmd", required=True)
             er.register_subparser(sub)
-            args = root_parser.parse_args([
+
+            # 1) 中途异常：Run 1 消耗了 1 片叶子并完成 1 场，Run 2 触发异常 -> 审计报告必须保留真实 leifs_used=1, runs_completed=1
+            args = root.parse_args([
                 "expedition",
                 "--bosses",
-                "gigantes",
+                "moroi",
                 "--max-runs",
-                "1",
+                "2",
                 "--max-leifs",
-                "1",
+                "2",
                 "--confirm-max-leifs",
-                "1",
+                "2",
                 "--refresh-wait",
                 "0",
                 "--battle-poll-interval",
@@ -1017,8 +1162,12 @@ class TestExpeditionLagBattleSweepReportsAndCLI(unittest.TestCase):
                 "--json-out",
             ])
             sim = FakeExpeditionSimulator(
-                recruit_script=self._single_room_script(),
-                stamina_triggers=[{"on_attempt": 1, "kind": "normal_leif"}],
+                recruit_script={
+                    "moroi": [{"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []}]
+                },
+                stamina_triggers=[{"on_attempt": 1, "kind": "live_dual_card"}],
+                abort_after_runs=1,
+                skystones=21547,
             )
             buf = io.StringIO()
             old_stdout = sys.stdout
@@ -1027,87 +1176,62 @@ class TestExpeditionLagBattleSweepReportsAndCLI(unittest.TestCase):
                 rc = er.run_cli(args, driver=sim)
             finally:
                 sys.stdout = old_stdout
-            self.assertEqual(rc, 0, f"run_cli failed: {buf.getvalue()}")
-            self.assertTrue(os.path.isfile(audit_json))
-            self.assertTrue(os.path.isfile(os.path.join(out_dir, "audit.md")))
-            self.assertTrue(os.path.isfile(ckpt_path))
 
+            self.assertEqual(rc, 1)
             with open(audit_json, "r", encoding="utf-8") as fh:
                 saved = json.load(fh)
+            self.assertFalse(saved["ok"])
+            self.assertEqual(saved["code"], "SIMULATED_MIDRUN_ABORT")
             self.assertEqual(saved["runs_completed"], 1)
             self.assertEqual(saved["leifs_used"], 1)
+            self.assertGreater(saved["actions_executed"], 0)
+            self.assertEqual(saved["skystones_before"], 21547)
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "audit.md")))
 
-            with open(os.path.join(out_dir, "audit.md"), "r", encoding="utf-8") as fh:
-                md_text = fh.read()
-            self.assertIn("远征队自动化审计报告", md_text)
-            self.assertIn("破灭的巨灵", md_text)
-
-            # 断点续跑校验：checkpoint 已有 leifs_used=1 且上限 max_leifs=1 -> 再遇体力不足立即熔断，不可绕过上限
-            sim_resume = FakeExpeditionSimulator(
-                recruit_script=self._single_room_script(),
-                stamina_triggers=[{"on_attempt": 1, "kind": "normal_leif"}],
+            # 2) JSON 配置传入 bool max_leifs=true 必须被严格拦截（不得被 int(True)==1 绕过）
+            bool_cfg = os.path.join(tmp, "bool_cfg.json")
+            with open(bool_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"max_leifs": True, "confirm_max_leifs": True}, fh)
+            script_path = os.path.join(SCRIPT_DIR, "expedition_runner.py")
+            proc_bool = subprocess.run(
+                [sys.executable, script_path, "--config", bool_cfg, "--dry-run", "--json-out"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                check=False,
             )
-            r_resume = er.ExpeditionRunner(
-                sim_resume,
-                dry_run=False,
-                bosses="gigantes",
-                max_runs=2,
-                max_leifs=1,
-                confirm_max_leifs=1,
-                refresh_wait_s=0.0,
-                battle_poll_interval_s=0.0,
-                transition_poll_s=0.0,
-                tap_wait_s=0.0,
-                checkpoint_path=ckpt_path,
-                sleep_fn=lambda _: None,
-            )
-            res_resume = r_resume.run()
-            self.assertEqual(res_resume["stop_reason"], "LEIF_LIMIT_REACHED")
-            self.assertEqual(res_resume["leifs_used"], 1)
-            self.assertEqual(res_resume["runs_completed"], 1)
+            self.assertEqual(proc_bool.returncode, 1)
+            err_bool = json.loads(proc_bool.stdout)
+            self.assertFalse(err_bool["ok"])
+            self.assertEqual(err_bool["code"], "INVALID_LEIF_LIMIT")
 
-    def test_subprocess_cli_dry_run_and_error_json(self) -> None:
-        script_path = os.path.join(SCRIPT_DIR, "expedition_runner.py")
-        proc = subprocess.run(
-            [
-                sys.executable,
-                script_path,
-                "--bosses",
-                "moroi,symaqus,gigantes",
-                "--levels",
-                "1,2,3",
-                "--prefer-high-level",
-                "--dry-run",
-                "--json-out",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-            check=False,
+    def test_allow_sweep_confirm_roi_ignores_body_text(self) -> None:
+        recruit_script = {
+            "gigantes": [
+                {"private_p1": [{"level": "阶段:3", "members": "(3/8)", "enter": "入场"}], "public_p1": []}
+            ]
+        }
+        sim = FakeExpeditionSimulator(recruit_script=recruit_script, room_sweep_ready=True)
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            bosses="gigantes",
+            max_runs=1,
+            allow_sweep=True,
+            refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
         )
-        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
-        payload = json.loads(proc.stdout)
-        self.assertTrue(payload["ok"])
-        self.assertEqual(payload["mode"], "dry_run")
-        self.assertEqual(payload["actions_executed"], 0)
-        self.assertEqual(payload["team_map"]["moroi"], 5)
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["runs"][0]["sweep_used"])
+        confirm_pts = [pt for pt, lbl in sim.taps if lbl == "room_sweep_confirm"]
+        self.assertEqual(confirm_pts, [(748, 460)])
 
-        # 缺少 --confirm-max-leifs 返回规范错误 JSON 与退出码 1
-        proc_err = subprocess.run(
-            [sys.executable, script_path, "--max-leifs", "2", "--dry-run", "--json-out"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-            check=False,
-        )
-        self.assertEqual(proc_err.returncode, 1)
-        err_payload = json.loads(proc_err.stdout)
-        self.assertFalse(err_payload["ok"])
-        self.assertEqual(err_payload["code"], "LEIF_SECOND_CHECK_REQUIRED")
-
-    def test_code_quality_and_hygiene(self) -> None:
+    def test_code_quality_hygiene_and_no_dead_constants(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
         private_ip_re = re.compile(r"\b(?:10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|43\.\d+\.\d+\.\d+)\b")
         secret_re = re.compile(r"-----BEGIN .*PRIVATE KEY-----|\b(?:sk-|ghp_|github_pat_|AKIA)[A-Za-z0-9_-]{16,}")

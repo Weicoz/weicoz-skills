@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""《第七史诗》1280x720 国际服简中远征队全自动刷本与安全补体模块（v1.0.0，开源零硬编码）。
+"""《第七史诗》1280x720 国际服简中远征队全自动刷本与安全补体模块（v1.1.0，开源零硬编码）。
 
 全面复用 scripts/e7_fast_driver.py（E7FastDriver / FastScreenCapture / PersistentAdbShell /
 FastOcrEngine / wait_until），实现远征队闭环自动化：
 1. 动态解析远征主地图 3 张首领通缉卡（不写死固定位置）与默认首领->远征队映射（支持 --team-map 覆写）。
 2. 首领招募列表页：非公开招募（邀请通缉）优先 -> 公开招募（公共通缉）兜底 -> 支持下滚扫第 2 页 ->
-   过滤阶段（默认 1,2,3，可选 --prefer-high-level）-> 自动跳过 8/8 满房/不可入场 -> 空列表自动刷新轮转。
-3. 远征房间页（可选 --allow-sweep 且校验亮起与赛季最高伤害记录，默认关闭稳妥进战）-> 准备战斗页切对应首领队 ->
-   防卡顿到达确认（点击被吞最多安全重试 2 次，彻底超时 Fail-Closed 绝不盲点）。
-4. 行动力不足「生命之叶」补体硬门禁（最高安全优先级）：
-   - 天空石永久硬禁（ALLOW_SKYSTONE_HARD_LOCK=False），任何参数或弹窗含禁词均强制拦截；
-   - 默认 --max-leifs 0（遇体力不足立即安全取消弹窗并优雅停机返回 OUT_OF_STAMINA）；
-   - 仅当 --max-leifs N 与 --confirm-max-leifs N 为相等正整数时允许消耗生命之叶，且内置累计计数强熔断；
-   - 点击前强制 OCR 核验选中区域含「生命之叶」且确认按钮不含天空石/商城/礼包等禁词，未识别立即取消。
-5. 战斗监控（自动开启右上角自动战斗 -> 结算识别 -> 实时逐场 stdout 战报 -> 周期与轮转点击「查看全部结果」）
-   与 JSON + Markdown 审计报告 / 断点续跑落盘。
+   白名单入场校验 + 过滤阶段（默认 1,2,3，可选 --prefer-high-level）-> 自动跳过 8/8 满房/已参加/不可入场 ->
+   空列表或不可用房间自动跳行/刷新轮转防死循环。
+3. 远征房间页（可选 --allow-sweep 且校验亮起与赛季最高伤害记录，默认关闭稳妥进战）-> 准备战斗页切对应首领队
+   （5 槽相对高亮像素比对 + 自定义队名标题辅助，支持改名如「光远征」且绝不误判未选中槽位）->
+   防卡顿到达确认（离开准备页后绝不重按战斗开始避免误点 S3/灵魂燃烧）。
+4. 行动力不足「生命之叶」补体 3 重硬锁（实屏校准 1280x720，无中文文字依赖，最高安全优先级）：
+   - 天空石永久硬禁（ALLOW_SKYSTONE_HARD_LOCK=False），任何参数、配置布尔绕过或弹窗禁词均强制拦截；
+   - 默认 --max-leifs 0（遇体力不足立即取消弹窗并轮询确认关闭，优雅停机返回 OUT_OF_STAMINA）；
+   - 仅当 --max-leifs N 与 --confirm-max-leifs N 为相等正整数时允许消耗生命之叶；
+   - 3 重硬锁：显式点击左卡 (495,372) -> 左卡选中黄框像素显著高于右卡 + 左卡绿叶图标像素 + 左卡含 80 且持有>0 ->
+     点击购买 (745,550) 后轮询确认关闭并复核天空石未下降（下降即 SKYSTONE_DECREASED_ABORT 熔断），闭环确认后才计次。
+5. 战斗监控（排除银白 OFF 误判的自动战斗开启 -> 排除断线弹窗的多步结算退回 -> 实时逐场 stdout 战报 ->
+   周期与轮转点击「查看全部结果」）与异常不丢态的 JSON + Markdown 审计报告 / 断点续跑落盘。
 6. 默认 --dry-run（严格 0 点击），仅显式 --execute 才驱动实机点击；暴露标准 CLI 挂接接口
    register_subparser / run_cli / main 以便接入 e7_cli.py expedition。
 """
@@ -42,7 +45,7 @@ except ImportError:
     np = None  # type: ignore
 
 
-EXPEDITION_SCHEMA_VERSION: str = "1.0.0"
+EXPEDITION_SCHEMA_VERSION: str = "1.1.0"
 EXPECTED_RESOLUTION: tuple[int, int] = fd.EXPECTED_RESOLUTION
 ALLOW_SKYSTONE_HARD_LOCK: bool = False
 
@@ -52,12 +55,23 @@ DEFAULT_REFRESH_WAIT_S: float = 3.0
 DEFAULT_CLAIM_INTERVAL: int = 3
 DEFAULT_BATTLE_TIMEOUT_S: float = 480.0
 DEFAULT_BATTLE_POLL_INTERVAL_S: float = 3.0
+DEFAULT_BATTLE_LOAD_TIMEOUT_S: float = 15.0
 DEFAULT_TRANSITION_TIMEOUT_S: float = 3.5
 DEFAULT_TRANSITION_POLL_S: float = 0.08
 DEFAULT_MAX_LAG_RETRIES: int = 2
+DEFAULT_MAX_UNAVAILABLE_RETRIES: int = 5
+
+STAMINA_LEFT_YELLOW_MIN_PX: int = 80
+STAMINA_RIGHT_YELLOW_MAX_PX: int = 20
+STAMINA_LEAF_GREEN_MIN_PX: int = 40
+TEAM_SLOT_HIGHLIGHT_MIN_PX: int = 30
+TEAM_SLOT_HIGHLIGHT_MARGIN_PX: int = 25
+AUTO_BATTLE_ACTIVE_MIN_PX: int = 25
+
 VALID_EXPEDITION_LEVELS: tuple[int, ...] = (1, 2, 3)
 VALID_TEAM_SLOTS: tuple[int, ...] = (1, 2, 3, 4, 5)
 MAP_SLOT_ORDER: tuple[str, ...] = ("slot_tl", "slot_tr", "slot_bm")
+SINGLE_CHAR_ELEMENT_ALIASES: frozenset[str] = frozenset({"光", "水", "暗", "火", "木"})
 
 # 首领规范字典（官方简中名、元素、别名与默认远征队槽位）
 EXP_BOSS_CATALOG: dict[str, dict[str, Any]] = {
@@ -74,6 +88,7 @@ EXP_BOSS_CATALOG: dict[str, dict[str, Any]] = {
             "痛苦的追随者莫洛伊",
             "痛苦的追随者",
             "莫洛伊",
+            "莫落伊",
         ),
     },
     "symaqus": {
@@ -104,9 +119,11 @@ EXP_BOSS_CATALOG: dict[str, dict[str, Any]] = {
             "暗",
             "暗远征",
             "破灭的巨灵",
+            "破灭的互灵",
             "毁灭的吉甘特斯",
             "吉甘特斯",
             "巨灵",
+            "破灭的",
         ),
     },
     "pherus": {
@@ -168,28 +185,30 @@ EXP_MAP_COORDS: dict[str, Any] = {
             "count_roi": (735, 535, 945, 605),
         },
     },
-    "claim_all_btn": (865, 665),
+    "claim_all_btn": (861, 665),
     "my_posters_btn": (1115, 665),
     "boss_guide_btn": (1115, 595),
     "back_btn": (48, 34),
-    "claim_confirm_btn": (640, 615),
+    "claim_confirm_btn": (640, 560),
+    "claim_modal_btn_roi": (360, 470, 920, 625),
 }
 
 EXP_RECRUIT_COORDS: dict[str, Any] = {
-    "tab_private": (555, 102),
-    "tab_public": (735, 102),
-    "tab_active": (910, 102),
-    "refresh_btn": (1105, 155),
+    "tab_private": (712, 102),
+    "tab_public": (936, 102),
+    "tab_ongoing": (1162, 102),
+    "refresh_btn": (1177, 156),
+    "refresh_cooldown_roi": (1050, 140, 1240, 175),
     "sort_btn": (960, 155),
     "back_btn": (48, 34),
-    "row_ys": (240, 355, 470, 585),
-    "level_roi_x": (815, 1060),
+    "row_ys": (250, 365, 480, 595),
+    "level_roi_x": (835, 1060),
     "level_roi_dy": (-48, -8),
-    "members_roi_x": (1090, 1225),
-    "members_roi_dy": (-44, -6),
-    "enter_btn_x": 1150,
-    "enter_roi_x": (1085, 1225),
-    "enter_roi_dy": (-16, 28),
+    "members_roi_x": (1112, 1255),
+    "members_roi_dy": (-48, -10),
+    "enter_btn_x": 1185,
+    "enter_roi_x": (1112, 1255),
+    "enter_roi_dy": (-18, 28),
     "list_scroll_start": (880, 580),
     "list_scroll_end": (880, 210),
     "list_scroll_top_start": (880, 220),
@@ -197,11 +216,13 @@ EXP_RECRUIT_COORDS: dict[str, Any] = {
 }
 
 EXP_ROOM_COORDS: dict[str, Any] = {
-    "sweep_btn": (965, 668),
-    "sweep_roi": (885, 635, 1045, 700),
-    "prep_battle_btn": (1150, 668),
+    "sweep_btn": (1000, 660),
+    "sweep_roi": (920, 628, 1075, 692),
+    "friend_sweep_count_roi": (948, 569, 1260, 599),
+    "prep_battle_btn": (1148, 659),
     "back_btn": (48, 34),
     "sweep_confirm_btn": (748, 460),
+    "sweep_confirm_roi": (640, 415, 880, 520),
     "sweep_cancel_btn": (532, 460),
 }
 
@@ -213,17 +234,25 @@ EXP_PREP_COORDS: dict[str, Any] = {
         4: (68, 282),
         5: (68, 342),
     },
-    "team_panel_roi": (12, 70, 235, 385),
     "team_title_roi": (180, 55, 560, 115),
+    "top_skystone_roi": (760, 10, 895, 52),
     "start_battle_btn": (1110, 668),
     "back_btn": (48, 34),
 }
 
+# 实屏标定 1280x720「行动力不足」双卡弹窗坐标（左卡=生命之叶 1->80，右卡=天空石 30->60）
 EXP_STAMINA_COORDS: dict[str, Any] = {
     "popup_roi": (260, 110, 1020, 610),
-    "leif_card_fallback": (495, 355),
-    "confirm_btn_fallback": (748, 520),
-    "cancel_btn": (532, 520),
+    "title_roi": (500, 130, 780, 190),
+    "leif_card_tap": (495, 372),
+    "leif_card_roi": (380, 305, 610, 440),
+    "leif_border_roi": (420, 303, 570, 315),
+    "leif_icon_roi": (395, 325, 465, 405),
+    "skystone_card_tap": (785, 372),
+    "skystone_card_roi": (665, 305, 895, 440),
+    "skystone_border_roi": (705, 303, 855, 315),
+    "cancel_btn": (530, 550),
+    "buy_btn": (745, 550),
     "close_btn": (960, 150),
 }
 
@@ -264,36 +293,28 @@ SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS: tuple[str, ...] = (
     "使用天空石",
 )
 
-STAMINA_POPUP_KEYWORDS: tuple[str, ...] = (
+STAMINA_TITLE_KEYWORDS: tuple[str, ...] = (
     "行动力不足",
     "恢复行动力",
     "补充行动力",
     "购买行动力",
-    "使用生命之叶",
-    "生命之叶",
 )
 
-LEIF_DEPLETED_KEYWORDS: tuple[str, ...] = (
-    "生命之叶不足",
-    "叶子不足",
-    "持有的生命之叶不足",
-    "持有:0",
-    "持有0",
-    "0/1",
-)
-
-MAP_PAGE_KEYWORDS: tuple[str, ...] = (
-    "查看全部结果",
+MAP_EXCLUSIVE_KEYWORDS: tuple[str, ...] = (
     "我的通缉传单",
-    "通缉传单",
-    "远征队",
+    "同伴传单扫荡",
+    "远征队期限",
 )
 
-RECRUIT_PAGE_KEYWORDS: tuple[str, ...] = (
+RECRUIT_DRAWER_KEYWORDS: tuple[str, ...] = (
     "非公开招募",
     "公开招募",
     "重新整理",
-    "进行中",
+    "没有招募中的远征队",
+)
+
+RECRUIT_EMPTY_KEYWORDS: tuple[str, ...] = (
+    "没有招募中的远征队",
 )
 
 ROOM_PAGE_KEYWORDS: tuple[str, ...] = (
@@ -301,13 +322,6 @@ ROOM_PAGE_KEYWORDS: tuple[str, ...] = (
     "准备战斗",
     "参与现状",
     "伤害量现状",
-)
-
-PREP_PAGE_KEYWORDS: tuple[str, ...] = (
-    "战斗开始",
-    "队伍配置",
-    "远征队",
-    "编成",
 )
 
 ROOM_UNAVAILABLE_KEYWORDS: tuple[str, ...] = (
@@ -318,6 +332,10 @@ ROOM_UNAVAILABLE_KEYWORDS: tuple[str, ...] = (
     "无法参与",
     "不可入场",
     "无法入场",
+    "已参加",
+    "已经参与",
+    "已经参加",
+    "无法再次参与",
     "已解散",
     "已讨伐",
     "超过参与人数",
@@ -330,7 +348,15 @@ ROW_UNAVAILABLE_KEYWORDS: tuple[str, ...] = (
     "已结束",
     "参与中",
     "已参与",
+    "已参加",
+    "战斗中",
+    "查看结果",
+    "已讨伐",
     "完成",
+)
+
+ROW_ENTERABLE_WHITELIST: tuple[str, ...] = (
+    "入场",
 )
 
 BATTLE_HUD_KEYWORDS: tuple[str, ...] = (
@@ -339,16 +365,35 @@ BATTLE_HUD_KEYWORDS: tuple[str, ...] = (
     "回合",
     "首领",
     "暂停",
-    "x1",
-    "x2",
+    "X1",
+    "X2",
     "技能",
+)
+
+NETWORK_ERROR_KEYWORDS: tuple[str, ...] = (
+    "重新连接",
+    "连接不稳定",
+    "网络连接",
+    "网络错误",
+    "网络异常",
+    "断线",
+    "服务器连接",
+    "通信错误",
+    "连接已断开",
+    "重试连接",
 )
 
 SETTLE_STRONG_KEYWORDS: tuple[str, ...] = (
     "战斗结果",
     "伤害量",
+    "伤害贡献",
     "远征队结果",
+    "远征点数",
+    "获得奖励",
     "挑战结束",
+    "战斗结束",
+    "再次挑战",
+    "讨伐成功",
     "胜利",
     "失败",
     "累计伤害",
@@ -356,9 +401,18 @@ SETTLE_STRONG_KEYWORDS: tuple[str, ...] = (
 )
 
 SETTLE_ACTION_KEYWORDS: tuple[str, ...] = (
-    "确认",
     "离开",
+    "确认",
     "返回",
+)
+
+CLAIM_MODAL_KEYWORDS: tuple[str, ...] = (
+    "全部领取",
+    "远征奖励",
+    "获得奖励",
+    "已领取",
+    "远征结果",
+    "领取奖励",
 )
 
 SWEEP_DISABLED_KEYWORDS: tuple[str, ...] = (
@@ -425,7 +479,7 @@ class ExpeditionDriverProtocol(Protocol):
 
 
 class LiveExpeditionDriver:
-    """实机远征驱动：全面复用 e7_fast_driver.py（FastScreenCapture + PersistentAdbShell + FastOcrEngine）。"""
+    """实机远征驱动：统一经 E7FastDriver 单次发现 adb/serial/nemu 并复用截屏/持久触控/OCR。"""
 
     def __init__(
         self,
@@ -442,16 +496,6 @@ class LiveExpeditionDriver:
         if fast_driver is not None:
             self.fast = fast_driver
         else:
-            capturer = fd.FastScreenCapture(
-                adb=adb,
-                serial=serial,
-                nemu_folder=nemu_folder,
-                nemu_instance_id=nemu_instance_id,
-                backend=backend,
-                out_dir=out_dir,
-            )
-            shell = fd.PersistentAdbShell(adb, serial)
-            ocr_engine = fd.FastOcrEngine()
             self.fast = fd.E7FastDriver(
                 adb=adb,
                 serial=serial,
@@ -459,9 +503,6 @@ class LiveExpeditionDriver:
                 nemu_instance_id=nemu_instance_id,
                 backend=backend,
                 out_dir=out_dir,
-                capturer=capturer,
-                shell=shell,
-                ocr_engine=ocr_engine,
             )
         self._sleep_fn = sleep_fn
 
@@ -560,7 +601,7 @@ class LiveExpeditionDriver:
 
 
 # ============================================================================
-# 纯函数：坐标不变量校验、首领别名解析、策略门禁与 OCR 解析原语（100% 离线可测）
+# 纯函数：坐标不变量、视觉像素硬锁、首领别名、策略门禁与 OCR 解析原语
 # ============================================================================
 
 def _is_valid_point(pt: Any) -> bool:
@@ -578,6 +619,23 @@ def _is_valid_roi(roi: Any) -> bool:
         0 <= x1 < x2 <= EXPECTED_RESOLUTION[0]
         and 0 <= y1 < y2 <= EXPECTED_RESOLUTION[1]
     )
+
+
+def _point_in_roi(cx: int, cy: int, roi: tuple[int, int, int, int]) -> bool:
+    return int(roi[0]) <= int(cx) <= int(roi[2]) and int(roi[1]) <= int(cy) <= int(roi[3])
+
+
+def default_expedition_coords() -> dict[str, Any]:
+    """返回完整深拷贝的默认 1280x720 远征坐标表。"""
+    return {
+        "map": copy.deepcopy(EXP_MAP_COORDS),
+        "recruit": copy.deepcopy(EXP_RECRUIT_COORDS),
+        "room": copy.deepcopy(EXP_ROOM_COORDS),
+        "prep": copy.deepcopy(EXP_PREP_COORDS),
+        "stamina": copy.deepcopy(EXP_STAMINA_COORDS),
+        "battle": copy.deepcopy(EXP_BATTLE_COORDS),
+        "settle": copy.deepcopy(EXP_SETTLE_COORDS),
+    }
 
 
 def verify_expedition_coordinate_invariants(
@@ -603,11 +661,15 @@ def verify_expedition_coordinate_invariants(
     for key in ("claim_all_btn", "my_posters_btn", "boss_guide_btn", "back_btn", "claim_confirm_btn"):
         if not _is_valid_point(map_c.get(key)):
             errors.append(f"map.{key} 越界: {map_c.get(key)}")
+    if not _is_valid_roi(map_c.get("claim_modal_btn_roi")):
+        errors.append(f"map.claim_modal_btn_roi 越界: {map_c.get('claim_modal_btn_roi')}")
 
     rec_c = cfg.get("recruit", {})
-    for key in ("tab_private", "tab_public", "tab_active", "refresh_btn", "sort_btn", "back_btn"):
+    for key in ("tab_private", "tab_public", "tab_ongoing", "refresh_btn", "sort_btn", "back_btn"):
         if not _is_valid_point(rec_c.get(key)):
             errors.append(f"recruit.{key} 越界: {rec_c.get(key)}")
+    if not _is_valid_roi(rec_c.get("refresh_cooldown_roi")):
+        errors.append(f"recruit.refresh_cooldown_roi 越界: {rec_c.get('refresh_cooldown_roi')}")
     row_ys = rec_c.get("row_ys", ())
     if not isinstance(row_ys, (tuple, list)) or len(row_ys) != 4:
         errors.append(f"recruit.row_ys 须为 4 行中心纵坐标: {row_ys}")
@@ -627,8 +689,9 @@ def verify_expedition_coordinate_invariants(
     for key in ("sweep_btn", "prep_battle_btn", "back_btn", "sweep_confirm_btn", "sweep_cancel_btn"):
         if not _is_valid_point(room_c.get(key)):
             errors.append(f"room.{key} 越界: {room_c.get(key)}")
-    if not _is_valid_roi(room_c.get("sweep_roi")):
-        errors.append(f"room.sweep_roi 越界: {room_c.get('sweep_roi')}")
+    for rkey in ("sweep_roi", "sweep_confirm_roi", "friend_sweep_count_roi"):
+        if not _is_valid_roi(room_c.get(rkey)):
+            errors.append(f"room.{rkey} 越界: {room_c.get(rkey)}")
 
     prep_c = cfg.get("prep", {})
     team_slots = prep_c.get("team_slots", {})
@@ -637,13 +700,25 @@ def verify_expedition_coordinate_invariants(
             errors.append(f"prep.team_slots[{tid}] 越界: {team_slots.get(tid)}")
     if not _is_valid_point(prep_c.get("start_battle_btn")):
         errors.append(f"prep.start_battle_btn 越界: {prep_c.get('start_battle_btn')}")
+    for rkey in ("team_title_roi", "top_skystone_roi"):
+        if not _is_valid_roi(prep_c.get(rkey)):
+            errors.append(f"prep.{rkey} 越界: {prep_c.get(rkey)}")
 
     stam_c = cfg.get("stamina", {})
-    if not _is_valid_roi(stam_c.get("popup_roi")):
-        errors.append(f"stamina.popup_roi 越界: {stam_c.get('popup_roi')}")
-    for key in ("leif_card_fallback", "confirm_btn_fallback", "cancel_btn", "close_btn"):
-        if not _is_valid_point(stam_c.get(key)):
-            errors.append(f"stamina.{key} 越界: {stam_c.get(key)}")
+    for rkey in (
+        "popup_roi",
+        "title_roi",
+        "leif_card_roi",
+        "leif_border_roi",
+        "leif_icon_roi",
+        "skystone_card_roi",
+        "skystone_border_roi",
+    ):
+        if not _is_valid_roi(stam_c.get(rkey)):
+            errors.append(f"stamina.{rkey} 越界: {stam_c.get(rkey)}")
+    for pkey in ("leif_card_tap", "skystone_card_tap", "cancel_btn", "buy_btn", "close_btn"):
+        if not _is_valid_point(stam_c.get(pkey)):
+            errors.append(f"stamina.{pkey} 越界: {stam_c.get(pkey)}")
 
     battle_c = cfg.get("battle", {})
     if not _is_valid_point(battle_c.get("auto_battle_btn")):
@@ -657,19 +732,6 @@ def verify_expedition_coordinate_invariants(
             errors.append(f"settle.{key} 越界: {settle_c.get(key)}")
 
     return {"ok": len(errors) == 0, "errors": errors}
-
-
-def default_expedition_coords() -> dict[str, Any]:
-    """返回完整深拷贝的默认 1280x720 远征坐标表。"""
-    return {
-        "map": copy.deepcopy(EXP_MAP_COORDS),
-        "recruit": copy.deepcopy(EXP_RECRUIT_COORDS),
-        "room": copy.deepcopy(EXP_ROOM_COORDS),
-        "prep": copy.deepcopy(EXP_PREP_COORDS),
-        "stamina": copy.deepcopy(EXP_STAMINA_COORDS),
-        "battle": copy.deepcopy(EXP_BATTLE_COORDS),
-        "settle": copy.deepcopy(EXP_SETTLE_COORDS),
-    }
 
 
 def resolve_expedition_coords(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -723,18 +785,40 @@ def build_recruit_row_enter_roi(y: int, recruit_coords: dict[str, Any] | None = 
 
 
 def normalize_boss_id(raw: str) -> str:
-    """将首领英文 ID、官方简中名或常见别名归一化为规范 boss_id，无法匹配返回空串。"""
+    """将首领英文 ID、官方简中名或实机 OCR 别名归一化为 boss_id（最长别名优先，单字属性仅精确匹配）。"""
     txt = re.sub(r"[\s·•:：\-_（）()]+", "", str(raw or "")).strip().lower()
     if not txt:
         return ""
-    for boss_id, meta in EXP_BOSS_CATALOG.items():
+    for boss_id in EXP_BOSS_CATALOG:
         if txt == boss_id:
             return boss_id
+    # 先做精确匹配，再按别名长度降序做子串匹配（防止「破灭的」抢先吞掉「破灭的里奇」）
+    candidates: list[tuple[int, str, str]] = []
+    for boss_id, meta in EXP_BOSS_CATALOG.items():
         for alias in meta["aliases"]:
             norm_alias = re.sub(r"[\s·•:：\-_（）()]+", "", str(alias)).strip().lower()
-            if norm_alias and (txt == norm_alias or norm_alias in txt):
+            if not norm_alias:
+                continue
+            if txt == norm_alias:
                 return boss_id
+            if norm_alias not in SINGLE_CHAR_ELEMENT_ALIASES:
+                candidates.append((len(norm_alias), norm_alias, boss_id))
+    candidates.sort(key=lambda item: -item[0])
+    for _, norm_alias, boss_id in candidates:
+        if norm_alias in txt:
+            return boss_id
     return ""
+
+
+def parse_refresh_cooldown_seconds(raw: str) -> float | None:
+    """解析招募刷新按钮冷却文字（如 '剩余时间：4秒' / '剩余时间:12秒'），返回剩余秒数。"""
+    txt = re.sub(r"\s+", "", str(raw or ""))
+    if not txt:
+        return None
+    m = re.search(r"剩余时间[：:]?(\d+(?:\.\d+)?)秒?", txt)
+    if m:
+        return float(m.group(1))
+    return None
 
 
 def boss_display_name(boss_id: str) -> str:
@@ -822,6 +906,8 @@ def parse_team_map(raw: str | dict[str, Any] | None) -> dict[str, int]:
         bid = normalize_boss_id(str(raw_k))
         if not bid:
             raise ValueError(f"--team-map 包含未知首领: {raw_k}")
+        if isinstance(raw_v, bool):
+            raise ValueError(f"--team-map 队伍槽位不得为布尔值: {raw_k}={raw_v!r}")
         try:
             team_id = int(raw_v)
         except (TypeError, ValueError) as exc:
@@ -832,14 +918,76 @@ def parse_team_map(raw: str | dict[str, Any] | None) -> dict[str, int]:
     return merged
 
 
+def parse_team_names(raw: str | dict[str, Any] | None) -> dict[int, str]:
+    """解析可选自定义远征队名映射（例如 {5: '光远征'} 或 '5=光远征,3=水远征'）。"""
+    out: dict[int, str] = {}
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return out
+    entries: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        entries = {str(k): v for k, v in raw.items()}
+    else:
+        text = raw.strip()
+        if text.startswith("{"):
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError("--team-names JSON 必须为对象")
+            entries = {str(k): v for k, v in parsed.items()}
+        else:
+            for item in re.split(r"[,，]+", text):
+                tok = item.strip()
+                if not tok:
+                    continue
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                elif ":" in tok:
+                    k, v = tok.split(":", 1)
+                else:
+                    raise ValueError(f"--team-names 格式错误（应为 slot=队名）: {tok}")
+                entries[k.strip()] = v.strip()
+    for raw_k, raw_v in entries.items():
+        if not str(raw_k).strip().isdigit():
+            raise ValueError(f"--team-names 槽位必须为 1..5: {raw_k}")
+        tid = int(str(raw_k).strip())
+        if tid not in VALID_TEAM_SLOTS:
+            raise ValueError(f"--team-names 槽位越界（仅 1..5）: {tid}")
+        name = str(raw_v or "").strip()
+        if name:
+            out[tid] = name
+    return out
+
+
+def _parse_strict_int(val: Any, name: str, *, allow_none: bool = False) -> int | None:
+    """严格整数转换：拒绝 bool（防止 JSON true/false 绕过整数上限校验）。"""
+    if val is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{name} 不能为空")
+    if isinstance(val, bool):
+        raise ExpeditionSafetyError(
+            "INVALID_LEIF_LIMIT" if "leif" in name else "INVALID_CONFIG",
+            f"{name} 不得为布尔值: {val!r}",
+            {"field": name, "value": val},
+        )
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str) and re.fullmatch(r"[+-]?\d+", val.strip()):
+        return int(val.strip())
+    raise ExpeditionSafetyError(
+        "INVALID_LEIF_LIMIT" if "leif" in name else "INVALID_CONFIG",
+        f"{name} 必须为整数: {val!r}",
+        {"field": name, "value": val},
+    )
+
+
 def assert_expedition_safety_policy(
     *,
-    max_leifs: int = 0,
-    confirm_max_leifs: int | None = None,
+    max_leifs: Any = 0,
+    confirm_max_leifs: Any = None,
     allow_skystone: bool = False,
     raw_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """最高安全门禁校验：天空石永久硬禁 + 生命之叶默认 0 且 >0 强制双标一致授权。"""
+    """最高安全门禁校验：天空石永久硬禁 + 生命之叶默认 0 且 >0 强制双标一致授权（严拒 bool）。"""
     if ALLOW_SKYSTONE_HARD_LOCK:
         raise ExpeditionSafetyError("SKYSTONE_POLICY_CORRUPTED", "内部天空石硬锁异常")
     if bool(allow_skystone):
@@ -856,17 +1004,19 @@ def assert_expedition_safety_policy(
                     {"forbidden_key": bad_key},
                 )
 
-    if isinstance(max_leifs, bool) or not isinstance(max_leifs, int):
-        raise ExpeditionSafetyError("INVALID_LEIF_LIMIT", f"max_leifs 必须为非负整数: {max_leifs!r}")
-    if max_leifs < 0:
-        raise ExpeditionSafetyError("INVALID_LEIF_LIMIT", f"max_leifs 不可为负数: {max_leifs}")
+    parsed_max = _parse_strict_int(max_leifs, "max_leifs")
+    assert parsed_max is not None
+    if parsed_max < 0:
+        raise ExpeditionSafetyError("INVALID_LEIF_LIMIT", f"max_leifs 不可为负数: {parsed_max}")
 
-    if max_leifs == 0:
-        if confirm_max_leifs is not None and int(confirm_max_leifs) != 0:
+    parsed_confirm = _parse_strict_int(confirm_max_leifs, "confirm_max_leifs", allow_none=True)
+
+    if parsed_max == 0:
+        if parsed_confirm is not None and parsed_confirm != 0:
             raise ExpeditionSafetyError(
                 "LEIF_CONFIRM_MISMATCH",
-                f"max_leifs=0 但 confirm_max_leifs={confirm_max_leifs} 不一致",
-                {"max_leifs": max_leifs, "confirm_max_leifs": confirm_max_leifs},
+                f"max_leifs=0 但 confirm_max_leifs={parsed_confirm} 不一致",
+                {"max_leifs": parsed_max, "confirm_max_leifs": parsed_confirm},
             )
         return {
             "allow_skystone": False,
@@ -876,23 +1026,23 @@ def assert_expedition_safety_policy(
             "leif_guard": "HARD_LOCKED_ZERO",
         }
 
-    if confirm_max_leifs is None:
+    if parsed_confirm is None:
         raise ExpeditionSafetyError(
             "LEIF_SECOND_CHECK_REQUIRED",
-            f"启用生命之叶补体（--max-leifs {max_leifs}）必须同时传入相等的 --confirm-max-leifs {max_leifs}",
-            {"max_leifs": max_leifs},
+            f"启用生命之叶补体（--max-leifs {parsed_max}）必须同时传入相等的 --confirm-max-leifs {parsed_max}",
+            {"max_leifs": parsed_max},
         )
-    if isinstance(confirm_max_leifs, bool) or int(confirm_max_leifs) != max_leifs:
+    if parsed_confirm != parsed_max:
         raise ExpeditionSafetyError(
             "LEIF_CONFIRM_MISMATCH",
-            f"生命之叶双标授权不一致：max_leifs={max_leifs} != confirm_max_leifs={confirm_max_leifs}",
-            {"max_leifs": max_leifs, "confirm_max_leifs": confirm_max_leifs},
+            f"生命之叶双标授权不一致：max_leifs={parsed_max} != confirm_max_leifs={parsed_confirm}",
+            {"max_leifs": parsed_max, "confirm_max_leifs": parsed_confirm},
         )
     return {
         "allow_skystone": False,
         "skystone_guard": "PERMANENT_HARD_LOCK",
-        "max_leifs": max_leifs,
-        "confirm_max_leifs": int(confirm_max_leifs),
+        "max_leifs": parsed_max,
+        "confirm_max_leifs": parsed_confirm,
         "leif_guard": "EXPLICIT_DUAL_CONFIRMED",
     }
 
@@ -965,14 +1115,28 @@ def parse_recruit_members(raw: str) -> tuple[int, int] | None:
 
 
 def is_row_unavailable(level_text: str, members_text: str, enter_text: str = "") -> bool:
-    """判断招募列表单行是否明确不可入场（满房/已结束/参与中/不可入场）。"""
+    """白名单优先判断招募行是否不可入场：右侧按钮必须含「入场」且不得命中满房/已参加/不可入场等黑名单。"""
     combined = f"{level_text} {members_text} {enter_text}"
     if any(k in combined for k in ROW_UNAVAILABLE_KEYWORDS):
         return True
     parsed_members = parse_recruit_members(members_text)
     if parsed_members is not None and parsed_members[0] >= parsed_members[1]:
         return True
+    enter_clean = re.sub(r"\s+", "", str(enter_text or ""))
+    if not any(w in enter_clean for w in ROW_ENTERABLE_WHITELIST):
+        return True
     return False
+
+
+def make_candidate_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    """生成招募条目的轻量标识，用于在同一列表快照内跳过刚抢满/不可用的行。"""
+    return (
+        str(row.get("source_tab", "")),
+        int(row.get("page", 0)),
+        int(row.get("row_index", -1)),
+        row.get("level"),
+        str(row.get("members_raw", "")).strip(),
+    )
 
 
 def select_best_recruit_candidate(
@@ -980,9 +1144,12 @@ def select_best_recruit_candidate(
     *,
     allowed_levels: Sequence[int] = VALID_EXPEDITION_LEVELS,
     prefer_high_level: bool = False,
+    exclude_keys: set[tuple[Any, ...]] | None = None,
+    source_tab: str = "",
 ) -> dict[str, Any] | None:
     """从扫描到的招募列表行中筛选并挑选最优可入场房间。"""
     allowed = set(int(lv) for lv in allowed_levels)
+    excluded = exclude_keys or set()
     eligible: list[dict[str, Any]] = []
     for idx, row in enumerate(rows):
         lv = row.get("level")
@@ -995,6 +1162,10 @@ def select_best_recruit_candidate(
         if m_cur is not None and m_max is not None and int(m_cur) >= int(m_max):
             continue
         item = dict(row)
+        if source_tab and not item.get("source_tab"):
+            item["source_tab"] = source_tab
+        if make_candidate_key(item) in excluded:
+            continue
         item.setdefault("scan_order", idx)
         eligible.append(item)
 
@@ -1050,85 +1221,222 @@ def find_box_by_keywords(
     return None
 
 
-def classify_stamina_popup(boxes: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """核验行动力不足弹窗：严格定位生命之叶卡片、拦截天空石/商城/礼包禁词与零叶耗尽。"""
-    full_text = join_boxes_text(boxes)
-    is_stamina_popup = any(k in full_text for k in STAMINA_POPUP_KEYWORDS)
-    leif_box = find_box_by_keywords(
-        boxes,
-        ("生命之叶",),
-        exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
+# ------------------------------------------------------------------
+# 视觉像素原语（BGR 格式，兼容 numpy ndarray 与纯 Python 2D 列表）
+# ------------------------------------------------------------------
+
+def count_yellow_border_pixels(frame: Any, roi: tuple[int, int, int, int]) -> int:
+    """统计指定 ROI 内暖金/亮黄选中边框像素数（严拒白/浅灰像素）。"""
+    if frame is None:
+        return 0
+    crop = fd.crop_roi(frame, roi)
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.ndim < 3 or crop.size == 0:
+            return 0
+        b = crop[:, :, 0].astype(np.int16)
+        g = crop[:, :, 1].astype(np.int16)
+        r = crop[:, :, 2].astype(np.int16)
+        mask = (r >= 180) & (g >= 135) & (b <= 110) & ((r - b) >= 75)
+        return int(mask.sum())
+    cnt = 0
+    for row in crop:
+        for px in row:
+            b_v, g_v, r_v = int(px[0]), int(px[1]), int(px[2])
+            if r_v >= 180 and g_v >= 135 and b_v <= 110 and (r_v - b_v) >= 75:
+                cnt += 1
+    return cnt
+
+
+def count_green_leaf_pixels(frame: Any, roi: tuple[int, int, int, int]) -> int:
+    """统计生命之叶图标 ROI 内绿色像素数（g > r + 15 且 g > b + 15）。"""
+    if frame is None:
+        return 0
+    crop = fd.crop_roi(frame, roi)
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.ndim < 3 or crop.size == 0:
+            return 0
+        b = crop[:, :, 0].astype(np.int16)
+        g = crop[:, :, 1].astype(np.int16)
+        r = crop[:, :, 2].astype(np.int16)
+        mask = (g > r + 15) & (g > b + 15) & (g >= 80)
+        return int(mask.sum())
+    cnt = 0
+    for row in crop:
+        for px in row:
+            b_v, g_v, r_v = int(px[0]), int(px[1]), int(px[2])
+            if g_v > r_v + 15 and g_v > b_v + 15 and g_v >= 80:
+                cnt += 1
+    return cnt
+
+
+def verify_stamina_leif_visual_lock(
+    frame: Any,
+    stamina_coords: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """体力弹窗视觉硬锁：验证左卡亮黄选中边框显著高于右卡，且左卡命中绿叶图标像素。"""
+    sc = stamina_coords or EXP_STAMINA_COORDS
+    if frame is None:
+        return {
+            "has_frame": False,
+            "left_yellow": 0,
+            "right_yellow": 0,
+            "leaf_green": 0,
+            "border_ok": False,
+            "leaf_icon_ok": False,
+            "ok": False,
+        }
+    left_yellow = count_yellow_border_pixels(frame, tuple(sc["leif_border_roi"]))
+    right_yellow = count_yellow_border_pixels(frame, tuple(sc["skystone_border_roi"]))
+    leaf_green = count_green_leaf_pixels(frame, tuple(sc["leif_icon_roi"]))
+    border_ok = (
+        left_yellow >= STAMINA_LEFT_YELLOW_MIN_PX
+        and right_yellow <= STAMINA_RIGHT_YELLOW_MAX_PX
     )
+    leaf_icon_ok = leaf_green >= STAMINA_LEAF_GREEN_MIN_PX
+    return {
+        "has_frame": True,
+        "left_yellow": left_yellow,
+        "right_yellow": right_yellow,
+        "leaf_green": leaf_green,
+        "border_ok": border_ok,
+        "leaf_icon_ok": leaf_icon_ok,
+        "ok": border_ok and leaf_icon_ok,
+    }
+
+
+def _parse_held_count_from_boxes(card_boxes: Sequence[dict[str, Any]]) -> int | None:
+    """在单张卡片 ROI 内解析持有量（兼容全角/半角冒号 `持有：1416` / `持有:1416`）。"""
+    joined = " ".join(str(b.get("text") or "").strip() for b in card_boxes)
+    m = re.search(r"持有\s*[：:]\s*([\d,]+)", joined)
+    if m:
+        return int(m.group(1).replace(",", ""))
+    m2 = re.search(r"持有\s*([\d,]+)", joined)
+    if m2:
+        return int(m2.group(1).replace(",", ""))
+    return None
+
+
+def _parse_plain_int_text(raw: str) -> int | None:
+    txt = str(raw or "").strip()
+    if not txt or "/" in txt:
+        return None
+    m = re.search(r"([\d,]+)", txt)
+    if not m:
+        return None
+    try:
+        return int(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def classify_stamina_popup(
+    boxes: Sequence[dict[str, Any]],
+    *,
+    frame: Any = None,
+    stamina_coords: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """按实机 1280x720 双卡弹窗结构核验行动力不足弹窗（不依赖「生命之叶」中文文字）。"""
+    sc = stamina_coords or EXP_STAMINA_COORDS
+    title_roi = tuple(sc["title_roi"])
+    leif_roi = tuple(sc["leif_card_roi"])
+    sky_roi = tuple(sc["skystone_card_roi"])
+
+    full_text = join_boxes_text(boxes)
+    title_boxes = [b for b in boxes if _point_in_roi(int(b.get("cx", 0)), int(b.get("cy", 0)), title_roi)]
+    left_boxes = [b for b in boxes if _point_in_roi(int(b.get("cx", 0)), int(b.get("cy", 0)), leif_roi)]
+    right_boxes = [b for b in boxes if _point_in_roi(int(b.get("cx", 0)), int(b.get("cy", 0)), sky_roi)]
+
+    title_text = join_boxes_text(title_boxes)
+    left_text = join_boxes_text(left_boxes)
+    right_text = join_boxes_text(right_boxes)
+
+    is_stamina_popup = any(k in title_text for k in STAMINA_TITLE_KEYWORDS) or any(
+        k in full_text for k in STAMINA_TITLE_KEYWORDS
+    )
+
+    leif_held = _parse_held_count_from_boxes(left_boxes)
+    skystone_held = _parse_held_count_from_boxes(right_boxes)
+
+    left_has_80 = bool(re.search(r"(?<!\d)80(?!\d)", left_text))
+    left_has_60_mismatch = bool(re.search(r"(?<!\d)60(?!\d)", left_text))
+    left_forbidden_hits = [fk for fk in SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS if fk in left_text]
+
     cancel_box = find_box_by_keywords(
         boxes,
         ("取消", "关闭"),
-        min_y=100,
-        max_y=690,
+        min_x=380,
+        max_x=645,
+        min_y=470,
+        max_y=620,
         exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
     )
 
-    confirm_box: dict[str, Any] | None = None
+    buy_box: dict[str, Any] | None = None
     confirm_forbidden_hits: list[str] = []
     for box in boxes:
         txt = str(box.get("text") or "").strip()
+        cx = int(box.get("cx", 0))
         cy = int(box.get("cy", 0))
-        if not txt or cy < 380:
+        if not txt or cy < 460 or cy > 630:
             continue
         hits = [fk for fk in SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS if fk in txt]
-        if cy >= 430 and hits:
+        if hits:
             confirm_forbidden_hits.extend(hits)
             continue
-        if any(k in txt for k in ("购买", "使用", "确认", "恢复")):
-            if hits:
-                confirm_forbidden_hits.extend(hits)
-                continue
-            if confirm_box is None:
-                confirm_box = box
+        if cx >= 630 and any(k in txt for k in ("购买", "使用", "确认", "恢复")):
+            if buy_box is None:
+                buy_box = box
 
-    # 检查确认按钮周边近邻文本是否含天空石/商城/礼包禁词
-    if confirm_box is not None:
-        bcx, bcy = int(confirm_box["cx"]), int(confirm_box["cy"])
-        for near in boxes:
-            ntxt = str(near.get("text") or "").strip()
-            if not ntxt:
-                continue
-            if abs(int(near.get("cx", 0)) - bcx) <= 130 and abs(int(near.get("cy", 0)) - bcy) <= 45:
-                hits = [fk for fk in SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS if fk in ntxt]
-                if hits:
-                    confirm_forbidden_hits.extend(hits)
+    # 若无左卡内容而弹窗直接提示天空石购买，标为纯天空石弹窗
+    has_skystone_only = (
+        is_stamina_popup
+        and not left_boxes
+        and any(k in full_text for k in SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS)
+    )
 
-    # 检查生命之叶卡片自身是否提示 0 / 不足
-    leif_depleted = any(k in full_text.replace(" ", "") for k in LEIF_DEPLETED_KEYWORDS)
-    if leif_box is not None and not leif_depleted:
-        leif_txt = str(leif_box.get("text") or "").strip().replace(" ", "")
-        if re.search(r"(?:[(（]0[)）]|[:：]0$|[x×]0$)", leif_txt):
-            leif_depleted = True
-    if leif_box is not None and not leif_depleted:
-        lcx, lcy = int(leif_box["cx"]), int(leif_box["cy"])
-        for near in boxes:
-            ntxt = str(near.get("text") or "").strip().replace(" ", "")
-            if abs(int(near.get("cx", 0)) - lcx) <= 110 and abs(int(near.get("cy", 0)) - lcy) <= 55:
-                if ntxt in ("0", "x0", "×0", "0个", "保有0", "持有0", "(0)", "（0）"):
-                    leif_depleted = True
-                    break
+    visual = verify_stamina_leif_visual_lock(frame, sc)
 
-    has_skystone_only = (leif_box is None) and any(k in full_text for k in SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS)
     return {
         "is_stamina_popup": is_stamina_popup,
-        "leif_box": leif_box,
-        "confirm_box": confirm_box if not confirm_forbidden_hits else None,
-        "cancel_box": cancel_box,
+        "title_text": title_text,
+        "left_text": left_text,
+        "right_text": right_text,
+        "leif_held": leif_held,
+        "skystone_held": skystone_held,
+        "left_has_80": left_has_80,
+        "left_has_60_mismatch": left_has_60_mismatch,
+        "left_forbidden_hits": sorted(set(left_forbidden_hits)),
         "confirm_forbidden_hits": sorted(set(confirm_forbidden_hits)),
         "has_skystone_only": has_skystone_only,
-        "leif_depleted": leif_depleted,
+        "cancel_box": cancel_box,
+        "buy_box": buy_box if not confirm_forbidden_hits else None,
+        "visual": visual,
         "full_text": full_text,
     }
 
 
 def detect_settlement_state(boxes: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """解析战斗结算页信号、伤害量与胜负状态。"""
+    """解析战斗结算页信号、伤害量与胜负状态（严禁把网络断线重连弹窗误判为结算）。"""
     full_text = join_boxes_text(boxes)
+    if any(k in full_text for k in NETWORK_ERROR_KEYWORDS):
+        return {
+            "settled": False,
+            "network_error": True,
+            "outcome": "NETWORK_ERROR",
+            "damage": None,
+            "action_box": None,
+            "strong_hits": [],
+            "full_text": full_text,
+        }
+
     strong_hits = [k for k in SETTLE_STRONG_KEYWORDS if k in full_text]
+    bottom_leave = find_box_by_keywords(
+        boxes,
+        ("离开",),
+        min_y=520,
+        max_y=720,
+        exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
+    )
     bottom_action = find_box_by_keywords(
         boxes,
         SETTLE_ACTION_KEYWORDS,
@@ -1136,9 +1444,11 @@ def detect_settlement_state(boxes: Sequence[dict[str, Any]]) -> dict[str, Any]:
         max_y=720,
         exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
     )
-    settled = bool(strong_hits) or (
-        bottom_action is not None and not any(k in full_text for k in ("战斗开始", "准备战斗", "非公开招募"))
+    is_non_settle_page = any(
+        k in full_text for k in ("战斗开始", "准备战斗", "非公开招募", "公开招募", "查看全部结果")
     )
+    # 严禁仅凭底部单独「确认」判定结算，必须命中强结算关键词或非备战/非地图页的底部「离开」
+    settled = (not is_non_settle_page) and (bool(strong_hits) or bottom_leave is not None)
 
     outcome = "UNKNOWN"
     if "胜利" in full_text or "讨伐成功" in full_text:
@@ -1149,7 +1459,7 @@ def detect_settlement_state(boxes: Sequence[dict[str, Any]]) -> dict[str, Any]:
         outcome = "SETTLED"
 
     damage: int | None = None
-    dmg_m = re.search(r"(?:伤害量|累计伤害|伤害)[:：\s]*([\d,]+)", full_text)
+    dmg_m = re.search(r"(?:伤害量|累计伤害|伤害贡献|伤害)[:：\s]*([\d,]+)", full_text)
     if dmg_m:
         try:
             damage = int(dmg_m.group(1).replace(",", ""))
@@ -1158,6 +1468,7 @@ def detect_settlement_state(boxes: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "settled": settled,
+        "network_error": False,
         "outcome": outcome,
         "damage": damage,
         "action_box": bottom_action,
@@ -1167,73 +1478,133 @@ def detect_settlement_state(boxes: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 
 def is_auto_battle_enabled(frame: Any, boxes: Sequence[dict[str, Any]], auto_roi: tuple[int, int, int, int]) -> bool:
-    """判断战斗右上角自动战斗是否已开启（优先 OCR 文本提示，次选 ROI 亮绿/亮金像素）。"""
-    full_text = join_boxes_text(boxes).upper()
-    if "AUTO:OFF" in full_text or "自动战斗关闭" in full_text or "手动" in full_text:
+    """判断战斗右上角自动战斗是否已开启（严格限制低蓝通道/高饱和色差，绝不把银白 OFF 图标误判为 ON）。"""
+    full_text = join_boxes_text(boxes)
+    if "自动战斗关闭" in full_text or "手动战斗" in full_text:
         return False
-    if "AUTO:ON" in full_text or "自动战斗中" in full_text or "自动战斗开启" in full_text:
+    if "自动战斗中" in full_text or "自动战斗开启" in full_text:
         return True
     if frame is None:
-        return True
+        return False
     crop = fd.crop_roi(frame, auto_roi)
     if np is not None and isinstance(crop, np.ndarray):
         if crop.ndim < 3 or crop.size == 0:
-            return True
-        b = crop[:, :, 0]
-        g = crop[:, :, 1]
-        r = crop[:, :, 2]
-        active_px = int((((g > 165) & (r > 120)) | ((r > 190) & (g > 150) & (b < 110))).sum())
-        return active_px >= 25
+            return False
+        b = crop[:, :, 0].astype(np.int16)
+        g = crop[:, :, 1].astype(np.int16)
+        r = crop[:, :, 2].astype(np.int16)
+        warm_gold = (r >= 185) & (g >= 140) & (b <= 105) & ((r - b) >= 75)
+        vivid_green = (g >= 165) & (b <= 125) & ((g - r) >= 25) & ((g - b) >= 30)
+        active_px = int((warm_gold | vivid_green).sum())
+        return active_px >= AUTO_BATTLE_ACTIVE_MIN_PX
     active_px = 0
     for row in crop:
         for px in row:
-            if (px[1] > 165 and px[2] > 120) or (px[2] > 190 and px[1] > 150 and px[0] < 110):
+            b_v, g_v, r_v = int(px[0]), int(px[1]), int(px[2])
+            warm_gold = r_v >= 185 and g_v >= 140 and b_v <= 105 and (r_v - b_v) >= 75
+            vivid_green = g_v >= 165 and b_v <= 125 and (g_v - r_v) >= 25 and (g_v - b_v) >= 30
+            if warm_gold or vivid_green:
                 active_px += 1
-                if active_px >= 25:
+                if active_px >= AUTO_BATTLE_ACTIVE_MIN_PX:
                     return True
     return False
+
+
+def measure_team_slot_highlight_scores(
+    frame: Any,
+    team_slots: dict[int, tuple[int, int]],
+) -> dict[int, int]:
+    """测量准备战斗页左侧全部 5 个队伍槽位的暖金选中高亮像素分值。"""
+    scores: dict[int, int] = {}
+    for tid in VALID_TEAM_SLOTS:
+        pt = team_slots.get(tid)
+        if pt is None or frame is None:
+            scores[tid] = 0
+            continue
+        cx, cy = int(pt[0]), int(pt[1])
+        roi = (
+            max(0, cx - 55),
+            max(0, cy - 22),
+            min(EXPECTED_RESOLUTION[0], cx + 105),
+            min(EXPECTED_RESOLUTION[1], cy + 22),
+        )
+        scores[tid] = count_yellow_border_pixels(frame, roi)
+    return scores
 
 
 def is_team_slot_highlighted(
     frame: Any,
     boxes: Sequence[dict[str, Any]],
     team_id: int,
-    slot_xy: tuple[int, int],
+    team_slots: dict[int, tuple[int, int]],
+    *,
+    team_title_roi: tuple[int, int, int, int] = EXP_PREP_COORDS["team_title_roi"],
+    custom_team_names: dict[int, str] | None = None,
 ) -> bool:
-    """校验准备战斗页左侧目标队伍槽位已选中（OCR 文本或高亮像素确认）。"""
-    full_text = join_boxes_text(boxes)
-    team_markers = (
-        f"队伍{team_id}",
-        f"远征队{team_id}",
-        f"编队{team_id}",
-        f"队{team_id}",
-        f"TEAM{team_id}",
-        f"TEAM {team_id}",
-    )
-    upper_text = full_text.upper().replace(" ", "")
-    if any(m.replace(" ", "") in upper_text for m in team_markers):
-        return True
-    if frame is None:
-        return False
-    cx, cy = int(slot_xy[0]), int(slot_xy[1])
-    roi = (max(0, cx - 35), max(0, cy - 22), min(EXPECTED_RESOLUTION[0], cx + 55), min(EXPECTED_RESOLUTION[1], cy + 22))
-    crop = fd.crop_roi(frame, roi)
-    if np is not None and isinstance(crop, np.ndarray):
-        if crop.ndim < 3 or crop.size == 0:
+    """通过 5 槽相对高亮比较 + 标题 ROI 辅助判定目标远征队是否已选中（支持自定义队名如「光远征」）。
+
+    严禁全屏搜索「队伍{id}」（左侧 5 个未选中槽位均同时在屏，全屏搜索必误判）。
+    """
+    tid = int(team_id)
+    title_boxes = [
+        b for b in boxes if _point_in_roi(int(b.get("cx", 0)), int(b.get("cy", 0)), team_title_roi)
+    ]
+    title_text = join_boxes_text(title_boxes)
+    names_map = custom_team_names or {}
+
+    # 若标题 ROI 明确显示了其他已配置槽位的自定义队名，直接判冲突
+    if title_text and names_map:
+        for other_id, other_name in names_map.items():
+            if other_id != tid and other_name and other_name in title_text:
+                return False
+
+    if frame is not None:
+        scores = measure_team_slot_highlight_scores(frame, team_slots)
+        target_score = scores.get(tid, 0)
+        other_scores = [sc for k, sc in scores.items() if k != tid]
+        max_other = max(other_scores) if other_scores else 0
+
+        # 只要另一个槽位明显高亮，绝不放行
+        if max_other >= TEAM_SLOT_HIGHLIGHT_MIN_PX and max_other >= target_score:
             return False
-        b = crop[:, :, 0]
-        g = crop[:, :, 1]
-        r = crop[:, :, 2]
-        hl = int((((r > 190) & (g > 155) & (b < 110)) | ((g > 180) & (b > 170))).sum())
-        return hl >= 20
-    hl = 0
-    for row in crop:
-        for px in row:
-            if (px[2] > 190 and px[1] > 155 and px[0] < 110) or (px[1] > 180 and px[0] > 170):
-                hl += 1
-                if hl >= 20:
-                    return True
-    return False
+
+        # 目标槽位必须唯一且显著高于所有非目标槽位
+        if (
+            target_score >= TEAM_SLOT_HIGHLIGHT_MIN_PX
+            and (target_score - max_other) >= TEAM_SLOT_HIGHLIGHT_MARGIN_PX
+            and target_score >= max_other * 2
+        ):
+            return True
+        return False
+
+    # 仅在完全无图像帧时，才回退到 team_title_roi 精确队名匹配（绝不搜左侧栏）
+    if not title_text:
+        return False
+    custom_name = names_map.get(tid, "")
+    if custom_name and custom_name in title_text:
+        return True
+    upper_title = title_text.upper().replace(" ", "")
+    return any(
+        marker in upper_title
+        for marker in (f"队伍{tid}", f"远征队{tid}", f"编队{tid}", f"TEAM{tid}")
+    )
+
+
+def is_frame_non_black(frame: Any, *, min_mean: float = 12.0) -> bool:
+    """判断画面是否非纯黑过场（用于离开准备页后的稳健进战判定）。"""
+    if frame is None:
+        return True
+    if np is not None and isinstance(frame, np.ndarray):
+        if frame.size == 0:
+            return False
+        return float(frame.mean()) >= min_mean
+    total = 0
+    count = 0
+    for row in frame[::16]:
+        for px in row[::16]:
+            total += int(px[0]) + int(px[1]) + int(px[2])
+            count += 3
+    return (total / count) >= min_mean if count else False
 
 
 def is_sweep_available(frame: Any, boxes: Sequence[dict[str, Any]], sweep_roi: tuple[int, int, int, int]) -> bool:
@@ -1252,10 +1623,8 @@ def is_sweep_available(frame: Any, boxes: Sequence[dict[str, Any]], sweep_roi: t
     )
     if sweep_box is None:
         return False
-    has_record_text = any(k in full_text for k in SWEEP_RECORD_KEYWORDS)
-    if not has_record_text:
+    if not any(k in full_text for k in SWEEP_RECORD_KEYWORDS):
         return False
-    # 若有像素帧，额外确认按钮非全暗灰态
     if frame is not None:
         crop = fd.crop_roi(frame, sweep_roi)
         if np is not None and isinstance(crop, np.ndarray) and crop.ndim >= 3 and crop.size > 0:
@@ -1271,6 +1640,9 @@ def is_sweep_available(frame: Any, boxes: Sequence[dict[str, Any]], sweep_roi: t
 
 def render_expedition_markdown_report(report: dict[str, Any]) -> str:
     """将结构化远征报告渲染为清晰的简体中文 Markdown 审计报告。"""
+    sky_before = report.get("skystones_before")
+    sky_after = report.get("skystones_after")
+    sky_line = f"`{sky_before}` -> `{sky_after}`" if (sky_before is not None or sky_after is not None) else "`未采集`"
     lines: list[str] = [
         "# 《第七史诗》远征队自动化审计报告",
         "",
@@ -1280,6 +1652,7 @@ def render_expedition_markdown_report(report: dict[str, Any]) -> str:
         f"- 生成时间：`{report.get('generated_at', '')}`",
         f"- 完成场次：`{report.get('runs_completed', 0)} / {report.get('max_runs', 0)}`",
         f"- 生命之叶消耗：`{report.get('leifs_used', 0)} / {report.get('safety', {}).get('max_leifs', 0)}`（天空石永久硬禁）",
+        f"- 天空石复核：{sky_line}",
         f"- 查看全部结果次数：`{report.get('claim_all_count', 0)}`",
         f"- 防卡顿重试次数：`{report.get('lag_retries', 0)}`",
         "",
@@ -1383,20 +1756,23 @@ class ExpeditionRunner:
         levels: str | Sequence[int] | None = "1,2,3",
         prefer_high_level: bool = False,
         team_map: str | dict[str, Any] | None = None,
+        team_names: str | dict[str, Any] | None = None,
         max_runs: int = DEFAULT_MAX_RUNS,
         max_refreshes: int = DEFAULT_MAX_REFRESHES,
         refresh_wait_s: float = DEFAULT_REFRESH_WAIT_S,
         claim_interval: int = DEFAULT_CLAIM_INTERVAL,
-        max_leifs: int = 0,
-        confirm_max_leifs: int | None = None,
+        max_leifs: Any = 0,
+        confirm_max_leifs: Any = None,
         allow_skystone: bool = False,
         allow_sweep: bool = False,
         skip_maxed: bool = True,
         battle_timeout_s: float = DEFAULT_BATTLE_TIMEOUT_S,
         battle_poll_interval_s: float = DEFAULT_BATTLE_POLL_INTERVAL_S,
+        battle_load_timeout_s: float = DEFAULT_BATTLE_LOAD_TIMEOUT_S,
         transition_timeout_s: float = DEFAULT_TRANSITION_TIMEOUT_S,
         transition_poll_s: float = DEFAULT_TRANSITION_POLL_S,
         max_lag_retries: int = DEFAULT_MAX_LAG_RETRIES,
+        max_unavailable_retries: int = DEFAULT_MAX_UNAVAILABLE_RETRIES,
         tap_wait_s: float = 0.25,
         coord_overrides: dict[str, Any] | None = None,
         raw_config: dict[str, Any] | None = None,
@@ -1411,14 +1787,18 @@ class ExpeditionRunner:
             allow_skystone=allow_skystone,
             raw_config=raw_config,
         )
-        if int(max_runs) < 1:
-            raise ValueError(f"max_runs 必须 >= 1，收到: {max_runs}")
-        if int(max_refreshes) < 0:
-            raise ValueError(f"max_refreshes 必须 >= 0，收到: {max_refreshes}")
+        parsed_runs = _parse_strict_int(max_runs, "max_runs")
+        parsed_refreshes = _parse_strict_int(max_refreshes, "max_refreshes")
+        parsed_claim = _parse_strict_int(claim_interval, "claim_interval")
+        assert parsed_runs is not None and parsed_refreshes is not None and parsed_claim is not None
+        if parsed_runs < 1:
+            raise ValueError(f"max_runs 必须 >= 1，收到: {parsed_runs}")
+        if parsed_refreshes < 0:
+            raise ValueError(f"max_refreshes 必须 >= 0，收到: {parsed_refreshes}")
         if float(refresh_wait_s) < 0:
             raise ValueError(f"refresh_wait_s 必须 >= 0，收到: {refresh_wait_s}")
-        if int(claim_interval) < 0:
-            raise ValueError(f"claim_interval 必须 >= 0，收到: {claim_interval}")
+        if parsed_claim < 0:
+            raise ValueError(f"claim_interval 必须 >= 0，收到: {parsed_claim}")
 
         self.driver = driver
         self.dry_run = bool(dry_run)
@@ -1426,18 +1806,21 @@ class ExpeditionRunner:
         self.allowed_levels = parse_levels(levels)
         self.prefer_high_level = bool(prefer_high_level)
         self.team_map = parse_team_map(team_map)
-        self.max_runs = int(max_runs)
-        self.max_refreshes = int(max_refreshes)
+        self.team_names = parse_team_names(team_names)
+        self.max_runs = parsed_runs
+        self.max_refreshes = parsed_refreshes
         self.refresh_wait_s = float(refresh_wait_s)
-        self.claim_interval = int(claim_interval)
+        self.claim_interval = parsed_claim
         self.max_leifs = int(self.safety["max_leifs"])
         self.allow_sweep = bool(allow_sweep)
         self.skip_maxed = bool(skip_maxed)
         self.battle_timeout_s = float(battle_timeout_s)
         self.battle_poll_interval_s = float(battle_poll_interval_s)
+        self.battle_load_timeout_s = max(0.0, float(battle_load_timeout_s))
         self.transition_timeout_s = float(transition_timeout_s)
         self.transition_poll_s = float(transition_poll_s)
         self.max_lag_retries = max(0, int(max_lag_retries))
+        self.max_unavailable_retries = max(1, int(max_unavailable_retries))
         self.tap_wait_s = max(0.0, float(tap_wait_s))
         self.coords = resolve_expedition_coords(coord_overrides)
         self.checkpoint_path = str(checkpoint_path or "").strip()
@@ -1450,10 +1833,13 @@ class ExpeditionRunner:
         self.lag_retries: int = 0
         self.leifs_used: int = 0
         self.leif_refill_log: list[dict[str, Any]] = []
+        self.skystones_before: int | None = None
+        self.skystones_after: int | None = None
         self.claim_all_count: int = 0
         self.runs: list[dict[str, Any]] = []
         self.detected_bosses: dict[str, dict[str, Any]] = {}
         self.runs_since_claim: int = 0
+        self.env_info: dict[str, Any] = {}
         self._last_frame: Any = None
         self._last_boxes: list[dict[str, Any]] = []
 
@@ -1461,6 +1847,10 @@ class ExpeditionRunner:
             ckpt = load_checkpoint(self.checkpoint_path)
             self.leifs_used = max(0, int(ckpt.get("leifs_used", 0)))
             self.claim_all_count = max(0, int(ckpt.get("claim_all_count", 0)))
+            if ckpt.get("skystones_before") is not None:
+                self.skystones_before = int(ckpt["skystones_before"])
+            if ckpt.get("skystones_after") is not None:
+                self.skystones_after = int(ckpt["skystones_after"])
             prev_runs = ckpt.get("runs")
             if isinstance(prev_runs, list):
                 self.runs = list(prev_runs)
@@ -1528,13 +1918,24 @@ class ExpeditionRunner:
     ) -> bool:
         eff_timeout = self.transition_timeout_s if timeout_s is None else float(timeout_s)
         eff_interval = self.transition_poll_s if interval_s is None else float(interval_s)
+        if eff_interval > 0:
+            eff_polls = max(max_polls, int(eff_timeout / max(eff_interval, 0.02)) + 10)
+            return fd.wait_until(
+                pred,
+                timeout=eff_timeout,
+                interval=eff_interval,
+                on_poll=self._refresh_screen,
+                max_polls=eff_polls,
+                sleep_fn=self._sleep_fn,
+                clock_fn=self._clock_fn,
+            )
         return fd.wait_until(
             pred,
-            timeout=eff_timeout,
-            interval=eff_interval,
+            timeout=max(eff_timeout, 1.0),
+            interval=0.001,
             on_poll=self._refresh_screen,
             max_polls=max_polls,
-            sleep_fn=self._sleep_fn,
+            sleep_fn=lambda _: None,
             clock_fn=self._clock_fn,
         )
 
@@ -1575,12 +1976,15 @@ class ExpeditionRunner:
     # ------------------------------------------------------------------
 
     def _is_on_map_page(self) -> bool:
+        """严格判定远征主地图：严禁单凭透出的暗态「查看全部结果」误判招募抽屉页为地图页。"""
         txt = join_boxes_text(self._last_boxes)
-        return any(k in txt for k in ("查看全部结果", "我的通缉传单"))
+        if any(k in txt for k in RECRUIT_DRAWER_KEYWORDS):
+            return False
+        return any(k in txt for k in MAP_EXCLUSIVE_KEYWORDS)
 
     def _is_on_recruit_page(self) -> bool:
         txt = join_boxes_text(self._last_boxes)
-        return any(k in txt for k in ("非公开招募", "公开招募", "重新整理"))
+        return any(k in txt for k in RECRUIT_DRAWER_KEYWORDS)
 
     def _is_on_room_page(self) -> bool:
         txt = join_boxes_text(self._last_boxes)
@@ -1592,18 +1996,58 @@ class ExpeditionRunner:
             return False
         return "战斗开始" in txt
 
+    def _has_room_unavailable_notice(self) -> bool:
+        txt = join_boxes_text(self._last_boxes)
+        return any(k in txt for k in ROOM_UNAVAILABLE_KEYWORDS)
+
+    def _is_stamina_popup_open(self) -> bool:
+        return bool(
+            classify_stamina_popup(
+                self._last_boxes,
+                frame=self._last_frame,
+                stamina_coords=self.coords["stamina"],
+            )["is_stamina_popup"]
+        )
+
     def _is_in_battle_or_settled(self) -> bool:
         txt = join_boxes_text(self._last_boxes)
-        if any(k in txt for k in ("战斗开始", "准备战斗", "非公开招募", "公开招募", "查看全部结果")):
+        if any(k in txt for k in NETWORK_ERROR_KEYWORDS):
+            return False
+        if self._is_stamina_popup_open() or self._has_room_unavailable_notice():
+            return False
+        if self._is_on_prep_page() or self._is_on_room_page() or self._is_on_recruit_page() or self._is_on_map_page():
             return False
         if detect_settlement_state(self._last_boxes)["settled"]:
             return True
         upper = txt.upper()
-        return any(k.upper() in upper for k in BATTLE_HUD_KEYWORDS)
+        if any(k in upper for k in BATTLE_HUD_KEYWORDS):
+            return True
+        # 已离开准备页/房间页/招募页/地图页且画面非黑屏，即视为进入战斗界面
+        return is_frame_non_black(self._last_frame)
 
-    def _has_room_unavailable_notice(self) -> bool:
-        txt = join_boxes_text(self._last_boxes)
-        return any(k in txt for k in ROOM_UNAVAILABLE_KEYWORDS)
+    def _read_top_skystones(self) -> int | None:
+        """从顶部资源栏尝试读取当前天空石数值（无法解析返回 None，不强行臆测）。"""
+        assert self.driver is not None
+        roi = tuple(self.coords["prep"]["top_skystone_roi"])
+        raw = self.driver.ocr_line(roi, img=self._last_frame)
+        return _parse_plain_int_text(raw)
+
+    def _assert_skystones_not_decreased(self, new_val: int | None, context_label: str) -> None:
+        if new_val is None:
+            return
+        if self.skystones_before is None:
+            self.skystones_before = new_val
+        self.skystones_after = new_val
+        if new_val < self.skystones_before:
+            raise ExpeditionSafetyError(
+                "SKYSTONE_DECREASED_ABORT",
+                f"检测到天空石下降（{self.skystones_before} -> {new_val}，阶段={context_label}），已立即熔断中止！",
+                {
+                    "skystones_before": self.skystones_before,
+                    "skystones_after": new_val,
+                    "context": context_label,
+                },
+            )
 
     def scan_expedition_map(self) -> dict[str, dict[str, Any]]:
         """在远征主地图动态 OCR 识别 3 张首领通缉卡，返回 {boss_id: slot_info}。"""
@@ -1686,17 +2130,70 @@ class ExpeditionRunner:
             })
         return rows
 
-    def _scan_tab_for_candidate(self, tab_name: str) -> dict[str, Any] | None:
-        """在指定页签（private/public）扫描第 1 页与必要时第 2 页，返回最优可入场条目。"""
+    def _ensure_on_recruit_page_for_boss(self, boss_info: dict[str, Any]) -> None:
+        """确保当前真实处于招募列表页（若因异常退回准备页/房间页/地图页，自动安全恢复）。"""
+        self._refresh_screen()
+        if self._is_on_recruit_page():
+            return
+        if self._has_room_unavailable_notice():
+            self._dismiss_room_unavailable_popup()
+        if self._is_on_prep_page():
+            self._tap_and_wait_arrival(
+                tuple(self.coords["prep"]["back_btn"]),
+                "prep_recover_back",
+                lambda: self._is_on_room_page() or self._is_on_recruit_page() or self._is_on_map_page(),
+                fail_code="PAGE_RECOVER_TIMEOUT",
+                fail_message="准备页异常退回失败",
+            )
+        if self._is_on_room_page():
+            self._tap_and_wait_arrival(
+                tuple(self.coords["room"]["back_btn"]),
+                "room_recover_back",
+                lambda: self._is_on_recruit_page() or self._is_on_map_page(),
+                fail_code="PAGE_RECOVER_TIMEOUT",
+                fail_message="房间页异常退回招募列表失败",
+            )
+        if self._is_on_map_page():
+            self._enter_boss_recruit_from_map(boss_info)
+        if not self._is_on_recruit_page():
+            raise ExpeditionSafetyError(
+                "PAGE_DESYNC_NOT_RECRUIT",
+                "跨页状态恢复后仍未处于招募列表页，已 Fail-Closed 中止",
+                {"ocr_text": join_boxes_text(self._last_boxes)},
+            )
+
+    def _scan_tab_for_candidate(
+        self,
+        tab_name: str,
+        *,
+        exclude_keys: set[tuple[Any, ...]] | None = None,
+    ) -> dict[str, Any] | None:
+        """在指定页签（private/public）等待切换就绪后扫描第 1 页与必要时第 2 页。"""
+        if not self._is_on_recruit_page():
+            self._refresh_screen()
+            if not self._is_on_recruit_page():
+                raise ExpeditionSafetyError("PAGE_DESYNC_NOT_RECRUIT", "非招募列表页严禁点击页签")
         rc = self.coords["recruit"]
         tab_xy = tuple(rc["tab_private"] if tab_name == "private" else rc["tab_public"])
         self._safe_tap(tab_xy, f"recruit_tab_{tab_name}")
+        # 等待页签切换与列表渲染就绪后再扫描行
+        self._wait_until(
+            lambda: self._is_on_recruit_page() and not self._has_room_unavailable_notice(),
+            timeout_s=min(1.5, self.transition_timeout_s),
+            max_polls=4,
+        )
+
+        # 若明确命中空列表提示「没有招募中的远征队」，跳过无意义的行扫与翻页
+        if any(k in join_boxes_text(self._last_boxes) for k in RECRUIT_EMPTY_KEYWORDS):
+            return None
 
         page1_rows = self._scan_recruit_page_rows(page_index=0)
         best_p1 = select_best_recruit_candidate(
             page1_rows,
             allowed_levels=self.allowed_levels,
             prefer_high_level=self.prefer_high_level,
+            exclude_keys=exclude_keys,
+            source_tab=tab_name,
         )
         max_wanted_lv = max(self.allowed_levels)
         need_page2 = (
@@ -1721,6 +2218,8 @@ class ExpeditionRunner:
             page2_rows,
             allowed_levels=self.allowed_levels,
             prefer_high_level=self.prefer_high_level,
+            exclude_keys=exclude_keys,
+            source_tab=tab_name,
         )
         if best_p2 is not None and (
             best_p1 is None
@@ -1730,7 +2229,6 @@ class ExpeditionRunner:
             return best_p2
 
         if best_p1 is not None:
-            # 回到第 1 页再点击第 1 页条目，确保坐标精确一致
             self._safe_swipe(
                 tuple(rc["list_scroll_top_start"]),
                 tuple(rc["list_scroll_top_end"]),
@@ -1740,12 +2238,37 @@ class ExpeditionRunner:
             return best_p1
         return None
 
-    def _find_candidate_with_refresh(self, boss_info: dict[str, Any]) -> dict[str, Any] | None:
-        """非公开招募优先 -> 公开招募兜底 -> 列表为空按 refresh_wait 刷新最多 max_refreshes 次。"""
+    def _tap_recruit_refresh_respecting_cooldown(self, label: str) -> None:
+        """点击重新整理 (1177,156) 前读取冷却区，若显示「剩余时间：N秒」先等待冷却结束再点击。"""
+        assert self.driver is not None
         rc = self.coords["recruit"]
+        cd_raw = self.driver.ocr_line(tuple(rc["refresh_cooldown_roi"]), img=self._last_frame)
+        cd_sec = parse_refresh_cooldown_seconds(cd_raw)
+        if cd_sec is None:
+            cd_sec = parse_refresh_cooldown_seconds(join_boxes_text(self._last_boxes))
+        if cd_sec is not None and cd_sec > 0:
+            self._sleep_fn(min(cd_sec + 0.3, max(self.refresh_wait_s, 15.0)))
+        self._safe_tap(tuple(rc["refresh_btn"]), label, wait_s=0.0)
+        if self.refresh_wait_s > 0:
+            self._sleep_fn(self.refresh_wait_s)
+
+    def _find_candidate_with_refresh(
+        self,
+        boss_info: dict[str, Any],
+        *,
+        exclude_keys: set[tuple[Any, ...]] | None = None,
+        force_refresh_first: bool = False,
+    ) -> dict[str, Any] | None:
+        """非公开招募优先 -> 公开招募兜底 -> 支持跳过刚失效行并在必要时刷新最多 max_refreshes 次。"""
+        active_excludes = set(exclude_keys or set())
+
+        if force_refresh_first and self.max_refreshes > 0:
+            self._tap_recruit_refresh_respecting_cooldown("recruit_refresh_after_unavailable")
+            active_excludes.clear()
+
         for refresh_idx in range(self.max_refreshes + 1):
             for tab_name in ("private", "public"):
-                cand = self._scan_tab_for_candidate(tab_name)
+                cand = self._scan_tab_for_candidate(tab_name, exclude_keys=active_excludes)
                 if cand is not None:
                     cand["refreshes_used"] = refresh_idx
                     return cand
@@ -1753,34 +2276,47 @@ class ExpeditionRunner:
                 self._emit(
                     f"[expedition] {boss_info['boss_zh']} 暂无可用房间，刷新 ({refresh_idx + 1}/{self.max_refreshes})..."
                 )
-                self._safe_tap(tuple(rc["refresh_btn"]), f"recruit_refresh_{refresh_idx + 1}", wait_s=0.0)
-                if self.refresh_wait_s > 0:
-                    self._sleep_fn(self.refresh_wait_s)
+                self._tap_recruit_refresh_respecting_cooldown(f"recruit_refresh_{refresh_idx + 1}")
+                active_excludes.clear()
         return None
 
     # ------------------------------------------------------------------
-    # 行动力不足「生命之叶」补体硬门禁（最高安全优先级）
+    # 行动力不足「生命之叶」补体 3 重硬锁（实机 1280x720 校准，最高安全优先级）
     # ------------------------------------------------------------------
 
     def _cancel_stamina_popup(self, classified: dict[str, Any], label: str) -> None:
+        """安全点击取消 (530, 550) 并轮询确认行动力不足弹窗已真正关闭。"""
         cancel_box = classified.get("cancel_box")
-        if cancel_box is not None:
-            self._safe_tap((int(cancel_box["cx"]), int(cancel_box["cy"])), label)
-        else:
-            self._safe_tap(tuple(self.coords["stamina"]["cancel_btn"]), label)
+        cancel_xy = (
+            (int(cancel_box["cx"]), int(cancel_box["cy"]))
+            if cancel_box is not None
+            else tuple(self.coords["stamina"]["cancel_btn"])
+        )
+        self._tap_and_wait_arrival(
+            cancel_xy,
+            label,
+            lambda: not self._is_stamina_popup_open(),
+            fail_code="STAMINA_CANCEL_TIMEOUT",
+            fail_message=f"点击取消关闭行动力弹窗超时: {label}",
+        )
 
-    def _handle_stamina_popup(self, boxes: Sequence[dict[str, Any]]) -> tuple[bool, str]:
-        """处理行动力不足弹窗。
+    def _handle_stamina_popup(self, boxes: Sequence[dict[str, Any]], frame: Any = None) -> tuple[bool, str]:
+        """执行实机 1280x720「行动力不足」3 重硬锁补体流程。
 
         返回 (refilled_ok, stop_reason):
-        - (True, ""): 生命之叶补体成功并计数 +1，可重试点击战斗开始；
-        - (False, reason): 安全取消弹窗并触发优雅停机或 Fail-Closed 中止。
+        - (True, ""): 3 重硬锁全过、购买弹窗已关闭且天空石未下降，leifs_used += 1；
+        - (False, reason): 安全取消弹窗并轮询关闭后优雅停机。
         """
-        classified = classify_stamina_popup(boxes)
+        eff_frame = self._last_frame if frame is None else frame
+        sc = self.coords["stamina"]
+        classified = classify_stamina_popup(boxes, frame=eff_frame, stamina_coords=sc)
         if not classified["is_stamina_popup"]:
             return False, ""
 
-        # 硬门禁 1：天空石永久硬禁（纯天空石弹窗直接取消）
+        # 记录弹窗右侧天空石基线并检查跨弹窗是否异常减少
+        self._assert_skystones_not_decreased(classified.get("skystone_held"), "stamina_popup_open")
+
+        # 硬门禁 1：纯天空石/商城弹窗直接取消并熔断
         if classified["has_skystone_only"]:
             self._cancel_stamina_popup(classified, "stamina_cancel_skystone_blocked")
             raise ExpeditionSafetyError(
@@ -1789,7 +2325,7 @@ class ExpeditionRunner:
                 {"ocr_text": classified["full_text"]},
             )
 
-        # 硬门禁 2：默认 max_leifs=0 或已达上限，直接安全取消并优雅停机
+        # 硬门禁 2：默认 max_leifs=0 或累计已达上限 -> 取消并优雅停机
         if self.max_leifs <= 0:
             self._cancel_stamina_popup(classified, "stamina_cancel_zero_leifs")
             return False, "OUT_OF_STAMINA"
@@ -1797,101 +2333,173 @@ class ExpeditionRunner:
             self._cancel_stamina_popup(classified, "stamina_cancel_leif_limit")
             return False, "LEIF_LIMIT_REACHED"
 
-        # 硬门禁 3：未通过 OCR 识别到「生命之叶」卡片，立即 Fail-Closed 取消
-        leif_box = classified.get("leif_box")
-        if leif_box is None:
-            self._cancel_stamina_popup(classified, "stamina_cancel_no_leif_card")
-            raise ExpeditionSafetyError(
-                "STAMINA_LEIF_NOT_FOUND",
-                "行动力弹窗未通过 OCR 定位到「生命之叶」选项，已 Fail-Closed 取消",
-                {"ocr_text": classified["full_text"]},
-            )
-
-        # 硬门禁 4：检测到生命之叶已耗尽
-        if classified["leif_depleted"]:
+        # 硬门禁 3：左卡生命之叶持有量校验（==0 立即优雅停机；未解析 >0 严禁盲买）
+        leif_held_initial = classified.get("leif_held")
+        if leif_held_initial is not None and leif_held_initial <= 0:
             self._cancel_stamina_popup(classified, "stamina_cancel_leifs_depleted")
             return False, "LEIFS_DEPLETED"
-
-        # 先点击 OCR 定位到的「生命之叶」卡片，再重新抓帧核验最终确认按钮
-        self._safe_tap((int(leif_box["cx"]), int(leif_box["cy"])), "stamina_select_leif")
-        _, verify_boxes = self._refresh_screen()
-        verified = classify_stamina_popup(verify_boxes)
-
-        if verified["leif_box"] is None:
-            self._cancel_stamina_popup(verified, "stamina_cancel_leif_verify_lost")
+        if leif_held_initial is None:
+            self._cancel_stamina_popup(classified, "stamina_cancel_leif_holding_unverified")
             raise ExpeditionSafetyError(
-                "STAMINA_LEIF_VERIFY_FAILED",
-                "选中生命之叶后复检未命中「生命之叶」，已取消",
-                {"ocr_text": verified["full_text"]},
+                "STAMINA_LEIF_HOLDING_UNVERIFIED",
+                "未能从左卡解析出生命之叶持有量 > 0，已 Fail-Closed 取消购买",
+                {"left_text": classified["left_text"], "full_text": classified["full_text"]},
             )
-        if verified["confirm_forbidden_hits"]:
+
+        skystones_before_buy = classified.get("skystone_held")
+        if skystones_before_buy is None:
+            skystones_before_buy = self.skystones_before
+
+        # 3 重硬锁第 1 步：显式点击左卡 (495, 372) 并刷新抓帧
+        self._safe_tap(tuple(sc["leif_card_tap"]), "stamina_select_leif_card")
+        after_frame, after_boxes = self._refresh_screen()
+        verified = classify_stamina_popup(after_boxes, frame=after_frame, stamina_coords=sc)
+
+        # 复核天空石未下降
+        self._assert_skystones_not_decreased(verified.get("skystone_held"), "stamina_after_select_left")
+
+        # 3 重硬锁第 2 步：像素双硬锁（左卡亮黄边框显著高于右卡 + 绿叶图标像素）+ 左卡 OCR 校验
+        vis = verified["visual"]
+        if not vis["border_ok"]:
+            self._cancel_stamina_popup(verified, "stamina_cancel_border_lock_failed")
+            raise ExpeditionSafetyError(
+                "SKYSTONE_SELECTION_DETECTED",
+                (
+                    f"左卡亮黄选中边框硬锁未通过（left_yellow={vis['left_yellow']} "
+                    f"right_yellow={vis['right_yellow']}），疑似误选中右卡天空石，已强制取消"
+                ),
+                {"visual": vis, "left_text": verified["left_text"]},
+            )
+        if not vis["leaf_icon_ok"]:
+            self._cancel_stamina_popup(verified, "stamina_cancel_leaf_icon_failed")
+            raise ExpeditionSafetyError(
+                "STAMINA_LEAF_ICON_MISMATCH",
+                f"左卡绿叶图标像素不足（leaf_green={vis['leaf_green']} < {STAMINA_LEAF_GREEN_MIN_PX}），已强制取消",
+                {"visual": vis},
+            )
+        leif_held_verified = verified.get("leif_held")
+        if leif_held_verified is None or leif_held_verified <= 0:
+            self._cancel_stamina_popup(verified, "stamina_cancel_leif_zero_after_select")
+            return False, "LEIFS_DEPLETED"
+        if not verified["left_has_80"] or verified["left_has_60_mismatch"]:
+            self._cancel_stamina_popup(verified, "stamina_cancel_left_ocr_mismatch")
+            raise ExpeditionSafetyError(
+                "STAMINA_LEFT_CARD_MISMATCH",
+                f"左卡 OCR 未匹配 80 体力或疑似错位含 60（left_text={verified['left_text']!r}），已强制取消",
+                {"left_text": verified["left_text"]},
+            )
+        if verified["left_forbidden_hits"] or verified["confirm_forbidden_hits"]:
+            hits = sorted(set(verified["left_forbidden_hits"] + verified["confirm_forbidden_hits"]))
             self._cancel_stamina_popup(verified, "stamina_cancel_forbidden_confirm")
             raise ExpeditionSafetyError(
                 "SKYSTONE_CONFIRM_BLOCKED",
-                f"行动力确认按钮或近邻区域命中禁词 {verified['confirm_forbidden_hits']}，已强制取消",
-                {"forbidden_hits": verified["confirm_forbidden_hits"], "ocr_text": verified["full_text"]},
-            )
-        if verified["leif_depleted"]:
-            self._cancel_stamina_popup(verified, "stamina_cancel_leifs_depleted_after_select")
-            return False, "LEIFS_DEPLETED"
-
-        confirm_box = verified.get("confirm_box")
-        if confirm_box is None:
-            self._cancel_stamina_popup(verified, "stamina_cancel_no_safe_confirm")
-            raise ExpeditionSafetyError(
-                "STAMINA_CONFIRM_NOT_FOUND",
-                "行动力弹窗未定位到安全确认按钮，已 Fail-Closed 取消",
-                {"ocr_text": verified["full_text"]},
+                f"行动力弹窗左卡或购买按钮命中禁词 {hits}，已强制取消",
+                {"forbidden_hits": hits, "ocr_text": verified["full_text"]},
             )
 
-        # 二次防超限断言
+        buy_box = verified.get("buy_box")
+        buy_xy = (
+            (int(buy_box["cx"]), int(buy_box["cy"]))
+            if buy_box is not None
+            else tuple(sc["buy_btn"])
+        )
         if self.leifs_used >= self.max_leifs:
             self._cancel_stamina_popup(verified, "stamina_cancel_leif_race_guard")
             return False, "LEIF_LIMIT_REACHED"
+
+        # 3 重硬锁第 3 步：点击购买 (745, 550) -> 轮询确认弹窗关闭 -> 复核天空石未下降 -> 仅此时 leifs_used += 1
+        self._safe_tap(buy_xy, f"stamina_buy_leif_{self.leifs_used + 1}")
+        closed = self._wait_until(lambda: not self._is_stamina_popup_open(), max_polls=8)
+
+        # 尝试从关闭后顶栏或仍未关闭的弹窗右侧复核天空石数量
+        post_skystones: int | None = None
+        if closed:
+            post_skystones = self._read_top_skystones()
+        else:
+            still_info = classify_stamina_popup(self._last_boxes, frame=self._last_frame, stamina_coords=sc)
+            post_skystones = still_info.get("skystone_held")
+        if skystones_before_buy is not None and post_skystones is not None:
+            self.skystones_before = (
+                skystones_before_buy if self.skystones_before is None else self.skystones_before
+            )
+            self.skystones_after = post_skystones
+            if post_skystones < skystones_before_buy:
+                raise ExpeditionSafetyError(
+                    "SKYSTONE_DECREASED_ABORT",
+                    f"购后复核发现天空石减少（{skystones_before_buy} -> {post_skystones}），已紧急熔断！",
+                    {"skystones_before": skystones_before_buy, "skystones_after": post_skystones},
+                )
+        if not closed:
+            still_info = classify_stamina_popup(self._last_boxes, frame=self._last_frame, stamina_coords=sc)
+            self._cancel_stamina_popup(still_info, "stamina_cancel_buy_not_closed")
+            raise ExpeditionSafetyError(
+                "STAMINA_BUY_NOT_CLOSED",
+                "点击购买后行动力弹窗未关闭，已取消并中止（未计次防状态失真）",
+                {"ocr_text": still_info["full_text"]},
+            )
 
         self.leifs_used += 1
         self.leif_refill_log.append({
             "index": self.leifs_used,
             "max_leifs": self.max_leifs,
-            "confirm_text": confirm_box.get("text", ""),
+            "leif_held_before": leif_held_verified,
+            "skystones_before": skystones_before_buy,
+            "skystones_after": post_skystones,
+            "visual": vis,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
         })
-        self._emit(f"[expedition] 行动力不足，已通过 OCR 核验使用生命之叶 ({self.leifs_used}/{self.max_leifs})")
-        self._safe_tap((int(confirm_box["cx"]), int(confirm_box["cy"])), f"stamina_confirm_leif_{self.leifs_used}")
-        self._refresh_screen()
+        self._emit(
+            f"[expedition] 行动力不足，3 重硬锁校验通过，已消耗生命之叶 ({self.leifs_used}/{self.max_leifs}) "
+            f"[left_y={vis['left_yellow']} right_y={vis['right_yellow']} leaf_g={vis['leaf_green']}]"
+        )
         return True, ""
 
     # ------------------------------------------------------------------
-    # 房间页 -> 准备战斗页 -> 战斗监控 -> 结算与领取全部结果
+    # 房间页 -> 准备战斗页 -> 战斗监控 -> 多步结算与领取全部结果
     # ------------------------------------------------------------------
 
     def _dismiss_room_unavailable_popup(self) -> None:
         ok_box = find_box_by_keywords(
             self._last_boxes,
             ("确认", "关闭"),
+            min_y=360,
+            max_y=600,
             exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
         )
-        if ok_box is not None:
-            self._safe_tap((int(ok_box["cx"]), int(ok_box["cy"])), "room_unavailable_confirm")
-        else:
-            self._safe_tap(tuple(self.coords["room"]["sweep_confirm_btn"]), "room_unavailable_confirm_fallback")
+        ok_xy = (
+            (int(ok_box["cx"]), int(ok_box["cy"]))
+            if ok_box is not None
+            else tuple(self.coords["room"]["sweep_confirm_btn"])
+        )
+        self._tap_and_wait_arrival(
+            ok_xy,
+            "room_unavailable_confirm",
+            lambda: not self._has_room_unavailable_notice(),
+            fail_code="",
+        )
 
     def _enter_room_from_recruit(self, candidate: dict[str, Any]) -> str:
-        """点击招募条目「入场」，确认到达房间页或识别已满/失效回退。返回 'ROOM' / 'UNAVAILABLE'。"""
+        """点击招募条目「入场」，优先判半透明不可用弹窗再判房间页，防被背景文字遮蔽。"""
         enter_xy = tuple(candidate["enter_xy"])
-        arrived = self._tap_and_wait_arrival(
+        self._tap_and_wait_arrival(
             enter_xy,
             f"recruit_enter_lv{candidate['level']}",
-            lambda: self._is_on_room_page() or self._has_room_unavailable_notice(),
+            lambda: self._has_room_unavailable_notice() or self._is_on_room_page(),
             fail_code="PAGE_TRANSITION_TIMEOUT",
             fail_message="点击远征「入场」后进入房间页超时",
         )
-        if arrived and self._has_room_unavailable_notice() and not self._is_on_room_page():
+        # 弹窗优先级严格高于背景房间文字
+        if self._has_room_unavailable_notice():
             self._dismiss_room_unavailable_popup()
             return "UNAVAILABLE"
         return "ROOM"
 
-    def _try_sweep_in_room(self, boss_info: dict[str, Any], candidate: dict[str, Any], run_index: int) -> dict[str, Any] | None:
+    def _try_sweep_in_room(
+        self,
+        boss_info: dict[str, Any],
+        candidate: dict[str, Any],
+        run_index: int,
+    ) -> dict[str, Any] | None:
         """若 --allow-sweep 开启且房间页扫荡亮起并有赛季最高伤害记录，执行扫荡。"""
         if not self.allow_sweep:
             return None
@@ -1902,29 +2510,40 @@ class ExpeditionRunner:
         t0 = self._clock_fn()
         leifs_before = self.leifs_used
         self._safe_tap(tuple(self.coords["room"]["sweep_btn"]), f"room_sweep_{boss_info['boss_id']}")
-        _, boxes = self._refresh_screen()
+        frame, boxes = self._refresh_screen()
 
-        if classify_stamina_popup(boxes)["is_stamina_popup"]:
-            refilled, stop_reason = self._handle_stamina_popup(boxes)
+        if classify_stamina_popup(boxes, frame=frame, stamina_coords=self.coords["stamina"])["is_stamina_popup"]:
+            refilled, stop_reason = self._handle_stamina_popup(boxes, frame=frame)
             if not refilled:
                 return {"_stop_reason": stop_reason}
             self._safe_tap(tuple(self.coords["room"]["sweep_btn"]), f"room_sweep_after_leif_{boss_info['boss_id']}")
             _, boxes = self._refresh_screen()
 
-        # 若有扫荡二次确认弹窗，安全点击确认
+        # 确认按钮严格限定在弹窗按钮 ROI 内且仅匹配确认/确定（严禁点中正文里的「扫荡」）
+        sc_roi = tuple(self.coords["room"]["sweep_confirm_roi"])
         confirm_box = find_box_by_keywords(
             boxes,
-            ("确认", "扫荡"),
-            min_y=360,
-            max_y=600,
+            ("确认", "确定"),
+            min_x=sc_roi[0],
+            max_x=sc_roi[2],
+            min_y=sc_roi[1],
+            max_y=sc_roi[3],
             exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
         )
         if confirm_box is not None:
             self._safe_tap((int(confirm_box["cx"]), int(confirm_box["cy"])), "room_sweep_confirm")
-            self._refresh_screen()
+            self._wait_until(
+                lambda: (
+                    detect_settlement_state(self._last_boxes)["settled"]
+                    or self._is_on_recruit_page()
+                    or self._is_on_map_page()
+                ),
+                timeout_s=max(5.0, self.transition_timeout_s),
+                max_polls=16,
+            )
 
         settle_info = detect_settlement_state(self._last_boxes)
-        if settle_info["settled"]:
+        if settle_info["settled"] or self._is_on_room_page():
             self._exit_settlement()
 
         duration_s = round(max(0.0, self._clock_fn() - t0), 2)
@@ -1944,49 +2563,101 @@ class ExpeditionRunner:
         }
 
     def _select_team_on_prep(self, team_id: int) -> None:
-        """在准备战斗页切换到指定首领队并校验左侧高亮/标题。"""
-        slot_xy = tuple(self.coords["prep"]["team_slots"][int(team_id)])
+        """在准备战斗页切换到指定首领队并通过 5 槽相对高亮像素校验选中态。"""
+        team_slots = self.coords["prep"]["team_slots"]
+        slot_xy = tuple(team_slots[int(team_id)])
+        title_roi = tuple(self.coords["prep"]["team_title_roi"])
         self._tap_and_wait_arrival(
             slot_xy,
             f"prep_select_team_{team_id}",
-            lambda: is_team_slot_highlighted(self._last_frame, self._last_boxes, int(team_id), slot_xy),
+            lambda: is_team_slot_highlighted(
+                self._last_frame,
+                self._last_boxes,
+                int(team_id),
+                team_slots,
+                team_title_roi=title_roi,
+                custom_team_names=self.team_names,
+            ),
             fail_code="TEAM_SELECT_TIMEOUT",
-            fail_message=f"切换远征队 {team_id} 校验超时（疑似卡顿吞点）",
+            fail_message=f"切换远征队 {team_id} 相对高亮校验超时（未选中或疑似卡顿吞点）",
         )
 
     def _start_battle_with_stamina_guard(self, boss_info: dict[str, Any]) -> tuple[bool, str]:
-        """点击「战斗开始」，拦截行动力弹窗并确认进入战斗（支持卡顿重试）。"""
+        """点击「战斗开始 (1110,668)」：离开准备页即进入被动加载等待，严禁重按误触 S3/灵魂燃烧。"""
         start_xy = tuple(self.coords["prep"]["start_battle_btn"])
         for _cycle in range(2):
-            arrived = self._tap_and_wait_arrival(
-                start_xy,
-                f"prep_start_battle_{boss_info['boss_id']}",
-                lambda: (
-                    self._is_in_battle_or_settled()
-                    or classify_stamina_popup(self._last_boxes)["is_stamina_popup"]
-                    or self._has_room_unavailable_notice()
-                ),
-                fail_code="PAGE_TRANSITION_TIMEOUT",
-                fail_message=f"{boss_info['boss_zh']} 点击「战斗开始」后未进入战斗且无弹窗",
-            )
-            if not arrived:
-                return False, "START_BATTLE_TIMEOUT"
+            left_prep = False
+            attempts = 1 + self.max_lag_retries
+            for attempt in range(attempts):
+                if attempt > 0:
+                    self.lag_retries += 1
+                tap_label = (
+                    f"prep_start_battle_{boss_info['boss_id']}"
+                    if attempt == 0
+                    else f"prep_start_battle_{boss_info['boss_id']}_retry{attempt}"
+                )
+                self._safe_tap(start_xy, tap_label)
+                # 仅等待离开准备页或出现体力/不可用弹窗；一旦离开准备页绝不重按 (1110,668)
+                changed = self._wait_until(
+                    lambda: (
+                        self._is_stamina_popup_open()
+                        or self._has_room_unavailable_notice()
+                        or not self._is_on_prep_page()
+                    ),
+                    max_polls=8,
+                )
+                if changed:
+                    left_prep = True
+                    break
+
+            if not left_prep:
+                raise ExpeditionSafetyError(
+                    "PAGE_TRANSITION_TIMEOUT",
+                    f"{boss_info['boss_zh']} 点击「战斗开始」后仍停留在准备页",
+                )
+
             if self._has_room_unavailable_notice():
                 self._dismiss_room_unavailable_popup()
                 return False, "ROOM_UNAVAILABLE"
-            if classify_stamina_popup(self._last_boxes)["is_stamina_popup"]:
-                refilled, stop_reason = self._handle_stamina_popup(self._last_boxes)
+
+            if self._is_stamina_popup_open():
+                refilled, stop_reason = self._handle_stamina_popup(self._last_boxes, frame=self._last_frame)
+                if not refilled:
+                    return False, stop_reason
+                continue
+
+            # 已离开准备页：零点击被动等待加载过场结束进入战斗/结算
+            loaded = self._wait_until(
+                lambda: (
+                    self._is_in_battle_or_settled()
+                    or self._is_stamina_popup_open()
+                    or self._has_room_unavailable_notice()
+                ),
+                timeout_s=self.battle_load_timeout_s,
+                max_polls=30,
+            )
+            if not loaded:
+                raise ExpeditionSafetyError(
+                    "BATTLE_LOAD_TIMEOUT",
+                    f"{boss_info['boss_zh']} 离开准备页后超过 {self.battle_load_timeout_s:.1f}s 未完成进战加载",
+                )
+            if self._has_room_unavailable_notice():
+                self._dismiss_room_unavailable_popup()
+                return False, "ROOM_UNAVAILABLE"
+            if self._is_stamina_popup_open():
+                refilled, stop_reason = self._handle_stamina_popup(self._last_boxes, frame=self._last_frame)
                 if not refilled:
                     return False, stop_reason
                 continue
             return True, ""
+
         raise ExpeditionSafetyError(
             "STAMINA_REFILL_LOOP",
             "使用生命之叶补体后仍连续弹出体力不足，已 Fail-Closed 中止",
         )
 
     def _monitor_battle_until_settled(self) -> dict[str, Any]:
-        """监控战斗：确保自动战斗开启，轮询直到出现结算页或超时 Fail-Closed。"""
+        """监控战斗：确保自动战斗开启，轮询直到出现真实结算页或超时 Fail-Closed。"""
         auto_roi = tuple(self.coords["battle"]["auto_battle_roi"])
         auto_btn = tuple(self.coords["battle"]["auto_battle_btn"])
         checked_auto = False
@@ -2001,7 +2672,7 @@ class ExpeditionRunner:
             settle = detect_settlement_state(self._last_boxes)
             if settle["settled"]:
                 return settle
-            if not checked_auto:
+            if not settle.get("network_error") and not checked_auto:
                 checked_auto = True
                 if not is_auto_battle_enabled(self._last_frame, self._last_boxes, auto_roi):
                     self._safe_tap(auto_btn, "battle_enable_auto")
@@ -2019,21 +2690,60 @@ class ExpeditionRunner:
             {"last_ocr": join_boxes_text(self._last_boxes)},
         )
 
-    def _exit_settlement(self) -> None:
-        """点击结算页确认/离开，轮询确认返回招募页或远征地图。"""
-        settle = detect_settlement_state(self._last_boxes)
-        action_box = settle.get("action_box")
-        exit_xy = (
-            (int(action_box["cx"]), int(action_box["cy"]))
-            if action_box is not None
-            else tuple(self.coords["settle"]["confirm_btn"])
-        )
-        self._tap_and_wait_arrival(
-            exit_xy,
-            "settle_exit",
-            lambda: self._is_on_recruit_page() or self._is_on_map_page(),
-            fail_code="SETTLE_EXIT_TIMEOUT",
-            fail_message="点击结算确认/离开后未返回招募页或远征地图",
+    def _exit_settlement(self, *, max_steps: int = 6) -> None:
+        """多步结算安全退回：动态重定位离开/确认或轻触中央跳过中间页，若落回房间页则自动退回招募页。"""
+        for step in range(max_steps):
+            if self._is_on_recruit_page() or self._is_on_map_page():
+                return
+            if self._is_on_room_page() and not detect_settlement_state(self._last_boxes)["settled"]:
+                self._tap_and_wait_arrival(
+                    tuple(self.coords["room"]["back_btn"]),
+                    "settle_room_back_to_recruit",
+                    lambda: self._is_on_recruit_page() or self._is_on_map_page(),
+                    fail_code="SETTLE_EXIT_TIMEOUT",
+                    fail_message="结算后落回房间页，退回招募页超时",
+                )
+                return
+
+            settle = detect_settlement_state(self._last_boxes)
+            if settle.get("network_error"):
+                raise ExpeditionSafetyError(
+                    "NETWORK_ERROR_POPUP",
+                    f"结算退回期间检测到网络断线/重连弹窗，已 Fail-Closed 中止: {settle['full_text']}",
+                )
+            action_box = settle.get("action_box")
+            if action_box is not None:
+                tap_xy = (int(action_box["cx"]), int(action_box["cy"]))
+                tap_label = f"settle_exit_step_{step + 1}"
+            else:
+                tap_xy = tuple(self.coords["settle"]["center_tap"])
+                tap_label = f"settle_advance_center_{step + 1}"
+            self._safe_tap(tap_xy, tap_label)
+            self._wait_until(
+                lambda: (
+                    self._is_on_recruit_page()
+                    or self._is_on_map_page()
+                    or self._is_on_room_page()
+                    or detect_settlement_state(self._last_boxes)["action_box"] is not None
+                ),
+                max_polls=4,
+            )
+
+        if self._is_on_recruit_page() or self._is_on_map_page():
+            return
+        if self._is_on_room_page():
+            self._tap_and_wait_arrival(
+                tuple(self.coords["room"]["back_btn"]),
+                "settle_room_back_final",
+                lambda: self._is_on_recruit_page() or self._is_on_map_page(),
+                fail_code="SETTLE_EXIT_TIMEOUT",
+                fail_message="结算后从房间页退回招募页超时",
+            )
+            return
+        raise ExpeditionSafetyError(
+            "SETTLE_EXIT_TIMEOUT",
+            f"连续 {max_steps} 步结算点击后仍未返回招募页或远征地图",
+            {"last_ocr": join_boxes_text(self._last_boxes)},
         )
 
     def _return_to_map_from_recruit(self) -> None:
@@ -2057,7 +2767,7 @@ class ExpeditionRunner:
         )
 
     def claim_all_results_on_map(self) -> bool:
-        """在远征主地图点击「查看全部结果 (865, 665)」领取所有已完成远征积分与奖励。"""
+        """在远征主地图点击「查看全部结果 (865, 665)」领奖（限定弹窗按钮 ROI，不被半透明底层地图提前打断）。"""
         if not self._is_on_map_page():
             self._refresh_screen()
         if not self._is_on_map_page():
@@ -2067,18 +2777,23 @@ class ExpeditionRunner:
         self.claim_all_count += 1
         self.runs_since_claim = 0
 
+        btn_roi = tuple(self.coords["map"]["claim_modal_btn_roi"])
         for step in range(4):
             _, boxes = self._refresh_screen()
-            if self._is_on_map_page() and step > 0:
-                break
-            btn = find_box_by_keywords(
+            modal_btn = find_box_by_keywords(
                 boxes,
                 ("全部领取", "领取", "确认", "关闭"),
+                min_x=btn_roi[0],
+                max_x=btn_roi[2],
+                min_y=btn_roi[1],
+                max_y=btn_roi[3],
                 exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
             )
-            if btn is not None:
-                self._safe_tap((int(btn["cx"]), int(btn["cy"])), f"claim_all_step_{step + 1}")
-            elif not self._is_on_map_page():
+            full_text = join_boxes_text(boxes)
+            modal_visible = modal_btn is not None or any(k in full_text for k in CLAIM_MODAL_KEYWORDS)
+            if modal_btn is not None:
+                self._safe_tap((int(modal_btn["cx"]), int(modal_btn["cy"])), f"claim_all_step_{step + 1}")
+            elif modal_visible or not self._is_on_map_page():
                 self._safe_tap(tuple(self.coords["map"]["claim_confirm_btn"]), f"claim_all_fallback_{step + 1}")
             else:
                 break
@@ -2098,7 +2813,7 @@ class ExpeditionRunner:
         )
 
     def _persist_checkpoint(self, stop_reason: str) -> None:
-        if not self.checkpoint_path:
+        if self.dry_run or not self.checkpoint_path:
             return
         save_checkpoint(
             self.checkpoint_path,
@@ -2108,6 +2823,8 @@ class ExpeditionRunner:
                 "stop_reason": stop_reason,
                 "runs_completed": len(self.runs),
                 "leifs_used": self.leifs_used,
+                "skystones_before": self.skystones_before,
+                "skystones_after": self.skystones_after,
                 "claim_all_count": self.claim_all_count,
                 "lag_retries": self.lag_retries,
                 "runs": self.runs,
@@ -2127,6 +2844,8 @@ class ExpeditionRunner:
             "runs_completed": len(self.runs),
             "max_runs": self.max_runs,
             "leifs_used": self.leifs_used,
+            "skystones_before": self.skystones_before,
+            "skystones_after": self.skystones_after,
             "claim_all_count": self.claim_all_count,
             "lag_retries": 0,
             "strategy": {
@@ -2140,8 +2859,10 @@ class ExpeditionRunner:
                 "allow_sweep": self.allow_sweep,
                 "skip_maxed": self.skip_maxed,
                 "max_lag_retries": self.max_lag_retries,
+                "max_unavailable_retries": self.max_unavailable_retries,
             },
             "team_map": dict(self.team_map),
+            "team_names": dict(self.team_names),
             "boss_catalog": {
                 bid: {
                     "name_zh": meta["name_zh"],
@@ -2156,6 +2877,15 @@ class ExpeditionRunner:
             "runs": list(self.runs),
         }
 
+    def build_error_report(self, exc: Exception) -> dict[str, Any]:
+        """保留真实运行态（含已消耗生命之叶/已完成场次/天空石基线）生成异常审计报告。"""
+        code = getattr(exc, "code", "RUNTIME_ERROR")
+        report = self._build_final_report(ok=False, stop_reason=str(code), env_info=self.env_info)
+        report["mode"] = "dry_run" if self.dry_run else "execute"
+        report["code"] = str(code)
+        report["error"] = str(exc)
+        return report
+
     def run(self) -> dict[str, Any]:
         """主执行入口：dry_run=True 返回完整策略摘要且 0 点击；dry_run=False 运行实机远征循环。"""
         if self.dry_run:
@@ -2163,7 +2893,7 @@ class ExpeditionRunner:
         if self.driver is None:
             raise ExpeditionSafetyError("DRIVER_MISSING", "执行模式（--execute）缺少实机 driver")
 
-        env_info = self.driver.verify_env()
+        self.env_info = self.driver.verify_env()
         self._refresh_screen()
         if not self._is_on_map_page():
             raise ExpeditionSafetyError(
@@ -2174,17 +2904,14 @@ class ExpeditionRunner:
 
         detected = self.scan_expedition_map()
         if not detected:
-            raise ExpeditionSafetyError(
-                "NO_BOSSES_DETECTED",
-                "远征主地图未识别到任何当期首领卡片",
-            )
+            raise ExpeditionSafetyError("NO_BOSSES_DETECTED", "远征主地图未识别到任何当期首领卡片")
 
         queue = self._resolve_target_boss_queue(detected)
         if not queue:
             return self._build_final_report(
                 ok=True,
                 stop_reason="ALL_TARGET_BOSSES_MAXED_OR_MISSING",
-                env_info=env_info,
+                env_info=self.env_info,
             )
 
         stop_reason = "MAX_RUNS_REACHED"
@@ -2201,14 +2928,33 @@ class ExpeditionRunner:
 
             found_any_for_boss = False
             boss_stopped_globally = False
+            unavailable_streak = 0
+            excluded_candidates: set[tuple[Any, ...]] = set()
+            force_refresh_next = False
 
             while len(self.runs) < self.max_runs:
-                candidate = self._find_candidate_with_refresh(boss_info)
+                if unavailable_streak >= self.max_unavailable_retries:
+                    self._emit(
+                        f"[expedition] {boss_info['boss_zh']} 连续 {unavailable_streak} 次房间不可用，轮转下一首领"
+                    )
+                    break
+
+                self._ensure_on_recruit_page_for_boss(boss_info)
+                candidate = self._find_candidate_with_refresh(
+                    boss_info,
+                    exclude_keys=excluded_candidates,
+                    force_refresh_first=force_refresh_next,
+                )
+                force_refresh_next = False
                 if candidate is None:
                     break
 
                 room_state = self._enter_room_from_recruit(candidate)
                 if room_state == "UNAVAILABLE":
+                    unavailable_streak += 1
+                    excluded_candidates.add(make_candidate_key(candidate))
+                    if unavailable_streak >= 2:
+                        force_refresh_next = True
                     continue
 
                 run_index = len(self.runs) + 1
@@ -2218,6 +2964,8 @@ class ExpeditionRunner:
                         stop_reason = str(sweep_rec["_stop_reason"])
                         boss_stopped_globally = True
                         break
+                    unavailable_streak = 0
+                    excluded_candidates.clear()
                     found_any_for_boss = True
                     consecutive_empty_bosses = 0
                     self.runs.append(sweep_rec)
@@ -2225,14 +2973,21 @@ class ExpeditionRunner:
                     self._emit(self._format_single_run_report(sweep_rec))
                     self._persist_checkpoint("IN_PROGRESS")
                 else:
-                    # 房间页 -> 准备战斗页
                     self._tap_and_wait_arrival(
                         tuple(self.coords["room"]["prep_battle_btn"]),
                         f"room_prep_battle_{boss_info['boss_id']}",
-                        self._is_on_prep_page,
+                        lambda: self._has_room_unavailable_notice() or self._is_on_prep_page(),
                         fail_code="PAGE_TRANSITION_TIMEOUT",
                         fail_message="点击「准备战斗」后进入准备页超时",
                     )
+                    if self._has_room_unavailable_notice():
+                        self._dismiss_room_unavailable_popup()
+                        unavailable_streak += 1
+                        excluded_candidates.add(make_candidate_key(candidate))
+                        force_refresh_next = True
+                        self._ensure_on_recruit_page_for_boss(boss_info)
+                        continue
+
                     self._select_team_on_prep(int(boss_info["team_id"]))
 
                     t0 = self._clock_fn()
@@ -2240,6 +2995,10 @@ class ExpeditionRunner:
                     started, reason = self._start_battle_with_stamina_guard(boss_info)
                     if not started:
                         if reason == "ROOM_UNAVAILABLE":
+                            unavailable_streak += 1
+                            excluded_candidates.add(make_candidate_key(candidate))
+                            force_refresh_next = True
+                            self._ensure_on_recruit_page_for_boss(boss_info)
                             continue
                         stop_reason = reason or "OUT_OF_STAMINA"
                         boss_stopped_globally = True
@@ -2261,6 +3020,8 @@ class ExpeditionRunner:
                         "outcome": settle.get("outcome", "SETTLED"),
                         "timestamp": datetime.now().isoformat(timespec="seconds"),
                     }
+                    unavailable_streak = 0
+                    excluded_candidates.clear()
                     found_any_for_boss = True
                     consecutive_empty_bosses = 0
                     self.runs.append(rec)
@@ -2269,7 +3030,6 @@ class ExpeditionRunner:
                     self._persist_checkpoint("IN_PROGRESS")
                     self._exit_settlement()
 
-                # 达到周期领取阈值时回远征地图领取全部结果
                 if self.claim_interval > 0 and self.runs_since_claim >= self.claim_interval:
                     if not self._is_on_map_page():
                         self._return_to_map_from_recruit()
@@ -2277,14 +3037,12 @@ class ExpeditionRunner:
                     if len(self.runs) < self.max_runs:
                         self._enter_boss_recruit_from_map(boss_info)
 
-                # 若结算后直接回到了地图，需要重新进该首领招募页（除非已达上限）
                 if len(self.runs) < self.max_runs and self._is_on_map_page():
                     self._enter_boss_recruit_from_map(boss_info)
 
             if boss_stopped_globally:
                 break
 
-            # 轮转下一个首领或收尾前返回主地图并领取未领奖励
             if not self._is_on_map_page():
                 self._return_to_map_from_recruit()
             if self.runs_since_claim > 0:
@@ -2300,7 +3058,7 @@ class ExpeditionRunner:
             self.claim_all_results_on_map()
 
         self._persist_checkpoint(stop_reason)
-        return self._build_final_report(ok=True, stop_reason=stop_reason, env_info=env_info)
+        return self._build_final_report(ok=True, stop_reason=stop_reason, env_info=self.env_info)
 
     def _build_final_report(
         self,
@@ -2322,6 +3080,8 @@ class ExpeditionRunner:
             "max_runs": self.max_runs,
             "leifs_used": self.leifs_used,
             "leif_refill_log": list(self.leif_refill_log),
+            "skystones_before": self.skystones_before,
+            "skystones_after": self.skystones_after,
             "claim_all_count": self.claim_all_count,
             "lag_retries": self.lag_retries,
             "team_map": dict(self.team_map),
@@ -2366,22 +3126,10 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
         default=None,
         help="目标首领列表（默认 all 自动识别地图 3 首领；支持逗号分隔如 moroi,symaqus,gigantes 或中文名）",
     )
-    p.add_argument(
-        "--levels",
-        default=None,
-        help="允许入场的远征阶段（默认 1,2,3）",
-    )
-    p.add_argument(
-        "--prefer-high-level",
-        action="store_true",
-        default=None,
-        help="优先选择高阶段房间（3 > 2 > 1）",
-    )
-    p.add_argument(
-        "--team-map",
-        default=None,
-        help="覆写默认首领->远征队映射（如 moroi=5,symaqus=3,gigantes=4 或 JSON）",
-    )
+    p.add_argument("--levels", default=None, help="允许入场的远征阶段（默认 1,2,3）")
+    p.add_argument("--prefer-high-level", action="store_true", default=None, help="优先选择高阶段房间（3 > 2 > 1）")
+    p.add_argument("--team-map", default=None, help="覆写默认首领->远征队映射（如 moroi=5,symaqus=3 或 JSON）")
+    p.add_argument("--team-names", default=None, help="可选自定义远征队名映射（如 5=光远征,3=水远征 或 JSON）")
     p.add_argument("--max-runs", type=int, default=None, help="最大执行场次（默认 30）")
     p.add_argument("--max-refreshes", type=int, default=None, help="单首领空列表最大刷新次数（默认 8）")
     p.add_argument("--refresh-wait", type=float, default=None, help="每次刷新等待秒数（默认 3.0）")
@@ -2404,13 +3152,7 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
         default=None,
         help="允许在房间页扫荡亮起且有赛季最高伤害记录时直接扫荡（默认关闭）",
     )
-    p.add_argument(
-        "--no-skip-maxed",
-        dest="skip_maxed",
-        action="store_false",
-        default=None,
-        help="不跳过地图上已满额的首领",
-    )
+    p.add_argument("--no-skip-maxed", dest="skip_maxed", action="store_false", default=None, help="不跳过地图已满额首领")
     p.add_argument("--battle-timeout", type=float, default=None, help="单场战斗最大监控秒数（默认 480）")
     p.add_argument("--battle-poll-interval", type=float, default=None, help="战斗状态轮询间隔秒数（默认 3.0）")
     p.add_argument("--config", default="", help="可选 JSON 配置文件（支持 coord_overrides 坐标覆写）")
@@ -2424,7 +3166,7 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
 
 
 def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int:
-    """`expedition` 子命令统一执行入口（兼容 e7_cli.py 与独立脚本调用）。"""
+    """`expedition` 子命令统一执行入口（兼容 e7_cli.py 与独立脚本调用，异常不丢态审计）。"""
     is_execute = bool(getattr(args, "execute", False)) and not bool(getattr(args, "dry_run", False))
     out_dir = str(getattr(args, "out_dir", "") or "").strip()
     audit_log = str(getattr(args, "audit_log", "") or "").strip()
@@ -2433,10 +3175,15 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
     ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
     if not audit_log and out_dir:
         audit_log = os.path.join(out_dir, f"expedition_report_{ts_tag}.json")
-    checkpoint_path = resume_path or (os.path.join(out_dir, "expedition_checkpoint.json") if out_dir else "")
+    checkpoint_path = (
+        resume_path
+        if resume_path
+        else (os.path.join(out_dir, "expedition_checkpoint.json") if (out_dir and is_execute) else "")
+    )
 
     owns_driver = False
     eff_driver = driver
+    runner: ExpeditionRunner | None = None
     try:
         cfg_path = str(getattr(args, "config", "") or "").strip()
         raw_cfg = _load_config_file(cfg_path) if cfg_path else {}
@@ -2447,19 +3194,22 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
             _pick_cli_or_cfg(getattr(args, "prefer_high_level", None), raw_cfg, "prefer_high_level", False)
         )
         team_map = _pick_cli_or_cfg(getattr(args, "team_map", None), raw_cfg, "team_map", None)
-        max_runs = int(_pick_cli_or_cfg(getattr(args, "max_runs", None), raw_cfg, "max_runs", DEFAULT_MAX_RUNS))
-        max_refreshes = int(
-            _pick_cli_or_cfg(getattr(args, "max_refreshes", None), raw_cfg, "max_refreshes", DEFAULT_MAX_REFRESHES)
+        team_names = _pick_cli_or_cfg(getattr(args, "team_names", None), raw_cfg, "team_names", None)
+        max_runs = _pick_cli_or_cfg(getattr(args, "max_runs", None), raw_cfg, "max_runs", DEFAULT_MAX_RUNS)
+        max_refreshes = _pick_cli_or_cfg(
+            getattr(args, "max_refreshes", None), raw_cfg, "max_refreshes", DEFAULT_MAX_REFRESHES
         )
         refresh_wait_s = float(
             _pick_cli_or_cfg(getattr(args, "refresh_wait", None), raw_cfg, "refresh_wait", DEFAULT_REFRESH_WAIT_S)
         )
-        claim_interval = int(
-            _pick_cli_or_cfg(getattr(args, "claim_interval", None), raw_cfg, "claim_interval", DEFAULT_CLAIM_INTERVAL)
+        claim_interval = _pick_cli_or_cfg(
+            getattr(args, "claim_interval", None), raw_cfg, "claim_interval", DEFAULT_CLAIM_INTERVAL
         )
-        max_leifs = int(_pick_cli_or_cfg(getattr(args, "max_leifs", None), raw_cfg, "max_leifs", 0))
-        raw_confirm = _pick_cli_or_cfg(getattr(args, "confirm_max_leifs", None), raw_cfg, "confirm_max_leifs", None)
-        confirm_max_leifs = int(raw_confirm) if raw_confirm is not None else None
+        # 严禁在 assert_expedition_safety_policy 之前对 max_leifs / confirm_max_leifs 做 int() 强转（拦 bool）
+        raw_max_leifs = _pick_cli_or_cfg(getattr(args, "max_leifs", None), raw_cfg, "max_leifs", 0)
+        raw_confirm_leifs = _pick_cli_or_cfg(
+            getattr(args, "confirm_max_leifs", None), raw_cfg, "confirm_max_leifs", None
+        )
         allow_skystone = bool(
             _pick_cli_or_cfg(getattr(args, "allow_skystone", None), raw_cfg, "allow_skystone", False)
         )
@@ -2496,12 +3246,13 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
             levels=levels,
             prefer_high_level=prefer_high_level,
             team_map=team_map,
+            team_names=team_names,
             max_runs=max_runs,
             max_refreshes=max_refreshes,
             refresh_wait_s=refresh_wait_s,
             claim_interval=claim_interval,
-            max_leifs=max_leifs,
-            confirm_max_leifs=confirm_max_leifs,
+            max_leifs=raw_max_leifs,
+            confirm_max_leifs=raw_confirm_leifs,
             allow_skystone=allow_skystone,
             allow_sweep=allow_sweep,
             skip_maxed=skip_maxed,
@@ -2529,25 +3280,33 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
             )
         return 0 if res.get("ok") else 1
     except (ExpeditionSafetyError, ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
-        err = {
-            "schema_version": EXPEDITION_SCHEMA_VERSION,
-            "mode": "execute" if is_execute else "dry_run",
-            "ok": False,
-            "stop_reason": getattr(exc, "code", "INVALID_CONFIG"),
-            "code": getattr(exc, "code", "INVALID_CONFIG"),
-            "error": str(exc),
-            "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "actions_executed": 0,
-            "runs_completed": 0,
-            "max_runs": 0,
-            "leifs_used": 0,
-            "claim_all_count": 0,
-            "lag_retries": 0,
-            "safety": {"allow_skystone": False, "max_leifs": 0},
-            "runs": [],
-        }
+        if runner is not None:
+            runner._persist_checkpoint(str(getattr(exc, "code", "RUNTIME_ERROR")))
+            err = runner.build_error_report(exc)
+        else:
+            err = {
+                "schema_version": EXPEDITION_SCHEMA_VERSION,
+                "mode": "execute" if is_execute else "dry_run",
+                "ok": False,
+                "stop_reason": getattr(exc, "code", "INVALID_CONFIG"),
+                "code": getattr(exc, "code", "INVALID_CONFIG"),
+                "error": str(exc),
+                "generated_at": datetime.now().isoformat(timespec="seconds"),
+                "actions_executed": 0,
+                "runs_completed": 0,
+                "max_runs": 0,
+                "leifs_used": 0,
+                "skystones_before": None,
+                "skystones_after": None,
+                "claim_all_count": 0,
+                "lag_retries": 0,
+                "safety": {"allow_skystone": False, "max_leifs": 0},
+                "runs": [],
+            }
         if audit_log:
-            write_expedition_reports(err, json_path=audit_log)
+            written_err = write_expedition_reports(err, json_path=audit_log)
+            if written_err:
+                err["artifacts"] = written_err
         if getattr(args, "json_out", False):
             print(json.dumps(err, ensure_ascii=False, indent=2))
         else:
