@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""《第七史诗》声明式策略 JSON 驱动的多波次配装编排器（零硬编码、默认 --dry-run、自动跑 14 项机械硬门禁）。"""
+"""《第七史诗》声明式策略 JSON 驱动的多波次配装编排器（零硬编码、默认 --dry-run、自动跑 15 项机械硬门禁）。"""
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import os
 import sys
@@ -16,11 +17,32 @@ if SCRIPT_DIR not in sys.path:
 import gear_eval as ge
 import regear_report as rr
 
-PIPELINE_SCHEMA_VERSION: str = "1.8"
+PIPELINE_SCHEMA_VERSION: str = "1.10"
 FORBIDDEN_SAVE_BASENAMES: frozenset[str] = frozenset({"autosave.json"})
 DEFAULT_BLESSING_MAX_GS: float = 71.9
 DEFAULT_BLESSING_MAX_SPD: float = 15.0
 VALID_BLESSING_MULTIPLIERS: frozenset[int] = frozenset({1, 2})
+_COMBAT_MODE_ALIASES: frozenset[str] = frozenset({"", "combat", "usable"})
+_MULE_MODE_ALIASES: frozenset[str] = frozenset({"mule", "pure_mule", "scrap", "hanger"})
+
+
+def _build_slot_pair_partitions() -> list[tuple[tuple[str, str], tuple[str, str], tuple[str, str]]]:
+    slots = list(ge.ALL_SLOTS)
+    out: list[tuple[tuple[str, str], tuple[str, str], tuple[str, str]]] = []
+    first = slots[0]
+    for i in range(1, len(slots)):
+        pair1 = (first, slots[i])
+        rem = [s for j, s in enumerate(slots) if j not in (0, i)]
+        r0 = rem[0]
+        for k in range(1, len(rem)):
+            pair2 = (r0, rem[k])
+            rem2 = [s for j, s in enumerate(rem) if j not in (0, k)]
+            pair3 = (rem2[0], rem2[1])
+            out.append((pair1, pair2, pair3))
+    return out
+
+
+_SLOT_PAIR_PARTITIONS = _build_slot_pair_partitions()
 
 
 class RegearPipelineError(RuntimeError):
@@ -95,12 +117,44 @@ def validate_policy(policy: Any) -> dict[str, Any]:
                 errors.append(f"英雄 {h_spec['name']} 的 max_item_gs 非法: {max_gs}")
 
     if policy.get("exclude_storage") is False:
-        warnings.append("exclude_storage=false 会允许从保管箱取装，可能触发 14 项预审 P0 拦截")
+        warnings.append("exclude_storage=false 会允许从保管箱取装，可能触发 15 项预审 P0 拦截")
+
+    raw_top_mules = policy.get("pure_mule_heroes")
+    if raw_top_mules is not None and not isinstance(raw_top_mules, list):
+        errors.append("pure_mule_heroes 必须为列表")
+    raw_top_usable = policy.get("usable_blessing_heroes")
+    if raw_top_usable is not None and not isinstance(raw_top_usable, (list, dict)):
+        errors.append("usable_blessing_heroes 必须为列表或对象")
 
     blessing_cfg = policy.get("blessing")
     blessing_enabled = False
     blessing_heroes_count = 0
     blessing_expected_slots = rr.DEFAULT_BLESSING_SLOTS
+    pure_mule_tokens: set[str] = {
+        rr._norm_token(x) for x in (raw_top_mules or ()) if isinstance(x, str) and x.strip()
+    }
+    usable_map = _extract_usable_blessing_map(raw_top_usable)
+    if isinstance(blessing_cfg, dict):
+        raw_b_mules = blessing_cfg.get("pure_mule_heroes")
+        if raw_b_mules is not None and not isinstance(raw_b_mules, list):
+            errors.append("blessing.pure_mule_heroes 必须为列表")
+        elif isinstance(raw_b_mules, list):
+            pure_mule_tokens.update(
+                rr._norm_token(x) for x in raw_b_mules if isinstance(x, str) and x.strip()
+            )
+        raw_b_usable = blessing_cfg.get("usable_blessing_heroes")
+        if raw_b_usable is not None and not isinstance(raw_b_usable, (list, dict)):
+            errors.append("blessing.usable_blessing_heroes 必须为列表或对象")
+        else:
+            usable_map.update(_extract_usable_blessing_map(raw_b_usable))
+
+    overlap_mule_usable = sorted(tok for tok in usable_map if tok in pure_mule_tokens)
+    if overlap_mule_usable:
+        errors.append(
+            "英雄同时出现在 usable_blessing_heroes 与 pure_mule_heroes 中，分层冲突："
+            + "、".join(overlap_mule_usable)
+        )
+
     if isinstance(blessing_cfg, dict) and blessing_cfg.get("enabled"):
         blessing_enabled = True
         b_specs, blessing_expected_slots, b_errors = _collect_blessing_slot_specs(blessing_cfg)
@@ -128,6 +182,8 @@ def validate_policy(policy: Any) -> dict[str, Any]:
             "planned_hero_count": hero_count,
             "pure_bag_hero_count": pure_bag_count,
             "pve_protected_count": len(policy.get("pve_protected") or ()),
+            "pure_mule_hero_count": len(pure_mule_tokens),
+            "usable_blessing_hero_count": len(usable_map),
             "blessing_enabled": blessing_enabled,
             "blessing_heroes_count": blessing_heroes_count,
             "blessing_slot_count": blessing_heroes_count,
@@ -322,6 +378,67 @@ def solve_hero_build(
     return solved, "solved"
 
 
+def _parse_blessing_mode(
+    raw_mode: Any,
+    allow_offset_scrap: bool,
+    label: str,
+    errors: list[str],
+) -> str:
+    if allow_offset_scrap:
+        return "mule"
+    norm = str(raw_mode or "").strip().lower()
+    if norm in _COMBAT_MODE_ALIASES:
+        return "combat"
+    if norm in _MULE_MODE_ALIASES:
+        return "mule"
+    errors.append(f"{label} 的 mode 非法：{raw_mode!r}（仅支持 combat 或 mule）")
+    return "combat"
+
+
+def _extract_usable_blessing_map(raw_usable: Any) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_usable, list):
+        for entry in raw_usable:
+            if isinstance(entry, str) and entry.strip():
+                tok = rr._norm_token(entry)
+                out[tok] = {"name": entry.strip()}
+            elif isinstance(entry, dict):
+                h_name = str(entry.get("name") or entry.get("hero") or "").strip()
+                if not h_name:
+                    continue
+                tok = rr._norm_token(h_name)
+                out[tok] = {
+                    "name": h_name,
+                    "combat_role": str(
+                        entry.get("combat_role") or entry.get("role") or entry.get("build_role") or ""
+                    ).strip(),
+                    "preferred_sets": [str(s).strip() for s in (entry.get("preferred_sets") or ()) if str(s).strip()],
+                    "exclude_sets": [str(s).strip() for s in (entry.get("exclude_sets") or ()) if str(s).strip()],
+                    "allow_222": entry.get("allow_222"),
+                    "weights": entry.get("weights") if isinstance(entry.get("weights"), dict) else None,
+                }
+    elif isinstance(raw_usable, dict):
+        for h_name, val in raw_usable.items():
+            name_s = str(h_name or "").strip()
+            if not name_s:
+                continue
+            tok = rr._norm_token(name_s)
+            if isinstance(val, str):
+                out[tok] = {"name": name_s, "combat_role": val.strip()}
+            elif isinstance(val, dict):
+                out[tok] = {
+                    "name": name_s,
+                    "combat_role": str(
+                        val.get("combat_role") or val.get("role") or val.get("build_role") or ""
+                    ).strip(),
+                    "preferred_sets": [str(s).strip() for s in (val.get("preferred_sets") or ()) if str(s).strip()],
+                    "exclude_sets": [str(s).strip() for s in (val.get("exclude_sets") or ()) if str(s).strip()],
+                    "allow_222": val.get("allow_222"),
+                    "weights": val.get("weights") if isinstance(val.get("weights"), dict) else None,
+                }
+    return out
+
+
 def _parse_blessing_multiplier(raw: Any, label: str, errors: list[str]) -> int:
     if raw is None or raw == "":
         return 1
@@ -382,6 +499,12 @@ def _collect_blessing_slot_specs(
                     "required_role": rr._normalize_hero_class(group_role),
                     "multiplier": 1,
                     "hero": h_name,
+                    "mode": "combat",
+                    "allow_offset_scrap": False,
+                    "allow_222": None,
+                    "combat_role": "",
+                    "preferred_sets": [],
+                    "exclude_sets": [],
                 }
             )
             return
@@ -417,6 +540,13 @@ def _collect_blessing_slot_specs(
         if raw_mult is None:
             raw_mult = entry.get("score_multiplier")
         mult = _parse_blessing_multiplier(raw_mult, loc, errors)
+        allow_scrap = bool(entry.get("allow_offset_scrap", False))
+        slot_mode = _parse_blessing_mode(entry.get("mode"), allow_scrap, loc, errors)
+        combat_role = str(
+            entry.get("combat_role") or entry.get("build_role") or entry.get("archetype") or ""
+        ).strip()
+        pref_sets = [str(s).strip() for s in (entry.get("preferred_sets") or ()) if str(s).strip()]
+        excl_sets = [str(s).strip() for s in (entry.get("exclude_sets") or ()) if str(s).strip()]
         specs.append(
             {
                 "slot_index": idx,
@@ -427,6 +557,12 @@ def _collect_blessing_slot_specs(
                 "required_role": rr._normalize_hero_class(raw_role),
                 "multiplier": mult,
                 "hero": h_name,
+                "mode": slot_mode,
+                "allow_offset_scrap": allow_scrap,
+                "allow_222": entry.get("allow_222"),
+                "combat_role": combat_role,
+                "preferred_sets": pref_sets,
+                "exclude_sets": excl_sets,
             }
         )
 
@@ -576,6 +712,255 @@ def _check_profile_against_slot(
     return mismatches
 
 
+def _item_stat_sum(item: dict[str, Any], stat_type: str) -> float:
+    tot = 0.0
+    m = item.get("main") or {}
+    if m.get("type") == stat_type:
+        tot += rr._safe_float(m.get("value"), 0.0)
+    for sub in item.get("substats") or ():
+        if isinstance(sub, dict) and sub.get("type") == stat_type:
+            tot += rr._safe_float(sub.get("value"), 0.0)
+    return tot
+
+
+def _role_stat_alignment_score(
+    eq_map: dict[str, dict[str, Any]],
+    combat_role: str,
+    weights: dict[str, Any] | None = None,
+    *,
+    rules: dict[str, Any] | None = None,
+) -> float:
+    if isinstance(weights, dict) and weights:
+        return round(
+            sum(score_item_for_hero(it, {"weights": weights}, rules=rules) for it in eq_map.values()),
+            2,
+        )
+    totals = rr.compute_gear_stat_totals(eq_map)
+    role_l = str(combat_role or "").strip().lower()
+    if role_l in rr._HP_TANK_ROLES:
+        val = (
+            totals["hp_pct"] * 1.4
+            + totals["def_pct"] * 1.1
+            + totals["res_pct"] * 0.8
+            + totals["spd_total"] * 1.5
+            - totals["atk_pct"] * 0.8
+        )
+        return round(val, 2)
+    if role_l in rr._HP_BRUISER_ROLES:
+        val = (
+            totals["hp_pct"] * 1.3
+            + totals["cr_pct"] * 1.2
+            + totals["cd_pct"] * 1.0
+            + totals["spd_total"] * 1.4
+            - totals["atk_pct"] * 0.6
+        )
+        return round(val, 2)
+    if role_l in rr._SOUL_WEAVER_ROLES:
+        val = (
+            totals["hp_pct"] * 1.3
+            + totals["def_pct"] * 1.0
+            + totals["res_pct"] * 1.3
+            + totals["spd_total"] * 1.6
+            - totals["atk_pct"] * 0.8
+        )
+        return round(val, 2)
+    if role_l in rr._OPENER_ROLES or role_l in ("control", "debuffer", "high_eff"):
+        val = totals["spd_total"] * 2.5 + totals["eff_pct"] * 1.2 + totals["hp_pct"] * 0.4
+        return round(val, 2)
+    if role_l in rr._EXPLICIT_OFFENSE_ROLES or role_l == "bruiser":
+        eff_w = 0.8 if role_l == "debuff_dps" else 0.0
+        val = (
+            totals["cr_pct"] * 1.4
+            + totals["cd_pct"] * 1.2
+            + totals["atk_pct"] * 1.2
+            + totals["spd_total"] * 1.2
+            + totals["eff_pct"] * eff_w
+        )
+        return round(val, 2)
+    return round(totals["spd_total"] * 1.0 + totals["hp_pct"] * 0.3 + totals["atk_pct"] * 0.3, 2)
+
+
+def _solve_blessing_combat_build(
+    by_slot: dict[str, list[dict[str, Any]]],
+    used_ids: set[str],
+    *,
+    combat_role: str = "",
+    preferred_sets: set[str] | None = None,
+    exclude_sets: set[str] | None = None,
+    allow_222: bool = False,
+    weights: dict[str, Any] | None = None,
+    rules: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]] | None:
+    """为实用祝福角色从剩余二档池精确求解合法实战 4+2（或显式允许时 2+2+2）最高 ES 配装。"""
+    role_l = str(combat_role or "").strip().lower()
+    pref_sets = {s for s in (preferred_sets or set()) if s}
+    excl_sets = {s for s in (exclude_sets or set()) if s}
+    is_hp_role = role_l in rr._HP_SCALING_ROLES
+    is_opener = role_l in rr._OPENER_ROLES
+    forbidden_right: frozenset[str] = frozenset()
+    if role_l in rr._HP_BRUISER_ROLES:
+        forbidden_right = rr._HP_BRUISER_FORBIDDEN_RIGHT_MAINS
+    elif is_hp_role:
+        forbidden_right = rr._HP_TANK_FORBIDDEN_RIGHT_MAINS
+
+    # 按 (slot, set_name) 归桶并提取各桶最优代表件（最高 ES、HP 友好件、速度鞋）
+    slot_set_best_es: dict[str, dict[str, dict[str, Any]]] = {s: {} for s in ge.ALL_SLOTS}
+    slot_set_best_hp: dict[str, dict[str, dict[str, Any]]] = {s: {} for s in ge.ALL_SLOTS}
+    slot_set_spd_boot: dict[str, dict[str, Any]] = {}
+    es_cache: dict[str, float] = {}
+    gs_cache: dict[str, float] = {}
+
+    for slot in ge.ALL_SLOTS:
+        for it in by_slot[slot]:
+            iid = str(it.get("id") or "")
+            if not iid or iid in used_ids:
+                continue
+            sn = str(it.get("set") or "").strip()
+            if not sn or sn in excl_sets:
+                continue
+            mt = str((it.get("main") or {}).get("type") or "")
+            if slot in rr._RIGHT_SLOTS and forbidden_right and mt in forbidden_right:
+                continue
+            if iid not in es_cache:
+                es_cache[iid] = ge.est_ingame_es(it, rules=rules)
+                gs_cache[iid] = ge.calc_gs(it, rules=rules)
+            if sn not in slot_set_best_es[slot]:
+                slot_set_best_es[slot][sn] = it
+            if is_opener and slot == "Boots" and mt == "Speed" and sn not in slot_set_spd_boot:
+                slot_set_spd_boot[sn] = it
+            if is_hp_role:
+                cur_hp = slot_set_best_hp[slot].get(sn)
+                cand_hp_key = (
+                    _item_stat_sum(it, "HealthPercent") - _item_stat_sum(it, "AttackPercent"),
+                    es_cache[iid],
+                    gs_cache[iid],
+                    iid,
+                )
+                if cur_hp is None:
+                    slot_set_best_hp[slot][sn] = it
+                else:
+                    cur_id = str(cur_hp.get("id") or "")
+                    cur_hp_key = (
+                        _item_stat_sum(cur_hp, "HealthPercent") - _item_stat_sum(cur_hp, "AttackPercent"),
+                        es_cache.get(cur_id, 0.0),
+                        gs_cache.get(cur_id, 0.0),
+                        cur_id,
+                    )
+                    if cand_hp_key > cur_hp_key:
+                        slot_set_best_hp[slot][sn] = it
+
+    set4_slots: dict[str, int] = {}
+    set2_slots: dict[str, int] = {}
+    for slot in ge.ALL_SLOTS:
+        for sn in slot_set_best_es[slot]:
+            if sn in rr.FOUR_PIECE_SETS:
+                set4_slots[sn] = set4_slots.get(sn, 0) + 1
+            elif sn in rr.TWO_PIECE_SETS:
+                set2_slots[sn] = set2_slots.get(sn, 0) + 1
+
+    eligible_set4 = sorted(sn for sn, cnt in set4_slots.items() if cnt >= 4)
+    eligible_set2 = sorted(sn for sn, cnt in set2_slots.items() if cnt >= 2)
+
+    best_key: tuple[Any, ...] | None = None
+    best_eq: dict[str, dict[str, Any]] | None = None
+
+    def _evaluate_candidate(eq_cand: dict[str, dict[str, Any]], active_set_names: set[str], is_42: int) -> None:
+        nonlocal best_key, best_eq
+        if len(eq_cand) != 6:
+            return
+        if role_l and not rr.check_role_stat_coherence(eq_cand, role_l)["ok"]:
+            return
+        boots_mt = str((eq_cand["Boots"].get("main") or {}).get("type") or "")
+        opener_tier = 1 if (not is_opener or boots_mt == "Speed") else 0
+        pref_tier = 1 if (pref_sets and bool(pref_sets & active_set_names)) else 0
+        tot_es = round(sum(es_cache[str(it["id"])] for it in eq_cand.values()), 2)
+        tot_gs = round(sum(gs_cache[str(it["id"])] for it in eq_cand.values()), 2)
+        align = _role_stat_alignment_score(eq_cand, role_l, weights, rules=rules)
+        id_tuple = tuple(str(eq_cand[s].get("id") or "") for s in ge.ALL_SLOTS)
+        key = (opener_tier, pref_tier, tot_es, tot_gs, align, is_42, id_tuple)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_eq = dict(eq_cand)
+
+    def _try_slot_assignment(slot_set_map: dict[str, str], active_set_names: set[str], is_42: int) -> None:
+        base_eq: dict[str, dict[str, Any]] = {}
+        for slot in ge.ALL_SLOTS:
+            sn = slot_set_map[slot]
+            if is_opener and slot == "Boots" and sn in slot_set_spd_boot:
+                base_eq[slot] = slot_set_spd_boot[sn]
+            else:
+                base_eq[slot] = slot_set_best_es[slot][sn]
+        if not role_l or rr.check_role_stat_coherence(base_eq, role_l)["ok"]:
+            _evaluate_candidate(base_eq, active_set_names, is_42)
+            return
+        if is_hp_role:
+            alt_options = [
+                (
+                    [slot_set_best_es[slot][slot_set_map[slot]]]
+                    if str(slot_set_best_es[slot][slot_set_map[slot]].get("id"))
+                    == str(slot_set_best_hp[slot][slot_set_map[slot]].get("id"))
+                    else [
+                        slot_set_best_es[slot][slot_set_map[slot]],
+                        slot_set_best_hp[slot][slot_set_map[slot]],
+                    ]
+                )
+                for slot in ge.ALL_SLOTS
+            ]
+            for combo in itertools.product(*alt_options):
+                cand = {slot: combo[idx] for idx, slot in enumerate(ge.ALL_SLOTS)}
+                _evaluate_candidate(cand, active_set_names, is_42)
+
+    # 1) 精确枚举全部合法 4+2 套装组合（13×9×15 上界，通常 <200 次）
+    if eligible_set4 and eligible_set2:
+        for set4 in eligible_set4:
+            for four_slots in itertools.combinations(ge.ALL_SLOTS, 4):
+                if any(set4 not in slot_set_best_es[s] for s in four_slots):
+                    continue
+                two_slots = tuple(s for s in ge.ALL_SLOTS if s not in four_slots)
+                for set2 in eligible_set2:
+                    if set2 not in slot_set_best_es[two_slots[0]] or set2 not in slot_set_best_es[two_slots[1]]:
+                        continue
+                    slot_set_map = {s: set4 for s in four_slots}
+                    slot_set_map[two_slots[0]] = set2
+                    slot_set_map[two_slots[1]] = set2
+                    _try_slot_assignment(slot_set_map, {set4, set2}, 1)
+
+    # 2) 仅在显式 allow_222=True 时接受合法 2+2+2 三套两件套组合
+    if allow_222 and eligible_set2:
+        for pair1, pair2, pair3 in _SLOT_PAIR_PARTITIONS:
+            pair_choices: list[list[tuple[str, float]]] = []
+            feasible = True
+            for sa, sb in (pair1, pair2, pair3):
+                common_s2: list[tuple[str, float]] = []
+                for sn in eligible_set2:
+                    if sn in slot_set_best_es[sa] and sn in slot_set_best_es[sb]:
+                        item_a = slot_set_spd_boot[sn] if (is_opener and sa == "Boots" and sn in slot_set_spd_boot) else slot_set_best_es[sa][sn]
+                        item_b = slot_set_spd_boot[sn] if (is_opener and sb == "Boots" and sn in slot_set_spd_boot) else slot_set_best_es[sb][sn]
+                        pair_es = es_cache[str(item_a["id"])] + es_cache[str(item_b["id"])]
+                        if pref_sets and sn in pref_sets:
+                            pair_es += 0.01
+                        common_s2.append((sn, pair_es))
+                if not common_s2:
+                    feasible = False
+                    break
+                common_s2.sort(key=lambda kv: (kv[1], kv[0]), reverse=True)
+                pair_choices.append(common_s2[:3])
+            if not feasible:
+                continue
+            for (s1, _), (s2, _), (s3, _) in itertools.product(pair_choices[0], pair_choices[1], pair_choices[2]):
+                slot_set_map = {
+                    pair1[0]: s1,
+                    pair1[1]: s1,
+                    pair2[0]: s2,
+                    pair2[1]: s2,
+                    pair3[0]: s3,
+                    pair3[1]: s3,
+                }
+                _try_slot_assignment(slot_set_map, {s1, s2, s3}, 0)
+
+    return best_eq
+
+
 def fill_blessing_slots(
     plan_data: dict[str, Any],
     available_items: list[dict[str, Any]],
@@ -584,8 +969,11 @@ def fill_blessing_slots(
     *,
     herodata: dict[str, Any] | list[dict[str, Any]] | None = None,
     rules: dict[str, Any] | None = None,
+    pure_mule_heroes: list[str] | tuple[str, ...] | None = None,
+    usable_blessing_heroes: Any = None,
+    allow_222: bool = False,
 ) -> dict[str, Any]:
-    """Phase B：严格后置 6 座 30 槽星座祝福高分衣架自动填槽（支持槽位级星座/属性/职业/1×2×倍率过滤选人、0 冲突、重算加权 ES）。"""
+    """Phase B：严格后置 6 座 30 槽星座祝福填槽（实用角色强制 4+2 实战套装与定位自洽，仅显式 pure_mule_heroes 放行纯散件，严禁静默降级）。"""
     slot_specs, expected_slots, cfg_errors = _collect_blessing_slot_specs(blessing_cfg)
     if cfg_errors:
         raise RegearPipelineError(
@@ -604,6 +992,16 @@ def fill_blessing_slots(
 
     hd_profiles = rr._extract_herodata_profiles(herodata)
     hd_rarities = _extract_herodata_rarities(herodata)
+
+    merged_mule_list: list[str] = [str(x).strip() for x in (pure_mule_heroes or ()) if str(x).strip()]
+    for x in blessing_cfg.get("pure_mule_heroes") or ():
+        if str(x).strip():
+            merged_mule_list.append(str(x).strip())
+    pure_mule_tokens = rr._build_protected_tokens(merged_mule_list, [])
+
+    usable_cfg_map = _extract_usable_blessing_map(usable_blessing_heroes)
+    usable_cfg_map.update(_extract_usable_blessing_map(blessing_cfg.get("usable_blessing_heroes")))
+    global_allow_222 = bool(allow_222 or blessing_cfg.get("allow_222", False))
 
     max_gs = rr._safe_float(blessing_cfg.get("max_item_gs"), DEFAULT_BLESSING_MAX_GS)
     max_spd = rr._safe_float(blessing_cfg.get("max_item_spd"), DEFAULT_BLESSING_MAX_SPD)
@@ -629,6 +1027,8 @@ def fill_blessing_slots(
     resolved_slots: list[dict[str, Any]] = []
     pending_auto_slots: list[dict[str, Any]] = []
     unfilled_slots: list[dict[str, Any]] = []
+    usable_blessing_unfilled: list[dict[str, Any]] = []
+    warnings: list[str] = []
 
     # 1) 先校验并锁定显式指定英雄的槽位
     for spec in slot_specs:
@@ -735,8 +1135,48 @@ def fill_blessing_slots(
             used_hero_tokens.add(rr._norm_token(picked_hero.get("id") or p_name))
             resolved_slots.append({**chosen_spec, "hero_obj": picked_hero, "hero_name": p_name, "auto_selected": True})
 
-    # 3) 按倍率降序（2× 槽优先拿高 ES 剩余件）逐槽填装 6 件
-    resolved_slots.sort(key=lambda item: (-item["multiplier"], item["slot_index"]))
+    # 3) 区分「实用角色（mode=combat，默认强制 4+2）」与「纯仓管挂件（显式白名单才允许散件）」
+    effective_mule_names: list[str] = list(merged_mule_list)
+    for rslot in resolved_slots:
+        h_obj = rslot["hero_obj"]
+        h_name = rslot["hero_name"]
+        h_tok = rr._norm_token(h_name)
+        is_mule = (
+            rslot.get("mode") == "mule"
+            or bool(rslot.get("allow_offset_scrap"))
+            or rr._is_hero_in_tokens(h_obj, h_name, pure_mule_tokens)
+        )
+        rslot["effective_mode"] = "mule" if is_mule else "combat"
+        if is_mule and h_name not in effective_mule_names:
+            effective_mule_names.append(h_name)
+        u_cfg = usable_cfg_map.get(h_tok) or {}
+        eff_combat_role = (
+            str(rslot.get("combat_role") or "").strip()
+            or str(u_cfg.get("combat_role") or "").strip()
+            or rr._resolve_combat_role(h_obj, h_name, None, hd_profiles)
+        )
+        rslot["effective_combat_role"] = eff_combat_role
+        rslot["effective_allow_222"] = (
+            bool(rslot["allow_222"])
+            if rslot.get("allow_222") is not None
+            else (
+                bool(u_cfg["allow_222"])
+                if u_cfg.get("allow_222") is not None
+                else global_allow_222
+            )
+        )
+        rslot["effective_preferred_sets"] = set(rslot.get("preferred_sets") or ()) | set(
+            u_cfg.get("preferred_sets") or ()
+        )
+        rslot["effective_exclude_sets"] = set(rslot.get("exclude_sets") or ()) | set(
+            u_cfg.get("exclude_sets") or ()
+        )
+        rslot["effective_weights"] = u_cfg.get("weights")
+
+    # 实用角色优先分配（保护完整 4+2 套装不被纯仓管散件拆散），同类内按 2× 倍率降序
+    resolved_slots.sort(
+        key=lambda item: (0 if item["effective_mode"] == "combat" else 1, -item["multiplier"], item["slot_index"])
+    )
     used_ids: set[str] = set()
     slots_out_by_idx: list[tuple[int, dict[str, Any]]] = []
     total_es = 0.0
@@ -748,8 +1188,60 @@ def fill_blessing_slots(
         h_name = rslot["hero_name"]
         cname = rslot["constellation"]
         mult = rslot["multiplier"]
+        eff_mode = rslot["effective_mode"]
+        eff_role = rslot["effective_combat_role"]
+        eff_allow_222 = bool(rslot["effective_allow_222"])
 
-        # 清理该英雄此前穿戴的旧件归属，避免后续 Check #1 归属不一致
+        assigned: dict[str, dict[str, Any]] = {}
+        if eff_mode == "combat":
+            solved = _solve_blessing_combat_build(
+                by_slot,
+                used_ids,
+                combat_role=eff_role,
+                preferred_sets=rslot["effective_preferred_sets"],
+                exclude_sets=rslot["effective_exclude_sets"],
+                allow_222=eff_allow_222,
+                weights=rslot["effective_weights"],
+                rules=rules,
+            )
+            if solved is None:
+                req_desc = "4+2 或 2+2+2" if eff_allow_222 else "4+2"
+                warn_msg = (
+                    f"Phase B 实用祝福角色 {h_name}（槽位 {cname or rslot['slot_index']}，"
+                    f"定位={eff_role or 'combat'}）在剩余二档装备池中无法凑出合法 {req_desc} 实战套装，"
+                    "已按铁律拒绝静默塞散件并记入 usable_blessing_unfilled"
+                )
+                warnings.append(warn_msg)
+                unfilled_entry = {
+                    "slot_index": rslot["slot_index"],
+                    "constellation": cname,
+                    "required_zodiac": rslot["required_zodiac"],
+                    "required_attribute": rslot["required_attribute"],
+                    "required_role": rslot["required_role"],
+                    "multiplier": mult,
+                    "hero": h_name,
+                    "mode": "combat",
+                    "combat_role": eff_role,
+                    "allow_222": eff_allow_222,
+                    "reason": "NO_VALID_COMBAT_SET",
+                    "message": warn_msg,
+                }
+                usable_blessing_unfilled.append(unfilled_entry)
+                unfilled_slots.append(unfilled_entry)
+                continue
+            assigned = solved
+        else:
+            for slot in ge.ALL_SLOTS:
+                picked = None
+                for cand in by_slot[slot]:
+                    cid = str(cand.get("id") or "")
+                    if cid and cid not in used_ids:
+                        picked = cand
+                        break
+                if picked is not None:
+                    assigned[slot] = picked
+
+        # 确认拿到有效配装后，再清理该英雄此前穿戴的旧件归属，避免 Check #1 归属不一致
         prev_eq = rr._extract_hero_equipment(h_obj, plan_items_idx)
         for old_it in prev_eq.values():
             oid = str(old_it.get("id") or "")
@@ -757,22 +1249,15 @@ def fill_blessing_slots(
                 plan_items_idx[oid]["equippedById"] = None
                 plan_items_idx[oid]["equippedByName"] = None
 
-        assigned: dict[str, dict[str, Any]] = {}
-        for slot in ge.ALL_SLOTS:
-            picked = None
-            for cand in by_slot[slot]:
-                cid = str(cand.get("id") or "")
-                if cid and cid not in used_ids:
-                    picked = cand
-                    break
-            if picked is not None:
-                cid = str(picked["id"])
+        for slot, picked in assigned.items():
+            cid = str(picked.get("id") or "")
+            if cid:
                 used_ids.add(cid)
-                assigned[slot] = picked
                 if cid in plan_items_idx:
                     plan_items_idx[cid]["equippedById"] = str(h_obj.get("id") or "")
                     plan_items_idx[cid]["equippedByName"] = str(h_obj.get("name") or "")
         h_obj["equipment"] = assigned
+        set_info = rr.analyze_equipment_sets(assigned)
         raw_es = round(sum(ge.est_ingame_es(it, rules=rules) for it in assigned.values()), 1)
         weighted_es = round(raw_es * mult, 1)
         raw_total_es = round(raw_total_es + raw_es, 1)
@@ -787,6 +1272,12 @@ def fill_blessing_slots(
             "multiplier": mult,
             "hero": h_name,
             "auto_selected": rslot["auto_selected"],
+            "mode": eff_mode,
+            "allow_offset_scrap": eff_mode == "mule",
+            "allow_222": eff_allow_222,
+            "combat_role": eff_role,
+            "set_pattern": set_info["set_pattern"],
+            "active_sets": rr._compute_active_sets(assigned, rules=rules),
             "equipped_count": len(assigned),
             "raw_es": raw_es,
             "expected_es": weighted_es,
@@ -805,6 +1296,11 @@ def fill_blessing_slots(
         "per_constellation_es": per_const_es,
         "slots": slots_out,
         "unfilled_slots": unfilled_slots,
+        "usable_blessing_unfilled": usable_blessing_unfilled,
+        "warnings": warnings,
+        "pure_mule_heroes": effective_mule_names,
+        "allow_222": global_allow_222,
+        "require_4_plus_2": True,
         "used_item_ids": sorted(used_ids),
     }
 
@@ -840,7 +1336,7 @@ def run_regear_pipeline(
     out_html: str = "",
     fribbels_dir: str | None = None,
 ) -> dict[str, Any]:
-    """执行声明式策略多波次配装编排 + Phase B 祝福填槽 + Step 6 变换石筛出 + 14 项机械硬门禁自检。"""
+    """执行声明式策略多波次配装编排 + Phase B 实用角色 4+2 优先祝福填槽 + Step 6 变换石筛出 + 15 项机械硬门禁自检。"""
     if out_plan:
         assert_safe_output_path(out_plan)
 
@@ -1041,7 +1537,11 @@ def run_regear_pipeline(
             for mem in members:
                 locked_hero_tokens.add(rr._norm_token(mem["hero"]))
 
-    # Phase B：严格后置 6 座 30 槽星座祝福高分衣架自动填槽（支持槽位级星座/属性/职业/1×2×倍率过滤选人）
+    # Phase B：严格后置 6 座 30 槽星座祝福填槽（实用角色默认强制 4+2 实战套装与定位自洽，仅显式 pure_mule_heroes 允许散件）
+    top_pure_mules = [str(x).strip() for x in (policy.get("pure_mule_heroes") or ()) if str(x).strip()]
+    top_usable_blessing = policy.get("usable_blessing_heroes")
+    policy_allow_222 = bool(policy.get("allow_222", False))
+    policy_require_42 = bool(policy.get("require_4_plus_2", False))
     blessing_data_for_audit: dict[str, Any] | None = None
     blessing_cfg = policy.get("blessing")
     if isinstance(blessing_cfg, dict) and blessing_cfg.get("enabled"):
@@ -1067,12 +1567,36 @@ def run_regear_pipeline(
             locked_hero_tokens,
             herodata=effective_herodata,
             rules=rules,
+            pure_mule_heroes=top_pure_mules,
+            usable_blessing_heroes=top_usable_blessing,
+            allow_222=policy_allow_222,
         )
+        for bslot in blessing_data_for_audit.get("slots") or ():
+            bh_name = str(bslot.get("hero") or "").strip()
+            if bh_name and bh_name not in rationales_map["heroes"]:
+                rationales_map["heroes"][bh_name] = {
+                    "tier": "BENCH" if bslot.get("mode") == "mule" else "T2",
+                    "role": str(bslot.get("combat_role") or ""),
+                    "mode": str(bslot.get("mode") or "combat"),
+                    "allow_offset_scrap": bool(bslot.get("allow_offset_scrap", False)),
+                    "allow_222": bool(bslot.get("allow_222", False)),
+                    "rationale": (
+                        "显式纯仓管祝福挂件（白名单放行高 ES 散件）"
+                        if bslot.get("mode") == "mule"
+                        else f"实用祝福角色（Phase B 实战套装 {bslot.get('set_pattern', '4+2')} 优先）"
+                    ),
+                }
 
-    # Step 6：严格 totGS>=0 定位契合变换石筛出 + 14 项机械硬门禁自检
+    # Step 6：严格 totGS>=0 定位契合变换石筛出 + 15 项机械硬门禁自检
     step6_cfg = policy.get("step6_mod_gems") if isinstance(policy.get("step6_mod_gems"), dict) else {}
     gem_inventory = step6_cfg.get("gem_inventory") if isinstance(step6_cfg.get("gem_inventory"), dict) else None
     exemptions = policy.get("exemptions")
+    all_pure_mules = list(top_pure_mules)
+    if isinstance(blessing_data_for_audit, dict):
+        for mh in blessing_data_for_audit.get("pure_mule_heroes") or ():
+            if mh not in all_pure_mules:
+                all_pure_mules.append(mh)
+    eff_allow_222 = policy_allow_222 or bool((blessing_data_for_audit or {}).get("allow_222", False))
 
     report_data = rr.build_regear_report_data(
         base_data,
@@ -1094,6 +1618,9 @@ def run_regear_pipeline(
         blessing_data=blessing_data_for_audit,
         exempt_heroes=exemptions,
         mechanic_rules=policy.get("mechanic_rules"),
+        pure_mule_heroes=all_pure_mules,
+        allow_222=eff_allow_222,
+        require_4_plus_2=policy_require_42,
     )
 
     written_files: dict[str, str] = {}
@@ -1178,10 +1705,13 @@ def run_regear_plan_cli(args: Any) -> int:
             )
         else:
             print(
-                f"[regear-plan EXECUTE] 14项机械自检={res['verdict']} | "
+                f"[regear-plan EXECUTE] 15项机械自检={res['verdict']} | "
                 f"P0={res['p0_count']} P1={res['p1_count']} P2={res['p2_count']} | "
                 f"决策数={len(res['wave_decisions'])}"
             )
+            blessing_res = res.get("blessing") or {}
+            for warn_msg in blessing_res.get("warnings") or ():
+                print(f"  [Phase B WARN] {warn_msg}")
             for label, fpath in res["written_files"].items():
                 print(f"已输出 {label}：{fpath}")
 

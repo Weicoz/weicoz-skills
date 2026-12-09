@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""《第七史诗》全员配装 14 项确定性机械硬门禁预审与交互式 HTML 审核报告生成器（零硬编码，Orca/浏览器双兼容）。"""
+"""《第七史诗》全员配装 15 项确定性机械硬门禁预审与交互式 HTML 审核报告生成器（零硬编码，Orca/浏览器双兼容）。"""
 from __future__ import annotations
 
 import datetime as dt
@@ -16,7 +16,7 @@ if SCRIPT_DIR not in sys.path:
 
 import gear_eval as ge
 
-REPORT_SCHEMA_VERSION: str = "1.8"
+REPORT_SCHEMA_VERSION: str = "1.10"
 DEFAULT_REPORT_TITLE: str = "《第七史诗》全员配装透明审核报告"
 MAX_HTML_BYTES: int = 512 * 1024
 
@@ -110,6 +110,66 @@ _OFFENSE_RIGHT_MAINS: frozenset[str] = frozenset(
 )
 _BENCH_TIERS: frozenset[str] = frozenset({"T3", "BENCH", "BLESSING", "仓管", "衣架", "祝福"})
 _BENCH_ROLES: frozenset[str] = frozenset({"bench", "hanger", "blessing", "仓管", "衣架", "祝福"})
+
+# Check #15: 实用角色套装完整性与定位自洽守卫常数
+_HP_BRUISER_ROLES: frozenset[str] = frozenset({"hp_bruiser", "bruiser_hp", "生命斗士"})
+_HP_TANK_ROLES: frozenset[str] = frozenset(
+    {"hp_tank", "tank", "er_tank", "mitigation", "hp_knight", "纯肉", "坦克", "生命坦克"}
+)
+_SOUL_WEAVER_ROLES: frozenset[str] = frozenset(
+    {"soul_weaver", "soulweaver", "manauser", "er_healer", "healer", "奶妈", "精灵师"}
+)
+_OPENER_ROLES: frozenset[str] = frozenset({"opener", "speed_opener", "高速启动手", "启动手"})
+_EXPLICIT_OFFENSE_ROLES: frozenset[str] = frozenset(
+    {"dps", "atk_dps", "cleaver", "atk_bruiser", "atk_healer", "debuff_dps", "crit_dps"}
+)
+_HP_SCALING_ROLES: frozenset[str] = _HP_BRUISER_ROLES | _HP_TANK_ROLES | _SOUL_WEAVER_ROLES
+_DEFAULT_HP_SCALING_HERO_ROLE: dict[str, str] = {
+    "krau": "hp_tank",
+    "克劳乌": "hp_tank",
+    "yulha": "hp_tank",
+    "优尔哈": "hp_tank",
+    "eaton": "hp_tank",
+    "伊顿": "hp_tank",
+    "crimson armin": "hp_tank",
+    "红焰亚敏": "hp_tank",
+    "fallen cecilia": "hp_tank",
+    "堕落的赛西莉亚": "hp_tank",
+    "adventurer ras": "hp_tank",
+    "冒险家拉斯": "hp_tank",
+    "brieg": "hp_tank",
+    "布里克": "hp_tank",
+    "choux": "hp_bruiser",
+    "小泡芙": "hp_bruiser",
+    "alencia": "hp_bruiser",
+    "艾莲西雅": "hp_bruiser",
+    "belian": "hp_bruiser",
+    "伯里安": "hp_bruiser",
+    "destina": "soul_weaver",
+    "戴丝蒂娜": "soul_weaver",
+    "roana": "soul_weaver",
+    "罗安纳": "soul_weaver",
+    "ruele of light": "soul_weaver",
+    "光之瑞儿": "soul_weaver",
+    "tamarinne": "soul_weaver",
+    "塔玛林尔": "soul_weaver",
+    "elena": "soul_weaver",
+    "艾蕾娜": "soul_weaver",
+    "diene": "soul_weaver",
+    "迪埃妮": "soul_weaver",
+    "angelic montmorancy": "soul_weaver",
+    "守护天使蒙茉朗西": "soul_weaver",
+}
+_HP_TANK_FORBIDDEN_RIGHT_MAINS: frozenset[str] = frozenset(
+    {"AttackPercent", "CriticalHitChancePercent", "CriticalHitDamagePercent"}
+)
+_HP_BRUISER_FORBIDDEN_RIGHT_MAINS: frozenset[str] = frozenset({"AttackPercent"})
+_OPENER_BAD_BOOTS_MAINS: frozenset[str] = frozenset({"AttackPercent", "HealthPercent", "DefensePercent"})
+_RIGHT_SLOTS: tuple[str, ...] = ("Necklace", "Ring", "Boots")
+HP_INVERSION_ATK_MIN: float = 80.0
+HP_INVERSION_ATK_GAP: float = 25.0
+HP_INVERSION_LOW_HP_ATK_MIN: float = 65.0
+HP_INVERSION_LOW_HP_MAX: float = 50.0
 
 # Check #8: 定位保护源词条表（防止变换石洗掉角色核心词条）
 KIT_PROTECTED_SOURCES: dict[str, frozenset[str]] = {
@@ -307,6 +367,8 @@ _BUILTIN_HERO_ZH: dict[str, str] = {
     "Diene": "迪埃妮",
     "Landy": "兰蒂",
     "Cerise": "赛瑞丝",
+    "Krau": "克劳乌",
+    "Choux": "小泡芙",
 }
 
 _SET_PIECE_REQ: dict[str, int] = {
@@ -333,6 +395,8 @@ _SET_PIECE_REQ: dict[str, int] = {
     "PenetrationSet": 2,
     "TorrentSet": 2,
 }
+FOUR_PIECE_SETS: frozenset[str] = frozenset(k for k, v in _SET_PIECE_REQ.items() if v == 4)
+TWO_PIECE_SETS: frozenset[str] = frozenset(k for k, v in _SET_PIECE_REQ.items() if v == 2)
 
 _WAVE_NUM_RE = re.compile(r"(\d+)")
 
@@ -1068,6 +1132,228 @@ def _hero_active_set_keys(equipment: dict[str, dict[str, Any]]) -> set[str]:
     return {sn for sn, cnt in counts.items() if cnt >= _SET_PIECE_REQ.get(sn, 2)}
 
 
+def analyze_equipment_sets(equipment: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """解析 6 件装备的套装激活形态（4+2 / 4+broken / 2+2+2 / 2+2+broken / 2+broken / 0-set）。"""
+    counts: dict[str, int] = {}
+    for it in equipment.values():
+        sn = str(it.get("set") or "").strip()
+        if sn:
+            counts[sn] = counts.get(sn, 0) + 1
+    four_piece_sets: list[str] = []
+    two_piece_sets: list[str] = []
+    for sn, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        req = _SET_PIECE_REQ.get(sn, 2)
+        times = cnt // req
+        if req == 4:
+            for _ in range(times):
+                four_piece_sets.append(sn)
+        else:
+            for _ in range(times):
+                two_piece_sets.append(sn)
+    four_pc_count = len(four_piece_sets)
+    two_pc_count = len(two_piece_sets)
+    is_4_plus_2 = four_pc_count >= 1 and two_pc_count >= 1
+    is_4_only = four_pc_count >= 1 and two_pc_count == 0
+    is_222 = four_pc_count == 0 and two_pc_count >= 3
+    if is_4_plus_2:
+        pattern = "4+2"
+    elif is_4_only:
+        pattern = "4+broken"
+    elif is_222:
+        pattern = "2+2+2"
+    elif two_pc_count == 2:
+        pattern = "2+2+broken"
+    elif two_pc_count == 1:
+        pattern = "2+broken"
+    else:
+        pattern = "0-set"
+    return {
+        "counts": counts,
+        "four_piece_sets": four_piece_sets,
+        "two_piece_sets": two_piece_sets,
+        "four_pc_count": four_pc_count,
+        "two_pc_count": two_pc_count,
+        "has_any_4pc": four_pc_count >= 1,
+        "is_4_plus_2": is_4_plus_2,
+        "is_4_only": is_4_only,
+        "is_222": is_222,
+        "set_pattern": pattern,
+    }
+
+
+def is_valid_combat_set(
+    set_info: dict[str, Any],
+    *,
+    require_4_plus_2: bool = False,
+    allow_222: bool = False,
+) -> bool:
+    """判定套装形态是否为合法实战套装。"""
+    if allow_222 and set_info.get("is_222"):
+        return True
+    if require_4_plus_2:
+        return bool(set_info.get("is_4_plus_2"))
+    return bool(set_info.get("has_any_4pc"))
+
+
+def compute_gear_stat_totals(equipment: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """汇总装备主属性与副词条的百分比/速度总和与右三主属性，供定位自洽守卫使用。"""
+    totals: dict[str, float] = {
+        "atk_pct": 0.0,
+        "hp_pct": 0.0,
+        "def_pct": 0.0,
+        "cr_pct": 0.0,
+        "cd_pct": 0.0,
+        "eff_pct": 0.0,
+        "res_pct": 0.0,
+        "spd_total": 0.0,
+    }
+    stat_key = {
+        "AttackPercent": "atk_pct",
+        "HealthPercent": "hp_pct",
+        "DefensePercent": "def_pct",
+        "CriticalHitChancePercent": "cr_pct",
+        "CriticalHitDamagePercent": "cd_pct",
+        "EffectivenessPercent": "eff_pct",
+        "EffectResistancePercent": "res_pct",
+        "Speed": "spd_total",
+    }
+    right_mains: dict[str, str] = {}
+    for slot, it in equipment.items():
+        if not isinstance(it, dict):
+            continue
+        m = it.get("main") or {}
+        mt = str(m.get("type") or "")
+        mv = _safe_float(m.get("value"), 0.0)
+        if slot in _RIGHT_SLOTS:
+            right_mains[slot] = mt
+        if mt in stat_key:
+            totals[stat_key[mt]] += mv
+        for sub in it.get("substats") or ():
+            if not isinstance(sub, dict):
+                continue
+            st = str(sub.get("type") or "")
+            sv = _safe_float(sub.get("value"), 0.0)
+            if st in stat_key:
+                totals[stat_key[st]] += sv
+    return {**{k: round(v, 1) for k, v in totals.items()}, "right_mains": right_mains}
+
+
+def _resolve_combat_role(
+    hero: dict[str, Any],
+    hero_zh: str,
+    rationale: dict[str, Any] | None,
+    hd_profiles: dict[str, dict[str, str]],
+    extra_role: str = "",
+) -> str:
+    """解析角色实战定位（优先显式 combat_role/role，再参考默认生命收益表与 herodata 精灵师职业）。"""
+    candidates = [
+        str(extra_role or "").strip(),
+        str((rationale or {}).get("combat_role") or "").strip(),
+        str((rationale or {}).get("role") or "").strip(),
+        str(hero.get("combat_role") or "").strip(),
+        str(hero.get("role") or "").strip(),
+    ]
+    explicit_tokens: list[str] = []
+    for raw in candidates:
+        if not raw:
+            continue
+        for part in re.split(r"[\s,/|+]+", raw.lower()):
+            if part:
+                explicit_tokens.append(part)
+    for tok in explicit_tokens:
+        if tok in _HP_BRUISER_ROLES:
+            return "hp_bruiser"
+        if tok in _HP_TANK_ROLES:
+            return "hp_tank"
+        if tok in _SOUL_WEAVER_ROLES:
+            return "soul_weaver"
+        if tok in _OPENER_ROLES:
+            return "opener"
+        if tok in _EXPLICIT_OFFENSE_ROLES:
+            return tok
+
+    for name_cand in (hero.get("name"), hero_zh):
+        nt = _norm_token(name_cand)
+        if nt and nt in _DEFAULT_HP_SCALING_HERO_ROLE:
+            return _DEFAULT_HP_SCALING_HERO_ROLE[nt]
+
+    if hd_profiles:
+        for k in (hero.get("name"), hero.get("code"), hero.get("id")):
+            kt = _norm_token(k)
+            if kt and kt in hd_profiles:
+                if hd_profiles[kt].get("role") == "manauser":
+                    return "soul_weaver"
+                break
+    return explicit_tokens[0] if explicit_tokens else ""
+
+
+def check_role_stat_coherence(
+    equipment: dict[str, dict[str, Any]],
+    combat_role: str,
+    *,
+    boots_exempt: bool = False,
+) -> dict[str, Any]:
+    """核验 6 件装与角色实战定位是否自洽，拦截 HP 坦克/斗士/精灵师高攻低血歪装或启动手非速鞋。"""
+    totals = compute_gear_stat_totals(equipment)
+    right_mains = totals["right_mains"]
+    role_l = str(combat_role or "").strip().lower()
+    offending_right_mains: list[dict[str, str]] = []
+    atk_hp_inverted = False
+    reasons: list[str] = []
+
+    if role_l in _HP_SCALING_ROLES:
+        forbidden = _HP_BRUISER_FORBIDDEN_RIGHT_MAINS if role_l in _HP_BRUISER_ROLES else _HP_TANK_FORBIDDEN_RIGHT_MAINS
+        for slot in _RIGHT_SLOTS:
+            mt = right_mains.get(slot, "")
+            if mt in forbidden:
+                offending_right_mains.append(
+                    {
+                        "slot": slot,
+                        "slot_zh": ge.GEAR_ZH.get(slot, slot),
+                        "main_type": mt,
+                        "main_zh": ge.STAT_ZH.get(mt, mt),
+                    }
+                )
+        if offending_right_mains:
+            desc = "、".join(f"{x['slot_zh']}({x['main_zh']})" for x in offending_right_mains)
+            reasons.append(f"右三误穿输出主属：{desc}")
+
+        atk_pct = float(totals["atk_pct"])
+        hp_pct = float(totals["hp_pct"])
+        if (atk_pct >= HP_INVERSION_ATK_MIN and atk_pct > hp_pct + HP_INVERSION_ATK_GAP) or (
+            atk_pct >= HP_INVERSION_LOW_HP_ATK_MIN
+            and hp_pct < HP_INVERSION_LOW_HP_MAX
+            and atk_pct > hp_pct * 1.5
+        ):
+            atk_hp_inverted = True
+            reasons.append(f"攻击%畸高而生命%过低（+{atk_pct:.0f}% 攻 / +{hp_pct:.0f}% 血）")
+
+    elif role_l in _OPENER_ROLES and not boots_exempt:
+        boots_mt = right_mains.get("Boots", "")
+        if boots_mt in _OPENER_BAD_BOOTS_MAINS:
+            offending_right_mains.append(
+                {
+                    "slot": "Boots",
+                    "slot_zh": ge.GEAR_ZH.get("Boots", "Boots"),
+                    "main_type": boots_mt,
+                    "main_zh": ge.STAT_ZH.get(boots_mt, boots_mt),
+                }
+            )
+            reasons.append(f"高速启动手鞋子主属性为 {ge.STAT_ZH.get(boots_mt, boots_mt)} 而非速度")
+
+    return {
+        "ok": len(reasons) == 0,
+        "combat_role": role_l,
+        "atk_pct": totals["atk_pct"],
+        "hp_pct": totals["hp_pct"],
+        "def_pct": totals["def_pct"],
+        "spd_total": totals["spd_total"],
+        "offending_right_mains": offending_right_mains,
+        "atk_hp_inverted": atk_hp_inverted,
+        "reasons": reasons,
+    }
+
+
 def _extract_constellation_teams(constellations_data: Any) -> dict[str, list[dict[str, Any]]]:
     if not isinstance(constellations_data, dict):
         return {}
@@ -1172,6 +1458,10 @@ def _parse_blessing_slot_entry(
         "zodiac_explicit": zodiac_explicit,
         "required_attribute": _normalize_element_constraint(raw_attr),
         "required_role": _normalize_hero_class(raw_role),
+        "mode": str(entry.get("mode") or "").strip().lower(),
+        "allow_offset_scrap": bool(entry.get("allow_offset_scrap", False)),
+        "allow_222": entry.get("allow_222"),
+        "combat_role": str(entry.get("combat_role") or entry.get("build_role") or entry.get("archetype") or "").strip(),
     }
 
 
@@ -1254,8 +1544,12 @@ def audit_regear_plan(
     blessing_data: dict[str, Any] | None = None,
     exempt_heroes: Iterable[str] | dict[str, Any] | None = None,
     mechanic_rules: dict[str, Any] | None = None,
+    pure_mule_heroes: Iterable[str] | None = None,
+    allow_222: bool = False,
+    allow_222_heroes: Iterable[str] | None = None,
+    require_4_plus_2: bool = False,
 ) -> dict[str, Any]:
-    """执行配装方案 14 项确定性机械硬门禁预审，返回 {ok, verdict, p0_count, p1_count, p2_count, p0, p1, p2, stats}。"""
+    """执行配装方案 15 项确定性机械硬门禁预审，返回 {ok, verdict, p0_count, p1_count, p2_count, p0, p1, p2, stats}。"""
     p0: list[dict[str, Any]] = []
     p1: list[dict[str, Any]] = []
     p2: list[dict[str, Any]] = []
@@ -2593,6 +2887,198 @@ def audit_regear_plan(
                         )
                     )
 
+    # Check 15: 实用角色禁无套装散件与定位自洽检查（覆盖 Phase A 与 Phase B 全部 6 件角色；仅显式 pure_mule_heroes 豁免）
+    mule_raw_list: list[str] = [str(x) for x in (pure_mule_heroes or ()) if str(x).strip()]
+    allow_222_raw_list: list[str] = [str(x) for x in (allow_222_heroes or ()) if str(x).strip()]
+    eff_allow_222 = bool(allow_222)
+    eff_require_42 = bool(require_4_plus_2)
+    blessing_require_42 = False
+    blessing_slot_combat_roles: dict[str, str] = {}
+
+    if isinstance(rationales, dict):
+        for mh in rationales.get("pure_mule_heroes") or ():
+            if str(mh).strip():
+                mule_raw_list.append(str(mh).strip())
+        if rationales.get("allow_222") is True:
+            eff_allow_222 = True
+        if rationales.get("require_4_plus_2") is True:
+            eff_require_42 = True
+    for r_key, r_entry in rat_map.items():
+        if not isinstance(r_entry, dict):
+            continue
+        rmode = str(r_entry.get("mode") or "").strip().lower()
+        if r_entry.get("pure_mule") or r_entry.get("allow_offset_scrap") or rmode in ("mule", "pure_mule", "scrap"):
+            mule_raw_list.append(str(r_entry.get("name") or r_key))
+        if r_entry.get("allow_222") is True:
+            allow_222_raw_list.append(str(r_entry.get("name") or r_key))
+
+    usable_blessing_unfilled: list[dict[str, Any]] = []
+    if isinstance(blessing_data, dict):
+        for mh in blessing_data.get("pure_mule_heroes") or ():
+            if str(mh).strip():
+                mule_raw_list.append(str(mh).strip())
+        if blessing_data.get("allow_222") is True:
+            eff_allow_222 = True
+        if blessing_data.get("require_4_plus_2") is True:
+            blessing_require_42 = True
+        for bslot in blessing_slots:
+            bh_ref = str(bslot.get("hero") or "").strip()
+            if not bh_ref:
+                continue
+            bmode = str(bslot.get("mode") or "").strip().lower()
+            if bslot.get("allow_offset_scrap") or bmode in ("mule", "pure_mule", "scrap", "hanger"):
+                mule_raw_list.append(bh_ref)
+            if bslot.get("allow_222") is True:
+                allow_222_raw_list.append(bh_ref)
+            crole = str(bslot.get("combat_role") or "").strip()
+            if crole:
+                blessing_slot_combat_roles[_norm_token(bh_ref)] = crole
+        raw_unfilled = blessing_data.get("usable_blessing_unfilled") or ()
+        for uf in raw_unfilled:
+            if not isinstance(uf, dict):
+                continue
+            uf_hero = str(uf.get("hero") or "").strip()
+            uf_obj = plan_hero_by_key.get(_norm_token(uf_hero)) if uf_hero else None
+            uf_zh = _resolve_hero_zh(uf_obj or {"name": uf_hero}, _lookup_hero_entry({"name": uf_hero}, rat_map), zh_map)
+            uf_msg = str(
+                uf.get("message")
+                or f"实用祝福角色 {uf_zh}({uf_hero}) 因二档剩余池无法凑出合法 4+2 实战套装而未填充（已禁止静默降级为散件）"
+            )
+            usable_blessing_unfilled.append(
+                {
+                    "hero": uf_hero,
+                    "hero_zh": uf_zh,
+                    "constellation": str(uf.get("constellation") or ""),
+                    "combat_role": str(uf.get("combat_role") or ""),
+                    "reason": str(uf.get("reason") or "NO_VALID_COMBAT_SET"),
+                    "message": uf_msg,
+                }
+            )
+            p1.append(
+                _make_finding(
+                    "P1",
+                    "USABLE_BLESSING_UNFILLED",
+                    uf_msg,
+                    hero=uf_hero,
+                    hero_zh=uf_zh,
+                    details={
+                        "constellation": str(uf.get("constellation") or ""),
+                        "combat_role": str(uf.get("combat_role") or ""),
+                        "reason": str(uf.get("reason") or "NO_VALID_COMBAT_SET"),
+                    },
+                )
+            )
+
+    pure_mule_tokens = _build_protected_tokens(mule_raw_list, [], zh_map=zh_map)
+    allow_222_tokens = _build_protected_tokens(allow_222_raw_list, [], zh_map=zh_map)
+    hd_profiles_c15 = _extract_herodata_profiles(effective_herodata)
+    combat_set_audit: dict[str, Any] = {
+        "checked_heroes": 0,
+        "pure_mule_exempt_count": 0,
+        "set_violations": [],
+        "role_inversions": [],
+        "usable_blessing_unfilled": usable_blessing_unfilled,
+    }
+
+    for ph in plan_heroes:
+        pkey = _norm_token(ph.get("id") or ph.get("name"))
+        peq = plan_eq_by_hero.get(pkey, {})
+        if len(peq) < 6:
+            continue
+        hname = str(ph.get("name") or "")
+        pzh = hero_zh_by_key.get(pkey, hname)
+        if _is_hero_in_tokens(ph, pzh, pure_mule_tokens):
+            combat_set_audit["pure_mule_exempt_count"] += 1
+            continue
+        combat_set_audit["checked_heroes"] += 1
+        prat = _lookup_hero_entry(ph, rat_map) or {}
+
+        # (a) 套装完整性检查（P0）
+        set_info = analyze_equipment_sets(peq)
+        hero_allow_222 = eff_allow_222 or _is_hero_in_tokens(ph, pzh, allow_222_tokens)
+        in_blessing = pkey in blessing_hero_tokens or _norm_token(hname) in blessing_hero_tokens
+        hero_req_42 = eff_require_42 or bool(prat.get("require_4_plus_2")) or (blessing_require_42 and in_blessing)
+        if not is_valid_combat_set(set_info, require_4_plus_2=hero_req_42, allow_222=hero_allow_222):
+            active_zh = _compute_active_sets(peq, rules=rules)
+            active_desc = " + ".join(active_zh) if active_zh else "无激活套装（纯散件）"
+            req_desc = "完整 4+2 套装" if hero_req_42 else "至少 1 套 4 件套"
+            if hero_allow_222:
+                req_desc += " 或 2+2+2"
+            msg = (
+                f"实用角色 {pzh}({hname}) 穿戴 6 件但未激活合法实战套装"
+                f"（当前：{set_info['set_pattern']} / {active_desc}；要求：{req_desc}；"
+                "纯仓管挂件须显式列入 pure_mule_heroes）"
+            )
+            p0.append(
+                _make_finding(
+                    "P0",
+                    "USABLE_HERO_BROKEN_SET",
+                    msg,
+                    hero=hname,
+                    hero_zh=pzh,
+                    details={
+                        "set_pattern": set_info["set_pattern"],
+                        "active_sets": active_zh,
+                        "set_counts": set_info["counts"],
+                        "require_4_plus_2": hero_req_42,
+                        "allow_222": hero_allow_222,
+                    },
+                )
+            )
+            combat_set_audit["set_violations"].append(
+                {
+                    "hero": hname,
+                    "hero_zh": pzh,
+                    "set_pattern": set_info["set_pattern"],
+                    "active_sets": active_zh,
+                    "message": msg,
+                }
+            )
+
+        # (b) 基础定位自洽守卫（P1）
+        extra_role = blessing_slot_combat_roles.get(_norm_token(hname), "")
+        combat_role = _resolve_combat_role(ph, pzh, prat, hd_profiles_c15, extra_role=extra_role)
+        if combat_role:
+            boots_it = peq.get("Boots") or {}
+            boots_exempt = _is_slot_exempt(
+                ph, pzh, "Boots", str(boots_it.get("id") or ""), exempt_all, exempt_slots, exempt_item_ids
+            )
+            coherence = check_role_stat_coherence(peq, combat_role, boots_exempt=boots_exempt)
+            if not coherence["ok"]:
+                reason_txt = "；".join(coherence["reasons"])
+                msg = (
+                    f"实用角色定位倒挂（{combat_role}）：{pzh}({hname}) {reason_txt}"
+                    f"（装备总计：+{coherence['atk_pct']:.0f}% 攻 / +{coherence['hp_pct']:.0f}% 血 / +{coherence['def_pct']:.0f}% 防）"
+                )
+                p1.append(
+                    _make_finding(
+                        "P1",
+                        "ROLE_STAT_INVERSION",
+                        msg,
+                        hero=hname,
+                        hero_zh=pzh,
+                        details={
+                            "combat_role": combat_role,
+                            "atk_pct": coherence["atk_pct"],
+                            "hp_pct": coherence["hp_pct"],
+                            "def_pct": coherence["def_pct"],
+                            "offending_right_mains": coherence["offending_right_mains"],
+                            "atk_hp_inverted": coherence["atk_hp_inverted"],
+                        },
+                    )
+                )
+                combat_set_audit["role_inversions"].append(
+                    {
+                        "hero": hname,
+                        "hero_zh": pzh,
+                        "combat_role": combat_role,
+                        "atk_pct": coherence["atk_pct"],
+                        "hp_pct": coherence["hp_pct"],
+                        "offending_right_mains": coherence["offending_right_mains"],
+                        "message": msg,
+                    }
+                )
+
     is_ok = len(p0) == 0 and len(p1) == 0
     return {
         "ok": is_ok,
@@ -2600,7 +3086,7 @@ def audit_regear_plan(
         "p0_count": len(p0),
         "p1_count": len(p1),
         "p2_count": len(p2),
-        "checks_executed": 14,
+        "checks_executed": 15,
         "p0": p0,
         "p1": p1,
         "p2": p2,
@@ -2617,6 +3103,7 @@ def audit_regear_plan(
             "mod_gem_blocked": mod_filtered["blocked"],
             "constellation_audit": constellation_audit,
             "blessing_audit": blessing_audit,
+            "combat_set_audit": combat_set_audit,
         },
     }
 
@@ -2642,6 +3129,10 @@ def build_regear_report_data(
     blessing_data: dict[str, Any] | None = None,
     exempt_heroes: Iterable[str] | dict[str, Any] | None = None,
     mechanic_rules: dict[str, Any] | None = None,
+    pure_mule_heroes: Iterable[str] | None = None,
+    allow_222: bool = False,
+    allow_222_heroes: Iterable[str] | None = None,
+    require_4_plus_2: bool = False,
 ) -> dict[str, Any]:
     """构建全员配装审核报告结构化数据（供 HTML 渲染与 JSON 归档复用）。"""
     audit = audit_regear_plan(
@@ -2663,6 +3154,10 @@ def build_regear_report_data(
         blessing_data=blessing_data,
         exempt_heroes=exempt_heroes,
         mechanic_rules=mechanic_rules,
+        pure_mule_heroes=pure_mule_heroes,
+        allow_222=allow_222,
+        allow_222_heroes=allow_222_heroes,
+        require_4_plus_2=require_4_plus_2,
     )
     _, zh_map = ge.load_fribbels_meta(fribbels_dir)
     rat_map, rat_waves, _, extra_pve = _normalize_rationales(rationales)
@@ -2821,6 +3316,13 @@ def build_regear_report_data(
     if isinstance(rationales, dict) and not title.strip() and str(rationales.get("title") or "").strip():
         resolved_title = str(rationales["title"]).strip()
 
+    combat_set_audit = stats.get("combat_set_audit") or {
+        "checked_heroes": 0,
+        "pure_mule_exempt_count": 0,
+        "set_violations": [],
+        "role_inversions": [],
+        "usable_blessing_unfilled": [],
+    }
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
         "title": resolved_title,
@@ -2836,7 +3338,7 @@ def build_regear_report_data(
             "p2_count": len(audit["p2"]),
             "audit_ok": audit["ok"],
             "verdict": audit["verdict"],
-            "checks_executed": audit.get("checks_executed", 14),
+            "checks_executed": audit.get("checks_executed", 15),
             "pve_protected_count": stats["pve_protected_count"],
             "pve_protected_intact": pve_intact,
             "global_zero_conflicts": stats["global_conflict_count"] == 0,
@@ -2844,6 +3346,11 @@ def build_regear_report_data(
             "unused_godroll_count": stats["unused_godroll_count"],
             "mod_gem_approved_count": len(stats["mod_gem_approved"]),
             "mod_gem_blocked_count": len(stats["mod_gem_blocked"]),
+            "check15_checked_heroes": combat_set_audit.get("checked_heroes", 0),
+            "check15_pure_mule_exempt_count": combat_set_audit.get("pure_mule_exempt_count", 0),
+            "check15_set_violation_count": len(combat_set_audit.get("set_violations") or ()),
+            "check15_role_inversion_count": len(combat_set_audit.get("role_inversions") or ()),
+            "check15_usable_unfilled_count": len(combat_set_audit.get("usable_blessing_unfilled") or ()),
         },
         "audit": {
             "ok": audit["ok"],
@@ -2851,11 +3358,12 @@ def build_regear_report_data(
             "p0_count": len(audit["p0"]),
             "p1_count": len(audit["p1"]),
             "p2_count": len(audit["p2"]),
-            "checks_executed": audit.get("checks_executed", 14),
+            "checks_executed": audit.get("checks_executed", 15),
             "p0": audit["p0"],
             "p1": audit["p1"],
             "p2": audit["p2"],
         },
+        "combat_set_audit": combat_set_audit,
         "waves": waves_list,
         "heroes": hero_cards,
         "unused_godrolls": stats["unused_godrolls"],
@@ -3248,8 +3756,61 @@ def _render_findings_html(audit: dict[str, Any]) -> str:
             msg = html.escape(str(fd.get("message") or ""), quote=True)
             items.append(f'<div class="rg-finding {cls}"><strong>[{label} · {code}]</strong> {msg}</div>')
     if not items:
-        return '<div class="rg-finding">全部 14 项确定性机械硬门禁均零告警（verdict=PASS，P0=0 / P1=0 / P2=0）。</div>'
+        return '<div class="rg-finding">全部 15 项确定性机械硬门禁均零告警（verdict=PASS，P0=0 / P1=0 / P2=0）。</div>'
     return "\n".join(items)
+
+
+def _render_check15_html(combat_set_audit: dict[str, Any] | None) -> str:
+    ca = combat_set_audit or {}
+    checked = int(ca.get("checked_heroes") or 0)
+    exempt = int(ca.get("pure_mule_exempt_count") or 0)
+    set_viols = list(ca.get("set_violations") or ())
+    role_invs = list(ca.get("role_inversions") or ())
+    unfilled = list(ca.get("usable_blessing_unfilled") or ())
+    header = (
+        f'<p class="rg-sub">Check #15 实用角色禁无套装散件与定位自洽守卫：'
+        f'已核验 <strong>{checked}</strong> 名 6 件实用角色，纯仓管白名单豁免 <strong>{exempt}</strong> 名，'
+        f'散件违例 <strong>{len(set_viols)}</strong>，定位倒挂 <strong>{len(role_invs)}</strong>，'
+        f'实用祝福未凑出 4+2 <strong>{len(unfilled)}</strong>。</p>'
+    )
+    rows: list[str] = []
+    for item in set_viols:
+        sets_txt = " + ".join(item.get("active_sets") or ()) or "无激活套装"
+        rows.append(
+            "<tr>"
+            f"<td><strong>{html.escape(str(item.get('hero_zh') or item.get('hero') or ''), quote=True)}</strong></td>"
+            '<td><span class="rg-badge rg-err">P0 套装不完整</span></td>'
+            f"<td class=\"rg-mono\">{html.escape(str(item.get('set_pattern') or ''), quote=True)} ({html.escape(sets_txt, quote=True)})</td>"
+            f"<td>{html.escape(str(item.get('message') or ''), quote=True)}</td>"
+            "</tr>"
+        )
+    for item in role_invs:
+        stat_txt = f"角色={item.get('combat_role', '')} | +{item.get('atk_pct', 0):.0f}%攻 / +{item.get('hp_pct', 0):.0f}%血"
+        rows.append(
+            "<tr>"
+            f"<td><strong>{html.escape(str(item.get('hero_zh') or item.get('hero') or ''), quote=True)}</strong></td>"
+            '<td><span class="rg-badge rg-warn">P1 定位倒挂</span></td>'
+            f"<td class=\"rg-mono\">{html.escape(stat_txt, quote=True)}</td>"
+            f"<td>{html.escape(str(item.get('message') or ''), quote=True)}</td>"
+            "</tr>"
+        )
+    for item in unfilled:
+        rows.append(
+            "<tr>"
+            f"<td><strong>{html.escape(str(item.get('hero_zh') or item.get('hero') or ''), quote=True)}</strong></td>"
+            '<td><span class="rg-badge rg-warn">P1 未静默降级</span></td>'
+            f"<td class=\"rg-mono\">{html.escape(str(item.get('constellation') or '-'), quote=True)}</td>"
+            f"<td>{html.escape(str(item.get('message') or ''), quote=True)}</td>"
+            "</tr>"
+        )
+    if not rows:
+        return header
+    return (
+        header
+        + '<div class="rg-table-wrap"><table class="rg-tbl"><thead><tr>'
+        + "<th>受影响角色</th><th>门禁分类</th><th>现状指标</th><th>明细说明</th>"
+        + f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+    )
 
 
 def _render_mod_gems_html(mod_gems: dict[str, list[dict[str, Any]]]) -> str:
@@ -3345,6 +3906,16 @@ def render_regear_html(report_data: dict[str, Any], *, title: str = "") -> str:
         if summary.get("pve_protected_intact", False)
         else '<span class="rg-badge rg-err">PvE 保护被触碰</span>'
     )
+    c15_total_issues = (
+        int(summary.get("check15_set_violation_count") or 0)
+        + int(summary.get("check15_role_inversion_count") or 0)
+        + int(summary.get("check15_usable_unfilled_count") or 0)
+    )
+    c15_badge = (
+        '<span class="rg-badge rg-ok">Check #15 实用套装/定位 PASS</span>'
+        if c15_total_issues == 0
+        else f'<span class="rg-badge rg-err">Check #15 实用套装/定位告警 {c15_total_issues} 项</span>'
+    )
 
     tabs_html_parts: list[str] = []
     for idx, w in enumerate(report_data.get("waves") or ()):
@@ -3396,6 +3967,7 @@ def render_regear_html(report_data: dict[str, Any], *, title: str = "") -> str:
         f"        {gate_badge}\n"
         f"        {conflict_badge}\n"
         f"        {pve_badge}\n"
+        f"        {c15_badge}\n"
         '        <span class="rg-badge">Step 6 变换石后置</span>\n'
         "      </div>\n"
         "    </div>\n"
@@ -3417,7 +3989,8 @@ def render_regear_html(report_data: dict[str, Any], *, title: str = "") -> str:
         f'    <div class="rg-kpi"><div class="rg-kpi-label">拦截错配变换石</div><div class="rg-kpi-val">{blk_cnt}</div></div>\n'
         "  </section>\n"
         '  <section class="rg-panel">\n'
-        "    <h2>14 项确定性机械预审摘要（P0/P1 必收敛并经独立只读子代理复审通过）</h2>\n"
+        "    <h2>15 项确定性机械预审摘要（P0/P1 必收敛并经独立只读子代理复审通过）</h2>\n"
+        f"    {_render_check15_html(report_data.get('combat_set_audit'))}\n"
         f"    {_render_findings_html(audit)}\n"
         "  </section>\n"
         '  <section class="rg-controls">\n'
@@ -3484,7 +4057,7 @@ def _write_text_file(path: str, content: str) -> str:
 
 
 def run_regear_report(args: Any) -> int:
-    """e7_cli.py regear-report CLI 入口（支持 14 项确定性硬门禁与 --strict-exit）。"""
+    """e7_cli.py regear-report CLI 入口（支持 15 项确定性硬门禁与 --strict-exit）。"""
     ge._ensure_utf8_stdout()
     base_path = str(getattr(args, "base", "") or os.environ.get("E7_EXPORT_JSON", "")).strip()
     plan_path = str(getattr(args, "plan", "") or "").strip()
@@ -3504,6 +4077,9 @@ def run_regear_report(args: Any) -> int:
         protected_item_ids = _parse_list_or_json_arg(getattr(args, "protected_item_ids", ""), "protected-item-ids")
         pure_bag_heroes = _parse_list_or_json_arg(getattr(args, "pure_bag_heroes", ""), "pure-bag-heroes")
         pure_bag_max_gs = _safe_float(getattr(args, "pure_bag_max_gs", DEFAULT_PURE_BAG_MAX_GS), DEFAULT_PURE_BAG_MAX_GS)
+        pure_mule_heroes = _parse_list_or_json_arg(getattr(args, "pure_mule_heroes", ""), "pure-mule-heroes")
+        allow_222 = bool(getattr(args, "allow_222", False))
+        require_4_plus_2 = bool(getattr(args, "require_4_plus_2", False))
         const_path = str(getattr(args, "constellations_json", "") or "").strip()
         constellations_data = _load_json_file(const_path, "constellations") if const_path else None
         hd_path = str(getattr(args, "herodata", "") or "").strip()
@@ -3534,6 +4110,9 @@ def run_regear_report(args: Any) -> int:
         herodata=herodata,
         blessing_data=blessing_data,
         exempt_heroes=exempt_heroes,
+        pure_mule_heroes=pure_mule_heroes,
+        allow_222=allow_222,
+        require_4_plus_2=require_4_plus_2,
     )
 
     out_audit_path = str(getattr(args, "out_audit_json", "") or "").strip()
@@ -3541,7 +4120,15 @@ def run_regear_report(args: Any) -> int:
     if out_audit_path:
         written_audit = _write_text_file(
             out_audit_path,
-            json.dumps(report_data["audit"] | {"summary": report_data["summary"]}, ensure_ascii=False, indent=2),
+            json.dumps(
+                report_data["audit"]
+                | {
+                    "summary": report_data["summary"],
+                    "combat_set_audit": report_data.get("combat_set_audit"),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
         )
 
     out_html_path = str(getattr(args, "out_html", "") or "").strip()
@@ -3559,6 +4146,7 @@ def run_regear_report(args: Any) -> int:
         "p1_count": report_data["audit"]["p1_count"],
         "p2_count": report_data["audit"]["p2_count"],
         "summary": report_data["summary"],
+        "combat_set_audit": report_data.get("combat_set_audit"),
         "out_html": written_html,
         "html_bytes": html_bytes,
         "out_audit_json": written_audit,
@@ -3568,13 +4156,22 @@ def run_regear_report(args: Any) -> int:
     else:
         s = report_data["summary"]
         print(
-            f"[regear-report] 14项机械预审={s['verdict']} | "
+            f"[regear-report] 15项机械预审={s['verdict']} | "
             f"换装角色={s['changed_heroes']}/{s['total_heroes']} | "
             f"换件={s['total_slot_changes']} | "
             f"P0={s['p0_count']} P1={s['p1_count']} P2={s['p2_count']} | "
+            f"Check#15(散件/倒挂/未填)={s['check15_set_violation_count']}/"
+            f"{s['check15_role_inversion_count']}/{s['check15_usable_unfilled_count']} | "
             f"闲置极品={s['unused_godroll_count']} | "
             f"变换石={s['mod_gem_approved_count']}合格/{s['mod_gem_blocked_count']}拦截"
         )
+        ca = report_data.get("combat_set_audit") or {}
+        for item in ca.get("set_violations") or ():
+            print(f"  [Check#15 P0 散件] {item.get('message', '')}")
+        for item in ca.get("role_inversions") or ():
+            print(f"  [Check#15 P1 倒挂] {item.get('message', '')}")
+        for item in ca.get("usable_blessing_unfilled") or ():
+            print(f"  [Check#15 P1 未填] {item.get('message', '')}")
         if written_audit:
             print(f"审计 JSON：{written_audit}")
         if written_html:

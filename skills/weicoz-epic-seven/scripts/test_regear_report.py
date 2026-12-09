@@ -1000,6 +1000,254 @@ class TestRegearReportAudit(unittest.TestCase):
         self.assertIn("实屏核验", warn_findings[0]["message"])
         self.assertEqual(res_fail["stats"]["blessing_audit"]["unverified_constraint_count"], 1)
 
+    def test_check15_usable_hero_broken_set_role_inversion_and_pure_mule_whitelist(self) -> None:
+        def _build_6(
+            prefix: str,
+            sets_by_slot: dict[str, str],
+            *,
+            mains_by_slot: dict[str, tuple[str, int]] | None = None,
+            subs: list[dict] | None = None,
+        ) -> dict[str, dict]:
+            default_mains = {
+                "Weapon": ("Attack", 525),
+                "Helmet": ("Health", 2835),
+                "Armor": ("Defense", 310),
+                "Necklace": ("HealthPercent", 65),
+                "Ring": ("HealthPercent", 65),
+                "Boots": ("Speed", 45),
+            }
+            mains = {**default_mains, **(mains_by_slot or {})}
+            use_subs = subs or [
+                {"type": "HealthPercent", "value": 12, "rolls": 2},
+                {"type": "DefensePercent", "value": 10, "rolls": 2},
+                {"type": "Speed", "value": 8, "rolls": 2},
+                {"type": "EffectResistancePercent", "value": 8, "rolls": 1},
+            ]
+            return {
+                slot: _make_item(
+                    f"{prefix}-{slot}",
+                    gear=slot,
+                    set_name=sets_by_slot[slot],
+                    main_type=mains[slot][0],
+                    main_val=mains[slot][1],
+                    substats=use_subs,
+                )
+                for slot in ("Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots")
+            }
+
+        sets_42 = {
+            "Weapon": "SpeedSet",
+            "Helmet": "SpeedSet",
+            "Armor": "SpeedSet",
+            "Necklace": "HealthSet",
+            "Ring": "HealthSet",
+            "Boots": "SpeedSet",
+        }
+        sets_0 = {
+            "Weapon": "SpeedSet",
+            "Helmet": "CounterSet",
+            "Armor": "DestructionSet",
+            "Necklace": "HealthSet",
+            "Ring": "ResistSet",
+            "Boots": "HitSet",
+        }
+        sets_scattered_2 = {
+            "Weapon": "HealthSet",
+            "Helmet": "HealthSet",
+            "Armor": "CounterSet",
+            "Necklace": "DestructionSet",
+            "Ring": "ResistSet",
+            "Boots": "HitSet",
+        }
+        sets_222 = {
+            "Weapon": "HealthSet",
+            "Helmet": "HealthSet",
+            "Armor": "DefenseSet",
+            "Necklace": "DefenseSet",
+            "Ring": "ResistSet",
+            "Boots": "ResistSet",
+        }
+
+        # 1) 0 套装散件 + 零散 2 件套 + HP 坦克高攻低血倒挂（复现克劳乌 +157% 攻 / +61% 血反例）
+        eq_broken_0 = _build_6("choux-0set", sets_0)
+        eq_broken_2 = _build_6("destina-2only", sets_scattered_2)
+        eq_krau_inverted = _build_6(
+            "krau-bad",
+            sets_42,
+            mains_by_slot={
+                "Necklace": ("AttackPercent", 65),
+                "Ring": ("AttackPercent", 65),
+                "Boots": ("Speed", 45),
+            },
+            subs=[
+                {"type": "AttackPercent", "value": 5, "rolls": 1},
+                {"type": "HealthPercent", "value": 10, "rolls": 2},
+                {"type": "Speed", "value": 8, "rolls": 2},
+                {"type": "DefensePercent", "value": 8, "rolls": 1},
+            ],
+        )
+        eq_mule_scrap = _build_6("mule-scrap", sets_0)
+        eq_valid_bruiser = _build_6(
+            "alencia-ok",
+            sets_42,
+            mains_by_slot={
+                "Necklace": ("CriticalHitDamagePercent", 70),
+                "Ring": ("HealthPercent", 65),
+                "Boots": ("Speed", 45),
+            },
+            subs=[
+                {"type": "HealthPercent", "value": 14, "rolls": 2},
+                {"type": "CriticalHitChancePercent", "value": 12, "rolls": 2},
+                {"type": "Speed", "value": 8, "rolls": 2},
+                {"type": "DefensePercent", "value": 10, "rolls": 2},
+            ],
+        )
+        all_bad_items = (
+            list(eq_broken_0.values())
+            + list(eq_broken_2.values())
+            + list(eq_krau_inverted.values())
+            + list(eq_mule_scrap.values())
+            + list(eq_valid_bruiser.values())
+        )
+        plan_bad = {
+            "heroes": [
+                _make_hero("h-choux", "Choux", eq_broken_0, cr=100),
+                _make_hero("h-dest", "Destina", eq_broken_2, cr=15, res=140),
+                _make_hero("h-krau", "Krau", eq_krau_inverted, cr=15, atk=3200, hp=15000),
+                _make_hero("h-mule", "ToolMule3Star", eq_mule_scrap, cr=15),
+                _make_hero("h-alen", "Alencia", eq_valid_bruiser, cr=100, hp=21000),
+            ],
+            "items": all_bad_items,
+        }
+        rationales = {
+            "Krau": {"role": "hp_tank"},
+            "Alencia": {"role": "hp_bruiser"},
+        }
+        res_bad = rr.audit_regear_plan(
+            plan_bad,
+            plan_bad,
+            rationales=rationales,
+            pve_protected=[],
+            pure_mule_heroes=["ToolMule3Star"],
+        )
+        self.assertEqual(res_bad["checks_executed"], 15)
+        self.assertEqual(res_bad["verdict"], "NEEDS_FIX")
+        p0_pairs = {(f["hero"], f["code"]) for f in res_bad["p0"]}
+        p1_pairs = {(f["hero"], f["code"]) for f in res_bad["p1"]}
+        # 无 4 件套散件实用角色一律报 P0；显式 pure_mule_heroes 放行；合法 4+2 HP 斗士放行
+        self.assertIn(("Choux", "USABLE_HERO_BROKEN_SET"), p0_pairs)
+        self.assertIn(("Destina", "USABLE_HERO_BROKEN_SET"), p0_pairs)
+        self.assertNotIn(("ToolMule3Star", "USABLE_HERO_BROKEN_SET"), p0_pairs)
+        self.assertNotIn(("Krau", "USABLE_HERO_BROKEN_SET"), p0_pairs)
+        self.assertNotIn(("Alencia", "USABLE_HERO_BROKEN_SET"), p0_pairs)
+        # Krau 虽有 4+2 套装，但 +160% 攻 / +60% 血且右三穿攻击%主属 -> 报 P1 ROLE_STAT_INVERSION
+        self.assertIn(("Krau", "ROLE_STAT_INVERSION"), p1_pairs)
+        self.assertNotIn(("Alencia", "ROLE_STAT_INVERSION"), p1_pairs)
+        krau_inv = [f for f in res_bad["p1"] if f["hero"] == "Krau" and f["code"] == "ROLE_STAT_INVERSION"][0]
+        self.assertTrue(krau_inv["details"]["atk_hp_inverted"])
+        self.assertGreaterEqual(krau_inv["details"]["atk_pct"], 150.0)
+        self.assertLessEqual(krau_inv["details"]["hp_pct"], 65.0)
+        self.assertEqual(res_bad["stats"]["combat_set_audit"]["pure_mule_exempt_count"], 1)
+
+        # 2) 合法 4+2 实战装 + 显式 pure_mule_heroes 全 PASS；2+2+2 默认拦 P0、allow_222=True 放行
+        eq_krau_ok = _build_6("krau-ok", sets_42)
+        eq_222 = _build_6("roana-222", sets_222)
+        plan_222 = {
+            "heroes": [
+                _make_hero("h-krau", "Krau", eq_krau_ok, cr=15, hp=25000),
+                _make_hero("h-roana", "Roana", eq_222, cr=15, hp=22000),
+                _make_hero("h-mule", "ToolMule3Star", eq_mule_scrap, cr=15),
+            ],
+            "items": list(eq_krau_ok.values()) + list(eq_222.values()) + list(eq_mule_scrap.values()),
+        }
+        res_222_block = rr.audit_regear_plan(
+            plan_222,
+            plan_222,
+            pve_protected=[],
+            pure_mule_heroes=["ToolMule3Star"],
+            allow_222=False,
+        )
+        self.assertIn(("Roana", "USABLE_HERO_BROKEN_SET"), {(f["hero"], f["code"]) for f in res_222_block["p0"]})
+        res_222_pass = rr.audit_regear_plan(
+            plan_222,
+            plan_222,
+            pve_protected=[],
+            pure_mule_heroes=["ToolMule3Star"],
+            allow_222=True,
+        )
+        self.assertEqual(res_222_pass["verdict"], "PASS", (res_222_pass["p0"], res_222_pass["p1"]))
+
+        # 3) HTML 报告与 CLI 文本输出清晰展示 Check #15 明细与新 CLI 参数
+        report_bad = rr.build_regear_report_data(
+            plan_bad,
+            plan_bad,
+            rationales=rationales,
+            pve_protected=[],
+            pure_mule_heroes=["ToolMule3Star"],
+        )
+        html_doc = rr.render_regear_html(report_bad, title="Check #15 审核报告")
+        self.assertIn("Check #15", html_doc)
+        self.assertIn("USABLE_HERO_BROKEN_SET", html_doc)
+        self.assertIn("ROLE_STAT_INVERSION", html_doc)
+        self.assertIn("克劳乌", html_doc)
+        self.assertIn("小泡芙", html_doc)
+        self.assertNotIn(":root", html_doc)
+        self.assertNotIn("100vh", html_doc)
+
+        ns = e7_cli.build_parser().parse_args(
+            [
+                "regear-report",
+                "--base",
+                "b.json",
+                "--plan",
+                "p.json",
+                "--pure-mule-heroes",
+                "ToolMule3Star",
+                "--allow-222",
+                "--require-4-plus-2",
+            ]
+        )
+        self.assertEqual(ns.pure_mule_heroes, "ToolMule3Star")
+        self.assertTrue(ns.allow_222)
+        self.assertTrue(ns.require_4_plus_2)
+
+        with tempfile.TemporaryDirectory() as td:
+            bp = os.path.join(td, "b.json")
+            pp = os.path.join(td, "p.json")
+            rp_file = os.path.join(td, "r.json")
+            with open(bp, "w", encoding="utf-8") as fh:
+                json.dump(plan_bad, fh, ensure_ascii=False)
+            with open(pp, "w", encoding="utf-8") as fh:
+                json.dump(plan_bad, fh, ensure_ascii=False)
+            with open(rp_file, "w", encoding="utf-8") as fh:
+                json.dump(rationales, fh, ensure_ascii=False)
+            cli_path = os.path.join(SCRIPT_DIR, "e7_cli.py")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    cli_path,
+                    "regear-report",
+                    "--base",
+                    bp,
+                    "--plan",
+                    pp,
+                    "--rationales",
+                    rp_file,
+                    "--pve-protected",
+                    "Sigret",
+                    "--pure-mule-heroes",
+                    "ToolMule3Star",
+                    "--strict-exit",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("15项机械预审=NEEDS_FIX", proc.stdout)
+            self.assertIn("Check#15", proc.stdout)
+            self.assertIn("克劳乌", proc.stdout)
+
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("regear_report.py", "test_regear_report.py"):
             path = os.path.join(SCRIPT_DIR, fname)

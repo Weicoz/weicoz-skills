@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.9.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.10.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -22,7 +22,7 @@
 │  e7_cli.py (本 Skill)     │ │  AutoEpicSeven (AES)     │ │  Fribbels Optimizer      │
 │  - capture (pktmon抓包)   │ │  - sync-aes 自动整理推送  │ │  - 原生 backend.jar 优化  │
 │  - analyze / eval / audit│ │  - 无人值守刷本/日常调度   │ │  - MCP 零冲突穿装/回滚    │
-│  - regear-report 14项审核│ │  - MCP: autoepicseven    │ │  - MCP: fribbels         │
+│  - regear-report 15项审核│ │  - MCP: autoepicseven    │ │  - MCP: fribbels         │
 │  - regear-plan 多波编排  │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 │  - equip 全自动零金换装  │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 │  - advent 降临编队/监控  │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
@@ -135,6 +135,9 @@
         - **Layer A 可复用原语**：大厅入场清弹窗、战斗→赛季→降临导航与难度切换（`hard/hell/epic_hell`）、宠物同行配置 `(88,639)->(482,616)` 与托管入口 `(224,679)`、3队×4选3 菱形槽位（12 槽几何不变量）与战力 OCR 增量守卫、属性+职业双筛选 0 翻页选人（先点 `all` 复位防反选）、黄色 `+` 防重选与误入详情页「传送英雄」自动 `keyevent 4` 自愈、跨队占位检测与先覆盖释放自动排程/指引、同队槽位互换、备战页 `(616,658)` 与战斗中 `? (1004,40)` 攻掠首领读取、战斗监控状态机（`CLEAR`/`FAILED`/`跳过`/阶段追踪/心跳血量）、零损耗安全撤退（暂停 `1240,40` → 放弃战斗 `639,274` → 结束 `748,460`）以及结算页离开 `(126,660)` / 下一个难度 `(1180,593)`；
         - **Layer B 声明式编队与执行**：支持 `--plan <json>` 或 `--team1/--team2/--team3` 与 `--diff`/`--navigate`/`--pet`/`--team-setup`/`--boss-guide`/`--battle`/`--retreat`；默认 `--dry-run` 严格 0 点击输出完整执行计划，显式 `--execute` 才执行实机点击；全链路硬守卫严禁自动消耗生命之叶或天空石购买/恢复行动力；
       - **补全 2026-12-09 实屏标定坐标模板**：在 `references/adb-ops-templates.md` 新增 §10「降临本（战斗→赛季→降临）3队×4选3编队、宠物托管与战斗监控实测坐标模板」与 5 项实屏防踩坑清单，并配套 `scripts/test_advent_runner.py` 全量离线单测。
+    - **实用角色实战套装优先铁律与 Check #15 机械硬门禁（v1.10.0）**：
+      - **Phase B 分层防散件改造（`scripts/regear_pipeline.py` + `references/regear-policy-template.json` schema `1.10`）**：根治 v3.1 实盘配装将兼任祝福槽的实用角色（小泡芙、岚、沛伊拉、戴丝蒂娜、克劳乌等）按纯 ES 散件衣架填充导致 20/24 无 4 件套或克劳乌歪成高攻低血的事故；默认所有未显式列入 `pure_mule_heroes`（且未声明 `mode: "mule"` / `allow_offset_scrap: true`）的祝福角色一律视为实用角色（`mode: "combat"`），由精确组合求解器 `_solve_blessing_combat_build` 在剩余二档 `+15` 池中寻找合法 `4+2` 实战套装（仅显式 `allow_222: true` 接受 `2+2+2`）并满足角色定位约束（生命坦克/斗士/精灵师禁右三攻击%主属及攻%畸高血%过低倒挂、高速启动手优先速度鞋），在合法候选中再最大化 ES/GS；若剩余池无法凑出合法实战套装，**严禁静默降级为散件**，必须显式记入 `usable_blessing_unfilled` 与告警；
+      - **新增 Check #15「实用角色禁无套装散件与定位自洽检查」（`scripts/regear_report.py` + `e7_cli.py`）**：保持 Check #1–#14 编号与语义 100% 兼容，升级至 15 项机械硬门禁；对 Phase A 与 Phase B 中所有已穿 6 件且未显式列入 `pure_mule_heroes` 的角色执行两项硬核验：(a) 套装完整性（P0 `USABLE_HERO_BROKEN_SET`，0 套装或仅零散 2 件套一律阻断）；(b) 基础定位自洽守卫（P1 `ROLE_STAT_INVERSION`，拦截 `hp_bruiser`/`hp_tank`/`soul_weaver` 穿攻击%右三或高攻低血倒挂及 `opener` 穿非速%鞋）；`e7_cli.py regear-report` 新增 `--pure-mule-heroes`/`--allow-222`/`--require-4-plus-2`，并在 CLI 摘要与交互式 HTML 报告中清晰呈现 Check #15 核验结果与受影响角色明细。
 
 ---
 
@@ -265,6 +268,9 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 7. **降临本自动化零自动买体力硬红线**
    - `e7_cli.py advent` 默认 `--dry-run` 严格 0 点击，显式 `--execute` 才操作实机；
    - 策略校验（`assert_no_auto_stamina_refill`）、开战前、战斗轮询与结算期全链路禁止自动消耗生命之叶（叶子）或天空石购买/恢复行动力，检测到行动力不足/买体力弹窗立即安全取消/关闭并中止（`STAMINA_EXHAUSTED_ABORT`）。
+8. **实用角色实战套装优先与禁散件衣架硬红线**
+   - 任何未显式列入 `pure_mule_heroes`（或 `mode: "mule"` / `allow_offset_scrap: true`）的角色均视为实用角色，Phase B 祝福填槽必须凑完整 `4+2` 实战套装（仅 `allow_222: true` 放行 `2+2+2`）并满足定位约束，凑不出时**严禁静默降级为散件**，必须显式记入 `usable_blessing_unfilled` 与告警；
+   - `regear-report` Check #15 对 Phase A/B 全部 6 件实用角色强制拦截无 4 件套散件（P0）与定位倒挂（P1）。
 
 ---
 

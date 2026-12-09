@@ -1,6 +1,6 @@
 {
   "_description": "weicoz-epic-seven 声明式多波次配装策略模板（零硬编码本机路径与个人账号；传给 e7_cli.py regear-plan --policy）",
-  "schema_version": "1.8",
+  "schema_version": "1.10",
   "title": "全员多波次配装透明审核方案",
   "exclude_storage": true,
   "forbid_autosave_overwrite": true,
@@ -20,6 +20,29 @@
   "protected_item_ids": [],
   "pure_bag_heroes": [],
   "pure_bag_max_gs": 68.0,
+  "pure_mule_heroes": [],
+  "usable_blessing_heroes": [
+    {
+      "name": "Krau",
+      "combat_role": "hp_tank",
+      "preferred_sets": [
+        "SpeedSet",
+        "HealthSet",
+        "ResistSet"
+      ]
+    },
+    {
+      "name": "Choux",
+      "combat_role": "hp_bruiser",
+      "preferred_sets": [
+        "CounterSet",
+        "SpeedSet",
+        "PenetrationSet"
+      ]
+    }
+  ],
+  "allow_222": false,
+  "require_4_plus_2": false,
   "exemptions": {
     "Harsetti": [
       "Boots"
@@ -159,7 +182,7 @@
     }
   },
   "blessing": {
-    "_note": "STOVE 官方公告 10773265 (2025-06-05) 与实证规则：实际仅 6 个祝福星座（5 属性 Boss 各 1 座 + 1 通用星座，每座 5 槽共 30 槽；通用星座可选跳过即 25 槽），噩梦仅需 2 级祝福 1600 分，祝福支持天空石重置（冷却 7 天）。启用前必须先实屏核对当季 6 座 30 槽的属性/职业/倍率图标后再填入 slots（未声明属性/职业将触发显式 WARN）。",
+    "_note": "STOVE 官方公告 10773265 (2025-06-05) 与 v1.10.0 实用角色实战套装优先铁律：6 座×5 槽=30 槽（通用星座可选跳过即 25 槽），噩梦仅需 2 级祝福 1600 分，天空石重置冷却 7 天；启用前必先实屏核对当季 30 槽属性/职业/倍率图标。未显式列入 pure_mule_heroes 且未标记 mode=mule/allow_offset_scrap=true 的祝福角色一律视为实用角色（mode=combat 默认），强制在剩余二档池凑完整 4+2 实战套装（仅 allow_222=true 才接受 2+2+2）并满足定位约束，凑不出时严禁静默降级为散件而记入 usable_blessing_unfilled。",
     "enabled": false,
     "expected_slots": 30,
     "skip_universal": false,
@@ -167,6 +190,9 @@
     "reset_cooldown_days": 7,
     "max_item_gs": 71.9,
     "max_item_spd": 15,
+    "allow_222": false,
+    "pure_mule_heroes": [],
+    "usable_blessing_heroes": [],
     "slots": [
       {
         "constellation": "Aries",
@@ -174,6 +200,9 @@
         "required_attribute": "fire",
         "required_role": "warrior",
         "multiplier": 2,
+        "mode": "combat",
+        "combat_role": "hp_bruiser",
+        "allow_offset_scrap": false,
         "hero": ""
       }
     ]

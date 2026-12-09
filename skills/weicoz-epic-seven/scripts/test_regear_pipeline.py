@@ -70,6 +70,50 @@ def _full_6(prefix: str, *, set_name: str = "SpeedSet", spd: int = 10, storage: 
     }
 
 
+def _full_42(
+    prefix: str,
+    *,
+    set4: str = "SpeedSet",
+    set2: str = "HealthSet",
+    spd: int = 10,
+    hp: int = 12,
+    atk: int = 0,
+    def_pct: int = 10,
+    res: int = 8,
+    main_by_slot: dict[str, tuple[str, int]] | None = None,
+    storage: bool = False,
+) -> dict[str, dict]:
+    defaults = {
+        "Weapon": ("Attack", 525),
+        "Helmet": ("Health", 2835),
+        "Armor": ("Defense", 310),
+        "Necklace": ("HealthPercent", 65),
+        "Ring": ("HealthPercent", 65),
+        "Boots": ("Speed", 45),
+    }
+    mains = {**defaults, **(main_by_slot or {})}
+    subs = [
+        {"type": "Speed", "value": spd, "rolls": 2},
+        {"type": "HealthPercent", "value": hp, "rolls": 2},
+        {"type": "DefensePercent", "value": def_pct, "rolls": 2},
+        {"type": "AttackPercent" if atk > 0 else "EffectResistancePercent", "value": atk if atk > 0 else res, "rolls": 1},
+    ]
+    out: dict[str, dict] = {}
+    for slot in ("Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots"):
+        sn = set4 if slot in ("Weapon", "Helmet", "Armor", "Boots") else set2
+        mt, mv = mains[slot]
+        out[slot] = _make_item(
+            f"{prefix}-{slot}",
+            gear=slot,
+            set_name=sn,
+            main_type=mt,
+            main_val=mv,
+            substats=subs,
+            storage=storage,
+        )
+    return out
+
+
 class TestRegearPipelineAndCaptureIntegrity(unittest.TestCase):
     def test_policy_template_valid_and_forbids_autosave_overwrite(self) -> None:
         tpl_path = os.path.join(os.path.dirname(SCRIPT_DIR), "references", "regear-policy-template.json")
@@ -89,13 +133,13 @@ class TestRegearPipelineAndCaptureIntegrity(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "FORBIDDEN_AUTOSAVE_OVERWRITE")
 
     def test_wave_orchestration_phase_b_blessing_and_14_gate_self_check(self) -> None:
-        eq_pve = _full_6("sigret", spd=10)
-        eq_w1_old = _full_6("landy-old", spd=8)
-        eq_w1_bag = _full_6("bag-fast", set_name="SpeedSet", spd=14)
-        eq_vault_god = _full_6("vault-god", set_name="SpeedSet", spd=22, storage=True)
-        eq_pen_bad = _full_6("pen-bad", set_name="PenetrationSet", spd=15)
-        eq_pure_bag = _full_6("pure-bag", set_name="HitSet", spd=7)
-        eq_bless = _full_6("bless-hanger", set_name="HealthSet", spd=9)
+        eq_pve = _full_42("sigret", set4="SpeedSet", set2="CriticalSet", spd=10)
+        eq_w1_old = _full_42("landy-old", set4="SpeedSet", set2="CriticalSet", spd=8)
+        eq_w1_bag = _full_42("bag-fast", set4="SpeedSet", set2="CriticalSet", spd=14)
+        eq_vault_god = _full_42("vault-god", set4="SpeedSet", set2="CriticalSet", spd=22, storage=True)
+        eq_pen_bad = _full_6("pen-bad", set_name="PenetrationSet", spd=11)
+        eq_pure_bag = _full_42("pure-bag", set4="SpeedSet", set2="HitSet", spd=12)
+        eq_bless = _full_42("bless-hanger", set4="CounterSet", set2="HealthSet", spd=9)
 
         all_items = (
             list(eq_pve.values())
@@ -254,10 +298,10 @@ class TestRegearPipelineAndCaptureIntegrity(unittest.TestCase):
         self.assertTrue(any("实屏核验" in w for w in warn_chk["warnings"]))
 
         # 2) Phase B 槽位级 constellation/required_attribute/required_role/multiplier(1或2) 自动选人填槽
-        eq_wave1 = _full_6("w1-straze", spd=12)
-        eq_high_es = _full_6("bag-high", set_name="SpeedSet", spd=14)
-        eq_mid_es = _full_6("bag-mid", set_name="HealthSet", spd=10)
-        eq_low_es = _full_6("bag-low", set_name="HitSet", spd=6)
+        eq_wave1 = _full_42("w1-straze", set4="SpeedSet", set2="CriticalSet", spd=12)
+        eq_high_es = _full_42("bag-high", set4="SpeedSet", set2="HealthSet", spd=14)
+        eq_mid_es = _full_42("bag-mid", set4="CounterSet", set2="ResistSet", spd=10)
+        eq_low_es = _full_42("bag-low", set4="DestructionSet", set2="HitSet", spd=6)
         all_items = (
             list(eq_wave1.values())
             + list(eq_high_es.values())
@@ -389,6 +433,276 @@ class TestRegearPipelineAndCaptureIntegrity(unittest.TestCase):
         self.assertEqual(len(unfilled_res["slots"]), 0)
         self.assertEqual(len(unfilled_res["unfilled_slots"]), 1)
         self.assertEqual(unfilled_res["unfilled_slots"][0]["reason"], "NO_ELIGIBLE_HERO")
+
+    def test_phase_b_usable_combat_4_plus_2_highest_es_and_role_constraints(self) -> None:
+        # 1) 策略校验拦截 usable_blessing_heroes 与 pure_mule_heroes 冲突及非法 mode
+        conflict_pol = {
+            "waves": [{"wave": 1, "heroes": [{"name": "Straze"}]}],
+            "usable_blessing_heroes": ["Krau"],
+            "pure_mule_heroes": ["Krau"],
+        }
+        chk_c = rp.validate_policy(conflict_pol)
+        self.assertFalse(chk_c["ok"])
+        self.assertTrue(any("分层冲突" in e for e in chk_c["errors"]))
+
+        bad_mode_pol = {
+            "waves": [{"wave": 1, "heroes": [{"name": "Straze"}]}],
+            "blessing": {
+                "enabled": True,
+                "expected_slots": 1,
+                "slots": [{"constellation": "Aries", "hero": "Krau", "mode": "invalid_mode"}],
+            },
+        }
+        chk_m = rp.validate_policy(bad_mode_pol)
+        self.assertFalse(chk_m["ok"])
+        self.assertTrue(any("mode" in e for e in chk_m["errors"]))
+
+        # 2) 实用祝福角色（HP 坦克 Krau + 启动手 Ran）：
+        #    - 池中有超高 ES 纯散件（6 种不同套装），以及两套合法 4+2（低分 Counter+Resist 与高分 Speed+Health）
+        #    - 池中还有高 ES 但主属为 AttackPercent 的右三陷阱件（Krau 必须拒穿）
+        scrap_sets = ("InjurySet", "RageSet", "RevengeSet", "UnitySet", "TorrentSet", "ImmunitySet")
+        scrap_high = {
+            slot: _make_item(
+                f"scrap-hi-{slot}",
+                gear=slot,
+                set_name=scrap_sets[idx],
+                main_type="HealthPercent" if slot in ("Necklace", "Ring") else ("Speed" if slot == "Boots" else "Attack"),
+                main_val=65 if slot in ("Necklace", "Ring") else (45 if slot == "Boots" else 525),
+                substats=[
+                    {"type": "Speed", "value": 14, "rolls": 3},
+                    {"type": "HealthPercent", "value": 18, "rolls": 2},
+                    {"type": "DefensePercent", "value": 14, "rolls": 2},
+                    {"type": "EffectResistancePercent", "value": 10, "rolls": 1},
+                ],
+            )
+            for idx, slot in enumerate(("Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots"))
+        }
+        eq_krau_atk_trap = _full_42(
+            "krau-atk-trap",
+            set4="SpeedSet",
+            set2="HealthSet",
+            spd=14,
+            hp=6,
+            atk=20,
+            main_by_slot={
+                "Necklace": ("AttackPercent", 65),
+                "Ring": ("AttackPercent", 65),
+                "Boots": ("AttackPercent", 65),
+            },
+        )
+        eq_42_high = _full_42("krau-42-hi", set4="SpeedSet", set2="HealthSet", spd=12, hp=16, def_pct=12)
+        eq_42_low = _full_42("krau-42-lo", set4="CounterSet", set2="ResistSet", spd=7, hp=10, def_pct=8)
+
+        # 启动手 Ran：非速度鞋 ES 略高，但速度鞋 4+2 应优先获选
+        eq_ran_non_spd = _full_42(
+            "ran-atk-boots",
+            set4="DestructionSet",
+            set2="HitSet",
+            spd=12,
+            hp=10,
+            atk=14,
+            main_by_slot={"Boots": ("AttackPercent", 65)},
+        )
+        eq_ran_spd_boot = _make_item(
+            "ran-spd-boots",
+            gear="Boots",
+            set_name="DestructionSet",
+            main_type="Speed",
+            main_val=45,
+            substats=[
+                {"type": "EffectivenessPercent", "value": 14, "rolls": 2},
+                {"type": "HealthPercent", "value": 10, "rolls": 2},
+                {"type": "DefensePercent", "value": 8, "rolls": 1},
+                {"type": "AttackPercent", "value": 10, "rolls": 1},
+            ],
+        )
+        eq_w1 = _full_42("w1-straze", set4="SpeedSet", set2="CriticalSet", spd=12)
+        all_items = (
+            list(eq_w1.values())
+            + list(scrap_high.values())
+            + list(eq_krau_atk_trap.values())
+            + list(eq_42_high.values())
+            + list(eq_42_low.values())
+            + list(eq_ran_non_spd.values())
+            + [eq_ran_spd_boot]
+        )
+        base_data = {
+            "heroes": [
+                {"id": "h-str", "name": "Straze", "atk": 4000, "hp": 11000, "def": 900, "spd": 220, "cr": 100, "cd": 280, "equipment": eq_w1},
+                {"id": "h-krau", "name": "Krau", "equipment": {}},
+                {"id": "h-ran", "name": "Ran", "equipment": {}},
+            ],
+            "items": all_items,
+        }
+        herodata = {
+            "Straze": {"attribute": "dark", "role": "warrior", "zodiac": "ram"},
+            "Krau": {"attribute": "ice", "role": "knight", "zodiac": "fish"},
+            "Ran": {"attribute": "ice", "role": "assassin", "zodiac": "ram"},
+        }
+        policy = {
+            "title": "实用祝福角色 4+2 与定位约束测试",
+            "exclude_storage": True,
+            "pve_protected": ["Sigret"],
+            "usable_blessing_heroes": [
+                {"name": "Krau", "combat_role": "hp_tank"},
+                {"name": "Ran", "combat_role": "opener"},
+            ],
+            "waves": [
+                {
+                    "wave": 1,
+                    "heroes": [{"name": "Straze", "tier": "T0", "role": "atk_dps", "prefer_original_if_untouched": True}],
+                }
+            ],
+            "blessing": {
+                "enabled": True,
+                "expected_slots": 2,
+                "max_item_gs": 71.9,
+                "max_item_spd": 15,
+                "slots": [
+                    {"constellation": "Pisces", "required_attribute": "ice", "required_role": "knight", "multiplier": 2, "hero": "Krau"},
+                    {"constellation": "Aries", "required_attribute": "ice", "required_role": "assassin", "multiplier": 1, "hero": "Ran"},
+                ],
+            },
+        }
+        res = rp.run_regear_pipeline(base_data, policy, raw_data=base_data, herodata=herodata, dry_run=False)
+        self.assertTrue(res["ok"], (res["audit"]["p0"], res["audit"]["p1"]))
+        self.assertEqual(res["verdict"], "PASS")
+        self.assertEqual(res["audit"]["checks_executed"], 15)
+
+        heroes_by_name = {h["name"]: h for h in res["plan_data"]["heroes"]}
+        krau_eq = heroes_by_name["Krau"]["equipment"]
+        krau_sets = rp.rr.analyze_equipment_sets(krau_eq)
+        self.assertTrue(krau_sets["is_4_plus_2"], krau_sets)
+        # Krau 选到了高分 Speed+Health 4+2 而非散件、非低分 Counter+Resist、非 ATK% 陷阱件
+        self.assertIn("SpeedSet", krau_sets["four_piece_sets"])
+        self.assertIn("HealthSet", krau_sets["two_piece_sets"])
+        for rslot in ("Necklace", "Ring", "Boots"):
+            self.assertNotEqual(krau_eq[rslot]["main"]["type"], "AttackPercent")
+
+        ran_eq = heroes_by_name["Ran"]["equipment"]
+        ran_sets = rp.rr.analyze_equipment_sets(ran_eq)
+        self.assertTrue(ran_sets["is_4_plus_2"], ran_sets)
+        self.assertEqual(ran_eq["Boots"]["main"]["type"], "Speed")
+
+    def test_phase_b_no_silent_degradation_and_explicit_pure_mule_and_allow_222(self) -> None:
+        # 构造无任何 4 件套的纯散件二档池
+        scrap_sets = ("HealthSet", "DefenseSet", "HitSet", "ResistSet", "UnitySet", "ImmunitySet")
+        scrap_items = [
+            _make_item(
+                f"scrap-{slot}",
+                gear=slot,
+                set_name=scrap_sets[idx],
+                main_type="HealthPercent" if slot in ("Necklace", "Ring") else ("Speed" if slot == "Boots" else "Attack"),
+                main_val=65 if slot in ("Necklace", "Ring") else (45 if slot == "Boots" else 525),
+                substats=[
+                    {"type": "Speed", "value": 10, "rolls": 2},
+                    {"type": "HealthPercent", "value": 14, "rolls": 2},
+                    {"type": "DefensePercent", "value": 12, "rolls": 2},
+                    {"type": "EffectResistancePercent", "value": 8, "rolls": 1},
+                ],
+            )
+            for idx, slot in enumerate(("Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots"))
+        ]
+        eq_w1 = _full_42("w1-str", set4="SpeedSet", set2="CriticalSet", spd=12)
+        base_data = {
+            "heroes": [
+                {"id": "h-str", "name": "Straze", "atk": 4000, "hp": 11000, "def": 900, "spd": 220, "cr": 100, "cd": 280, "equipment": eq_w1},
+                {"id": "h-choux", "name": "Choux", "equipment": {}},
+                {"id": "h-mule", "name": "ToolMule3Star", "equipment": {}},
+            ],
+            "items": list(eq_w1.values()) + scrap_items,
+        }
+        herodata = {
+            "Straze": {"attribute": "dark", "role": "warrior", "zodiac": "ram"},
+            "Choux": {"attribute": "ice", "role": "warrior", "zodiac": "bull"},
+            "ToolMule3Star": {"attribute": "fire", "role": "warrior", "zodiac": "ram"},
+        }
+
+        # 1) 实用角色 Choux 缺 4 件套：严禁静默塞散件，必须进 usable_blessing_unfilled 与告警
+        pol_unfilled = {
+            "exclude_storage": True,
+            "pve_protected": ["Sigret"],
+            "waves": [{"wave": 1, "heroes": [{"name": "Straze", "prefer_original_if_untouched": True}]}],
+            "blessing": {
+                "enabled": True,
+                "expected_slots": 1,
+                "slots": [
+                    {"constellation": "Taurus", "required_attribute": "ice", "required_role": "warrior", "hero": "Choux"}
+                ],
+            },
+        }
+        res_uf = rp.run_regear_pipeline(base_data, pol_unfilled, raw_data=base_data, herodata=herodata, dry_run=False)
+        self.assertFalse(res_uf["ok"])
+        choux_plan = {h["name"]: h for h in res_uf["plan_data"]["heroes"]}["Choux"]
+        self.assertEqual(len(choux_plan["equipment"]), 0)
+        self.assertEqual(len(res_uf["blessing"]["usable_blessing_unfilled"]), 1)
+        self.assertEqual(res_uf["blessing"]["usable_blessing_unfilled"][0]["hero"], "Choux")
+        self.assertEqual(res_uf["blessing"]["usable_blessing_unfilled"][0]["reason"], "NO_VALID_COMBAT_SET")
+        self.assertTrue(len(res_uf["blessing"]["warnings"]) >= 1)
+        self.assertIn("USABLE_BLESSING_UNFILLED", {f["code"] for f in res_uf["audit"]["p1"]})
+
+        # 2) 显式 pure_mule_heroes 白名单（ToolMule3Star）：允许使用纯高 ES 散件且 15 项门禁全 PASS
+        pol_mule = {
+            "exclude_storage": True,
+            "pve_protected": ["Sigret"],
+            "pure_mule_heroes": ["ToolMule3Star"],
+            "waves": [{"wave": 1, "heroes": [{"name": "Straze", "prefer_original_if_untouched": True}]}],
+            "blessing": {
+                "enabled": True,
+                "expected_slots": 1,
+                "slots": [
+                    {"constellation": "Aries", "required_attribute": "fire", "required_role": "warrior", "hero": "ToolMule3Star"}
+                ],
+            },
+        }
+        res_mule = rp.run_regear_pipeline(base_data, pol_mule, raw_data=base_data, herodata=herodata, dry_run=False)
+        self.assertTrue(res_mule["ok"], (res_mule["audit"]["p0"], res_mule["audit"]["p1"]))
+        self.assertEqual(res_mule["verdict"], "PASS")
+        mule_plan = {h["name"]: h for h in res_mule["plan_data"]["heroes"]}["ToolMule3Star"]
+        self.assertEqual(len(mule_plan["equipment"]), 6)
+        self.assertEqual(res_mule["blessing"]["slots"][0]["mode"], "mule")
+
+        # 3) 显式 allow_222=True 时接受合法三套 2 件套（2+2+2）
+        items_222 = [
+            _make_item(
+                f"s222-{slot}",
+                gear=slot,
+                set_name=("HealthSet" if idx < 2 else ("DefenseSet" if idx < 4 else "ResistSet")),
+                main_type="HealthPercent" if slot in ("Necklace", "Ring") else ("Speed" if slot == "Boots" else "Attack"),
+                main_val=65 if slot in ("Necklace", "Ring") else (45 if slot == "Boots" else 525),
+                substats=[
+                    {"type": "Speed", "value": 9, "rolls": 2},
+                    {"type": "HealthPercent", "value": 14, "rolls": 2},
+                    {"type": "DefensePercent", "value": 10, "rolls": 2},
+                    {"type": "EffectResistancePercent", "value": 8, "rolls": 1},
+                ],
+            )
+            for idx, slot in enumerate(("Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots"))
+        ]
+        base_222 = {
+            "heroes": [
+                {"id": "h-str", "name": "Straze", "atk": 4000, "hp": 11000, "def": 900, "spd": 220, "cr": 100, "cd": 280, "equipment": eq_w1},
+                {"id": "h-choux", "name": "Choux", "equipment": {}},
+            ],
+            "items": list(eq_w1.values()) + items_222,
+        }
+        pol_222 = {
+            "exclude_storage": True,
+            "pve_protected": ["Sigret"],
+            "allow_222": True,
+            "waves": [{"wave": 1, "heroes": [{"name": "Straze", "prefer_original_if_untouched": True}]}],
+            "blessing": {
+                "enabled": True,
+                "expected_slots": 1,
+                "allow_222": True,
+                "slots": [
+                    {"constellation": "Taurus", "required_attribute": "ice", "required_role": "warrior", "hero": "Choux"}
+                ],
+            },
+        }
+        res_222 = rp.run_regear_pipeline(base_222, pol_222, raw_data=base_222, herodata=herodata, dry_run=False)
+        self.assertTrue(res_222["ok"], (res_222["audit"]["p0"], res_222["audit"]["p1"]))
+        self.assertEqual(res_222["blessing"]["slots"][0]["set_pattern"], "2+2+2")
 
     def test_capture_pktmon_integrity_gates_and_cli_args(self) -> None:
         # 1) 0 英雄残包被 --min-heroes 拦截
