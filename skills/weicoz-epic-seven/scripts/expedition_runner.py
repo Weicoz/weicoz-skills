@@ -64,6 +64,7 @@ DEFAULT_MAX_UNAVAILABLE_RETRIES: int = 5
 PIXEL_ROW_LIT_MIN_MEAN: float = 22.0
 PIXEL_ROW_EMPTY_MAX_MEAN: float = 15.0
 PIXEL_MAP_GREEN_MIN_PX: int = 1000
+PIXEL_MAP_MIN_FRAME_MEAN: float = 75.0
 PIXEL_PREP_SLOT_BLUE_MIN_PX: int = 300
 PIXEL_LEAF_GREEN_HINT_MIN_PX: int = 200
 PIXEL_BATTLE_HP_GREEN_MIN_PX: int = 800
@@ -1597,11 +1598,11 @@ def classify_screen_pixels(
         state_hint = "BATTLE"
     elif (
         leaf_green >= PIXEL_LEAF_GREEN_HINT_MIN_PX
-        and map_green < PIXEL_MAP_GREEN_MIN_PX
+        and not (map_green >= PIXEL_MAP_GREEN_MIN_PX and frame_mean >= PIXEL_MAP_MIN_FRAME_MEAN)
         and slot_blue < PIXEL_PREP_SLOT_BLUE_MIN_PX
     ):
         state_hint = "STAMINA_POPUP"
-    elif map_green >= PIXEL_MAP_GREEN_MIN_PX:
+    elif map_green >= PIXEL_MAP_GREEN_MIN_PX and frame_mean >= PIXEL_MAP_MIN_FRAME_MEAN:
         state_hint = "MAP"
     elif slot_blue >= PIXEL_PREP_SLOT_BLUE_MIN_PX:
         state_hint = "PREP"
@@ -2620,8 +2621,17 @@ class ExpeditionRunner:
     # 页面识别与动态扫描原语
     # ------------------------------------------------------------------
 
+    def _has_settle_list_micro_hint(self) -> bool:
+        """13ms 微裁检查左下角 (65,642,195,678) 是否存在结算页特征「远征队列表」/「战斗结果」。"""
+        if self.driver is None or self._last_frame is None:
+            return False
+        txt = str(
+            self.driver.ocr_line(tuple(EXP_PIXEL_ROIS["settle_list_roi"]), img=self._last_frame) or ""
+        ).strip()
+        return ("远征队列表" in txt) or ("战斗结果" in txt)
+
     def _is_on_map_page_fast(self) -> bool:
-        """优先凭 0.57ms 像素特征判定远征主地图（命中他页排他像素直接返回 False，绝不回退陈旧 OCR）。"""
+        """优先凭 0.57ms 像素特征判定远征主地图（排除暗底结算页右下绿确认键碰撞与他页排他像素）。"""
         if self._last_frame is not None:
             px = classify_screen_pixels(self._last_frame, self.coords)
             self._last_pixel_info = px
@@ -2633,6 +2643,10 @@ class ExpeditionRunner:
             ):
                 return False
             if px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX:
+                if px["frame_mean"] < PIXEL_MAP_MIN_FRAME_MEAN:
+                    return False
+                if self._has_settle_list_micro_hint():
+                    return False
                 return True
         return self._is_on_map_page()
 
@@ -2641,8 +2655,12 @@ class ExpeditionRunner:
         if self._last_frame is not None:
             px = classify_screen_pixels(self._last_frame, self.coords)
             self._last_pixel_info = px
-            if (
+            is_bright_map = (
                 px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
+                and px["frame_mean"] >= PIXEL_MAP_MIN_FRAME_MEAN
+            )
+            if (
+                is_bright_map
                 or px["slot_blue"] >= PIXEL_PREP_SLOT_BLUE_MIN_PX
                 or px["hp_green"] >= PIXEL_BATTLE_HP_GREEN_MIN_PX
                 or px["leaf_green"] >= PIXEL_LEAF_GREEN_HINT_MIN_PX
@@ -3869,15 +3887,23 @@ class ExpeditionRunner:
         )
 
     def _exit_settlement(self, *, max_steps: int = 6) -> None:
-        """多步结算安全退回：优先 0.57ms 像素检测返回招募/地图页，若落回房间页自动退回招募页。"""
+        """多步结算安全退回：强校验真正离开结算页（绝不因结算右下绿确认键误判主地图提前返回）。"""
         for step in range(max_steps):
-            if self._is_on_recruit_page_fast() or self._is_on_map_page_fast():
+            still_settle_micro = self._has_settle_list_micro_hint()
+            if not still_settle_micro and (self._is_on_recruit_page_fast() or self._is_on_map_page_fast()):
                 return
-            if self._is_on_room_page() and not detect_settlement_state(self._last_boxes)["settled"]:
+            if (
+                not still_settle_micro
+                and self._is_on_room_page()
+                and not detect_settlement_state(self._last_boxes)["settled"]
+            ):
                 self._tap_and_wait_arrival(
                     tuple(self.coords["room"]["back_btn"]),
                     "settle_room_back_to_recruit",
-                    lambda: self._is_on_recruit_page_fast() or self._is_on_map_page_fast(),
+                    lambda: (
+                        not self._has_settle_list_micro_hint()
+                        and (self._is_on_recruit_page_fast() or self._is_on_map_page_fast())
+                    ),
                     fail_code="SETTLE_EXIT_TIMEOUT",
                     fail_message="结算后落回房间页，退回招募页超时",
                 )
@@ -3893,6 +3919,9 @@ class ExpeditionRunner:
             if action_box is not None:
                 tap_xy = (int(action_box["cx"]), int(action_box["cy"]))
                 tap_label = f"settle_exit_step_{step + 1}"
+            elif still_settle_micro:
+                tap_xy = tuple(self.coords["settle"]["list_btn"])
+                tap_label = f"settle_exit_step_{step + 1}"
             else:
                 tap_xy = tuple(self.coords["settle"]["center_tap"])
                 tap_label = f"settle_advance_center_{step + 1}"
@@ -3902,13 +3931,13 @@ class ExpeditionRunner:
             def _settle_advanced() -> bool:
                 px = self._last_pixel_info
                 if px.get("available"):
-                    if (
-                        px["active_tab"] is not None
-                        and px["map_green"] < PIXEL_MAP_GREEN_MIN_PX
-                    ) or (
+                    is_bright_map = (
                         px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
-                        and px["active_tab"] is None
-                    ):
+                        and px["frame_mean"] >= PIXEL_MAP_MIN_FRAME_MEAN
+                    )
+                    if px["active_tab"] is not None and not is_bright_map:
+                        return True
+                    if is_bright_map and px["active_tab"] is None and not self._has_settle_list_micro_hint():
                         return True
                 if self.driver is not None and self._last_frame is not None:
                     self._last_boxes = self.driver.ocr_boxes(self._last_frame)
@@ -3921,13 +3950,18 @@ class ExpeditionRunner:
 
             self._wait_until(_settle_advanced, max_polls=4, use_ocr=False)
 
-        if self._is_on_recruit_page_fast() or self._is_on_map_page_fast():
+        if not self._has_settle_list_micro_hint() and (
+            self._is_on_recruit_page_fast() or self._is_on_map_page_fast()
+        ):
             return
         if self._is_on_room_page():
             self._tap_and_wait_arrival(
                 tuple(self.coords["room"]["back_btn"]),
                 "settle_room_back_final",
-                lambda: self._is_on_recruit_page_fast() or self._is_on_map_page_fast(),
+                lambda: (
+                    not self._has_settle_list_micro_hint()
+                    and (self._is_on_recruit_page_fast() or self._is_on_map_page_fast())
+                ),
                 fail_code="SETTLE_EXIT_TIMEOUT",
                 fail_message="结算后从房间页退回招募页超时",
             )
@@ -3947,8 +3981,10 @@ class ExpeditionRunner:
             if px.get("available"):
                 if (
                     px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
+                    and px["frame_mean"] >= PIXEL_MAP_MIN_FRAME_MEAN
                     and px["active_tab"] is None
                     and px["leaf_green"] < PIXEL_LEAF_GREEN_HINT_MIN_PX
+                    and not self._has_settle_list_micro_hint()
                 ):
                     return True
                 if px["active_tab"] is not None:
@@ -3970,12 +4006,13 @@ class ExpeditionRunner:
         def _arrived_recruit() -> bool:
             px = self._last_pixel_info
             if px.get("available"):
-                if (
-                    px["active_tab"] is not None
-                    and px["map_green"] < PIXEL_MAP_GREEN_MIN_PX
-                ):
+                is_bright_map = (
+                    px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
+                    and px["frame_mean"] >= PIXEL_MAP_MIN_FRAME_MEAN
+                )
+                if px["active_tab"] is not None and not is_bright_map:
                     return True
-                if px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX:
+                if is_bright_map:
                     return False
             if self.driver is not None and self._last_frame is not None:
                 self._last_boxes = self.driver.ocr_boxes(self._last_frame)

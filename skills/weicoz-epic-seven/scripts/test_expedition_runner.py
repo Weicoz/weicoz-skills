@@ -2062,7 +2062,7 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
     @staticmethod
     def _make_pixel_frame(
         *,
-        bg: tuple[int, int, int] = (30, 32, 38),
+        bg: tuple[int, int, int] | None = None,
         map_green: bool = False,
         slot_blue_id: int | None = None,
         leaf_green: bool = False,
@@ -2071,7 +2071,8 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
         lit_rows: tuple[int, ...] = (),
         dark_rows: bool = False,
     ) -> Any:
-        frame = _blank_frame(fill=bg)
+        eff_bg = bg if bg is not None else ((115, 120, 125) if map_green else (30, 32, 38))
+        frame = _blank_frame(fill=eff_bg)
         if dark_rows:
             for y in er.EXP_RECRUIT_COORDS["row_ys"]:
                 _paint_rect(frame, er.build_recruit_row_lit_roi(int(y)), (0, 0, 0))
@@ -2715,6 +2716,67 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
         self.assertGreater(px["slot_blue"], 1000)
         self.assertGreater(px["leaf_green"], 800)
         self.assertEqual(px["state_hint"], "PREP")
+
+    def test_exit_settlement_dark_green_confirm_not_misread_as_map_clicks_list_btn(self) -> None:
+        # 还原实机结算页像素碰撞：暗遮罩背景 frame_mean ≈ 49.4，右下绿「确认」按钮 (1168,660) 落入 map_green_roi
+        # 产生 map_green > 5000，左下 (65,642,195,678) 含「远征队列表」；绝不得误判为主地图跳过点击 (129,660)
+        f_dark_settle = self._make_pixel_frame(bg=(48, 49, 51), map_green=True)
+        f_recruit_after = self._make_pixel_frame(active_tab="public", dark_rows=True)
+        px_settle = er.classify_screen_pixels(f_dark_settle)
+        self.assertGreater(px_settle["map_green"], 5000)
+        self.assertLess(px_settle["frame_mean"], 75.0)
+        self.assertNotEqual(px_settle["state_hint"], "MAP")
+
+        class DarkSettleExitDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.in_settle = True
+                self.ocr_box_calls = 0
+
+            def snap(self) -> Any:
+                return f_dark_settle if self.in_settle else f_recruit_after
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                _ = wait_s
+                self.taps.append((xy, label))
+                if abs(xy[0] - 129) <= 20 and abs(xy[1] - 660) <= 20:
+                    self.in_settle = False
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                self.ocr_box_calls += 1
+                return []
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = img
+                if self.in_settle and roi == tuple(er.EXP_PIXEL_ROIS["settle_list_roi"]):
+                    return "远征队列表"
+                return ""
+
+        drv = DarkSettleExitDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        runner._last_frame = f_dark_settle
+        runner._last_pixel_info = px_settle
+        runner._last_boxes = [
+            _box("Result", 640, 188),
+            _box("410,769", 640, 385),
+            _box("远征队列表", 129, 660),
+            _box("战斗结果", 1006, 660),
+            _box("确认", 1168, 660),
+        ]
+        self.assertFalse(runner._is_on_map_page_fast())
+
+        runner._exit_settlement()
+        self.assertEqual(drv.ocr_box_calls, 0)
+        self.assertEqual([pt for pt, _ in drv.taps], [(129, 660)])
+        self.assertTrue(runner._is_on_recruit_page_fast())
+        self.assertEqual(runner._last_pixel_info["active_tab"], "public")
 
 
 if __name__ == "__main__":
