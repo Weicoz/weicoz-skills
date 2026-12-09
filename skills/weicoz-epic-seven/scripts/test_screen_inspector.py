@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from typing import Any
+from unittest import mock
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -530,6 +531,304 @@ class TestBlessingSlotsAndCheck12Compatibility(unittest.TestCase):
         self.assertEqual(c0_slots[3]["raw_es"], 460)
         self.assertEqual(c0_slots[3]["expected_es"], 920)
         self.assertTrue(c0_slots[3]["verified"])
+
+
+def _make_distinct_icon_pattern(kind_id: int, size: int = 24) -> list[list[int]]:
+    """生成 11 种互不相关的高对比合成灰度图标模板（24x24），用于离线 ZNCC 确定性测试。"""
+    grid = [[30 for _ in range(size)] for _ in range(size)]
+    mid = size // 2
+    for y in range(2, size - 2):
+        for x in range(2, size - 2):
+            v = 30
+            if kind_id == 0:
+                if abs(x - mid) + abs(y - mid) <= 7:
+                    v = 235
+            elif kind_id == 1:
+                if abs(x - mid) <= 2 or abs(y - mid) <= 2:
+                    v = 230
+            elif kind_id == 2:
+                if y >= x - 2 and y <= x + 3:
+                    v = 240
+            elif kind_id == 3:
+                if (x + y) >= size - 3 and (x + y) <= size + 2:
+                    v = 240
+            elif kind_id == 4:
+                if (x - mid) ** 2 + (y - mid) ** 2 <= 64 and (x - mid) ** 2 + (y - mid) ** 2 >= 20:
+                    v = 235
+            elif kind_id == 5:
+                if y < mid and abs(x - mid) <= (y - 1):
+                    v = 235
+                elif y >= mid and abs(x - mid) <= 3:
+                    v = 190
+            elif kind_id == 6:
+                if (x // 4 + y // 4) % 2 == 0:
+                    v = 225
+            elif kind_id == 7:
+                if x in (4, 5, size - 6, size - 5) or y in (4, 5, size - 6, size - 5):
+                    v = 230
+            elif kind_id == 8:
+                if y % 4 in (0, 1):
+                    v = 220
+            elif kind_id == 9:
+                if x % 4 in (0, 1):
+                    v = 220
+            else:
+                if (x < mid and y < mid) or (x >= mid and y >= mid):
+                    v = 235
+            grid[y][x] = v
+    return grid
+
+
+def _paint_icon_into_bgr_frame(
+    frame: Any,
+    box: tuple[int, int, int, int],
+    gray_icon: list[list[int]],
+    *,
+    dx: int = 8,
+    dy: int = 8,
+) -> None:
+    x1, y1, _x2, _y2 = box
+    h = len(gray_icon)
+    w = len(gray_icon[0])
+    if hasattr(frame, "shape"):
+        for iy in range(h):
+            for ix in range(w):
+                val = gray_icon[iy][ix]
+                frame[y1 + dy + iy, x1 + dx + ix] = (val, val, val)
+    else:
+        for iy in range(h):
+            row = frame[y1 + dy + iy]
+            for ix in range(w):
+                val = gray_icon[iy][ix]
+                row[x1 + dx + ix] = (val, val, val)
+
+
+def _make_blank_1280x720_bgr() -> Any:
+    if si.fd.np is not None:
+        return si.fd.np.full((720, 1280, 3), 24, dtype=si.fd.np.uint8)
+    return [[(24, 24, 24) for _ in range(1280)] for _ in range(720)]
+
+
+def _populate_synthetic_blessing_icons(icons_dir: str) -> tuple[dict[str, list[list[int]]], dict[str, list[list[int]]]]:
+    os.makedirs(icons_dir, exist_ok=True)
+    attrs: dict[str, list[list[int]]] = {}
+    roles: dict[str, list[list[int]]] = {}
+    for idx, key in enumerate(si.BLESSING_ATTR_ICON_KEYS):
+        pat = _make_distinct_icon_pattern(idx)
+        attrs[key] = pat
+        si._write_crop_png(os.path.join(icons_dir, f"attr_{key}.png"), pat)
+    for idx, key in enumerate(si.BLESSING_ROLE_ICON_KEYS):
+        pat = _make_distinct_icon_pattern(len(si.BLESSING_ATTR_ICON_KEYS) + idx)
+        roles[key] = pat
+        si._write_crop_png(os.path.join(icons_dir, f"role_{key}.png"), pat)
+    return attrs, roles
+
+
+class TestBlessingIconMatcherAndExport(unittest.TestCase):
+    """模块 2.1：星座祝福 6 座 30 槽纯图标 ZNCC 模板匹配、Fail-Closed 门禁与裁剪导出测试。"""
+
+    def test_blessing_icon_matcher_exact_match_and_stdlib_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            attrs, roles = _populate_synthetic_blessing_icons(td)
+            # 通过环境变量 E7_BLESSING_ICONS_DIR 动态覆盖加载全部 11 张模板
+            with mock.patch.dict(os.environ, {"E7_BLESSING_ICONS_DIR": td}, clear=False):
+                matcher = si.BlessingIconMatcher()
+            summary = matcher.summary()
+            self.assertTrue(summary["ready"])
+            self.assertEqual(summary["loaded_attr_keys"], list(si.BLESSING_ATTR_ICON_KEYS))
+            self.assertEqual(summary["loaded_role_keys"], list(si.BLESSING_ROLE_ICON_KEYS))
+            self.assertEqual(summary["load_errors"], [])
+
+            frame = _make_blank_1280x720_bgr()
+            expected_pairs = [
+                ("fire", "fire", "warrior", "warrior"),
+                ("ice", "ice", "knight", "knight"),
+                ("earth", "wind", "thief", "assassin"),
+                ("light", "light", "ranger", "ranger"),
+                ("dark", "dark", "soul_weaver", "manauser"),
+            ]
+            for s_idx, (ak, _ac, rk, _rc) in enumerate(expected_pairs):
+                rois = matcher.get_slot_icon_rois(s_idx)
+                _paint_icon_into_bgr_frame(frame, rois["attribute"], attrs[ak], dx=10, dy=9)
+                _paint_icon_into_bgr_frame(frame, rois["role"], roles[rk], dx=7, dy=11)
+
+            for s_idx, (ak, exp_attr, rk, exp_role) in enumerate(expected_pairs):
+                res_fast = matcher.match_slot(frame, s_idx)
+                self.assertEqual(res_fast["icon_match_status"], si.BLESSING_ICON_STATUS_MATCHED)
+                self.assertEqual(res_fast["required_attribute"], exp_attr)
+                self.assertEqual(res_fast["required_role"], exp_role)
+                self.assertEqual(res_fast["attribute"]["icon_key"], ak)
+                self.assertEqual(res_fast["role"]["icon_key"], rk)
+                self.assertGreaterEqual(res_fast["attribute"]["score"], 0.95)
+                self.assertGreaterEqual(res_fast["role"]["score"], 0.95)
+
+            # 同步验证纯标准库 ZNCC 兜底与加速路径结果完全一致
+            res_stdlib = matcher.match_slot(frame, 2, force_stdlib=True)
+            self.assertEqual(res_stdlib["icon_match_status"], si.BLESSING_ICON_STATUS_MATCHED)
+            self.assertEqual(res_stdlib["required_attribute"], "wind")
+            self.assertEqual(res_stdlib["required_role"], "assassin")
+
+    def test_blessing_icon_matcher_low_confidence_and_missing_template_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) 缺模板 Fail-Closed：空目录 -> MISSING_TEMPLATE + 返回 None，绝不猜测
+            empty_dir = os.path.join(td, "empty_icons")
+            os.makedirs(empty_dir, exist_ok=True)
+            missing_matcher = si.BlessingIconMatcher(icons_dir=empty_dir)
+            self.assertFalse(missing_matcher.summary()["ready"])
+            frame = _make_blank_1280x720_bgr()
+            res_missing = missing_matcher.match_slot(frame, 0)
+            self.assertEqual(res_missing["icon_match_status"], si.BLESSING_ICON_STATUS_MISSING_TEMPLATE)
+            self.assertIsNone(res_missing["required_attribute"])
+            self.assertIsNone(res_missing["required_role"])
+
+            # 2) 低置信度 Fail-Closed：全模板已加载但输入纯背景/噪声 -> LOW_CONFIDENCE + 返回 None
+            icons_dir = os.path.join(td, "full_icons")
+            _populate_synthetic_blessing_icons(icons_dir)
+            matcher = si.BlessingIconMatcher(icons_dir=icons_dir)
+            res_blank = matcher.match_slot(frame, 0)
+            self.assertEqual(res_blank["icon_match_status"], si.BLESSING_ICON_STATUS_LOW_CONFIDENCE)
+            self.assertIsNone(res_blank["required_attribute"])
+            self.assertIsNone(res_blank["required_role"])
+
+            # 3) 次佳差距不足（margin < min_margin）-> LOW_CONFIDENCE + 返回 None
+            dup_pat = _make_distinct_icon_pattern(0)
+            ambiguous_matcher = si.BlessingIconMatcher(
+                attr_templates={"fire": dup_pat, "ice": dup_pat},
+                role_templates={"knight": _make_distinct_icon_pattern(5)},
+                min_score=0.78,
+                min_margin=0.06,
+            )
+            amb_res = ambiguous_matcher.match_attribute(dup_pat, is_bgr=False)
+            self.assertEqual(amb_res["status"], si.BLESSING_ICON_STATUS_LOW_CONFIDENCE)
+            self.assertIsNone(amb_res["value"])
+            self.assertLess(amb_res["margin"], 0.06)
+
+            # 4) 仅属性模板缺失而职业已匹配 -> 合并状态 MISSING_TEMPLATE，且属性严格 None
+            partial_matcher = si.BlessingIconMatcher(
+                attr_templates={},
+                role_templates={"knight": _make_distinct_icon_pattern(5)},
+            )
+            p_res = partial_matcher.match_slot_crops(dup_pat, _make_distinct_icon_pattern(5), is_bgr=False)
+            self.assertEqual(p_res["icon_match_status"], si.BLESSING_ICON_STATUS_MISSING_TEMPLATE)
+            self.assertIsNone(p_res["required_attribute"])
+            self.assertEqual(p_res["required_role"], "knight")
+
+    def test_export_blessing_icon_crops_and_end_to_end_check12_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            icons_dir = os.path.join(td, "icons")
+            crops_dir = os.path.join(td, "exported_crops")
+            attrs, roles = _populate_synthetic_blessing_icons(icons_dir)
+            matcher = si.BlessingIconMatcher(icons_dir=icons_dir)
+
+            frame = _make_blank_1280x720_bgr()
+            slot_specs = [
+                ("fire", "warrior", "HeroIcon_1", 420),
+                ("ice", "knight", "HeroIcon_2", 430),
+                ("earth", "thief", "HeroIcon_3", 440),
+                ("light", "ranger", "HeroIcon_4", 450),
+                ("dark", "soul_weaver", "HeroIcon_5", 460),
+            ]
+            for s_idx, (ak, rk, _h, _s) in enumerate(slot_specs):
+                rois = matcher.get_slot_icon_rois(s_idx)
+                _paint_icon_into_bgr_frame(frame, rois["attribute"], attrs[ak], dx=9, dy=9)
+                _paint_icon_into_bgr_frame(frame, rois["role"], roles[rk], dx=9, dy=9)
+
+            # 1) export_blessing_icon_crops 纯函数切出全部 10 张 PNG 且可回读匹配
+            exp = si.export_blessing_icon_crops(frame, crops_dir, prefix="c1_")
+            self.assertEqual(exp["count"], 10)
+            self.assertEqual(exp["frame_size"], [1280, 720])
+            for item in exp["crops"]:
+                self.assertTrue(os.path.isfile(item["path"]))
+                self.assertEqual(item["size"], [48, 48])
+                gray = si._decode_png_gray_stdlib(item["path"])
+                self.assertEqual((len(gray), len(gray[0])), (48, 48))
+
+            # 空帧输入抛 ValueError
+            with self.assertRaises(ValueError):
+                si.export_blessing_icon_crops([], crops_dir)
+
+            # 2) 纯图标（OCR 不含任何属性/职业文字）驱动 6 座 30 槽采录 -> 导出 JSON 与 Check #12 100% 兼容
+            constellation_names = ["Aries", "Taurus", "Gemini", "Leo", "Scorpio", "Universal"]
+            frames_payload: list[dict[str, Any]] = []
+            for c_idx, cname in enumerate(constellation_names):
+                is_uni = cname == "Universal"
+                c_slots = []
+                for s_idx, (_ak, _rk, hbase, sc) in enumerate(slot_specs):
+                    c_slots.append(
+                        {
+                            "hero": f"{hbase}_C{c_idx + 1}",
+                            "score": sc,
+                            "universal_any_confirmed": is_uni,
+                            "raw_ocr": [f"{hbase}_C{c_idx + 1}", f"分数 {sc}"],
+                        }
+                    )
+                frames_payload.append(
+                    {
+                        "name": cname,
+                        "is_universal": is_uni,
+                        "total_score": 2500,
+                        "tier": 3,
+                        "frame": frame,
+                        "slots": c_slots,
+                    }
+                )
+
+            out_json = os.path.join(td, "blessing_icon_slots.json")
+            res = si.inspect_blessing_slots(
+                constellation_frames=frames_payload,
+                out_blessing_json=out_json,
+                icon_matcher=matcher,
+            )
+            self.assertTrue(res["complete"])
+            self.assertTrue(res["verified"])
+            self.assertEqual(res["total_slots"], 30)
+            for slot in res["slots"]:
+                self.assertEqual(slot["icon_match_status"], si.BLESSING_ICON_STATUS_MATCHED)
+                self.assertIsNotNone(slot["required_attribute"])
+                self.assertIsNotNone(slot["required_role"])
+
+            with open(out_json, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            specs, exp_cnt, errs = rp._collect_blessing_slot_specs(loaded)
+            self.assertEqual(errs, [])
+            self.assertEqual(exp_cnt, 30)
+            self.assertEqual(len(specs), 30)
+            self.assertEqual(specs[2]["required_attribute"], "wind")
+            self.assertEqual(specs[2]["required_role"], "assassin")
+            self.assertEqual(specs[4]["required_role"], "manauser")
+
+            extracted, rr_exp, _rr_tot = rr._extract_blessing_slots(loaded)
+            self.assertEqual(rr_exp, 30)
+            self.assertEqual(len(extracted), 30)
+
+            # 3) 实机 --execute 路径在缺模板时严禁脑补属性/职业（Fail-Closed）
+            empty_dir = os.path.join(td, "empty_for_live")
+            os.makedirs(empty_dir, exist_ok=True)
+            slot_boxes = si.BLESSING_ROIS["slot_cards"]
+            live_drv = _FakeDriver(
+                full_map={
+                    si.BLESSING_ROIS["header"]: "白羊座",
+                    si.BLESSING_ROIS["score_and_tier"]: "档位 3 总分 2200",
+                    slot_boxes[0]: "暗影罗季 | 分数 450 | 1x",
+                    slot_boxes[1]: "雅洛薇 | 分数 430 | 1x",
+                    slot_boxes[2]: "岚 | 分数 410 | 1x",
+                    slot_boxes[3]: "狮心王洁若米亚 | 分数 460 | 2x",
+                    slot_boxes[4]: "戴丝蒂娜 | 分数 440 | 2x",
+                }
+            )
+            live_res = si.inspect_blessing_slots(
+                driver=live_drv,
+                dry_run=False,
+                skip_universal=True,
+                icon_matcher=si.BlessingIconMatcher(icons_dir=empty_dir),
+            )
+            first_slot = live_res["constellations"][0]["slots"][0]
+            self.assertEqual(first_slot["icon_match_status"], si.BLESSING_ICON_STATUS_MISSING_TEMPLATE)
+            self.assertIsNone(first_slot["required_attribute"])
+            self.assertIsNone(first_slot["required_role"])
+            self.assertFalse(first_slot["verified"])
+            self.assertIn("required_attribute_unrecognized", first_slot["unconfirmed_reasons"])
+            self.assertIn("required_role_unrecognized", first_slot["unconfirmed_reasons"])
 
 
 class TestEventCenterVerification(unittest.TestCase):

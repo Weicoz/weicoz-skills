@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
+import struct
 import sys
+import zlib
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
@@ -153,6 +156,11 @@ BUFF_ROIS: dict[str, tuple[int, int, int, int]] = {
     "buff_popup_panel": (220, 110, 1060, 610),
 }
 
+BLESSING_SLOT_ICON_OFFSETS: dict[str, tuple[int, int, int, int]] = {
+    "attribute": (12, 12, 60, 60),
+    "role": (64, 12, 112, 60),
+}
+
 BLESSING_ROIS: dict[str, Any] = {
     "header": (120, 75, 1160, 165),
     "score_and_tier": (60, 170, 520, 265),
@@ -163,6 +171,7 @@ BLESSING_ROIS: dict[str, Any] = {
         (774, 270, 1004, 645),
         (1012, 270, 1242, 645),
     ),
+    "slot_icon_offsets": BLESSING_SLOT_ICON_OFFSETS,
 }
 
 EVENT_ROIS: dict[str, tuple[int, int, int, int]] = {
@@ -234,6 +243,32 @@ BLESSING_NIGHTMARE_MIN_ES: int = 1600
 
 # 每座 5 槽默认倍率：前 3 槽 1x，后 2 槽 2x
 BLESSING_DEFAULT_MULTIPLIERS: tuple[int, ...] = (1, 1, 1, 2, 2)
+
+# 星座祝福槽位纯图标模板目录、键名与默认 ZNCC 阈值（Fail-Closed）
+DEFAULT_BLESSING_ICONS_DIR: str = os.path.join(os.path.dirname(SCRIPT_DIR), "references", "blessing_icons")
+BLESSING_ATTR_ICON_KEYS: tuple[str, ...] = ("fire", "ice", "earth", "light", "dark")
+BLESSING_ROLE_ICON_KEYS: tuple[str, ...] = ("knight", "warrior", "thief", "ranger", "mage", "soul_weaver")
+BLESSING_ICON_DEFAULT_MIN_SCORE: float = 0.78
+BLESSING_ICON_DEFAULT_MIN_MARGIN: float = 0.06
+BLESSING_ICON_STATUS_MATCHED: str = "MATCHED"
+BLESSING_ICON_STATUS_LOW_CONFIDENCE: str = "LOW_CONFIDENCE"
+BLESSING_ICON_STATUS_MISSING_TEMPLATE: str = "MISSING_TEMPLATE"
+
+_BLESSING_ATTR_ICON_FILE_ALIASES: dict[str, tuple[str, ...]] = {
+    "fire": ("attr_fire.png",),
+    "ice": ("attr_ice.png",),
+    "earth": ("attr_earth.png", "attr_wind.png"),
+    "light": ("attr_light.png",),
+    "dark": ("attr_dark.png",),
+}
+_BLESSING_ROLE_ICON_FILE_ALIASES: dict[str, tuple[str, ...]] = {
+    "knight": ("role_knight.png",),
+    "warrior": ("role_warrior.png",),
+    "thief": ("role_thief.png", "role_assassin.png"),
+    "ranger": ("role_ranger.png",),
+    "mage": ("role_mage.png",),
+    "soul_weaver": ("role_soul_weaver.png", "role_manauser.png"),
+}
 
 _ANY_TOKENS: frozenset[str] = frozenset({"any", "all", "*", "不限", "任意", "无限制", "通用", "全部"})
 
@@ -1390,7 +1425,529 @@ _TIER_RE = re.compile(r"(?:(?:档位|阶段|等级|Lv\.?|Tier)\s*([1-5])|([1-5])
 _SCORE_LABEL_RE = re.compile(r"(?:总分|分数|装备分数|ES|Score|积分)\s*[:：]?\s*([0-9][0-9,]{0,6})", re.IGNORECASE)
 
 
-def parse_constraint_attribute(raw: Any) -> str | None:
+# ---------------------------------------------------------------------------
+# 6.1 星座的祝福槽位纯图标 ZNCC 模板匹配器与 ROI 裁剪导出（OpenCV / NumPy / 纯标准库兜底）
+# ---------------------------------------------------------------------------
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _decode_png_gray_stdlib(path: str) -> list[list[int]]:
+    """纯标准库 PNG 灰度解码（支持 8-bit 灰度/RGB/LA/RGBA 及全部 5 种行滤波，零第三方依赖）。"""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if raw[:8] != fd.PNG_SIG:
+        raise ValueError(f"非有效 PNG 文件: {path}")
+    pos, w, h, bit_d, ctype, idat = 8, 0, 0, 0, 0, bytearray()
+    while pos + 8 <= len(raw):
+        clen = struct.unpack("!I", raw[pos:pos + 4])[0]
+        tag = raw[pos + 4:pos + 8]
+        chunk = raw[pos + 8:pos + 8 + clen]
+        pos += 12 + clen
+        if tag == b"IHDR":
+            w, h, bit_d, ctype = struct.unpack("!IIBB", chunk[:10])
+        elif tag == b"IDAT":
+            idat.extend(chunk)
+        elif tag == b"IEND":
+            break
+    if bit_d != 8 or ctype not in (0, 2, 4, 6) or w <= 0 or h <= 0:
+        raise ValueError(f"不支持的 PNG 格式 ({w}x{h}, depth={bit_d}, type={ctype}): {path}")
+    bpp = {0: 1, 2: 3, 4: 2, 6: 4}[ctype]
+    data = zlib.decompress(bytes(idat))
+    stride = w * bpp
+    prev = bytearray(stride)
+    rows: list[list[int]] = []
+    idx = 0
+    for _ in range(h):
+        ftype = data[idx]
+        cur = bytearray(data[idx + 1:idx + 1 + stride])
+        idx += 1 + stride
+        if ftype == 1:
+            for x in range(bpp, stride):
+                cur[x] = (cur[x] + cur[x - bpp]) & 0xFF
+        elif ftype == 2:
+            for x in range(stride):
+                cur[x] = (cur[x] + prev[x]) & 0xFF
+        elif ftype == 3:
+            for x in range(stride):
+                left = cur[x - bpp] if x >= bpp else 0
+                cur[x] = (cur[x] + ((left + prev[x]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for x in range(stride):
+                a = cur[x - bpp] if x >= bpp else 0
+                c = prev[x - bpp] if x >= bpp else 0
+                cur[x] = (cur[x] + _paeth_predictor(a, prev[x], c)) & 0xFF
+        elif ftype != 0:
+            raise ValueError(f"未知 PNG 行滤波类型 {ftype}: {path}")
+        if ctype == 0:
+            rows.append(list(cur))
+        elif ctype == 4:
+            rows.append([cur[x] for x in range(0, stride, 2)])
+        else:
+            rows.append(
+                [
+                    int(round(0.299 * cur[x] + 0.587 * cur[x + 1] + 0.114 * cur[x + 2]))
+                    for x in range(0, stride, bpp)
+                ]
+            )
+        prev = cur
+    return rows
+
+
+def _load_icon_template_gray(path: str) -> Any:
+    """加载单张图标模板为 2D 灰度矩阵（优先 cv2 + np，缺失时无缝回退纯标准库 PNG 解码）。"""
+    if fd.np is not None and fd.cv2 is not None:
+        try:
+            buf = fd.np.fromfile(path, dtype=fd.np.uint8)
+            img = fd.cv2.imdecode(buf, fd.cv2.IMREAD_GRAYSCALE)
+            if img is not None and img.size > 0:
+                return img
+        except Exception:
+            pass
+    return _decode_png_gray_stdlib(path)
+
+
+def _write_crop_png(path: str, crop: Any) -> tuple[int, int]:
+    """将 BGR 或灰度裁剪图编码写入 PNG（兼容 Unicode 路径，无 OpenCV 时走纯标准库编码）。"""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if fd.np is not None and isinstance(crop, fd.np.ndarray):
+        if crop.ndim < 2 or crop.shape[0] <= 0 or crop.shape[1] <= 0:
+            raise ValueError("裁剪区为空，无法写入 PNG")
+        h, w = int(crop.shape[0]), int(crop.shape[1])
+        if fd.cv2 is not None:
+            ok, enc = fd.cv2.imencode(".png", crop)
+            if ok:
+                with open(path, "wb") as fh:
+                    fh.write(enc.tobytes())
+                return w, h
+        grid = crop.tolist()
+    else:
+        grid = crop
+        if not grid or not grid[0]:
+            raise ValueError("裁剪区为空，无法写入 PNG")
+        h, w = len(grid), len(grid[0])
+
+    sample = grid[0][0]
+    if isinstance(sample, (list, tuple)):
+        ch = len(sample)
+        if ch >= 4:
+            ctype = 6
+            rows = b"".join(
+                b"\x00" + bytes(v for px in row for v in (int(px[2]) & 255, int(px[1]) & 255, int(px[0]) & 255, int(px[3]) & 255))
+                for row in grid
+            )
+        elif ch == 3:
+            ctype = 2
+            rows = b"".join(
+                b"\x00" + bytes(v for px in row for v in (int(px[2]) & 255, int(px[1]) & 255, int(px[0]) & 255))
+                for row in grid
+            )
+        else:
+            ctype = 0
+            rows = b"".join(b"\x00" + bytes(int(px[0]) & 255 for px in row) for row in grid)
+    else:
+        ctype = 0
+        rows = b"".join(b"\x00" + bytes(int(v) & 255 for v in row) for row in grid)
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+
+    ihdr = _chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, ctype, 0, 0, 0))
+    idat = _chunk(b"IDAT", zlib.compress(rows, 1))
+    with open(path, "wb") as fh:
+        fh.write(fd.PNG_SIG + ihdr + idat + _chunk(b"IEND", b""))
+    return w, h
+
+
+def _to_gray_2d_float(img: Any, *, is_bgr: bool = True) -> list[list[float]]:
+    if img is None:
+        return []
+    if hasattr(img, "tolist"):
+        img = img.tolist()
+    if not img or not img[0]:
+        return []
+    first = img[0][0]
+    if isinstance(first, (list, tuple)):
+        if is_bgr:
+            return [[0.114 * float(px[0]) + 0.587 * float(px[1]) + 0.299 * float(px[2]) for px in row] for row in img]
+        return [[0.299 * float(px[0]) + 0.587 * float(px[1]) + 0.114 * float(px[2]) for px in row] for row in img]
+    return [[float(v) for v in row] for row in img]
+
+
+def _zncc_max_stdlib(roi: list[list[float]], tpl: list[list[float]]) -> float:
+    rh = len(roi)
+    rw = len(roi[0]) if rh else 0
+    th = len(tpl)
+    tw = len(tpl[0]) if th else 0
+    if rh < th or rw < tw or th == 0 or tw == 0:
+        return 0.0
+    n = th * tw
+    t_flat = [v for row in tpl for v in row]
+    t_mean = sum(t_flat) / n
+    t_zero = [v - t_mean for v in t_flat]
+    t_norm = math.sqrt(sum(v * v for v in t_zero))
+    if t_norm <= 1e-9:
+        return 0.0
+    best = -1.0
+    for dy in range(rh - th + 1):
+        for dx in range(rw - tw + 1):
+            p_flat = [roi[dy + y][dx + x] for y in range(th) for x in range(tw)]
+            p_mean = sum(p_flat) / n
+            dot = 0.0
+            p_ss = 0.0
+            for pv, tv in zip(p_flat, t_zero):
+                dz = pv - p_mean
+                dot += dz * tv
+                p_ss += dz * dz
+            sc = 0.0 if p_ss <= 1e-9 else dot / (t_norm * math.sqrt(p_ss))
+            if sc > best:
+                best = sc
+    return best if best > -1.0 else 0.0
+
+
+def _zncc_max_score(roi: Any, tpl: Any, *, is_bgr: bool = True, force_stdlib: bool = False) -> float:
+    """计算 ROI 与灰度模板的最大归一化互相关系数 ZNCC（支持 OpenCV / NumPy / 纯标准库兜底）。"""
+    if roi is None or tpl is None:
+        return 0.0
+    if not force_stdlib and fd.np is not None:
+        np_mod = fd.np
+        r_arr = np_mod.asarray(roi, dtype=np_mod.float32)
+        t_arr = np_mod.asarray(tpl, dtype=np_mod.float32)
+        if r_arr.size == 0 or t_arr.size == 0:
+            return 0.0
+        if r_arr.ndim == 3:
+            if is_bgr:
+                r_arr = 0.114 * r_arr[..., 0] + 0.587 * r_arr[..., 1] + 0.299 * r_arr[..., 2]
+            else:
+                r_arr = 0.299 * r_arr[..., 0] + 0.587 * r_arr[..., 1] + 0.114 * r_arr[..., 2]
+        if t_arr.ndim == 3:
+            t_arr = 0.299 * t_arr[..., 0] + 0.587 * t_arr[..., 1] + 0.114 * t_arr[..., 2]
+        if r_arr.ndim != 2 or t_arr.ndim != 2:
+            return 0.0
+        if r_arr.shape[0] < t_arr.shape[0] or r_arr.shape[1] < t_arr.shape[1]:
+            return 0.0
+        if float(np_mod.std(r_arr)) <= 1e-6 or float(np_mod.std(t_arr)) <= 1e-6:
+            return 0.0
+        if fd.cv2 is not None:
+            val = float(fd.cv2.matchTemplate(r_arr, t_arr, fd.cv2.TM_CCOEFF_NORMED).max())
+            return 0.0 if (math.isnan(val) or math.isinf(val)) else val
+        th, tw = int(t_arr.shape[0]), int(t_arr.shape[1])
+        t0 = t_arr - float(t_arr.mean())
+        t_norm = float(np_mod.linalg.norm(t0))
+        best = -1.0
+        for dy in range(int(r_arr.shape[0]) - th + 1):
+            for dx in range(int(r_arr.shape[1]) - tw + 1):
+                patch = r_arr[dy:dy + th, dx:dx + tw]
+                p0 = patch - float(patch.mean())
+                p_norm = float(np_mod.linalg.norm(p0))
+                sc = 0.0 if p_norm <= 1e-6 else float(np_mod.sum(p0 * t0) / (t_norm * p_norm))
+                if sc > best:
+                    best = sc
+        return best if best > -1.0 else 0.0
+    return _zncc_max_stdlib(_to_gray_2d_float(roi, is_bgr=is_bgr), _to_gray_2d_float(tpl, is_bgr=False))
+
+
+def get_blessing_slot_icon_rois(
+    slot_index: int,
+    *,
+    slot_cards: Sequence[tuple[int, int, int, int]] | None = None,
+    icon_offsets: Mapping[str, tuple[int, int, int, int]] | None = None,
+) -> dict[str, tuple[int, int, int, int]]:
+    """计算单个祝福槽位（0..4）在 1280x720 帧中的属性图标与职业图标绝对裁剪 ROI。"""
+    cards = tuple(slot_cards) if slot_cards is not None else tuple(BLESSING_ROIS["slot_cards"])
+    if slot_index < 0 or slot_index >= len(cards):
+        raise IndexError(f"祝福槽位索引越界: {slot_index}（有效范围 0..{len(cards) - 1}）")
+    offsets = dict(BLESSING_SLOT_ICON_OFFSETS)
+    if icon_offsets is not None:
+        offsets.update(icon_offsets)
+    cx1, cy1, cx2, cy2 = cards[slot_index]
+    rois: dict[str, tuple[int, int, int, int]] = {}
+    for kind in ("attribute", "role"):
+        dx1, dy1, dx2, dy2 = offsets[kind]
+        rx1 = max(cx1, min(cx2, cx1 + int(dx1)))
+        ry1 = max(cy1, min(cy2, cy1 + int(dy1)))
+        rx2 = max(rx1, min(cx2, cx1 + int(dx2)))
+        ry2 = max(ry1, min(cy2, cy1 + int(dy2)))
+        rois[kind] = (rx1, ry1, rx2, ry2)
+    return rois
+
+
+def export_blessing_icon_crops(
+    frame: Any,
+    out_dir: str,
+    *,
+    prefix: str = "",
+    slot_cards: Sequence[tuple[int, int, int, int]] | None = None,
+    icon_offsets: Mapping[str, tuple[int, int, int, int]] | None = None,
+) -> dict[str, Any]:
+    """纯函数：从单张星座的祝福帧切出 5 个槽位的原始属性/职业图标 ROI 并落盘，供单线程真机标定建库。"""
+    fw, fh = fd.frame_size(frame)
+    if fw <= 0 or fh <= 0:
+        raise ValueError("输入帧为空，无法导出星座祝福图标裁剪图")
+    if not str(out_dir or "").strip():
+        raise ValueError("out_dir 不能为空")
+    os.makedirs(out_dir, exist_ok=True)
+    cards = tuple(slot_cards) if slot_cards is not None else tuple(BLESSING_ROIS["slot_cards"])
+    crops_meta: list[dict[str, Any]] = []
+    file_prefix = str(prefix or "").strip()
+    for s_idx in range(len(cards)):
+        rois = get_blessing_slot_icon_rois(s_idx, slot_cards=cards, icon_offsets=icon_offsets)
+        for kind, suffix in (("attribute", "attr"), ("role", "role")):
+            box = rois[kind]
+            crop = fd.crop_roi(frame, box)
+            cw, ch = fd.frame_size(crop)
+            if cw <= 0 or ch <= 0:
+                continue
+            fname = f"{file_prefix}slot_{s_idx + 1}_{suffix}.png"
+            out_path = os.path.join(out_dir, fname)
+            written_w, written_h = _write_crop_png(out_path, crop)
+            crops_meta.append(
+                {
+                    "slot_index": s_idx,
+                    "slot_no": s_idx + 1,
+                    "kind": kind,
+                    "roi": list(box),
+                    "size": [written_w, written_h],
+                    "path": out_path,
+                }
+            )
+    return {
+        "out_dir": out_dir,
+        "frame_size": [fw, fh],
+        "count": len(crops_meta),
+        "crops": crops_meta,
+    }
+
+
+class BlessingIconMatcher:
+    """星座的祝福 6 座 30 槽纯图标灰度 ZNCC 模板匹配器（Fail-Closed，绝不猜测或伪造属性/职业）。"""
+
+    def __init__(
+        self,
+        icons_dir: str = "",
+        *,
+        min_score: float = BLESSING_ICON_DEFAULT_MIN_SCORE,
+        min_margin: float = BLESSING_ICON_DEFAULT_MIN_MARGIN,
+        slot_cards: Sequence[tuple[int, int, int, int]] | None = None,
+        icon_offsets: Mapping[str, tuple[int, int, int, int]] | None = None,
+        attr_templates: Mapping[str, Any] | None = None,
+        role_templates: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.icons_dir = (
+            (icons_dir or "").strip()
+            or os.environ.get("E7_BLESSING_ICONS_DIR", "").strip()
+            or DEFAULT_BLESSING_ICONS_DIR
+        )
+        self.min_score = float(min_score)
+        self.min_margin = float(min_margin)
+        self.slot_cards = tuple(slot_cards) if slot_cards is not None else tuple(BLESSING_ROIS["slot_cards"])
+        self.icon_offsets = dict(BLESSING_SLOT_ICON_OFFSETS)
+        if icon_offsets is not None:
+            self.icon_offsets.update(icon_offsets)
+        self.load_errors: list[str] = []
+        self.attr_templates: dict[str, Any] = (
+            dict(attr_templates)
+            if attr_templates is not None
+            else self._load_group(_BLESSING_ATTR_ICON_FILE_ALIASES)
+        )
+        self.role_templates: dict[str, Any] = (
+            dict(role_templates)
+            if role_templates is not None
+            else self._load_group(_BLESSING_ROLE_ICON_FILE_ALIASES)
+        )
+
+    def _load_group(self, file_aliases: Mapping[str, Sequence[str]]) -> dict[str, Any]:
+        loaded: dict[str, Any] = {}
+        if not self.icons_dir or not os.path.isdir(self.icons_dir):
+            return loaded
+        for key, candidates in file_aliases.items():
+            for fname in candidates:
+                fpath = os.path.join(self.icons_dir, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                try:
+                    loaded[key] = _load_icon_template_gray(fpath)
+                    break
+                except Exception as exc:
+                    self.load_errors.append(f"{fname}:{exc}")
+        return loaded
+
+    @property
+    def loaded_attr_keys(self) -> list[str]:
+        return [k for k in BLESSING_ATTR_ICON_KEYS if k in self.attr_templates]
+
+    @property
+    def loaded_role_keys(self) -> list[str]:
+        return [k for k in BLESSING_ROLE_ICON_KEYS if k in self.role_templates]
+
+    @property
+    def missing_attr_keys(self) -> list[str]:
+        return [k for k in BLESSING_ATTR_ICON_KEYS if k not in self.attr_templates]
+
+    @property
+    def missing_role_keys(self) -> list[str]:
+        return [k for k in BLESSING_ROLE_ICON_KEYS if k not in self.role_templates]
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "icons_dir": self.icons_dir,
+            "min_score": self.min_score,
+            "min_margin": self.min_margin,
+            "loaded_attr_keys": self.loaded_attr_keys,
+            "loaded_role_keys": self.loaded_role_keys,
+            "missing_attr_keys": self.missing_attr_keys,
+            "missing_role_keys": self.missing_role_keys,
+            "ready": (len(self.missing_attr_keys) == 0 and len(self.missing_role_keys) == 0),
+            "load_errors": list(self.load_errors),
+        }
+
+    def get_slot_icon_rois(self, slot_index: int) -> dict[str, tuple[int, int, int, int]]:
+        return get_blessing_slot_icon_rois(
+            slot_index,
+            slot_cards=self.slot_cards,
+            icon_offsets=self.icon_offsets,
+        )
+
+    def _match_one(
+        self,
+        roi: Any,
+        templates: Mapping[str, Any],
+        canonicalizer: Callable[[Any], str | None],
+        *,
+        is_bgr: bool = True,
+        force_stdlib: bool = False,
+    ) -> dict[str, Any]:
+        if not templates:
+            return {
+                "value": None,
+                "icon_key": None,
+                "status": BLESSING_ICON_STATUS_MISSING_TEMPLATE,
+                "score": 0.0,
+                "margin": 0.0,
+                "best_candidate": None,
+            }
+        scores: list[tuple[float, str]] = []
+        for key, tpl in templates.items():
+            sc = _zncc_max_score(roi, tpl, is_bgr=is_bgr, force_stdlib=force_stdlib)
+            scores.append((sc, key))
+        scores.sort(reverse=True)
+        top_score, top_key = scores[0]
+        second_score = scores[1][0] if len(scores) > 1 else 0.0
+        margin = top_score - second_score
+        if top_score < self.min_score or margin < self.min_margin:
+            return {
+                "value": None,
+                "icon_key": None,
+                "status": BLESSING_ICON_STATUS_LOW_CONFIDENCE,
+                "score": round(top_score, 4),
+                "margin": round(margin, 4),
+                "best_candidate": top_key,
+            }
+        canonical = canonicalizer(top_key)
+        if canonical is None:
+            return {
+                "value": None,
+                "icon_key": None,
+                "status": BLESSING_ICON_STATUS_LOW_CONFIDENCE,
+                "score": round(top_score, 4),
+                "margin": round(margin, 4),
+                "best_candidate": top_key,
+            }
+        return {
+            "value": canonical,
+            "icon_key": top_key,
+            "status": BLESSING_ICON_STATUS_MATCHED,
+            "score": round(top_score, 4),
+            "margin": round(margin, 4),
+            "best_candidate": top_key,
+        }
+
+    def match_attribute(self, roi: Any, *, is_bgr: bool = True, force_stdlib: bool = False) -> dict[str, Any]:
+        """匹配槽位属性图标（fire/ice/earth/light/dark），未达阈值或无模板 Fail-Closed 返回 None。"""
+        return self._match_one(
+            roi,
+            self.attr_templates,
+            parse_constraint_attribute,
+            is_bgr=is_bgr,
+            force_stdlib=force_stdlib,
+        )
+
+    def match_role(self, roi: Any, *, is_bgr: bool = True, force_stdlib: bool = False) -> dict[str, Any]:
+        """匹配槽位职业图标（knight/warrior/thief/ranger/mage/soul_weaver），未达阈值或无模板 Fail-Closed 返回 None。"""
+        return self._match_one(
+            roi,
+            self.role_templates,
+            parse_constraint_role,
+            is_bgr=is_bgr,
+            force_stdlib=force_stdlib,
+        )
+
+    @staticmethod
+    def _combine_status(attr_status: str, role_status: str) -> str:
+        if attr_status == BLESSING_ICON_STATUS_MATCHED and role_status == BLESSING_ICON_STATUS_MATCHED:
+            return BLESSING_ICON_STATUS_MATCHED
+        if (
+            attr_status == BLESSING_ICON_STATUS_MISSING_TEMPLATE
+            or role_status == BLESSING_ICON_STATUS_MISSING_TEMPLATE
+        ):
+            return BLESSING_ICON_STATUS_MISSING_TEMPLATE
+        return BLESSING_ICON_STATUS_LOW_CONFIDENCE
+
+    def match_slot_crops(
+        self,
+        attr_crop: Any,
+        role_crop: Any,
+        *,
+        slot_no: int | None = None,
+        is_bgr: bool = True,
+        force_stdlib: bool = False,
+    ) -> dict[str, Any]:
+        """对已裁剪的属性/职业图标 ROI 执行双通道 ZNCC 匹配。"""
+        attr_res = self.match_attribute(attr_crop, is_bgr=is_bgr, force_stdlib=force_stdlib)
+        role_res = self.match_role(role_crop, is_bgr=is_bgr, force_stdlib=force_stdlib)
+        combined = self._combine_status(attr_res["status"], role_res["status"])
+        return {
+            "slot_no": slot_no,
+            "required_attribute": attr_res["value"],
+            "required_role": role_res["value"],
+            "icon_match_status": combined,
+            "attribute": attr_res,
+            "role": role_res,
+        }
+
+    def match_slot(
+        self,
+        frame: Any,
+        slot_index: int,
+        *,
+        is_bgr: bool = True,
+        force_stdlib: bool = False,
+    ) -> dict[str, Any]:
+        """从完整 1280x720 帧按槽位索引裁剪属性/职业图标 ROI 并执行 ZNCC 匹配。"""
+        rois = self.get_slot_icon_rois(slot_index)
+        attr_crop = fd.crop_roi(frame, rois["attribute"]) if frame is not None else []
+        role_crop = fd.crop_roi(frame, rois["role"]) if frame is not None else []
+        res = self.match_slot_crops(
+            attr_crop,
+            role_crop,
+            slot_no=slot_index + 1,
+            is_bgr=is_bgr,
+            force_stdlib=force_stdlib,
+        )
+        res["rois"] = {k: list(v) for k, v in rois.items()}
+        return res
+
+
+def parse_constraint_attribute(raw: Any, *, allow_single_cn_substring: bool = True) -> str | None:
     """严格解析属性限制：仅识别明确属性词或明确「不限」，无法识别返回 None（绝不脑补）。"""
     if raw is None:
         return None
@@ -1402,9 +1959,14 @@ def parse_constraint_attribute(raw: Any) -> str | None:
         return "any"
     if low in _ELEMENT_ALIASES:
         return _ELEMENT_ALIASES[low]
-    # 在复合文本中搜索显式标注（优先匹配“属性：X”或已知属性词）
+    # 在复合文本中搜索显式标注（优先匹配多字属性词，避免把英雄名如「暗影罗季」中的单字误判为属性）
+    tokens = {tok.strip().lower() for tok in re.split(r"[\s/|·:：,，]+", txt) if tok.strip()}
     for alias in sorted(_ELEMENT_ALIASES.keys(), key=len, reverse=True):
         if any("\u4e00" <= ch <= "\u9fff" for ch in alias):
+            if len(alias) == 1 and not allow_single_cn_substring:
+                if alias in tokens:
+                    return _ELEMENT_ALIASES[alias]
+                continue
             if alias in txt:
                 return _ELEMENT_ALIASES[alias]
         else:
@@ -1534,6 +2096,8 @@ def _parse_blessing_slot_record(
     is_universal: bool,
     global_slot_index: int,
     slot_no: int,
+    icon_matcher: BlessingIconMatcher | None = None,
+    frame: Any = None,
 ) -> dict[str, Any]:
     """解析单个祝福槽位：严格区分清晰识别、明确空槽与未识别（null + unconfirmed_reasons）。"""
     default_mult = BLESSING_DEFAULT_MULTIPLIERS[slot_no - 1] if 1 <= slot_no <= 5 else 1
@@ -1548,6 +2112,29 @@ def _parse_blessing_slot_record(
 
     raw_ocr_lines = [e["text"] for e in _normalize_ocr_entries(raw_slot_map.get("raw_ocr") or raw_slot_map.get("ocr_lines"))]
     joined_ocr = " | ".join(raw_ocr_lines)
+
+    # 0. 纯图标 ZNCC 模板匹配（优先于文本兜底；未加载模板或低置信度严格 Fail-Closed 返回 None）
+    icon_match: dict[str, Any] | None = None
+    icon_match_status: str | None = None
+    raw_icon_match = raw_slot_map.get("icon_match")
+    if isinstance(raw_icon_match, Mapping):
+        icon_match = dict(raw_icon_match)
+        raw_st = icon_match.get("icon_match_status")
+        icon_match_status = str(raw_st) if raw_st is not None else None
+    elif raw_slot_map.get("attr_crop") is not None or raw_slot_map.get("role_crop") is not None:
+        matcher = icon_matcher or BlessingIconMatcher()
+        icon_match = matcher.match_slot_crops(
+            raw_slot_map.get("attr_crop"),
+            raw_slot_map.get("role_crop"),
+            slot_no=slot_no,
+        )
+        icon_match_status = str(icon_match["icon_match_status"])
+    elif frame is not None and 1 <= slot_no <= len(BLESSING_ROIS["slot_cards"]):
+        matcher = icon_matcher or BlessingIconMatcher()
+        icon_match = matcher.match_slot(frame, slot_no - 1)
+        icon_match_status = str(icon_match["icon_match_status"])
+    elif raw_slot_map.get("icon_match_status") is not None:
+        icon_match_status = str(raw_slot_map.get("icon_match_status"))
 
     # 1. 倍率解析（显式字段 > OCR > 默认前3槽1x/后2槽2x）
     multiplier: int = default_mult
@@ -1587,23 +2174,41 @@ def _parse_blessing_slot_record(
     if req_zodiac is None:
         unconfirmed.append("required_zodiac_unrecognized")
 
-    # 3. 限制属性（严格不脑补：未清晰识别必须为 None）
-    raw_attr = raw_slot_map.get(
-        "required_attribute",
-        raw_slot_map.get("attribute", raw_slot_map.get("element", raw_slot_map.get("attribute_icon"))),
-    )
-    req_attr = parse_constraint_attribute(raw_attr)
+    # 3. 限制属性（优先图标 ZNCC 匹配，其次显式字段与 OCR；未清晰识别必须为 None，绝不脑补）
+    icon_attr_val = None
+    if isinstance(icon_match, Mapping):
+        attr_info = icon_match.get("attribute")
+        if isinstance(attr_info, Mapping) and attr_info.get("status") == BLESSING_ICON_STATUS_MATCHED:
+            icon_attr_val = attr_info.get("value")
+        elif icon_match.get("required_attribute"):
+            icon_attr_val = icon_match.get("required_attribute")
+    req_attr = parse_constraint_attribute(icon_attr_val)
+    if req_attr is None:
+        raw_attr = raw_slot_map.get(
+            "required_attribute",
+            raw_slot_map.get("attribute", raw_slot_map.get("element", raw_slot_map.get("attribute_icon"))),
+        )
+        req_attr = parse_constraint_attribute(raw_attr)
     if req_attr is None and joined_ocr:
-        req_attr = parse_constraint_attribute(joined_ocr)
+        req_attr = parse_constraint_attribute(joined_ocr, allow_single_cn_substring=False)
     if req_attr is None:
         unconfirmed.append("required_attribute_unrecognized")
 
-    # 4. 限制职业（严格不脑补：未清晰识别必须为 None）
-    raw_role = raw_slot_map.get(
-        "required_role",
-        raw_slot_map.get("role", raw_slot_map.get("class", raw_slot_map.get("role_icon"))),
-    )
-    req_role = parse_constraint_role(raw_role)
+    # 4. 限制职业（优先图标 ZNCC 匹配，其次显式字段与 OCR；未清晰识别必须为 None，绝不脑补）
+    icon_role_val = None
+    if isinstance(icon_match, Mapping):
+        role_info = icon_match.get("role")
+        if isinstance(role_info, Mapping) and role_info.get("status") == BLESSING_ICON_STATUS_MATCHED:
+            icon_role_val = role_info.get("value")
+        elif icon_match.get("required_role"):
+            icon_role_val = icon_match.get("required_role")
+    req_role = parse_constraint_role(icon_role_val)
+    if req_role is None:
+        raw_role = raw_slot_map.get(
+            "required_role",
+            raw_slot_map.get("role", raw_slot_map.get("class", raw_slot_map.get("role_icon"))),
+        )
+        req_role = parse_constraint_role(raw_role)
     if req_role is None and joined_ocr:
         req_role = parse_constraint_role(joined_ocr)
     if req_role is None:
@@ -1650,7 +2255,7 @@ def _parse_blessing_slot_record(
     weighted_score = (score * multiplier) if score is not None else None
     verified = (len(unconfirmed) == 0) and (slot_state in ("filled", "empty"))
 
-    return {
+    slot_out: dict[str, Any] = {
         "slot_index": global_slot_index,
         "slot_no": slot_no,
         "constellation": constellation_name,
@@ -1664,11 +2269,18 @@ def _parse_blessing_slot_record(
         "score": score,
         "weighted_score": weighted_score,
         "slot_state": slot_state,
+        "icon_match_status": icon_match_status,
         "verified": verified,
         "unconfirmed_reasons": unconfirmed,
         "warnings": warnings,
         "raw_ocr": raw_ocr_lines,
     }
+    if isinstance(icon_match, Mapping):
+        slot_out["icon_match"] = {
+            "attribute": icon_match.get("attribute"),
+            "role": icon_match.get("role"),
+        }
+    return slot_out
 
 
 def parse_blessing_constellation_frame(
@@ -1676,6 +2288,7 @@ def parse_blessing_constellation_frame(
     *,
     constellation_index: int,
     slot_index_offset: int,
+    icon_matcher: BlessingIconMatcher | None = None,
 ) -> dict[str, Any]:
     """解析单座祝福星座（含名称、总分、1–5 档位与 5 个槽位）。"""
     if not isinstance(frame_data, Mapping):
@@ -1694,6 +2307,7 @@ def parse_blessing_constellation_frame(
                 "score": None,
                 "weighted_score": None,
                 "slot_state": "unverified",
+                "icon_match_status": None,
                 "verified": False,
                 "unconfirmed_reasons": ["constellation_not_scanned"],
                 "warnings": [],
@@ -1775,6 +2389,7 @@ def parse_blessing_constellation_frame(
     raw_slots = frame_data.get("slots")
     if not isinstance(raw_slots, list):
         raw_slots = []
+    raw_frame_img = frame_data.get("frame", frame_data.get("image"))
 
     parsed_slots: list[dict[str, Any]] = []
     for s_idx in range(BLESSING_SLOTS_PER_CONSTELLATION):
@@ -1795,6 +2410,7 @@ def parse_blessing_constellation_frame(
                     "score": None,
                     "weighted_score": None,
                     "slot_state": "unverified",
+                    "icon_match_status": None,
                     "verified": False,
                     "unconfirmed_reasons": ["slot_ocr_missing"],
                     "warnings": [],
@@ -1810,6 +2426,8 @@ def parse_blessing_constellation_frame(
                     is_universal=is_universal,
                     global_slot_index=slot_index_offset + s_idx,
                     slot_no=s_idx + 1,
+                    icon_matcher=icon_matcher,
+                    frame=raw_frame_img,
                 )
             )
 
@@ -1840,6 +2458,7 @@ def build_blessing_slots_payload(
     skip_universal: bool = False,
     mode: str = "mock_offline",
     source: str = "",
+    icon_matcher: BlessingIconMatcher | None = None,
 ) -> dict[str, Any]:
     """汇总 6 座 30 槽采录结果，生成兼容 regear_pipeline / regear_report Check #12 的标准对象。"""
     target_constellations = 5 if skip_universal else BLESSING_CONSTELLATION_COUNT
@@ -1857,6 +2476,7 @@ def build_blessing_slots_payload(
             raw_c,
             constellation_index=c_idx + 1,
             slot_index_offset=len(flat_slots),
+            icon_matcher=icon_matcher,
         )
         constellations.append(parsed_c)
         flat_slots.extend(parsed_c["slots"])
@@ -1921,6 +2541,7 @@ def inspect_blessing_slots(
     skip_universal: bool = False,
     out_blessing_json: str = "",
     guard: ReadOnlyGuard | None = None,
+    icon_matcher: BlessingIconMatcher | None = None,
 ) -> dict[str, Any]:
     """当季「星座的祝福」6 座 30 槽只读采录状态机。"""
     active_guard = guard or ReadOnlyGuard(dry_run=dry_run)
@@ -1932,6 +2553,7 @@ def inspect_blessing_slots(
             constellation_frames,
             skip_universal=skip_universal,
             mode="direct_frames",
+            icon_matcher=icon_matcher,
         )
         res["guard"] = active_guard.summary()
         if out_blessing_json:
@@ -1956,6 +2578,7 @@ def inspect_blessing_slots(
             skip_universal=skip_universal,
             mode="mock_offline",
             source=src_path or mock_frames_dir,
+            icon_matcher=icon_matcher,
         )
         if not frames_list and "mock_blessing_frames_missing" not in res["unconfirmed_reasons"]:
             res["unconfirmed_reasons"].append("mock_blessing_frames_missing")
@@ -1986,24 +2609,27 @@ def inspect_blessing_slots(
             [],
             skip_universal=skip_universal,
             mode="dry_run",
+            icon_matcher=icon_matcher,
         )
         res["unconfirmed_reasons"].append("dry_run_mode_no_live_capture")
         res["planned_rois"] = {
             "header": list(BLESSING_ROIS["header"]),
             "score_and_tier": list(BLESSING_ROIS["score_and_tier"]),
             "slot_cards": [list(b) for b in BLESSING_ROIS["slot_cards"]],
+            "slot_icon_offsets": {k: list(v) for k, v in BLESSING_SLOT_ICON_OFFSETS.items()},
         }
         res["guard"] = active_guard.summary()
         return res
 
     # 路径 D：实时只读状态机（--execute）
     if driver is None:
-        res = build_blessing_slots_payload([], skip_universal=skip_universal, mode="execute")
+        res = build_blessing_slots_payload([], skip_universal=skip_universal, mode="execute", icon_matcher=icon_matcher)
         res["unconfirmed_reasons"].append("driver_unavailable")
         res["guard"] = active_guard.summary()
         return res
 
     tabs = INSPECT_COORDS["blessing_constellation_tabs"]
+    active_matcher = icon_matcher or BlessingIconMatcher()
     captured_frames: list[dict[str, Any]] = []
     try:
         for idx in range(target_constellations):
@@ -2015,8 +2641,9 @@ def inspect_blessing_slots(
                 wait_s=0.35,
                 desc=f"只读切换第 {idx + 1} 座祝福星座",
             )
+            cur_frame: Any = None
             if hasattr(driver, "snap"):
-                driver.snap()
+                cur_frame = driver.snap()
             hdr_entries = _ocr_entries_from_driver_box(driver, BLESSING_ROIS["header"])
             score_entries = _ocr_entries_from_driver_box(driver, BLESSING_ROIS["score_and_tier"])
             active_guard.assert_popup_safe(
@@ -2024,9 +2651,15 @@ def inspect_blessing_slots(
                 context=f"blessing_constellation_{idx + 1}",
             )
             slot_frames: list[dict[str, Any]] = []
-            for s_box in BLESSING_ROIS["slot_cards"]:
+            for s_idx, s_box in enumerate(BLESSING_ROIS["slot_cards"]):
                 s_entries = _ocr_entries_from_driver_box(driver, s_box)
-                slot_frames.append({"raw_ocr": [e["text"] for e in s_entries]})
+                icon_match_res = active_matcher.match_slot(cur_frame, s_idx)
+                slot_frames.append(
+                    {
+                        "raw_ocr": [e["text"] for e in s_entries],
+                        "icon_match": icon_match_res,
+                    }
+                )
             captured_frames.append(
                 {
                     "header_ocr": [e["text"] for e in hdr_entries + score_entries],
@@ -2046,7 +2679,9 @@ def inspect_blessing_slots(
         captured_frames,
         skip_universal=skip_universal,
         mode="execute",
+        icon_matcher=active_matcher,
     )
+    res["icon_matcher"] = active_matcher.summary()
     res["guard"] = active_guard.summary()
     if out_blessing_json:
         export_blessing_slots_json(res, out_blessing_json)
@@ -3093,6 +3728,7 @@ def run_inspection(
     skip_universal: bool = False,
     urgent_days: float = DEFAULT_URGENT_DAYS,
     out_blessing_json: str = "",
+    icon_matcher: BlessingIconMatcher | None = None,
 ) -> dict[str, Any]:
     """统一执行选定的只读实屏巡检子模块并汇总报告。"""
     if not any((do_buffs, do_blessing, do_events, do_resources)):
@@ -3123,6 +3759,7 @@ def run_inspection(
             skip_universal=skip_universal,
             out_blessing_json=out_blessing_json,
             guard=guard,
+            icon_matcher=icon_matcher,
         )
     if do_events:
         report["events"] = inspect_events(

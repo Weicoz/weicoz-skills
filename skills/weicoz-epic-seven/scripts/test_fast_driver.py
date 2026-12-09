@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import io
+import json
 import os
 import re
 import subprocess
@@ -277,30 +278,37 @@ class TestFastDriverCore(unittest.TestCase):
                         out_fh.write(valid_png)
                 return ""
 
-            cap2 = fd.FastScreenCapture(
-                adb="adb",
-                serial="127.0.0.1:16384",
-                nemu_folder="",
-                out_dir=td,
-                run_subproc_fn=lambda *_a, **_kw: bad_stream,
-                run_adb_fn=_fake_pull,
-            )
-            frame_pull = cap2.snap()
-            self.assertEqual(cap2.last_backend, "adb_pull")
-            self.assertEqual(len(adb_cmds), 3)
-            if np is not None and fd.cv2 is not None:
-                self.assertIsNotNone(frame_pull)
+            with mock.patch.dict(
+                os.environ,
+                {"E7_NEMU_FOLDER": "", "E7_ADB_PATH": "", "E7_AES_CONFIG_JSON": ""},
+                clear=False,
+            ), mock.patch.object(fd, "_probe_windows_registry_nemu", return_value=[]), mock.patch.object(
+                fd, "_probe_standard_drive_nemu", return_value=[]
+            ):
+                cap2 = fd.FastScreenCapture(
+                    adb="adb",
+                    serial="127.0.0.1:16384",
+                    nemu_folder="",
+                    out_dir=td,
+                    run_subproc_fn=lambda *_a, **_kw: bad_stream,
+                    run_adb_fn=_fake_pull,
+                )
+                frame_pull = cap2.snap()
+                self.assertEqual(cap2.last_backend, "adb_pull")
+                self.assertEqual(len(adb_cmds), 3)
+                if np is not None and fd.cv2 is not None:
+                    self.assertIsNotNone(frame_pull)
 
-            # 4) 显式 backend=nemu_ipc 且缺失 DLL -> Fail-Closed 抛异常
-            cap_strict = fd.FastScreenCapture(
-                adb="adb",
-                serial="127.0.0.1:16384",
-                nemu_folder="",
-                backend="nemu_ipc",
-                out_dir=td,
-            )
-            with self.assertRaises(RuntimeError):
-                cap_strict.snap()
+                # 4) 显式 backend=nemu_ipc 且缺失 DLL -> Fail-Closed 抛异常
+                cap_strict = fd.FastScreenCapture(
+                    adb="adb",
+                    serial="127.0.0.1:16384",
+                    nemu_folder="",
+                    backend="nemu_ipc",
+                    out_dir=td,
+                )
+                with self.assertRaises(RuntimeError):
+                    cap_strict.snap()
 
     def test_find_bright_bands_ocr_tiers_wait_until_and_gold_pixels(self) -> None:
         # 1) find_bright_bands 兼容 NumPy 与纯 Python 2D 列表
@@ -382,6 +390,168 @@ class TestFastDriverCore(unittest.TestCase):
         if np is not None:
             self.assertTrue(fd.has_gold_coin_pixels(np.asarray(gold_crop, dtype=np.uint8)))
             self.assertFalse(fd.has_gold_coin_pixels(np.asarray(clean_crop, dtype=np.uint8)))
+
+    def test_discover_adb_and_nemu_aes_config_nx_device_and_priority(self) -> None:
+        clean_env = {
+            "E7_ADB_PATH": "",
+            "E7_NEMU_FOLDER": "",
+            "E7_ADB_SERIAL": "",
+            "E7_AES_CONFIG_JSON": "",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            mumu_root = os.path.join(td, "MuMuPlayer-12.0")
+            dll_path = os.path.join(mumu_root, "nx_main", "sdk", "external_renderer_ipc.dll")
+            nx_adb = os.path.join(mumu_root, "nx_device", "12.0", "shell", "adb.exe")
+            exe_path = os.path.join(mumu_root, "nx_main", "MuMuNxMain.exe")
+            for p in (dll_path, nx_adb, exe_path):
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as fh:
+                    fh.write(b"MZ")
+
+            aes_cfg = os.path.join(td, "e7_global.json")
+            with open(aes_cfg, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "Alas": {
+                            "Emulator": {"Serial": "127.0.0.1:16384"},
+                            "EmulatorInfo": {"path": exe_path},
+                        }
+                    },
+                    fh,
+                )
+
+            with mock.patch.dict(os.environ, {**clean_env, "E7_AES_CONFIG_JSON": aes_cfg}, clear=False), \
+                 mock.patch.object(fd.shutil, "which", return_value=None), \
+                 mock.patch.object(fd, "_probe_windows_registry_nemu", return_value=[]), \
+                 mock.patch.object(fd, "_probe_standard_drive_nemu", return_value=[]):
+                # 1) E7_AES_CONFIG_JSON 解析 Serial + 反推 MuMu 根目录与 nx_device/*/shell/adb.exe
+                disc = fd.discover_adb_and_nemu()
+                self.assertEqual(disc["serial"], "127.0.0.1:16384")
+                self.assertEqual(disc["nemu_folder"], mumu_root)
+                self.assertEqual(disc["nemu_dll"], dll_path)
+                self.assertEqual(disc["adb_path"], nx_adb)
+                self.assertEqual(disc["sources"]["adb_path"], "aes_config")
+                self.assertEqual(disc["sources"]["nemu_folder"], "aes_config")
+                self.assertEqual(disc["sources"]["serial"], "aes_config")
+
+                # FastScreenCapture 与 resolve_* 同步接入
+                self.assertEqual(fd.resolve_adb_path(), nx_adb)
+                self.assertEqual(fd.resolve_nemu_folder(), mumu_root)
+                cap = fd.FastScreenCapture(out_dir=td)
+                self.assertEqual(cap.adb, nx_adb)
+                self.assertEqual(cap.nemu_folder, mumu_root)
+                self.assertEqual(cap.serial, "127.0.0.1:16384")
+
+                # 2) 显式入参 > 环境变量 > AES JSON
+                disc_exp = fd.discover_adb_and_nemu(
+                    adb_path="custom_adb",
+                    nemu_folder=td,
+                    serial="127.0.0.1:5555",
+                )
+                self.assertEqual(disc_exp["adb_path"], "custom_adb")
+                self.assertEqual(disc_exp["nemu_folder"], td)
+                self.assertEqual(disc_exp["serial"], "127.0.0.1:5555")
+                self.assertEqual(disc_exp["sources"]["adb_path"], "explicit")
+                self.assertEqual(disc_exp["sources"]["nemu_folder"], "explicit")
+                self.assertEqual(disc_exp["sources"]["serial"], "explicit")
+
+            # 3) 4 层深度 nx_device/12.0/shell/adb.exe 向上反推 MuMu 根目录
+            with mock.patch.dict(os.environ, clean_env, clear=False), \
+                 mock.patch.object(fd.shutil, "which", return_value=None), \
+                 mock.patch.object(fd, "_probe_windows_registry_nemu", return_value=[]), \
+                 mock.patch.object(fd, "_probe_standard_drive_nemu", return_value=[]):
+                self.assertEqual(fd.resolve_nemu_folder("", nx_adb), mumu_root)
+
+            # 4) shell/adb.exe 传统结构 + Serial="auto" 不误当真实序列号
+            legacy_root = os.path.join(td, "Netease", "MuMuPlayerGlobal-12.0")
+            legacy_dll = os.path.join(legacy_root, "shell", "sdk", "external_renderer_ipc.dll")
+            legacy_adb = os.path.join(legacy_root, "shell", "adb.exe")
+            for p in (legacy_dll, legacy_adb):
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as fh:
+                    fh.write(b"MZ")
+            aes_auto = os.path.join(td, "e7_auto.json")
+            with open(aes_auto, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "Alas": {
+                            "Emulator": {"Serial": "auto"},
+                            "EmulatorInfo": {"path": legacy_root},
+                        }
+                    },
+                    fh,
+                )
+            with mock.patch.dict(os.environ, clean_env, clear=False), \
+                 mock.patch.object(fd.shutil, "which", return_value=None), \
+                 mock.patch.object(fd, "_probe_windows_registry_nemu", return_value=[]), \
+                 mock.patch.object(fd, "_probe_standard_drive_nemu", return_value=[]):
+                disc_leg = fd.discover_adb_and_nemu(aes_config_json=aes_auto)
+                self.assertEqual(disc_leg["serial"], "")
+                self.assertEqual(disc_leg["nemu_folder"], legacy_root)
+                self.assertEqual(disc_leg["adb_path"], legacy_adb)
+
+            # 5) 通用相对盘符标准子目录动态探测
+            std_hits = fd._probe_standard_drive_nemu(drive_roots=[td])
+            self.assertIn(mumu_root, std_hits)
+            self.assertIn(legacy_root, std_hits)
+
+    def test_discover_adb_and_nemu_path_winreg_and_missing_fallback(self) -> None:
+        clean_env = {
+            "E7_ADB_PATH": "",
+            "E7_NEMU_FOLDER": "",
+            "E7_ADB_SERIAL": "",
+            "E7_AES_CONFIG_JSON": "",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            # 1) 全缺失（含损坏 JSON 路径）-> 安全回退 adb="adb", nemu_folder="", serial=""
+            bad_json = os.path.join(td, "corrupt.json")
+            with open(bad_json, "w", encoding="utf-8") as fh:
+                fh.write("{not valid json")
+            with mock.patch.dict(os.environ, {**clean_env, "E7_AES_CONFIG_JSON": bad_json}, clear=False), \
+                 mock.patch.object(fd.shutil, "which", return_value=None), \
+                 mock.patch.object(fd, "_probe_windows_registry_nemu", return_value=[]), \
+                 mock.patch.object(fd, "_probe_standard_drive_nemu", return_value=[]):
+                disc_empty = fd.discover_adb_and_nemu()
+                self.assertEqual(disc_empty["adb_path"], "adb")
+                self.assertEqual(disc_empty["nemu_folder"], "")
+                self.assertEqual(disc_empty["nemu_dll"], "")
+                self.assertEqual(disc_empty["serial"], "")
+                self.assertEqual(disc_empty["sources"]["adb_path"], "fallback")
+                self.assertEqual(disc_empty["sources"]["nemu_folder"], "none")
+
+            # 2) PATH 中的 adb 优先于 winreg / standard_dir，并可反推 MuMu 目录
+            mumu_reg = os.path.join(td, "RegMuMu")
+            reg_dll = os.path.join(mumu_reg, "shell", "sdk", "external_renderer_ipc.dll")
+            reg_adb = os.path.join(mumu_reg, "shell", "adb.exe")
+            for p in (reg_dll, reg_adb):
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as fh:
+                    fh.write(b"MZ")
+            path_adb = os.path.join(td, "android_sdk", "adb.exe")
+            os.makedirs(os.path.dirname(path_adb), exist_ok=True)
+            with open(path_adb, "wb") as fh:
+                fh.write(b"MZ")
+
+            with mock.patch.dict(os.environ, clean_env, clear=False), \
+                 mock.patch.object(fd.shutil, "which", return_value=path_adb), \
+                 mock.patch.object(fd, "_probe_windows_registry_nemu", return_value=[mumu_reg]), \
+                 mock.patch.object(fd, "_probe_standard_drive_nemu", return_value=[]):
+                disc_mix = fd.discover_adb_and_nemu()
+                self.assertEqual(disc_mix["adb_path"], path_adb)
+                self.assertEqual(disc_mix["sources"]["adb_path"], "path")
+                self.assertEqual(disc_mix["nemu_folder"], mumu_reg)
+                self.assertEqual(disc_mix["sources"]["nemu_folder"], "winreg")
+
+            # 3) PATH 无 adb 时，由 winreg 同时补齐 nemu_folder 与 adb_path
+            with mock.patch.dict(os.environ, clean_env, clear=False), \
+                 mock.patch.object(fd.shutil, "which", return_value=None), \
+                 mock.patch.object(fd, "_probe_windows_registry_nemu", return_value=[mumu_reg]), \
+                 mock.patch.object(fd, "_probe_standard_drive_nemu", return_value=[]):
+                disc_reg = fd.discover_adb_and_nemu()
+                self.assertEqual(disc_reg["adb_path"], reg_adb)
+                self.assertEqual(disc_reg["nemu_folder"], mumu_reg)
+                self.assertEqual(disc_reg["sources"]["adb_path"], "winreg")
+                self.assertEqual(disc_reg["sources"]["nemu_folder"], "winreg")
 
 
 class TestRunnersFastDriverIntegration(unittest.TestCase):
