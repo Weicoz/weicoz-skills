@@ -1,0 +1,1489 @@
+#!/usr/bin/env python3
+"""《第七史诗》1280x720 背包按 ID 自动上锁 / 安全解锁确定性状态机（服务 I8 边界保护，Fail-Closed）。
+
+核心能力与安全门禁：
+1. 输入来源：支持 --ids、--ids-file 或 --export + --auto-i8（调用 gear_eval.evaluate_batch 自动筛出
+   I8 四类必锁未锁边界件：紫+0 绿灯、大后期紫武/头 3 速、稀缺容差边缘、未知新套）。
+2. 定位与五元组核验：复用 e7_fast_driver + bag_finder 内置筛选坐标与 order_substats 最小副属性排序；
+   点击卡片后对左卡执行「部位 + 套装 + 主属性 + 全部副属性(4/4 或紫+0 3/3) + 强化等级」五元组精确核验，
+   任一项失配立即跳过，绝不误操作。
+3. 三态锁像素守卫与回读确认：通过锁图标 BGR 像素分布区分 locked / unlocked / unknown 三态；
+   unknown 态严格 Fail-Closed 熔断不盲点；点击锁按钮后轮询像素回读确认状态翻转。
+4. 默认 --dry-run 严格 0 点击；--unlock 必须额外携带 --confirm-unlock 双重确认；
+   支持原子 --checkpoint 断点续跑、实时 on_progress 回调与每件 JSONL 审计日志。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+from typing import Any, Callable, Iterable, Protocol
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import adb_cleaner as ac
+import bag_finder as bf
+import e7_fast_driver as fd
+import equip_runner as er
+import gear_eval as ge
+
+try:
+    import numpy as np  # type: ignore
+except ImportError:
+    np = None  # type: ignore
+
+LOCK_SCHEMA_VERSION: str = "1.0"
+EXPECTED_RESOLUTION: tuple[int, int] = fd.EXPECTED_RESOLUTION
+
+# I8 四类必锁未锁边界件元数据（对齐 verify_invariants.py 原生 UI 结构限制四类）
+I8_BOUNDARY_CATEGORIES: dict[str, dict[str, str]] = {
+    "heroic_green_overlap": {
+        "label_zh": "紫+0 绿灯边界件",
+        "reason": "紫装 +0 绿灯线(21/22/23)低于原生单一分数滑块(24/24/26)，清包前须手动加锁保护",
+    },
+    "endgame_heroic_wh_3spd": {
+        "label_zh": "大后期紫武/头 3 速赌速胚",
+        "reason": "Track B 紫武/头 3 速赌速线低于 endgame 原生 heroic_spd=4，清包前须加锁保护",
+    },
+    "epic_scarce_tol_edge": {
+        "label_zh": "稀缺套 +0 容差边缘件",
+        "reason": "稀缺套享有 1.0 ES 容差保护但原生 UI 无套装过滤，清包前须加锁保护",
+    },
+    "unknown_future_set": {
+        "label_zh": "未知新套装保护件",
+        "reason": "未知新套装绝不误杀但原生 UI 缺乏排除项，清包前须加锁保护",
+    },
+}
+
+# 1280x720 国际服简体中文背包上锁/解锁坐标（复用 bag_finder 筛选与 4x4 详细网格）
+LOCK_COORDS: dict[str, Any] = {
+    "filter_btn": bf.FILTER_COORDS["filter_btn"],
+    "view": dict(bf.FILTER_COORDS["view"]),
+    "set_btn": bf.FILTER_COORDS["set_btn"],
+    "main_stat_btn": bf.FILTER_COORDS["main_stat_btn"],
+    "substat_btn": bf.FILTER_COORDS["substat_btn"],
+    "hide_equipped": bf.FILTER_COORDS["hide_equipped"],
+    "hide_max": bf.FILTER_COORDS["hide_max"],
+    "left_card_roi": (20, 120, 380, 620),
+    "lock_btn": (334, 174),
+    "lock_icon_roi": (316, 156, 352, 192),
+    "grid_swipe_down": (445, 580, 445, 220, 350),
+    "slot_tabs": {
+        "All": (189, 108),
+        "Weapon": (252, 108),
+        "Helmet": (315, 108),
+        "Armor": (378, 108),
+        "Necklace": (441, 108),
+        "Ring": (504, 108),
+        "Boots": (567, 108),
+    },
+}
+
+_SET_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
+    "SpeedSet": ("速度套装", "速度套"),
+    "CriticalSet": ("暴击套装", "暴击套"),
+    "HitSet": ("命中套装", "命中套"),
+    "AttackSet": ("攻击套装", "攻击套"),
+    "HealthSet": ("生命值套装", "生命套装", "生命套"),
+    "DefenseSet": ("防御套装", "防御套"),
+    "DestructionSet": ("破灭套装", "破灭套", "毁灭套装", "毁灭套"),
+    "LifestealSet": ("吸血套装", "吸血套"),
+    "CounterSet": ("反击套装", "反击套"),
+    "ResistSet": ("抵抗套装", "抵抗套", "抗性套装", "抗性套"),
+    "ImmunitySet": ("免疫套装", "免疫套"),
+    "UnitySet": ("夹攻套装", "夹攻套"),
+    "RageSet": ("愤怒套装", "愤怒套"),
+    "PenetrationSet": ("穿透套装", "穿透套", "贯通套装", "贯通套"),
+    "RevengeSet": ("复仇套装", "复仇套"),
+    "InjurySet": ("伤口套装", "伤口套", "伤痕套装", "伤痕套"),
+    "ProtectionSet": ("守护套装", "守护套", "保护套装", "保护套"),
+    "TorrentSet": ("激流套装", "激流套"),
+    "ReversalSet": ("逆转套装", "逆转套", "逆袭套装", "逆袭套"),
+    "RiposteSet": ("反制套装", "反制套", "回击套装", "回击套"),
+    "FervorSet": ("全力套装", "全力套"),
+    "WeakeningSet": ("弱化套装", "弱化套"),
+    "WarfareSet": ("开战套装", "开战套"),
+    "PursuitSet": ("追击套装", "追击套"),
+}
+
+_GEAR_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
+    "Weapon": ("武器",),
+    "Helmet": ("头盔", "头饰"),
+    "Armor": ("铠甲", "盔甲", "衣服"),
+    "Necklace": ("项链",),
+    "Ring": ("戒指",),
+    "Boots": ("鞋子", "靴子"),
+}
+
+_STAT_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
+    "AttackPercent": ("攻击力", "攻击%"),
+    "Attack": ("攻击力", "固定攻"),
+    "HealthPercent": ("生命值", "生命%"),
+    "Health": ("生命值", "固定血"),
+    "DefensePercent": ("防御力", "防御%"),
+    "Defense": ("防御力", "固定防"),
+    "Speed": ("速度",),
+    "CriticalHitChancePercent": ("暴击率",),
+    "CriticalHitDamagePercent": ("暴击伤害",),
+    "EffectivenessPercent": ("效果命中",),
+    "EffectResistancePercent": ("效果抗性",),
+}
+
+_PCT_STATS: frozenset[str] = frozenset({
+    "AttackPercent",
+    "HealthPercent",
+    "DefensePercent",
+    "CriticalHitChancePercent",
+    "CriticalHitDamagePercent",
+    "EffectivenessPercent",
+    "EffectResistancePercent",
+})
+
+_RIGHT_SIDE_SLOTS: frozenset[str] = frozenset({"Necklace", "Ring", "Boots"})
+_THOUSAND_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))")
+
+
+class LockSafetyError(RuntimeError):
+    """装备批量上锁/解锁状态机 Fail-Closed 安全熔断异常。"""
+
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
+        self.details = dict(details or {})
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or ""))
+
+
+def _strip_thousand_commas(text: str) -> str:
+    return _THOUSAND_COMMA_RE.sub("", str(text or ""))
+
+
+def _atomic_write_json(path: str, payload: dict[str, Any]) -> str:
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, abs_path)
+    return abs_path
+
+
+def append_jsonl_record(path: str, record: dict[str, Any]) -> None:
+    """实时追加单件装备审计记录至 JSONL 文件。"""
+    if not path:
+        return
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(abs_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def validate_unlock_confirmation(action: str, confirm_unlock: bool, dry_run: bool) -> None:
+    """解锁双重确认硬拦截：执行 --unlock 时必须额外提供 --confirm-unlock。"""
+    act = str(action or "lock").strip().lower()
+    if act not in ("lock", "unlock"):
+        raise LockSafetyError("CONFIG_ERROR", f"不支持的操作类型: {action!r}（仅支持 lock / unlock）")
+    if act == "unlock" and (not dry_run) and (not confirm_unlock):
+        raise LockSafetyError(
+            "UNLOCK_CONFIRM_REQUIRED",
+            "执行安全解锁(--unlock --execute)必须额外传 --confirm-unlock 双重确认，防误解锁极品装备。",
+            {"action": act, "confirm_unlock": False, "dry_run": False},
+        )
+
+
+def order_substats(
+    item: dict[str, Any],
+    inventory_items: Iterable[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """复用 equip_runner.order_substats_for_sub1 计算最具区分度的最小副属性排序。"""
+    return er.order_substats_for_sub1(item, inventory_items=inventory_items)
+
+
+def select_minimal_substat(
+    item: dict[str, Any],
+    inventory_items: Iterable[dict[str, Any]] | None = None,
+) -> str:
+    """选出适合背包内置筛选器单选副能力值的最具区分度副属性键。"""
+    ordered = order_substats(item, inventory_items=inventory_items)
+    for sub in ordered:
+        st = str(sub.get("type") or "").strip()
+        if st in bf.STAT_FILTER_COORDS:
+            return st
+    return ""
+
+
+def build_bag_lock_filter_plan(
+    target: dict[str, Any],
+    *,
+    inventory_items: Iterable[dict[str, Any]] | None = None,
+    hide_equipped: bool = True,
+    hide_max: bool = False,
+) -> list[dict[str, Any]]:
+    """基于 bag_finder 内置筛选坐标与 order_substats 生成最小副属性定位点击计划。"""
+    set_key = str(target.get("set") or "").strip()
+    gear = str(target.get("gear") or target.get("slot") or "").strip()
+    main_obj = target.get("main") if isinstance(target.get("main"), dict) else {}
+    main_type = str(main_obj.get("type") or target.get("main_type") or "").strip()
+
+    use_set = set_key if set_key in bf.SET_FILTER_COORDS else None
+    use_main = (
+        main_type
+        if (gear in _RIGHT_SIDE_SLOTS and main_type in bf.STAT_FILTER_COORDS)
+        else None
+    )
+    use_sub = select_minimal_substat(target, inventory_items=inventory_items) or None
+
+    plan: list[dict[str, Any]] = []
+    if gear in LOCK_COORDS["slot_tabs"]:
+        plan.append({"step": f"slot_tab:{gear}", "xy": LOCK_COORDS["slot_tabs"][gear], "wait_s": 0.35})
+    plan.extend(
+        bf.build_filter_tap_plan(
+            set_name=use_set,
+            main_stat=use_main,
+            substat=use_sub,
+            view="detail",
+            hide_equipped=hide_equipped,
+            hide_max=hide_max,
+        )
+    )
+    return plan
+
+
+def _default_grid_cells() -> list[tuple[int, int]]:
+    cells: list[tuple[int, int]] = []
+    for row in bf.DETAIL_GRID["row_y"]:
+        cy = int(row["main"]) + 28
+        for cx in bf.DETAIL_GRID["card_x"]:
+            cells.append((int(cx), cy))
+    return cells
+
+
+def _collect_equipped_ids(heroes: Iterable[dict[str, Any]] | None) -> set[str]:
+    equipped: set[str] = set()
+    for h in heroes or ():
+        if not isinstance(h, dict):
+            continue
+        eq = h.get("equipment")
+        if isinstance(eq, dict):
+            for gear_item in eq.values():
+                if isinstance(gear_item, dict) and gear_item.get("id") is not None:
+                    equipped.add(str(gear_item["id"]))
+        elif isinstance(eq, list):
+            for gear_item in eq:
+                if isinstance(gear_item, dict) and gear_item.get("id") is not None:
+                    equipped.add(str(gear_item["id"]))
+    return equipped
+
+
+def _is_item_equipped(it: dict[str, Any], equipped_ids: set[str]) -> bool:
+    if str(it.get("equippedByName") or "").strip():
+        return True
+    if str(it.get("ingameEquippedId") or "").strip():
+        return True
+    iid = str(it.get("id") or "").strip()
+    return bool(iid and iid in equipped_ids)
+
+
+def _classify_i8_boundary(
+    it: dict[str, Any],
+    ev: dict[str, Any],
+    *,
+    stage: str,
+    profile: ge.AccountProfile,
+    rules_obj: dict[str, Any],
+    auto_arrange: dict[str, Any],
+) -> str:
+    """判定单件 Lv85+0 装备是否命中 I8 四类原生 UI 边界必锁件，未命中返回空串。"""
+    if ge.is_locked(it):
+        return ""
+    if int(it.get("enhance", 0)) != 0:
+        return ""
+    if ge.effective_level(it) != 85:
+        return ""
+    rank = str(it.get("rank") or "").strip()
+    if rank not in ("Epic", "Heroic"):
+        return ""
+
+    max_score = int(auto_arrange["max_score"])
+    spd_cut = int(auto_arrange["heroic_spd"] if rank == "Heroic" else auto_arrange["epic_spd"])
+    es = float(ev["es"])
+    spd = int(round(float(ev["spd"])))
+    if not (es < max_score and spd < spd_cut):
+        return ""
+
+    verdict = str(ev.get("verdict") or "")
+    if not verdict.startswith(("🔥", "✅", "⚠️")):
+        return ""
+
+    scarcity = str(ev.get("scarcity") or "")
+    if scarcity == "unknown":
+        return "unknown_future_set"
+
+    if rank == "Heroic":
+        if stage == "endgame" and verdict.startswith("🔥") and it.get("gear") in ("Weapon", "Helmet") and spd == 3:
+            return "endgame_heroic_wh_3spd"
+        if verdict.startswith(("✅", "⚠️")):
+            return "heroic_green_overlap"
+        return ""
+
+    if scarcity == "scarce":
+        _, yellow = ge._track_a_thresholds(it, 85, scarcity="scarce", profile=profile, rules=rules_obj)
+        scarce_tol = float(rules_obj["sets"]["scarcity_cuts"].get("scarce_yellow_tolerance", 1.0))
+        low_cut = round(yellow[0] - scarce_tol, 1)
+        if es >= low_cut:
+            return "epic_scarce_tol_edge"
+
+    return ""
+
+
+def _normalize_target_item(
+    it: dict[str, Any],
+    *,
+    ev: dict[str, Any] | None = None,
+    i8_category: str = "",
+    action: str = "lock",
+) -> dict[str, Any]:
+    iid = str(it.get("id") or it.get("ingameId") or "").strip()
+    sn = str(it.get("set") or "").strip()
+    gear = str(it.get("gear") or it.get("slot") or "").strip()
+    rank = str(it.get("rank") or "").strip()
+    lv = int(it.get("level") or 85)
+    enh = int(it.get("enhance") or 0)
+    main_raw = it.get("main") if isinstance(it.get("main"), dict) else {}
+    main_type = str(main_raw.get("type") or it.get("main_type") or "").strip()
+    main_val = main_raw.get("value", it.get("main_value", 0))
+    subs_clean: list[dict[str, Any]] = []
+    for s in it.get("substats") or ():
+        if isinstance(s, dict) and str(s.get("type") or "").strip():
+            subs_clean.append({
+                "type": str(s["type"]).strip(),
+                "value": s.get("value", 0),
+                "modified": bool(s.get("modified", False)),
+            })
+    meta = I8_BOUNDARY_CATEGORIES.get(i8_category, {})
+    return {
+        "id": iid,
+        "ingameId": str(it.get("ingameId") or iid),
+        "gear": gear,
+        "gear_zh": ge.GEAR_ZH.get(gear, gear),
+        "set": sn,
+        "set_zh": ge.set_display_name(sn),
+        "rank": rank,
+        "rank_zh": ge.RANK_ZH.get(rank, rank),
+        "level": lv,
+        "enhance": enh,
+        "main": {"type": main_type, "value": main_val},
+        "main_zh": ge.STAT_ZH.get(main_type, main_type),
+        "substats": subs_clean,
+        "locked_in_export": ge.is_locked(it),
+        "location": "vault" if ge.is_in_storage(it) else "bag",
+        "es": float(ev["es"]) if ev else ge.est_ingame_es(it),
+        "gs": float(ev["gs"]) if ev else ge.calc_gs(it),
+        "spd": int(ev["spd"]) if ev else int(round(ge.spd_sub(it))),
+        "verdict": str(ev["verdict"]) if ev else "",
+        "scarcity": str(ev["scarcity"]) if ev else "",
+        "i8_category": i8_category,
+        "i8_label_zh": meta.get("label_zh", ""),
+        "i8_reason": meta.get("reason", ""),
+        "planned_action": action,
+    }
+
+
+def select_i8_boundary_items(
+    items: list[dict[str, Any]],
+    heroes: list[dict[str, Any]] | None = None,
+    *,
+    stage: str = "",
+    location: str = "bag",
+    rules: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """调用 gear_eval.evaluate_batch 自动筛出 I8 四类必锁未锁边界件。"""
+    if location not in ("bag", "vault", "all"):
+        raise LockSafetyError("CONFIG_ERROR", f"非法位置参数: {location!r}（仅支持 bag / vault / all）")
+    rules_obj = rules if rules is not None else ge.load_gear_rules()
+    if stage:
+        prof = ge.AccountProfile.for_stage(stage, rules=rules_obj)
+        sc, sp15, ssc = ge.compute_inventory_stats(items)
+        if items:
+            prof.set_counts = sc
+            prof.set_p15_counts = sp15
+            prof.slot_set_counts = ssc
+            prof.has_inventory_stats = True
+    else:
+        prof = ge.AccountProfile.from_items(items, rules=rules_obj)
+
+    eff_stage = prof.stage
+    auto_arrange = dict(rules_obj["account_stages"]["stages"][eff_stage]["auto_arrange"])
+    equipped_ids = _collect_equipped_ids(heroes)
+    evals = ge.evaluate_batch(items, profile=prof, rules=rules_obj, include_mod_potential=False)
+
+    counts_by_cat: dict[str, int] = {k: 0 for k in I8_BOUNDARY_CATEGORIES}
+    targets: list[dict[str, Any]] = []
+    already_locked_count = 0
+
+    for it, ev in zip(items, evals):
+        if _is_item_equipped(it, equipped_ids):
+            continue
+        in_vault = ge.is_in_storage(it)
+        if location == "bag" and in_vault:
+            continue
+        if location == "vault" and not in_vault:
+            continue
+        if ge.is_locked(it):
+            # 统计已锁定的同边界候选项，便于汇报透明度
+            clone_unlocked = dict(it)
+            clone_unlocked["locked"] = False
+            clone_unlocked["l"] = False
+            if _classify_i8_boundary(
+                clone_unlocked, ev, stage=eff_stage, profile=prof, rules_obj=rules_obj, auto_arrange=auto_arrange
+            ):
+                already_locked_count += 1
+            continue
+
+        cat = _classify_i8_boundary(
+            it, ev, stage=eff_stage, profile=prof, rules_obj=rules_obj, auto_arrange=auto_arrange
+        )
+        if not cat:
+            continue
+        counts_by_cat[cat] = counts_by_cat.get(cat, 0) + 1
+        targets.append(_normalize_target_item(it, ev=ev, i8_category=cat, action="lock"))
+
+    targets.sort(key=lambda t: (t["i8_category"], -t["spd"], -t["es"], t["id"]))
+    return {
+        "account_stage": eff_stage,
+        "location": location,
+        "auto_arrange": auto_arrange,
+        "scanned_count": len(items),
+        "already_locked_i8_count": already_locked_count,
+        "counts_by_category": counts_by_cat,
+        "targets": targets,
+    }
+
+
+def _load_export_json(export_path: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not os.path.isfile(export_path):
+        raise FileNotFoundError(f"未找到 Fribbels 导出 JSON: {export_path}")
+    with open(export_path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if isinstance(data, list):
+        return data, []
+    if isinstance(data, dict) and isinstance(data.get("items"), list):
+        return data["items"], data.get("heroes") if isinstance(data.get("heroes"), list) else []
+    raise LockSafetyError("CONFIG_ERROR", f"导出 JSON 缺少合法 items 列表: {export_path}")
+
+
+def _parse_ids_arg(ids_raw: str | Iterable[Any] | None) -> list[str]:
+    if not ids_raw:
+        return []
+    if isinstance(ids_raw, str):
+        tokens = re.split(r"[,，;\s]+", ids_raw.strip())
+    else:
+        tokens = [str(x).strip() for x in ids_raw]
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        t = tok.strip()
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def _validate_target_quintuple_fields(target: dict[str, Any]) -> None:
+    missing: list[str] = []
+    if not target.get("id"):
+        missing.append("id")
+    if not target.get("gear"):
+        missing.append("gear")
+    if not target.get("set"):
+        missing.append("set")
+    main_obj = target.get("main") if isinstance(target.get("main"), dict) else {}
+    if not main_obj.get("type"):
+        missing.append("main.type")
+    subs = target.get("substats") or []
+    if len(subs) < 3:
+        missing.append("substats(>=3)")
+    if missing:
+        raise LockSafetyError(
+            "TARGET_INCOMPLETE",
+            f"目标装备 {target.get('id') or '<unknown>'} 缺少五元组核验必需字段: {missing}（请同时提供 --export 补全元数据）",
+            {"id": target.get("id"), "missing": missing},
+        )
+
+
+def load_lock_targets(
+    *,
+    ids: str | Iterable[Any] | None = None,
+    ids_file: str = "",
+    export_path: str = "",
+    auto_i8: bool = False,
+    stage: str = "",
+    location: str = "bag",
+    action: str = "lock",
+    rules: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """统一解析 --ids / --ids-file / --export --auto-i8 目标装备清单与库存参考。"""
+    exp_items: list[dict[str, Any]] = []
+    exp_heroes: list[dict[str, Any]] = []
+    exp_index: dict[str, dict[str, Any]] = {}
+    if export_path and str(export_path).strip():
+        exp_items, exp_heroes = _load_export_json(str(export_path).strip())
+        for it in exp_items:
+            if not isinstance(it, dict):
+                continue
+            for key_name in ("id", "ingameId"):
+                val = str(it.get(key_name) or "").strip()
+                if val:
+                    exp_index[val] = it
+
+    targets_by_id: dict[str, dict[str, Any]] = {}
+    ordered_ids: list[str] = []
+    missing_ids: list[str] = []
+    i8_summary: dict[str, Any] | None = None
+
+    def _add_target(norm: dict[str, Any]) -> None:
+        tid = str(norm["id"])
+        if tid not in targets_by_id:
+            ordered_ids.append(tid)
+            targets_by_id[tid] = norm
+
+    # 1. --auto-i8
+    if auto_i8:
+        if not exp_items:
+            raise LockSafetyError("CONFIG_ERROR", "使用 --auto-i8 时必须提供有效的 --export <export.json>。")
+        i8_summary = select_i8_boundary_items(
+            exp_items, exp_heroes, stage=stage, location=location, rules=rules
+        )
+        for t in i8_summary["targets"]:
+            t_copy = dict(t)
+            t_copy["planned_action"] = action
+            _add_target(t_copy)
+
+    # 2. --ids-file
+    file_raw_ids: list[str] = []
+    if ids_file and str(ids_file).strip():
+        fp = str(ids_file).strip()
+        if not os.path.isfile(fp):
+            raise FileNotFoundError(f"未找到 --ids-file 文件: {fp}")
+        with open(fp, encoding="utf-8") as fh:
+            raw_obj = json.load(fh)
+        entries: Any = raw_obj
+        if isinstance(raw_obj, dict):
+            for k in ("targets", "items", "ids"):
+                if isinstance(raw_obj.get(k), list):
+                    entries = raw_obj[k]
+                    break
+        if not isinstance(entries, list):
+            raise LockSafetyError("CONFIG_ERROR", f"--ids-file 必须为 JSON 列表或含 ids/items/targets 的对象: {fp}")
+        for entry in entries:
+            if isinstance(entry, (str, int)):
+                file_raw_ids.append(str(entry).strip())
+            elif isinstance(entry, dict):
+                eid = str(entry.get("id") or entry.get("ingameId") or "").strip()
+                if not eid:
+                    raise LockSafetyError("CONFIG_ERROR", f"--ids-file 中存在缺少 id 的条目: {entry}")
+                base_it = exp_index.get(eid)
+                merged = dict(base_it) if base_it else {}
+                merged.update(entry)
+                norm = _normalize_target_item(merged, action=action)
+                _validate_target_quintuple_fields(norm)
+                _add_target(norm)
+
+    # 3. --ids + string IDs from --ids-file
+    all_plain_ids = _parse_ids_arg(ids)
+    for fid in file_raw_ids:
+        if fid and fid not in all_plain_ids:
+            all_plain_ids.append(fid)
+
+    for pid in all_plain_ids:
+        if pid in targets_by_id:
+            continue
+        found = exp_index.get(pid)
+        if found is None:
+            missing_ids.append(pid)
+            continue
+        norm = _normalize_target_item(found, action=action)
+        _validate_target_quintuple_fields(norm)
+        _add_target(norm)
+
+    if missing_ids:
+        raise LockSafetyError(
+            "IDS_NOT_FOUND_IN_EXPORT",
+            f"以下目标 ID 未在 --export 中找到（缺少五元组元数据，禁止盲点）: {missing_ids}",
+            {"missing_ids": missing_ids},
+        )
+
+    targets = [targets_by_id[tid] for tid in ordered_ids]
+    if not targets and not auto_i8:
+        raise LockSafetyError(
+            "NO_TARGETS",
+            "未解析到任何目标装备，请提供 --ids、--ids-file 或 --export --auto-i8。",
+        )
+
+    return {
+        "targets": targets,
+        "inventory_items": exp_items,
+        "i8_summary": i8_summary,
+    }
+
+
+def _find_adjacent_stat_span(
+    text: str,
+    stat_type: str,
+    value: float | int | None,
+    used_spans: list[tuple[int, int]],
+) -> tuple[int, int] | None:
+    """精确匹配「官方中文属性名 + 紧邻数值（含百分号与数字边界保护）」，防止重复消费同一区段。"""
+    variants = _STAT_OCR_VARIANTS.get(stat_type, (ge.STAT_ZH.get(stat_type, stat_type),))
+    names_pat = "|".join(re.escape(v) for v in variants if v)
+    if not names_pat:
+        return None
+    norm_text = _strip_thousand_commas(text)
+    is_pct = stat_type in _PCT_STATS
+    pct_tail = r"\s*[%％]" if is_pct else r"(?!\s*[%％])"
+    if value is not None and float(value) > 0:
+        ival = int(round(float(value)))
+        pat = re.compile(rf"(?:{names_pat})(?:\s*[（(]\s*\d\s*[)）])?[\s|｜:+：]*(?<!\d){ival}(?!\d){pct_tail}")
+    else:
+        pat = re.compile(rf"(?:{names_pat})(?:\s*[（(]\s*\d\s*[)）])?(?:[\s|｜:+：]*\d+(?:\.\d+)?{pct_tail})?")
+    for m in pat.finditer(norm_text):
+        s, e = m.span()
+        if any(not (e <= us or s >= ue) for us, ue in used_spans):
+            continue
+        return s, e
+    return None
+
+
+def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> dict[str, Any]:
+    """左卡五元组精确核验：部位 + 套装 + 主属性 + 全部副属性(4/4 或紫+0 3/3) + 强化等级。"""
+    raw_text = str(card_ocr_text or "")
+    compact = _compact(raw_text)
+    if not compact:
+        return {
+            "matched": False,
+            "ok_gear": False,
+            "ok_set": False,
+            "ok_main": False,
+            "ok_substats": False,
+            "ok_enhance": False,
+            "matched_substats": [],
+            "missing_substats": [],
+            "reasons": ["左侧详情卡 OCR 为空"],
+        }
+
+    reasons: list[str] = []
+
+    # 1. 部位
+    gear = str(target.get("gear") or target.get("slot") or "").strip()
+    gear_tokens = _GEAR_OCR_VARIANTS.get(gear, (ge.GEAR_ZH.get(gear, gear),))
+    ok_gear = bool(gear) and any(_compact(tok) in compact for tok in gear_tokens if tok)
+    if not ok_gear:
+        reasons.append(f"部位不匹配: 预期 {gear_tokens}")
+
+    # 2. 套装
+    sn = str(target.get("set") or "").strip()
+    zh_name = ge.SET_ZH.get(sn, sn)
+    set_tokens = _SET_OCR_VARIANTS.get(sn, (zh_name, zh_name.rstrip("套"), sn))
+    ok_set = bool(sn) and any(_compact(tok) in compact for tok in set_tokens if tok)
+    if not ok_set:
+        reasons.append(f"套装不匹配: 预期 {set_tokens}")
+
+    # 3. 强化等级
+    enh = int(target.get("enhance") or 0)
+    has_max_flag = ("最大强化" in compact) or bool(re.search(r"\bMAX\b", raw_text, re.IGNORECASE))
+    if enh == 0:
+        has_nonzero_enh = bool(re.search(r"(?<!\d)\+\s*[1-9]\d?(?!\d)", raw_text)) or has_max_flag
+        ok_enhance = not has_nonzero_enh
+        if not ok_enhance:
+            reasons.append("强化等级冲突: 预期 +0 但卡面出现已强化标记")
+    else:
+        has_exact = bool(re.search(rf"(?<!\d)\+\s*{enh}(?!\d)", raw_text))
+        ok_enhance = has_exact or (enh == 15 and has_max_flag)
+        if not ok_enhance:
+            reasons.append(f"强化等级不匹配: 预期 +{enh}")
+
+    # 4. 主属性（名称 + 数值成对匹配）
+    used_spans: list[tuple[int, int]] = []
+    main_obj = target.get("main") if isinstance(target.get("main"), dict) else {}
+    mt = str(main_obj.get("type") or target.get("main_type") or "").strip()
+    mv_raw = main_obj.get("value", target.get("main_value"))
+    mv = float(mv_raw) if mv_raw is not None else None
+    main_span = _find_adjacent_stat_span(raw_text, mt, mv if (mv is not None and mv > 0) else None, used_spans)
+    ok_main = bool(mt) and (main_span is not None)
+    if main_span is not None:
+        used_spans.append(main_span)
+    else:
+        reasons.append(f"主属性不匹配: 预期 {ge.STAT_ZH.get(mt, mt)} {mv_raw}")
+
+    # 5. 副属性（全量匹配：红装/已强紫装 4/4，紫+0 3/3）
+    valid_subs = [
+        s for s in (target.get("substats") or ())
+        if isinstance(s, dict) and str(s.get("type") or "").strip()
+    ]
+    rank = str(target.get("rank") or "").strip()
+    min_required = 3 if (rank == "Heroic" and enh == 0) else 4
+    matched_subs: list[str] = []
+    missing_subs: list[str] = []
+    for sub in valid_subs:
+        st = str(sub["type"]).strip()
+        val = float(sub.get("value", 0) or 0)
+        label = f"{ge.STAT_ZH.get(st, st)}:{int(round(val))}"
+        span = _find_adjacent_stat_span(raw_text, st, val, used_spans)
+        if span is not None:
+            used_spans.append(span)
+            matched_subs.append(label)
+        else:
+            missing_subs.append(label)
+
+    ok_substats = (
+        len(valid_subs) >= min_required
+        and len(matched_subs) == len(valid_subs)
+        and len(missing_subs) == 0
+    )
+    if not ok_substats:
+        reasons.append(
+            f"副属性不匹配: 命中 {len(matched_subs)}/{len(valid_subs)} (最低需 {min_required}) 缺失={missing_subs}"
+        )
+
+    return {
+        "matched": bool(ok_gear and ok_set and ok_main and ok_substats and ok_enhance),
+        "ok_gear": ok_gear,
+        "ok_set": ok_set,
+        "ok_main": ok_main,
+        "ok_substats": ok_substats,
+        "ok_enhance": ok_enhance,
+        "matched_substats": matched_subs,
+        "missing_substats": missing_subs,
+        "reasons": reasons,
+    }
+
+
+def detect_lock_icon_state(
+    crop: Any,
+    *,
+    min_pixels: int = 20,
+    max_noise: int = 8,
+) -> dict[str, Any]:
+    """三态锁图标 BGR 像素守卫：区分 locked(暖金) / unlocked(冷银灰) / unknown(暗帧/遮挡/歧义)。
+
+    兼容 NumPy BGR ndarray 与纯 Python 2D BGR 像素列表 [(b,g,r), ...]。
+    未知态必须由调用方 Fail-Closed 熔断，严禁盲点。
+    """
+    if crop is None:
+        return {
+            "state": "unknown",
+            "locked_pixels": 0,
+            "unlocked_pixels": 0,
+            "other_bright_pixels": 0,
+            "total_pixels": 0,
+        }
+
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.ndim < 3 or crop.size == 0 or crop.shape[2] < 3:
+            return {
+                "state": "unknown",
+                "locked_pixels": 0,
+                "unlocked_pixels": 0,
+                "other_bright_pixels": 0,
+                "total_pixels": 0,
+            }
+        b = crop[:, :, 0].astype(np.int32)
+        g = crop[:, :, 1].astype(np.int32)
+        r = crop[:, :, 2].astype(np.int32)
+        total_px = int(b.size)
+        locked_mask = (r >= 185) & (g >= 135) & (b <= 95) & ((r - b) >= 95)
+        unlocked_mask = (
+            (r >= 115) & (r <= 235)
+            & (g >= 115) & (g <= 235)
+            & (b >= 115) & (b <= 245)
+            & (np.abs(r - g) <= 22)
+            & (np.abs(g - b) <= 22)
+            & (np.abs(r - b) <= 25)
+        )
+        bright_mask = np.maximum(np.maximum(r, g), b) >= 160
+        other_mask = bright_mask & (~locked_mask) & (~unlocked_mask)
+        locked_px = int(locked_mask.sum())
+        unlocked_px = int(unlocked_mask.sum())
+        other_px = int(other_mask.sum())
+    else:
+        if not crop or not crop[0]:
+            return {
+                "state": "unknown",
+                "locked_pixels": 0,
+                "unlocked_pixels": 0,
+                "other_bright_pixels": 0,
+                "total_pixels": 0,
+            }
+        locked_px = 0
+        unlocked_px = 0
+        other_px = 0
+        total_px = 0
+        for row in crop:
+            for px in row:
+                if not isinstance(px, (tuple, list)) or len(px) < 3:
+                    continue
+                total_px += 1
+                bv, gv, rv = int(px[0]), int(px[1]), int(px[2])
+                is_locked = rv >= 185 and gv >= 135 and bv <= 95 and (rv - bv) >= 95
+                is_unlocked = (
+                    115 <= rv <= 235
+                    and 115 <= gv <= 235
+                    and 115 <= bv <= 245
+                    and abs(rv - gv) <= 22
+                    and abs(gv - bv) <= 22
+                    and abs(rv - bv) <= 25
+                )
+                if is_locked:
+                    locked_px += 1
+                elif is_unlocked:
+                    unlocked_px += 1
+                elif max(rv, gv, bv) >= 160:
+                    other_px += 1
+
+    if total_px == 0 or other_px >= min_pixels:
+        state = "unknown"
+    elif locked_px >= min_pixels and unlocked_px <= max_noise:
+        state = "locked"
+    elif unlocked_px >= min_pixels and locked_px <= max_noise:
+        state = "unlocked"
+    else:
+        state = "unknown"
+
+    return {
+        "state": state,
+        "locked_pixels": locked_px,
+        "unlocked_pixels": unlocked_px,
+        "other_bright_pixels": other_px,
+        "total_pixels": total_px,
+    }
+
+
+def load_lock_checkpoint(path: str) -> dict[str, Any]:
+    """加载上锁/解锁断点续跑 checkpoint JSON。"""
+    empty: dict[str, Any] = {
+        "schema_version": LOCK_SCHEMA_VERSION,
+        "action": "",
+        "completed_ids": [],
+        "skipped_not_found_ids": [],
+        "records": {},
+        "updated_at": "",
+    }
+    if not path or not os.path.exists(path):
+        return empty
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise LockSafetyError("CHECKPOINT_INVALID", f"checkpoint 格式非法: {path}")
+    data.setdefault("schema_version", LOCK_SCHEMA_VERSION)
+    data.setdefault("action", "")
+    data.setdefault("completed_ids", [])
+    data.setdefault("skipped_not_found_ids", [])
+    data.setdefault("records", {})
+    data.setdefault("updated_at", "")
+    return data
+
+
+def save_lock_checkpoint(path: str, checkpoint: dict[str, Any]) -> str:
+    """原子持久化断点续跑 checkpoint JSON。"""
+    payload = dict(checkpoint)
+    payload["schema_version"] = LOCK_SCHEMA_VERSION
+    payload["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    return _atomic_write_json(path, payload)
+
+
+class LockDriver(Protocol):
+    """背包按 ID 上锁/解锁底层驱动协议（兼容真机 e7_fast_driver 与离线 Mock）。"""
+
+    def verify_environment(self) -> None: ...
+    def refresh_frame(self) -> Any: ...
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None: ...
+    def swipe(
+        self,
+        start_xy: tuple[int, int],
+        end_xy: tuple[int, int],
+        duration_ms: int = 300,
+        wait_s: float = 0.25,
+        label: str = "",
+    ) -> None: ...
+    def read_left_card_text(self) -> str: ...
+    def read_lock_icon_crop(self) -> Any: ...
+
+
+class AdbLockDriver:
+    """1280x720 实机上锁/解锁驱动：全面复用 e7_fast_driver（nemu_ipc + 持久 ADB + FastOcrEngine）。"""
+
+    def __init__(
+        self,
+        *,
+        adb: str = "",
+        serial: str = "",
+        nemu_folder: str = "",
+        nemu_instance_id: int | None = None,
+        out_dir: str = "",
+        capturer: fd.FastScreenCapture | None = None,
+        shell: fd.PersistentAdbShell | None = None,
+        ocr_engine: fd.FastOcrEngine | None = None,
+    ) -> None:
+        self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
+        self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
+        self.nemu_folder = fd.resolve_nemu_folder(nemu_folder, self.adb)
+        self.nemu_instance_id = nemu_instance_id
+        self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
+        self.capturer = capturer or fd.FastScreenCapture(
+            adb=self.adb,
+            serial=self.serial,
+            nemu_folder=self.nemu_folder,
+            nemu_instance_id=self.nemu_instance_id,
+            out_dir=self.out_dir,
+            fallback_name="lock_fallback.png",
+        )
+        self._shell = shell
+        self.ocr = ocr_engine or fd.get_shared_fast_ocr()
+        self.last_frame: Any = None
+
+    def _get_shell(self) -> fd.PersistentAdbShell:
+        if self._shell is None:
+            self._shell = fd.PersistentAdbShell(self.adb, self.serial)
+        return self._shell
+
+    def verify_environment(self) -> None:
+        if not self.serial:
+            raise LockSafetyError("ENVIRONMENT_ERROR", "未指定 ADB 设备序列号（请传 --serial 或设 E7_ADB_SERIAL）")
+        if not ac._is_game_in_foreground(ac._run_adb(self.adb, self.serial, "shell", "dumpsys", "window")):
+            raise LockSafetyError("ENVIRONMENT_ERROR", "前台焦点非《第七史诗》，已中止")
+        ok, res = ac._verify_resolution_1280x720(self.adb, self.serial)
+        if not ok:
+            raise LockSafetyError("ENVIRONMENT_ERROR", f"分辨率为 {res}，非 1280x720，已中止")
+
+    def refresh_frame(self) -> Any:
+        frame = self.capturer.snap()
+        w, h = fd.frame_size(frame)
+        if frame is not None and (w, h) != EXPECTED_RESOLUTION:
+            raise LockSafetyError(
+                "ENVIRONMENT_ERROR",
+                f"截屏实际分辨率为 {w}x{h}，非 1280x720，已中止",
+            )
+        self.last_frame = frame
+        return frame
+
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+        self._get_shell().tap(xy, wait_s=wait_s)
+
+    def swipe(
+        self,
+        start_xy: tuple[int, int],
+        end_xy: tuple[int, int],
+        duration_ms: int = 300,
+        wait_s: float = 0.25,
+        label: str = "",
+    ) -> None:
+        self._get_shell().swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s)
+
+    def read_left_card_text(self) -> str:
+        frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
+        return self.ocr.ocr_full(frame, LOCK_COORDS["left_card_roi"])
+
+    def read_lock_icon_crop(self) -> Any:
+        frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
+        return fd.crop_roi(frame, LOCK_COORDS["lock_icon_roi"])
+
+    def close(self) -> None:
+        if self._shell is not None:
+            self._shell.close()
+            self._shell = None
+
+
+class LockStateMachine:
+    """按 ID 批量上锁 / 安全解锁确定性状态机。"""
+
+    def __init__(
+        self,
+        targets: list[dict[str, Any]],
+        *,
+        driver: LockDriver | None = None,
+        action: str = "lock",
+        confirm_unlock: bool = False,
+        dry_run: bool = True,
+        inventory_items: Iterable[dict[str, Any]] | None = None,
+        checkpoint_path: str = "",
+        audit_jsonl: str = "",
+        out_dir: str = "",
+        audit_log: str = "",
+        max_grid_pages: int = 3,
+        poll_timeout_s: float = 2.0,
+        poll_interval_s: float = 0.05,
+        max_verify_polls: int | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        i8_summary: dict[str, Any] | None = None,
+    ) -> None:
+        self.targets = list(targets)
+        self.driver = driver
+        self.action = str(action or "lock").strip().lower()
+        self.confirm_unlock = bool(confirm_unlock)
+        self.dry_run = bool(dry_run)
+        self.inventory_items = list(inventory_items or ())
+        self.checkpoint_path = str(checkpoint_path or "").strip()
+        self.out_dir = str(out_dir or "").strip()
+        self.audit_log = str(audit_log or "").strip()
+        if audit_jsonl:
+            self.audit_jsonl = str(audit_jsonl).strip()
+        elif self.out_dir:
+            self.audit_jsonl = os.path.join(self.out_dir, "lock_audit.jsonl")
+        else:
+            self.audit_jsonl = ""
+        self.max_grid_pages = max(1, int(max_grid_pages))
+        self.poll_timeout_s = max(0.0, float(poll_timeout_s))
+        self.poll_interval_s = max(0.0, float(poll_interval_s))
+        self.max_verify_polls = max_verify_polls
+        self.on_progress = on_progress
+        self._sleep_fn = sleep_fn
+        self._clock_fn = clock_fn
+        self.i8_summary = i8_summary
+
+        self.completed: list[dict[str, Any]] = []
+        self.already_in_state: list[dict[str, Any]] = []
+        self.skipped_checkpoint: list[str] = []
+        self.skipped_not_found: list[dict[str, Any]] = []
+        self.warnings: list[str] = []
+        self.last_audit_files: tuple[str, str] | None = None
+        self._t0 = self._clock_fn()
+
+    @property
+    def desired_state(self) -> str:
+        return "locked" if self.action == "lock" else "unlocked"
+
+    def _emit_progress(self, event: dict[str, Any]) -> None:
+        if self.audit_jsonl:
+            append_jsonl_record(self.audit_jsonl, event)
+        if self.on_progress is not None:
+            self.on_progress(event)
+
+    def _build_report(self, status: str, *, error: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {
+            "schema_version": LOCK_SCHEMA_VERSION,
+            "rule_version": ge.RULE_VERSION,
+            "timestamp_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "duration_s": round(max(0.0, self._clock_fn() - self._t0), 3),
+            "mode": "dry-run" if self.dry_run else "execute",
+            "action": self.action,
+            "desired_state": self.desired_state,
+            "confirm_unlock": self.confirm_unlock,
+            "status": status,
+            "planned_count": len(self.targets),
+            "completed_count": len(self.completed),
+            "already_in_state_count": len(self.already_in_state),
+            "skipped_checkpoint_count": len(self.skipped_checkpoint),
+            "skipped_not_found_count": len(self.skipped_not_found),
+            "i8_summary": self.i8_summary,
+            "targets": self.targets,
+            "completed": self.completed,
+            "already_in_state": self.already_in_state,
+            "skipped_checkpoint": self.skipped_checkpoint,
+            "skipped_not_found": self.skipped_not_found,
+            "warnings": self.warnings,
+            "audit_jsonl": self.audit_jsonl,
+            "checkpoint_path": self.checkpoint_path,
+            "error": error,
+        }
+
+    def _persist_summary(self, report: dict[str, Any]) -> None:
+        json_path = self.audit_log
+        if not json_path and self.out_dir:
+            json_path = os.path.join(self.out_dir, "lock_audit.json")
+        if not json_path:
+            return
+        self.last_audit_files = write_lock_audit_report(report, json_path)
+
+    def _locate_target_in_bag(self, target: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
+        assert self.driver is not None
+        filter_plan = build_bag_lock_filter_plan(
+            target,
+            inventory_items=self.inventory_items,
+            hide_equipped=True,
+            hide_max=False,
+        )
+        for step in filter_plan:
+            self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.25)), label=str(step["step"]))
+
+        grid_cells = _default_grid_cells()
+        mismatch_log: list[dict[str, Any]] = []
+        sw = LOCK_COORDS["grid_swipe_down"]
+
+        for page in range(self.max_grid_pages):
+            for idx, xy in enumerate(grid_cells):
+                self.driver.tap(xy, wait_s=0.12, label=f"bag_cell_p{page}_i{idx}")
+                self.driver.refresh_frame()
+                card_text = self.driver.read_left_card_text()
+                check = verify_left_card_quintuple(target, card_text)
+                if check["matched"]:
+                    return True, mismatch_log
+                mismatch_log.append({
+                    "page": page,
+                    "cell_index": idx,
+                    "reasons": check["reasons"],
+                })
+            if page + 1 < self.max_grid_pages:
+                self.driver.swipe((sw[0], sw[1]), (sw[2], sw[3]), duration_ms=sw[4], wait_s=0.25, label="bag_next_page")
+        return False, mismatch_log
+
+    def _verify_and_toggle_lock(self, target: dict[str, Any]) -> dict[str, Any]:
+        assert self.driver is not None
+        before = detect_lock_icon_state(self.driver.read_lock_icon_crop())
+        if before["state"] == "unknown":
+            raise LockSafetyError(
+                "LOCK_STATE_UNKNOWN",
+                f"装备 {target['id']} 锁图标状态为 unknown（像素={before}），Fail-Closed 熔断禁止盲点。",
+                {"id": target["id"], "pixel_probe": before},
+            )
+        if before["state"] == self.desired_state:
+            return {
+                "id": target["id"],
+                "set_zh": target["set_zh"],
+                "gear_zh": target["gear_zh"],
+                "status": "already_in_target_state",
+                "state_before": before["state"],
+                "state_after": before["state"],
+                "tapped_lock": False,
+                "pixel_before": before,
+                "pixel_after": before,
+            }
+
+        self.driver.tap(LOCK_COORDS["lock_btn"], wait_s=0.12, label=f"toggle_{self.action}:{target['id']}")
+        last_probe: dict[str, Any] = dict(before)
+
+        def _flipped() -> bool:
+            nonlocal last_probe
+            last_probe = detect_lock_icon_state(self.driver.read_lock_icon_crop())
+            return last_probe["state"] == self.desired_state
+
+        ok = fd.wait_until(
+            _flipped,
+            timeout=self.poll_timeout_s,
+            interval=self.poll_interval_s,
+            on_poll=self.driver.refresh_frame,
+            max_polls=self.max_verify_polls,
+            sleep_fn=self._sleep_fn,
+            clock_fn=self._clock_fn,
+        )
+        if not ok:
+            raise LockSafetyError(
+                "LOCK_VERIFY_FAILED",
+                (
+                    f"装备 {target['id']} 点击锁按钮后回读未翻转为 {self.desired_state} "
+                    f"(before={before['state']}, after={last_probe['state']})，Fail-Closed 熔断。"
+                ),
+                {"id": target["id"], "before": before, "after": last_probe},
+            )
+        return {
+            "id": target["id"],
+            "set_zh": target["set_zh"],
+            "gear_zh": target["gear_zh"],
+            "status": "toggled_confirmed",
+            "state_before": before["state"],
+            "state_after": last_probe["state"],
+            "tapped_lock": True,
+            "pixel_before": before,
+            "pixel_after": last_probe,
+        }
+
+    def run(self) -> dict[str, Any]:
+        validate_unlock_confirmation(self.action, self.confirm_unlock, self.dry_run)
+        if self.action == "unlock" and self.dry_run and not self.confirm_unlock:
+            self.warnings.append("当前为 --unlock 预演模式；实机执行时必须额外传 --confirm-unlock 双重确认。")
+
+        if self.dry_run:
+            for idx, target in enumerate(self.targets, 1):
+                self._emit_progress({
+                    "event": "dry_run_plan",
+                    "index": idx,
+                    "total": len(self.targets),
+                    "id": target["id"],
+                    "action": self.action,
+                    "set_zh": target["set_zh"],
+                    "gear_zh": target["gear_zh"],
+                    "i8_category": target.get("i8_category", ""),
+                    "minimal_substat": select_minimal_substat(target, inventory_items=self.inventory_items),
+                })
+            report = self._build_report("dry_run_ok")
+            self._persist_summary(report)
+            return report
+
+        if self.driver is None:
+            raise LockSafetyError("DRIVER_MISSING", "执行模式(--execute)缺少可用 LockDriver 实例。")
+
+        checkpoint = load_lock_checkpoint(self.checkpoint_path) if self.checkpoint_path else {
+            "schema_version": LOCK_SCHEMA_VERSION,
+            "action": self.action,
+            "completed_ids": [],
+            "skipped_not_found_ids": [],
+            "records": {},
+        }
+        checkpoint["action"] = self.action
+        done_ids = set(str(x) for x in checkpoint.get("completed_ids", []))
+
+        try:
+            self.driver.verify_environment()
+            total = len(self.targets)
+            for idx, target in enumerate(self.targets, 1):
+                tid = str(target["id"])
+                if tid in done_ids:
+                    self.skipped_checkpoint.append(tid)
+                    self._emit_progress({
+                        "event": "skipped_checkpoint",
+                        "index": idx,
+                        "total": total,
+                        "id": tid,
+                        "action": self.action,
+                    })
+                    continue
+
+                found, mismatches = self._locate_target_in_bag(target)
+                if not found:
+                    rec = {
+                        "id": tid,
+                        "set_zh": target["set_zh"],
+                        "gear_zh": target["gear_zh"],
+                        "status": "not_found_quintuple_mismatch",
+                        "tiles_checked": len(mismatches),
+                        "last_reasons": mismatches[-1]["reasons"] if mismatches else [],
+                    }
+                    self.skipped_not_found.append(rec)
+                    if tid not in checkpoint["skipped_not_found_ids"]:
+                        checkpoint["skipped_not_found_ids"].append(tid)
+                    checkpoint["records"][tid] = rec
+                    if self.checkpoint_path:
+                        save_lock_checkpoint(self.checkpoint_path, checkpoint)
+                    self._emit_progress({
+                        "event": "skipped_not_found",
+                        "index": idx,
+                        "total": total,
+                        **rec,
+                    })
+                    continue
+
+                res = self._verify_and_toggle_lock(target)
+                if res["status"] == "already_in_target_state":
+                    self.already_in_state.append(res)
+                else:
+                    self.completed.append(res)
+                done_ids.add(tid)
+                if tid not in checkpoint["completed_ids"]:
+                    checkpoint["completed_ids"].append(tid)
+                checkpoint["records"][tid] = res
+                if self.checkpoint_path:
+                    save_lock_checkpoint(self.checkpoint_path, checkpoint)
+                self._emit_progress({
+                    "event": res["status"],
+                    "index": idx,
+                    "total": total,
+                    **res,
+                })
+        except LockSafetyError as exc:
+            err_obj = {"code": exc.code, "message": exc.message, "details": exc.details}
+            if self.checkpoint_path:
+                save_lock_checkpoint(self.checkpoint_path, checkpoint)
+            self._emit_progress({"event": "aborted", "error": err_obj})
+            report = self._build_report("aborted", error=err_obj)
+            self._persist_summary(report)
+            raise
+
+        report = self._build_report("completed")
+        self._persist_summary(report)
+        return report
+
+
+def format_lock_summary(report: dict[str, Any]) -> str:
+    """格式化全简体中文上锁/解锁预演或执行明细表。"""
+    action_zh = "批量上锁" if report.get("action") == "lock" else "安全解锁"
+    lines = [
+        f"=== 装备按 ID {action_zh}报告 [{str(report.get('mode', '')).upper()}] ===",
+        (
+            f"状态: {report.get('status')} | 规则: v{report.get('rule_version', ge.RULE_VERSION)} | "
+            f"目标态: {report.get('desired_state')} | 计划: {report.get('planned_count', 0)} 件 | "
+            f"已完成: {report.get('completed_count', 0)} 件 | 已在目标态: {report.get('already_in_state_count', 0)} 件 | "
+            f"断点跳过: {report.get('skipped_checkpoint_count', 0)} 件 | 未命中跳过: {report.get('skipped_not_found_count', 0)} 件"
+        ),
+    ]
+    if report.get("i8_summary"):
+        i8 = report["i8_summary"]
+        cats = i8.get("counts_by_category") or {}
+        cat_desc = ", ".join(
+            f"{I8_BOUNDARY_CATEGORIES[k]['label_zh']}={cats.get(k, 0)}"
+            for k in I8_BOUNDARY_CATEGORIES
+        )
+        lines.append(
+            f"I8 边界筛查 (阶段={i8.get('account_stage')}, 已锁跳过={i8.get('already_locked_i8_count', 0)}): {cat_desc}"
+        )
+    for w in report.get("warnings") or ():
+        lines.append(f"⚠️ 警告: {w}")
+    if report.get("error"):
+        err = report["error"]
+        lines.append(f"熔断异常: [{err.get('code')}] {err.get('message')}")
+
+    lines.extend([
+        "",
+        "| ID | 套装·部位 | 品质/等级/强化 | 主属性 | 副属性 | ES/速 | 分类/原因 | 拟动作 |",
+        "| :--- | :--- | :---: | :--- | :--- | :---: | :--- | :---: |",
+    ])
+    for t in report.get("targets") or ():
+        subs_str = " / ".join(
+            f"{ge.STAT_ZH.get(s['type'], s['type'])} {s['value']}"
+            for s in (t.get("substats") or ())
+        )
+        main_obj = t.get("main") or {}
+        main_str = f"{t.get('main_zh', main_obj.get('type', ''))} {main_obj.get('value', '')}"
+        reason_str = t.get("i8_label_zh") or t.get("verdict") or "显式 ID 指定"
+        lines.append(
+            f"| {t['id']} | {t['set_zh']}·{t['gear_zh']} | "
+            f"{t.get('rank_zh', '')} Lv{t.get('level', 85)} +{t.get('enhance', 0)} | "
+            f"{main_str} | {subs_str} | {t.get('es', 0)}/{t.get('spd', 0)} | {reason_str} | {action_zh} |"
+        )
+    if report.get("mode") == "dry-run":
+        lines.append("")
+        if report.get("action") == "unlock":
+            lines.append("提示：当前为 --dry-run 预演模式（0 点击）；实机解锁须同时加 --unlock --confirm-unlock --execute。")
+        else:
+            lines.append("提示：当前为 --dry-run 预演模式（0 点击）；确认无误后加 --execute 执行实机上锁。")
+    return "\n".join(lines)
+
+
+def write_lock_audit_report(report: dict[str, Any], json_path: str, md_path: str = "") -> tuple[str, str]:
+    """落盘结构化审计 JSON 与同步 Markdown 明细表。"""
+    abs_json = _atomic_write_json(json_path, report)
+    if not md_path:
+        stem, ext = os.path.splitext(abs_json)
+        md_path = f"{stem}.md" if ext.lower() == ".json" else f"{abs_json}.md"
+    abs_md = os.path.abspath(md_path)
+    mdir = os.path.dirname(abs_md)
+    if mdir:
+        os.makedirs(mdir, exist_ok=True)
+    with open(abs_md, "w", encoding="utf-8") as fh:
+        fh.write(format_lock_summary(report) + "\n")
+    return abs_json, abs_md
+
+
+def register_lock_subparser(sub: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    """向 e7_cli.py 注册 lock 子命令解析器。"""
+    p = sub.add_parser(
+        "lock",
+        help="清包前按 ID 自动上锁 / 安全解锁状态机（支持 --auto-i8 边界保护、五元组核验与三态锁像素守卫，默认 --dry-run）",
+    )
+    p.add_argument("--ids", default="", help="逗号分隔装备 ID 列表（配合 --export 补全五元组元数据）")
+    p.add_argument("--ids-file", dest="ids_file", default="", help="目标装备 ID 列表或明细对象 JSON 文件路径")
+    p.add_argument("--export", default="", help="Fribbels 导出 JSON 路径（留空读 E7_EXPORT_JSON）")
+    p.add_argument("--json", default="", help="--export 别名")
+    p.add_argument("--auto-i8", dest="auto_i8", action="store_true", help="自动调用 gear_eval.evaluate_batch 筛出 I8 四类必锁未锁边界件")
+    p.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="", help="可选显式账号阶段（留空自动推导）")
+    p.add_argument("--location", choices=["bag", "vault", "all"], default="bag", help="--auto-i8 筛查位置（默认 bag）")
+    p.add_argument("--unlock", action="store_true", help="切换为安全解锁模式（实机执行必须额外带 --confirm-unlock）")
+    p.add_argument("--confirm-unlock", dest="confirm_unlock", action="store_true", help="解锁双重确认开关（防误解锁极品装备）")
+    p.add_argument("--checkpoint", default="", help="断点续跑 checkpoint JSON 路径")
+    p.add_argument("--audit-jsonl", dest="audit_jsonl", default="", help="每件实时追加审计 JSONL 路径")
+    p.add_argument("--audit-log", dest="audit_log", default="", help="汇总审计报告 JSON 路径（同步写 .md）")
+    p.add_argument("--max-pages", dest="max_pages", type=int, default=3, help="背包网格最大翻页数（默认 3）")
+    for flag in ("--adb", "--serial", "--nemu-folder", "--nemu-instance-id", "--out-dir", "--rules"):
+        p.add_argument(flag, default="")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true")
+    p.add_argument("--execute", action="store_true")
+    p.add_argument("--json-out", dest="json_out", action="store_true")
+    return p
+
+
+def run_lock_cli(args: Any) -> int:
+    """e7_cli.py lock 子命令主入口（默认 --dry-run 严格 0 点击，显式 --execute 才实机执行）。"""
+    ge._ensure_utf8_stdout()
+    dry_run = bool(getattr(args, "dry_run", False)) or not bool(getattr(args, "execute", False))
+    action = "unlock" if bool(getattr(args, "unlock", False)) else "lock"
+    confirm_unlock = bool(getattr(args, "confirm_unlock", False))
+    export_path = str(getattr(args, "export", "") or getattr(args, "json", "") or "").strip()
+    if not export_path:
+        export_path = os.environ.get("E7_EXPORT_JSON", "").strip()
+    ids_raw = str(getattr(args, "ids", "") or "").strip()
+    ids_file = str(getattr(args, "ids_file", "") or "").strip()
+    auto_i8 = bool(getattr(args, "auto_i8", False))
+    out_dir = str(getattr(args, "out_dir", "") or "").strip()
+    audit_log = str(getattr(args, "audit_log", "") or "").strip()
+    audit_jsonl = str(getattr(args, "audit_jsonl", "") or "").strip()
+    checkpoint = str(getattr(args, "checkpoint", "") or "").strip()
+
+    driver: LockDriver | None = None
+    try:
+        validate_unlock_confirmation(action, confirm_unlock, dry_run)
+        rules_path = str(getattr(args, "rules", "") or "").strip() or None
+        rules = ge.load_gear_rules(rules_path) if rules_path else ge.load_gear_rules()
+        loaded = load_lock_targets(
+            ids=ids_raw,
+            ids_file=ids_file,
+            export_path=export_path,
+            auto_i8=auto_i8,
+            stage=str(getattr(args, "stage", "") or ""),
+            location=str(getattr(args, "location", "bag") or "bag"),
+            action=action,
+            rules=rules,
+        )
+        if not dry_run:
+            inst_raw = getattr(args, "nemu_instance_id", None)
+            driver = AdbLockDriver(
+                adb=str(getattr(args, "adb", "") or ""),
+                serial=str(getattr(args, "serial", "") or ""),
+                nemu_folder=str(getattr(args, "nemu_folder", "") or ""),
+                nemu_instance_id=int(inst_raw) if inst_raw is not None and str(inst_raw).strip() != "" else None,
+                out_dir=out_dir,
+            )
+        sm = LockStateMachine(
+            loaded["targets"],
+            driver=driver,
+            action=action,
+            confirm_unlock=confirm_unlock,
+            dry_run=dry_run,
+            inventory_items=loaded["inventory_items"],
+            checkpoint_path=checkpoint,
+            audit_jsonl=audit_jsonl,
+            out_dir=out_dir,
+            audit_log=audit_log,
+            max_grid_pages=int(getattr(args, "max_pages", 3) or 3),
+            i8_summary=loaded["i8_summary"],
+        )
+        report = sm.run()
+    except (LockSafetyError, ValueError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    finally:
+        close_fn = getattr(driver, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    if getattr(args, "json_out", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(format_lock_summary(report))
+    return 0
+
+
+def _build_standalone_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="《第七史诗》按 ID 自动上锁 / 安全解锁独立 CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    register_lock_subparser(sub)
+    return parser
+
+
+if __name__ == "__main__":
+    argv = sys.argv[1:]
+    if not argv or argv[0] not in ("lock", "-h", "--help"):
+        argv = ["lock", *argv]
+    sys.exit(run_lock_cli(_build_standalone_parser().parse_args(argv)))
