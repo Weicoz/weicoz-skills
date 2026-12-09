@@ -48,6 +48,7 @@ from expedition_runner import register_subparser as register_expedition_subparse
 from expedition_runner import run_cli as run_expedition_cli
 from fact_checker import register_subparser as register_fact_check_subparser
 from fact_checker import run_cli as run_fact_check_cli
+from fault_tracker import configure_utf8_stdio
 from fault_tracker import register_subparser as register_faults_subparser
 from fault_tracker import run_cli as run_faults_cli
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
@@ -310,6 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    configure_utf8_stdio()
     a = build_parser().parse_args()
     dispatch = {
         "capture": lambda: run_capture(a),

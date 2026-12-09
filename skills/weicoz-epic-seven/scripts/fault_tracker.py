@@ -741,6 +741,57 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
     return p
 
 
+def configure_utf8_stdio() -> None:
+    """尽量将 stdout/stderr 重配置为 UTF-8（errors='replace'），避免 Windows GBK 控制台编码崩溃。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+
+
+def _can_encode_for_stream(text: str, target: Any) -> bool:
+    enc = getattr(target, "encoding", None)
+    if not enc:
+        return True
+    try:
+        text.encode(enc)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+def safe_print_text(text: Any, *, stream: Any = None, flush: bool = False) -> None:
+    """向任意编码流安全输出文本：先内存预检编码，避免窄编码器（GBK/cp936）中途报错或半截输出。"""
+    target = sys.stdout if stream is None else stream
+    s = str(text)
+    if not _can_encode_for_stream(s, target):
+        enc = getattr(target, "encoding", None) or "utf-8"
+        try:
+            s = s.encode(enc, errors="replace").decode(enc, errors="replace")
+        except LookupError:
+            s = s.encode("ascii", errors="replace").decode("ascii")
+    try:
+        print(s, file=target, flush=flush)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "ascii"
+        safe_s = s.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe_s, file=target, flush=flush)
+
+
+def safe_print_json(payload: Any, *, stream: Any = None, indent: int = 2, flush: bool = False) -> None:
+    """向任意编码流安全输出合法 JSON：优先 ensure_ascii=False，不可编码时原子降级 ensure_ascii=True（无损可解析）。"""
+    target = sys.stdout if stream is None else stream
+    rendered = json.dumps(payload, ensure_ascii=False, indent=indent)
+    if not _can_encode_for_stream(rendered, target):
+        rendered = json.dumps(payload, ensure_ascii=True, indent=indent)
+    try:
+        print(rendered, file=target, flush=flush)
+    except UnicodeEncodeError:
+        print(json.dumps(payload, ensure_ascii=True, indent=indent), file=target, flush=flush)
+
+
 def run_cli(args: Any) -> int:
     """`faults` 子命令统一执行入口（兼容 e7_cli.py 与独立脚本运行）。"""
     action = str(getattr(args, "faults_action", "") or "").strip().lower()
@@ -762,13 +813,13 @@ def run_cli(args: Any) -> int:
                 "faults": items,
             }
             if json_out:
-                print(json.dumps(payload, ensure_ascii=False, indent=2))
+                safe_print_json(payload)
             else:
                 if not items:
-                    print("[faults] 无匹配的异常反馈单")
+                    safe_print_text("[faults] 无匹配的异常反馈单")
                 else:
                     for r in items:
-                        print(
+                        safe_print_text(
                             f"[{r['severity']}] {r['fault_id']} status={r['status']} count={r['count']} "
                             f"script={r['script']} code={r['error_code']} page={r['page_state']} msg={r['message']}"
                         )
@@ -780,14 +831,14 @@ def run_cli(args: Any) -> int:
             if rec is None:
                 err = {"ok": False, "action": "show", "error": f"未找到故障单: {fid}"}
                 if json_out:
-                    print(json.dumps(err, ensure_ascii=False, indent=2))
+                    safe_print_json(err)
                 else:
-                    print(f"[faults] 未找到故障单: {fid}", file=sys.stderr)
+                    safe_print_text(f"[faults] 未找到故障单: {fid}", stream=sys.stderr)
                 return 1
             if json_out:
-                print(json.dumps({"ok": True, "action": "show", "fault": rec}, ensure_ascii=False, indent=2))
+                safe_print_json({"ok": True, "action": "show", "fault": rec})
             else:
-                print(json.dumps(rec, ensure_ascii=False, indent=2))
+                safe_print_json(rec)
             return 0
 
         if action == "resolve":
@@ -800,9 +851,9 @@ def run_cli(args: Any) -> int:
                 fault_dir=fault_dir,
             )
             if json_out:
-                print(json.dumps({"ok": True, "action": "resolve", "fault": rec}, ensure_ascii=False, indent=2))
+                safe_print_json({"ok": True, "action": "resolve", "fault": rec})
             else:
-                print(f"[faults] 已更新 {rec['fault_id']} -> status={rec['status']} commit={rec['resolved_commit']}")
+                safe_print_text(f"[faults] 已更新 {rec['fault_id']} -> status={rec['status']} commit={rec['resolved_commit']}")
             return 0
 
         if action == "export":
@@ -828,18 +879,18 @@ def run_cli(args: Any) -> int:
                 _atomic_write_json(out_file, export_payload)
                 export_payload["exported_path"] = sanitize_text(os.path.abspath(out_file))
             if json_out or not out_file:
-                print(json.dumps(export_payload, ensure_ascii=False, indent=2))
+                safe_print_json(export_payload)
             else:
-                print(f"[faults] 已导出 {len(items)} 条故障单至 {export_payload['exported_path']}")
+                safe_print_text(f"[faults] 已导出 {len(items)} 条故障单至 {export_payload['exported_path']}")
             return 0
 
         raise ValueError(f"不支持的 faults 子命令: {action!r}")
     except (ValueError, FileNotFoundError, OSError) as exc:
         err_payload = {"ok": False, "action": action, "error": str(exc)}
         if json_out:
-            print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+            safe_print_json(err_payload)
         else:
-            print(f"[faults] 错误: {exc}", file=sys.stderr)
+            safe_print_text(f"[faults] 错误: {exc}", stream=sys.stderr)
         return 1
 
 
@@ -851,10 +902,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8")
+    configure_utf8_stdio()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if not raw_argv or (raw_argv[0] != "faults" and raw_argv[0] not in ("-h", "--help")):
         raw_argv = ["faults", *raw_argv]

@@ -6,6 +6,7 @@ import argparse
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -507,6 +508,98 @@ class TestFaultTracker(unittest.TestCase):
         self.assertIsNone(ft.get_fault("../outside", fault_dir=self.fault_dir))
         self.assertIsNone(ft.get_fault("..\\outside", fault_dir=self.fault_dir))
         self.assertIsNone(ft.get_fault("FLT-../outside", fault_dir=self.fault_dir))
+
+    def test_gbk_strict_stdout_json_and_plain_text_with_non_gbk_chars(self) -> None:
+        """回归 Windows GBK 控制台编码崩溃：含 \\u2027 / ★ / ⚠️ 字符在严格 gbk stdout 下必须零崩溃并输出合法 JSON/文本。"""
+        rec = ft.record_fault(
+            script="e7_recovery",
+            error_code="MAX_STEPS_EXCEEDED",
+            message="超时 秘密\u2027狡免窟 ★ ⚠️",
+            page_state="LOBBY",
+            ocr_snippet="★ New Substory 支线故事 | 秘密\u2027狡免窟 | ⚠️ 提示",
+            fault_dir=self.fault_dir,
+        )
+        # 追加超过 8192B 的负载，验证先内存预检编码再输出不会出现半截写入污染 JSON
+        ft.record_fault(
+            script="e7_recovery",
+            error_code="LARGE_PAYLOAD_CHECK",
+            message="大负载填充 " + ("A" * 10000) + " 秘密\u2027狡免窟",
+            page_state="LOBBY",
+            ocr_snippet="B" * 4000 + "秘密\u2027狡免窟",
+            fault_dir=self.fault_dir,
+        )
+
+        parent = argparse.ArgumentParser()
+        sub = parent.add_subparsers(dest="cmd", required=True)
+        ft.register_subparser(sub)
+
+        # 1) --json-out 在严格 gbk TextIOWrapper 下不崩、不半截、无损可解析
+        raw_json_buf = io.BytesIO()
+        gbk_stdout = io.TextIOWrapper(raw_json_buf, encoding="gbk", errors="strict")
+        with redirect_stdout(gbk_stdout):
+            rc = ft.run_cli(parent.parse_args(["faults", "list", "--status", "OPEN", "--fault-dir", self.fault_dir, "--json-out"]))
+        gbk_stdout.flush()
+        self.assertEqual(rc, 0)
+        parsed = json.loads(raw_json_buf.getvalue().decode("gbk"))
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["count"], 2)
+        by_id = {f["fault_id"]: f for f in parsed["faults"]}
+        self.assertIn(rec["fault_id"], by_id)
+        self.assertIn("秘密\u2027狡免窟", by_id[rec["fault_id"]]["ocr_snippet"])
+        self.assertIn("★", by_id[rec["fault_id"]]["ocr_snippet"])
+
+        # 2) 纯文本模式（不带 --json-out）在严格 gbk TextIOWrapper 下也不崩
+        raw_txt_buf = io.BytesIO()
+        gbk_txt_stdout = io.TextIOWrapper(raw_txt_buf, encoding="gbk", errors="strict")
+        with redirect_stdout(gbk_txt_stdout):
+            rc_txt = ft.run_cli(parent.parse_args(["faults", "list", "--status", "OPEN", "--fault-dir", self.fault_dir]))
+        gbk_txt_stdout.flush()
+        self.assertEqual(rc_txt, 0)
+        txt_out = raw_txt_buf.getvalue().decode("gbk")
+        self.assertIn(rec["fault_id"], txt_out)
+        self.assertIn("MAX_STEPS_EXCEEDED", txt_out)
+
+    def test_e7_cli_subprocess_gbk_env_faults_list_json_and_text(self) -> None:
+        """端到端验证 e7_cli.py faults list 在 PYTHONUTF8=0 + PYTHONIOENCODING=gbk 子进程下稳定返回 exit 0。"""
+        rec = ft.record_fault(
+            script="e7_recovery",
+            error_code="MAX_STEPS_EXCEEDED",
+            message="超时 秘密\u2027狡免窟 ★",
+            page_state="LOBBY",
+            ocr_snippet="★ New Substory | 秘密\u2027狡免窟 | ⚠️",
+            fault_dir=self.fault_dir,
+        )
+        cli_path = os.path.join(_SCRIPT_DIR, "e7_cli.py")
+        gbk_env = dict(os.environ)
+        gbk_env["PYTHONUTF8"] = "0"
+        gbk_env["PYTHONIOENCODING"] = "gbk"
+
+        # 1) --json-out
+        proc_json = subprocess.run(
+            [sys.executable, cli_path, "faults", "list", "--status", "OPEN", "--fault-dir", self.fault_dir, "--json-out"],
+            capture_output=True,
+            env=gbk_env,
+            check=False,
+        )
+        self.assertEqual(proc_json.returncode, 0, f"stderr={proc_json.stderr!r} stdout={proc_json.stdout!r}")
+        payload = json.loads(proc_json.stdout.decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["faults"][0]["fault_id"], rec["fault_id"])
+        self.assertIn("秘密\u2027狡免窟", payload["faults"][0]["ocr_snippet"])
+        self.assertIn("★", payload["faults"][0]["ocr_snippet"])
+
+        # 2) 不带 --json-out（纯文本）
+        proc_txt = subprocess.run(
+            [sys.executable, cli_path, "faults", "list", "--status", "OPEN", "--fault-dir", self.fault_dir],
+            capture_output=True,
+            env=gbk_env,
+            check=False,
+        )
+        self.assertEqual(proc_txt.returncode, 0, f"stderr={proc_txt.stderr!r} stdout={proc_txt.stdout!r}")
+        txt_out = proc_txt.stdout.decode("utf-8")
+        self.assertIn(rec["fault_id"], txt_out)
+        self.assertIn("秘密\u2027狡免窟", txt_out)
 
 
 if __name__ == "__main__":

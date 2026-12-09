@@ -42,10 +42,11 @@ VALID_TARGETS: tuple[str, ...] = ("lobby", "battle", "season", "expedition_map",
 
 _ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 _NETWORK_CODE_RE = re.compile(r"(?i)code\s*[:：]\s*(\d+)")
+# 货币价签正则（排除顶栏体力/资源比值如 "$50/360"、"$21/360" 等图标误识为 $ 的分数计数，防止误判为促销弹窗）
 _CURRENCY_PRICE_RE = re.compile(
-    r"(?i)(?:(?:us|nt|hk)?[¥￥$]\s*\d+(?:[.,]\d+)?|"
-    r"\b(?:cny|usd|krw|jpy|twd|hkd)\s*[:：]?\s*\d+(?:[.,]\d+)?|"
-    r"\d+(?:[.,]\d+)?\s*(?:元|cny|usd|krw)\b)"
+    r"(?i)(?:(?:us|nt|hk)?[¥￥$]\s*\d+(?:[.,]\d+)*(?!\d|[.,]\d|\s*/\s*\d)|"
+    r"\b(?:cny|usd|krw|jpy|twd|hkd)\s*[:：]?\s*\d+(?:[.,]\d+)*(?!\d|[.,]\d|\s*/\s*\d)|"
+    r"\d+(?:[.,]\d+)*\s*(?:元|cny|usd|krw)\b(?!\s*/\s*\d))"
 )
 
 # 强促销/购买弹窗关键词（无条件压过大厅与骑士团大厅锚点，强制拦截为消费弹窗）
@@ -174,10 +175,10 @@ SOFT_POPUP_KEYWORDS: tuple[str, ...] = (
     "签到",
 )
 
-LOBBY_KEYWORDS: tuple[str, ...] = ("秘密商店", "圣域", "光辉里程碑", "战斗", "史诗通行券")
-BATTLE_MENU_KEYWORDS: tuple[str, ...] = ("赛季", "一般", "讨伐", "深渊")
-SEASON_LOBBY_KEYWORDS: tuple[str, ...] = ("暗影商会", "暗影情报商人委托", "远征队", "降临")
-EXPEDITION_MAP_KEYWORDS: tuple[str, ...] = ("我的通缉传单", "远征队期限")
+LOBBY_KEYWORDS: tuple[str, ...] = ("秘密商店", "圣域", "光辉里程碑", "战斗", "史诗通行券", "竞技场", "支线故事")
+BATTLE_MENU_KEYWORDS: tuple[str, ...] = ("赛季", "一般", "-般", "—般", "讨伐", "深渊", "精灵祭坛", "迷宫", "考验殿堂", "欧多马顿塔", "裂痕")
+SEASON_LOBBY_KEYWORDS: tuple[str, ...] = ("暗影商会", "暗影情报商人委托", "持有的暗影硬币", "星座考验", "远征队", "降临")
+EXPEDITION_MAP_KEYWORDS: tuple[str, ...] = ("我的通缉传单", "远征队期限", "我的传单扫荡", "同伴传单扫荡", "首领攻略")
 EXPEDITION_RECRUIT_KEYWORDS: tuple[str, ...] = ("非公开招募", "公开招募")
 EXPEDITION_SETTLE_KEYWORDS: tuple[str, ...] = ("远征队列表", "战斗结果")
 GUILD_WAR_KEYWORDS: tuple[str, ...] = ("要塞", "战争准备", "敌方骑士团")
@@ -558,6 +559,7 @@ def classify_recovery_screen(
         "retry_xy": None,
         "close_xy": None,
         "forbidden_popup": False,
+        "strong_popup": False,
         "action_hint": "wait",
         "ocr_snippet": snippet,
     }
@@ -618,7 +620,7 @@ def classify_recovery_screen(
 
     # 预先评估大厅/骑士团大厅及各真实主导航页锚点与弹窗/消费信号（强促销与强弹窗判定严格高于 TITLE_SCREEN）
     lobby_hits = [kw for kw in LOBBY_KEYWORDS if kw in joined]
-    is_lobby_anchored = len(lobby_hits) >= 2 or any(kw in joined for kw in ("圣域", "光辉里程碑"))
+    is_lobby_anchored = len(lobby_hits) >= 2 or any(kw in joined for kw in ("圣域", "光辉里程碑", "秘密商店"))
     guild_lobby_hits = [kw for kw in GUILD_LOBBY_KEYWORDS if kw in joined]
     is_guild_anchored = bool(guild_lobby_hits)
 
@@ -627,19 +629,23 @@ def classify_recovery_screen(
     exp_map_hits = [kw for kw in EXPEDITION_MAP_KEYWORDS if kw in joined]
     season_hits = [kw for kw in SEASON_LOBBY_KEYWORDS if kw in joined]
     is_season_anchored = (
-        (
-            any(kw in joined for kw in ("暗影商会", "暗影情报商人委托"))
-            and any(kw in joined for kw in ("远征队", "降临"))
-        )
-        or ("远征队" in joined and "降临" in joined)
+        any(kw in joined for kw in ("暗影商会", "暗影情报商人委托", "持有的暗影硬币"))
+        or ("远征队" in joined and any(kw in joined for kw in ("降临", "星座考验", "赛季")))
         or len(season_hits) >= 2
     )
     gw_hits = [kw for kw in GUILD_WAR_KEYWORDS if kw in joined]
     battle_hits = [kw for kw in BATTLE_MENU_KEYWORDS if kw in joined]
+    has_general_tab = any(kw in joined for kw in ("一般", "-般", "—般"))
     is_battle_anchored = (
-        ("赛季" in joined and any(kw in joined for kw in ("一般", "讨伐", "深渊")))
+        (
+            "赛季" in joined
+            and (
+                has_general_tab
+                or any(kw in joined for kw in ("战斗", "讨伐", "深渊", "精灵祭坛", "迷宫", "考验殿堂", "欧多马顿塔", "裂痕"))
+            )
+        )
         or len(battle_hits) >= 2
-        or any(kw in joined for kw in ("讨伐", "深渊"))
+        or any(kw in joined for kw in ("讨伐", "深渊", "精灵祭坛", "考验殿堂", "欧多马顿塔"))
     )
     is_subpage_nav_anchored = bool(
         recruit_hits or settle_hits or exp_map_hits or is_season_anchored or gw_hits or is_battle_anchored
@@ -653,7 +659,7 @@ def classify_recovery_screen(
     commerce_hits = find_forbidden_keywords(joined, allow_lobby_secret_shop_anchor=True)
 
     # 4. LOGIN_POPUP（优先于 TITLE_SCREEN）：
-    # - 强促销/购买词（含价格正则）与强弹窗词（不再显示/今日不再/通知/更新公告等）无条件压过所有页面锚点；
+    # - 强促销/购买词（含价格正则，已排除顶栏体力比值如 $50/360）与强弹窗词无条件压过所有页面锚点；
     # - 命中真实主导航子页（赛季大厅/战斗菜单/远征/团战）时，不得因页签字样「活动」「活动品」或常驻导航词误判弹窗，
     #   但若出现「公告」「签到」等非活动软弹窗词仍按弹窗拦截；
     # - 大厅/骑士团大厅锚定时，常驻导航图标（活动/公告/商店/召唤/成员商店）不触发弹窗。
@@ -671,6 +677,7 @@ def classify_recovery_screen(
     )
     if is_popup:
         forbidden_popup = bool(strong_commerce_hits or commerce_hits)
+        strong_popup = bool(strong_commerce_hits or strong_popup_hits)
         close_box = _find_safe_box(norm, SAFE_POPUP_CLOSE_KEYWORDS, reject_forbidden=True)
         # 仅当非消费/非礼包弹窗时才允许点「确认/领取」；消费弹窗严禁点确认/购买，只能点明确关闭或 keyevent_back
         if close_box is None and not forbidden_popup:
@@ -684,6 +691,7 @@ def classify_recovery_screen(
                 "matched_keywords": matched,
                 "close_xy": close_xy,
                 "forbidden_popup": forbidden_popup,
+                "strong_popup": strong_popup,
                 "action_hint": "tap_safe_close" if close_xy else "keyevent_back",
             }
         )
@@ -739,11 +747,7 @@ def classify_recovery_screen(
         return base
 
     # 9. SEASON_LOBBY（赛季大厅）
-    if (
-        any(kw in joined for kw in ("暗影商会", "暗影情报商人委托"))
-        or ("远征队" in joined and "降临" in joined)
-        or len(season_hits) >= 2
-    ):
+    if is_season_anchored:
         base.update(
             {
                 "state": "SEASON_LOBBY",
@@ -1145,6 +1149,7 @@ class E7RecoveryRunner:
         consecutive_code_errors = 0
         restarted_for_network = False
         in_cold_boot_phase = False
+        pending_nav_transition = False
         title_tap_streak = 0
         unknown_streak = 0
         popup_streak = 0
@@ -1220,6 +1225,7 @@ class E7RecoveryRunner:
             # ---- A. 严重网络/版本服错误 ----
             if state == "VERSION_SERVER_ERROR":
                 in_cold_boot_phase = False
+                pending_nav_transition = False
                 title_tap_streak = 0
                 unknown_streak = 0
                 popup_streak = 0
@@ -1272,6 +1278,7 @@ class E7RecoveryRunner:
             # ---- B. code:301 / code:302 网络错误码 ----
             if state == "NETWORK_CODE_ERROR":
                 in_cold_boot_phase = False
+                pending_nav_transition = False
                 title_tap_streak = 0
                 unknown_streak = 0
                 popup_streak = 0
@@ -1365,6 +1372,7 @@ class E7RecoveryRunner:
             # ---- C. 普通网络断线重试弹窗 ----
             if state == "NETWORK_RETRY_POPUP":
                 in_cold_boot_phase = False
+                pending_nav_transition = False
                 title_tap_streak = 0
                 unknown_streak = 0
                 popup_streak = 0
@@ -1428,6 +1436,7 @@ class E7RecoveryRunner:
 
             # ---- D. 标题页（轻触进入；点后进入大厅加载黑屏同样享有 boot_unknown_streak 宽容窗口）----
             if state == "TITLE_SCREEN":
+                pending_nav_transition = False
                 unknown_streak = 0
                 popup_streak = 0
                 consecutive_code_errors = 0
@@ -1447,15 +1456,37 @@ class E7RecoveryRunner:
                 )
                 continue
 
-            # ---- E. 登录公告 / 签到 / 推送弹窗（含商店防误买守卫）----
+            # ---- E. 登录公告 / 签到 / 推送弹窗（含商店防误买守卫与导航过渡帧单帧确认防误踢）----
             if state == "LOGIN_POPUP":
                 in_cold_boot_phase = False
                 title_tap_streak = 0
                 unknown_streak = 0
                 consecutive_code_errors = 0
-                popup_streak += 1
                 close_xy = cls.get("close_xy")
                 forbidden_popup = bool(cls.get("forbidden_popup"))
+                strong_popup = bool(cls.get("strong_popup"))
+
+                # 刚执行正向页面导航后若首帧仅命中弱信号（无强促销/价签/强弹窗词、无关闭按钮），
+                # 先静默等待 1 帧确认落地，避免半渲染过渡帧误按 BACK 被踢回大厅；次帧仍判定弹窗则立即安全关闭。
+                if pending_nav_transition and not strong_popup and close_xy is None:
+                    pending_nav_transition = False
+                    if self.step_wait_s > 0:
+                        self.sleep_fn(self.step_wait_s)
+                    action_log.append(
+                        {
+                            "step": step,
+                            "state": state,
+                            "action": "wait_transition",
+                            "detail": (
+                                f"defer weak popup during nav transition "
+                                f"(forbidden_popup={forbidden_popup}, matched={cls.get('matched_keywords', [])[:6]})"
+                            ),
+                        }
+                    )
+                    continue
+
+                pending_nav_transition = False
+                popup_streak += 1
 
                 # 若存在明确安全关闭坐标且弹窗连续处理次数不高，校验后点击；否则一律走 keyevent_back
                 if close_xy is not None and popup_streak <= 3:
@@ -1488,7 +1519,10 @@ class E7RecoveryRunner:
                         "step": step,
                         "state": state,
                         "action": "keyevent_back",
-                        "detail": f"dismiss popup safely via BACK (forbidden_popup={forbidden_popup})",
+                        "detail": (
+                            f"dismiss popup safely via BACK "
+                            f"(forbidden_popup={forbidden_popup}, matched={cls.get('matched_keywords', [])[:6]})"
+                        ),
                     }
                 )
                 continue
@@ -1543,6 +1577,13 @@ class E7RecoveryRunner:
             tap_retries_used = 0
 
             act_name, detail = self._navigate_from_ingame(state, clean_target, norm_boxes)
+            pending_nav_transition = act_name in (
+                "tap_battle",
+                "tap_season",
+                "tap_expedition",
+                "tap_guild",
+                "tap_guild_war",
+            )
             actions_executed += 1
             action_log.append({"step": step, "state": state, "action": act_name, "detail": detail})
 
@@ -1652,7 +1693,7 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
             record_faults=bool(getattr(args, "record_faults", True)),
             fault_dir=getattr(args, "fault_dir", None),
             package=str(getattr(args, "package", "") or ""),
-            progress_cb=(None if json_out else (lambda msg: print(msg, flush=True))),
+            progress_cb=(None if json_out else (lambda msg: ft.safe_print_text(msg, flush=True))),
         )
         res = runner.recover(target=target)
 
@@ -1662,9 +1703,9 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
             _write_text_file(md_out, res.get("audit_markdown", ""))
 
         if json_out:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            ft.safe_print_json(res)
         else:
-            print(
+            ft.safe_print_text(
                 f"[recover] mode={res['mode']} target={res['target']} ok={res['ok']} "
                 f"status={res['status']} final={res['final_state']} actions={res['actions_executed']} "
                 f"restarts={res['cold_restarts_used']}"
@@ -1683,9 +1724,9 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
         if audit_log:
             _write_text_file(audit_log, json.dumps(err, ensure_ascii=False, indent=2) + "\n")
         if json_out:
-            print(json.dumps(err, ensure_ascii=False, indent=2))
+            ft.safe_print_json(err)
         else:
-            print(f"[recover] 中止: {exc}", file=sys.stderr)
+            ft.safe_print_text(f"[recover] 中止: {exc}", stream=sys.stderr)
         return 1
     finally:
         if owns_driver and eff_driver is not None:
@@ -1700,10 +1741,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8")
+    ft.configure_utf8_stdio()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if not raw_argv or (raw_argv[0] != "recover" and raw_argv[0] not in ("-h", "--help")):
         raw_argv = ["recover", *raw_argv]

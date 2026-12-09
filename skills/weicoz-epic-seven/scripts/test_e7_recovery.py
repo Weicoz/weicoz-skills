@@ -959,6 +959,181 @@ class TestE7Recovery(unittest.TestCase):
         self.assertEqual(drv.backs, ["popup_keyevent_back"])
         self.assertEqual(drv.taps, [((560, 420), "season_to_expedition")])
 
+    def test_flt_967e78e2ddf8_stamina_ratio_dollar_ocr_not_misclassified_as_commerce_popup(self) -> None:
+        """回归 FLT-967e78e2ddf8：顶栏体力图标误识为 $50/360、$21/360 不得触发 CURRENCY_PRICE 消费弹窗踢回大厅。"""
+        # 1) 纯函数验证：分数比值不命中货币价签，真实价签（含同屏并存）必须命中
+        self.assertEqual(rec.find_strong_commerce_keywords("战斗 | $50/360 | 621,117,769 | 21,612"), [])
+        self.assertEqual(rec.find_strong_commerce_keywords("战斗 | $21/360 | 远征队期限 | 我的通缉传单"), [])
+        self.assertEqual(rec.find_strong_commerce_keywords("体力 $ 78 / 360 | ¥50/360"), [])
+        self.assertIn("CURRENCY_PRICE", rec.find_strong_commerce_keywords("战斗 | $50/360 | ￥68"))
+        self.assertIn("CURRENCY_PRICE", rec.find_strong_commerce_keywords("限时推荐 $19.99"))
+
+        lobby_with_dollar_stamina = [
+            _box("$78/360", 520, 34),
+            _box("圣域", 380, 120),
+            _box("光辉里程碑", 55, 160),
+            _box("秘密商店", 55, 220),
+            _box("战斗", 1212, 326),
+            _box("活动", 55, 580),
+            _box("商店", 1120, 640),
+            _box("秘密‧狡免窟", 1180, 680),
+        ]
+        season_with_dollar_stamina = [
+            _box("战斗", 95, 36),
+            _box("$78/360", 520, 34),
+            _box("-般", 126, 120),
+            _box("赛季", 308, 120),
+            _box("活动品", 480, 120),
+            _box("暗影情报商人委托", 260, 260),
+            _box("远征队", 708, 201),
+            _box("降临", 800, 420),
+            _box("暗影商会", 1120, 620),
+        ]
+        exp_map_with_dollar_stamina = [
+            _box("战斗", 95, 36),
+            _box("$50/360", 520, 34),
+            _box("621,117,769", 760, 34),
+            _box("21,612", 920, 34),
+            _box("远征队期限", 1000, 80),
+            _box("我的传单扫荡", 880, 600),
+            _box("我的通缉传单", 1115, 665),
+            _box("剩余9小时", 1080, 120),
+        ]
+
+        # 2) 各真实导航页含 $xx/360 时必须准确识别，forbidden_popup=False
+        self.assertEqual(rec.classify_recovery_screen(lobby_with_dollar_stamina)["state"], "LOBBY")
+        self.assertEqual(rec.classify_recovery_screen(season_with_dollar_stamina)["state"], "SEASON_LOBBY")
+        cls_exp = rec.classify_recovery_screen(exp_map_with_dollar_stamina)
+        self.assertEqual(cls_exp["state"], "EXPEDITION_MAP")
+        self.assertFalse(cls_exp["forbidden_popup"])
+
+        # 3) 完整导航链路 LOBBY -> tap_battle -> SEASON_LOBBY -> tap_expedition -> EXPEDITION_MAP，0 次误按 BACK
+        drv = FakeRecoveryDriver(
+            [
+                lobby_with_dollar_stamina,
+                season_with_dollar_stamina,
+                exp_map_with_dollar_stamina,
+            ]
+        )
+        res = self._make_runner(drv).recover(target="expedition_map")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["final_state"], "EXPEDITION_MAP")
+        self.assertEqual(drv.backs, [])
+        self.assertEqual(
+            drv.taps,
+            [((1212, 326), "lobby_to_battle"), ((708, 201), "season_to_expedition")],
+        )
+
+        # 4) 远征主地图虽含 $50/360，但若叠加真实促销价签 ￥68，仍必须强制拦截为 LOGIN_POPUP + forbidden_popup=True
+        exp_with_real_promo = exp_map_with_dollar_stamina + [_box("￥68", 640, 480)]
+        cls_promo = rec.classify_recovery_screen(exp_with_real_promo)
+        self.assertEqual(cls_promo["state"], "LOGIN_POPUP")
+        self.assertTrue(cls_promo["forbidden_popup"])
+        self.assertTrue(cls_promo["strong_popup"])
+
+    def test_flt_967e78e2ddf8_transition_frames_on_battle_and_expedition_paths_no_back_loop(self) -> None:
+        """回归 FLT-967e78e2ddf8：LOBBY->BATTLE/SEASON 与 SEASON->EXPEDITION 含活动/限时/奖励词过渡帧不得被 BACK 踢回大厅。"""
+        # 1) 战斗菜单顶栏 OCR 为「-般」「赛季」「活动品」+ 限时/奖励文案 -> 识别为 BATTLE_MENU，非弹窗
+        battle_dash_general = [
+            _box("战斗", 95, 36),
+            _box("-般", 126, 120),
+            _box("赛季", 308, 120),
+            _box("活动品", 480, 120),
+            _box("剩余10小时", 640, 260),
+            _box("累积奖励", 640, 320),
+        ]
+        self.assertEqual(rec.classify_recovery_screen(battle_dash_general)["state"], "BATTLE_MENU")
+
+        # 2) 赛季大厅半渲染帧（仅含「暗影商会」与「活动品」，无远征队/降临）-> 与分类器锚点一致判 SEASON_LOBBY
+        partial_season = [
+            _box("战斗", 95, 36),
+            _box("-般", 126, 120),
+            _box("赛季", 308, 120),
+            _box("活动品", 480, 120),
+            _box("暗影商会", 1120, 620),
+        ]
+        self.assertEqual(rec.classify_recovery_screen(partial_season)["state"], "SEASON_LOBBY")
+
+        # 3) 完整链路含弱过渡帧：
+        #    LOBBY -> tap_battle -> 弱过渡帧(活动/商店/限时奖励) -> wait_transition(0 BACK) -> BATTLE_MENU(-般)
+        #    -> tap_season -> SEASON_LOBBY -> tap_expedition -> 弱过渡帧(活动/奖励) -> wait_transition(0 BACK) -> EXPEDITION_MAP(我的传单扫荡)
+        lobby_frame = [
+            _box("秘密商店", 55, 220),
+            _box("圣域", 380, 120),
+            _box("战斗", 1212, 326),
+        ]
+        weak_fade_after_battle = [
+            _box("活动", 55, 580),
+            _box("商店", 1120, 640),
+            _box("剩余10小时", 640, 260),
+            _box("限时奖励", 640, 320),
+        ]
+        season_frame = [
+            _box("暗影商会", 1120, 620),
+            _box("远征队", 708, 201),
+            _box("活动品", 480, 120),
+            _box("星座考验", 420, 320),
+        ]
+        weak_fade_after_expedition = [
+            _box("活动", 480, 120),
+            _box("限时", 640, 260),
+            _box("奖励", 640, 320),
+        ]
+        exp_map_sweep_only = [
+            _box("我的传单扫荡", 880, 600),
+            _box("首领攻略", 1115, 595),
+        ]
+
+        drv = FakeRecoveryDriver(
+            [
+                lobby_frame,
+                weak_fade_after_battle,
+                battle_dash_general,
+                season_frame,
+                weak_fade_after_expedition,
+                exp_map_sweep_only,
+            ]
+        )
+        res = self._make_runner(drv).recover(target="expedition_map")
+        self.assertTrue(res["ok"], f"expected recovery success, got {res}")
+        self.assertEqual(res["final_state"], "EXPEDITION_MAP")
+        self.assertEqual(drv.backs, [])
+        wait_trans = [e for e in res["action_log"] if e["action"] == "wait_transition"]
+        self.assertEqual(len(wait_trans), 2)
+        self.assertEqual(
+            [lbl for _, lbl in drv.taps],
+            ["lobby_to_battle", "battle_to_season", "season_to_expedition"],
+        )
+
+        # 4) 持续 2 帧以上的弱弹窗（非单帧过渡）第 2 帧必须立刻 BACK 关闭，绝不死等
+        drv_sticky = FakeRecoveryDriver(
+            [
+                lobby_frame,
+                weak_fade_after_battle,
+                weak_fade_after_battle,
+                season_frame,
+                exp_map_sweep_only,
+            ]
+        )
+        res_sticky = self._make_runner(drv_sticky).recover(target="expedition_map")
+        self.assertTrue(res_sticky["ok"])
+        self.assertEqual(drv_sticky.backs, ["popup_keyevent_back"])
+
+        # 5) 刚点战斗后若弹出真实强促销弹窗（成长礼包 ￥68），严禁延迟等待，必须立刻 BACK 关闭
+        strong_promo = [_box("成长礼包", 640, 280), _box("￥68", 640, 460)]
+        drv_strong = FakeRecoveryDriver(
+            [
+                lobby_frame,
+                strong_promo,
+                season_frame,
+                exp_map_sweep_only,
+            ]
+        )
+        res_strong = self._make_runner(drv_strong).recover(target="expedition_map")
+        self.assertTrue(res_strong["ok"])
+        self.assertEqual([e for e in res_strong["action_log"] if e["action"] == "wait_transition"], [])
+        self.assertEqual(drv_strong.backs, ["popup_keyevent_back"])
+
 
 if __name__ == "__main__":
     unittest.main()
