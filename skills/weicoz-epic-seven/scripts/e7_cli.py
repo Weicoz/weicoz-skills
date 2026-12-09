@@ -2,8 +2,8 @@
 """weicoz-epic-seven 统一 CLI 总入口。
 
 支持 capture / analyze / eval / mod / audit / regear-report / regear-plan / equip / advent /
-expedition / delegate / inspect / fact-check / lock / craft / apply-mod / daily-audit /
-shop-audit / blessing-assign / clean-bag / clean-vault / find-bag / select-batch /
+expedition / recover / faults / delegate / inspect / fact-check / lock / craft / apply-mod /
+daily-audit / shop-audit / blessing-assign / clean-bag / clean-vault / find-bag / select-batch /
 batch-enhance / reforge / vault-move / sync-aes / driver-status。
 """
 from __future__ import annotations
@@ -41,11 +41,15 @@ from craft_runner import register_craft_subparser, run_craft_cli
 from daily_audit import register_daily_audit_subparser, run_daily_audit_cli
 from delegate_runner import register_subparser as register_delegate_subparser
 from delegate_runner import run_cli as run_delegate_cli
+from e7_recovery import register_subparser as register_recover_subparser
+from e7_recovery import run_cli as run_recover_cli
 from equip_runner import run_equip_cli
 from expedition_runner import register_subparser as register_expedition_subparser
 from expedition_runner import run_cli as run_expedition_cli
 from fact_checker import register_subparser as register_fact_check_subparser
 from fact_checker import run_cli as run_fact_check_cli
+from fault_tracker import register_subparser as register_faults_subparser
+from fault_tracker import run_cli as run_faults_cli
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
 from lock_runner import register_lock_subparser, run_lock_cli
 from mod_runner import register_mod_runner_subparser, run_apply_mod_cli
@@ -286,6 +290,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_advent_subparser(sub)
     register_expedition_subparser(sub)
+    register_recover_subparser(sub)
+    register_faults_subparser(sub)
     register_delegate_subparser(sub)
     register_inspect_subparser(sub)
     register_fact_check_subparser(sub)
@@ -316,6 +322,8 @@ def main() -> int:
         "equip": lambda: run_equip_cli(a),
         "advent": lambda: run_advent_cli(a),
         "expedition": lambda: run_expedition_cli(a),
+        "recover": lambda: run_recover_cli(a),
+        "faults": lambda: run_faults_cli(a),
         "delegate": lambda: run_delegate_cli(a),
         "inspect": lambda: run_inspect_cli(a),
         "fact-check": lambda: run_fact_check_cli(a),

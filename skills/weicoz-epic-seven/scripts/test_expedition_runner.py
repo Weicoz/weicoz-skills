@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""skills/weicoz-epic-seven/scripts/expedition_runner.py v1.14.0 完整离线单元测试（镜像实机 1280x720 UI）。"""
+"""skills/weicoz-epic-seven/scripts/expedition_runner.py v1.15.0 完整离线单元测试（镜像实机 1280x720 UI）。"""
 from __future__ import annotations
 
 import argparse
@@ -20,7 +20,31 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+import e7_cli
+import e7_recovery as rec
 import expedition_runner as er
+import fault_tracker as ft
+
+_MODULE_FAULT_TMP: tempfile.TemporaryDirectory[str] | None = None
+_PREV_FAULT_DIR_ENV: str | None = None
+
+
+def setUpModule() -> None:
+    global _MODULE_FAULT_TMP, _PREV_FAULT_DIR_ENV
+    _PREV_FAULT_DIR_ENV = os.environ.get(ft.ENV_FAULT_DIR)
+    _MODULE_FAULT_TMP = tempfile.TemporaryDirectory(prefix="e7_exp_test_faults_")
+    os.environ[ft.ENV_FAULT_DIR] = _MODULE_FAULT_TMP.name
+
+
+def tearDownModule() -> None:
+    global _MODULE_FAULT_TMP, _PREV_FAULT_DIR_ENV
+    if _PREV_FAULT_DIR_ENV is None:
+        os.environ.pop(ft.ENV_FAULT_DIR, None)
+    else:
+        os.environ[ft.ENV_FAULT_DIR] = _PREV_FAULT_DIR_ENV
+    if _MODULE_FAULT_TMP is not None:
+        _MODULE_FAULT_TMP.cleanup()
+        _MODULE_FAULT_TMP = None
 
 
 def _blank_frame(w: int = 1280, h: int = 720, fill: tuple[int, int, int] = (20, 20, 20)) -> Any:
@@ -2525,13 +2549,16 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
             rc_def = er.run_cli(args_default)
         self.assertEqual(rc_def, 0)
         out_def = json.loads(buf_default.getvalue())
-        self.assertEqual(out_def["schema_version"], "1.14.0")
+        self.assertEqual(out_def["schema_version"], "1.15.0")
         self.assertEqual(out_def["actions_executed"], 0)
         self.assertTrue(out_def["strategy"]["fast_rotate"])
         self.assertTrue(out_def["strategy"]["prefer_high_level"])
         self.assertEqual(out_def["strategy"]["max_refreshes"], 1)
         self.assertEqual(out_def["strategy"]["max_empty_cycles"], 6)
         self.assertEqual(out_def["strategy"]["allowed_levels"], [1, 2, 3])
+        self.assertTrue(out_def["strategy"]["record_faults"])
+        self.assertFalse(out_def["strategy"]["auto_recover"])
+        self.assertEqual(out_def["strategy"]["max_net_recoveries"], 0)
         self.assertFalse(out_def["safety"]["allow_skystone"])
         self.assertEqual(out_def["safety"]["max_leifs"], 0)
 
@@ -3119,6 +3146,380 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
         self.assertIn("prep_recover_back", rec_labels)
         self.assertIn("room_recover_back", rec_labels)
         self.assertEqual(sim_rec.state, "recruit")
+
+
+class TestExpeditionV115FaultsAndAutoRecovery(unittest.TestCase):
+    """v1.15.0 集成单测：自动故障单、进战网络异常弹窗快检、可选 auto-recover 与 e7_cli 路由。"""
+
+    def test_execute_safety_error_records_fault_ticket_and_deduplicates(self) -> None:
+        class WrongPageDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                return [_box("圣域", 400, 300), _box("大厅公告", 640, 200)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fault_dir = os.path.join(tmp, "faults")
+            parser = er.build_parser()
+
+            # 第 1 次执行期触发 NOT_ON_EXPEDITION_MAP -> 自动写单并在 error report 返回 fault_ticket
+            args1 = parser.parse_args(
+                ["expedition", "--execute", "--fault-dir", fault_dir, "--json-out"]
+            )
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = er.run_cli(args1, driver=WrongPageDriver())
+            self.assertEqual(rc1, 1)
+            rep1 = json.loads(buf1.getvalue())
+            self.assertFalse(rep1["ok"])
+            self.assertEqual(rep1["code"], "NOT_ON_EXPEDITION_MAP")
+            self.assertIn("fault_ticket", rep1)
+            t1 = rep1["fault_ticket"]
+            self.assertTrue(t1["fault_id"].startswith("FLT-"))
+            self.assertEqual(len(t1["fingerprint"]), 12)
+            self.assertEqual(t1["count"], 1)
+
+            rec_full = ft.get_fault(t1["fault_id"], fault_dir=fault_dir)
+            self.assertIsNotNone(rec_full)
+            assert rec_full is not None
+            self.assertEqual(rec_full["script"], "expedition_runner")
+            self.assertEqual(rec_full["error_code"], "NOT_ON_EXPEDITION_MAP")
+            self.assertIn("圣域", rec_full["ocr_snippet"])
+            self.assertIn("e7_cli.py expedition", rec_full["repro_cmd"])
+            self.assertTrue(os.path.isfile(os.path.join(fault_dir, "OPEN_FAULTS.md")))
+
+            # 第 2 次相同故障复现 -> 去重合并 count=2
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = er.run_cli(args1, driver=WrongPageDriver())
+            self.assertEqual(rc2, 1)
+            rep2 = json.loads(buf2.getvalue())
+            self.assertEqual(rep2["fault_ticket"]["fault_id"], t1["fault_id"])
+            self.assertEqual(rep2["fault_ticket"]["count"], 2)
+
+    def test_dry_run_and_no_record_faults_never_write_fault_files(self) -> None:
+        class WrongPageDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                return [_box("其他页面", 640, 360)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fault_dir_dry = os.path.join(tmp, "faults_dry")
+            parser = er.build_parser()
+
+            # 1) --dry-run 正常预览不写故障单
+            args_dry = parser.parse_args(["expedition", "--dry-run", "--fault-dir", fault_dir_dry, "--json-out"])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = er.run_cli(args_dry)
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(fault_dir_dry))
+
+            # 2) --dry-run 配置报错（缺 confirm-max-leifs）同样严禁写故障单
+            args_dry_err = parser.parse_args(
+                ["expedition", "--dry-run", "--max-leifs", "2", "--fault-dir", fault_dir_dry, "--json-out"]
+            )
+            buf_err = io.StringIO()
+            with redirect_stdout(buf_err):
+                rc_err = er.run_cli(args_dry_err)
+            self.assertEqual(rc_err, 1)
+            err_rep = json.loads(buf_err.getvalue())
+            self.assertNotIn("fault_ticket", err_rep)
+            self.assertFalse(os.path.exists(fault_dir_dry))
+
+            # 3) --execute --no-record-faults 捕获异常不写故障单
+            fault_dir_off = os.path.join(tmp, "faults_off")
+            args_off = parser.parse_args(
+                ["expedition", "--execute", "--no-record-faults", "--fault-dir", fault_dir_off, "--json-out"]
+            )
+            buf_off = io.StringIO()
+            with redirect_stdout(buf_off):
+                rc_off = er.run_cli(args_off, driver=WrongPageDriver())
+            self.assertEqual(rc_off, 1)
+            rep_off = json.loads(buf_off.getvalue())
+            self.assertNotIn("fault_ticket", rep_off)
+            self.assertFalse(os.path.exists(fault_dir_off))
+
+    def test_battle_load_network_popup_returns_network_error_immediately(self) -> None:
+        for popup_text in (
+            "网络连接异常 请稍后重试",
+            "无法连接服务器 点击重试",
+            "与服务器的连接已中断",
+        ):
+            with self.subTest(popup_text=popup_text):
+                class LoadingNetErrDriver(FakeExpeditionSimulator):
+                    def __init__(self, msg: str) -> None:
+                        super().__init__()
+                        self._msg = msg
+                        self.state = "prep"
+                        self.ocr_polls = 0
+
+                    def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                        self.taps.append((xy, label))
+                        if "start_battle" in label:
+                            self.state = "loading_net_err"
+
+                    def snap(self) -> Any:
+                        return _blank_frame(fill=(10, 10, 10))
+
+                    def ocr_boxes(
+                        self, img: Any = None, crop: tuple[int, int, int, int] | None = None
+                    ) -> list[dict[str, Any]]:
+                        self.ocr_polls += 1
+                        if self.state == "loading_net_err":
+                            return [_box(self._msg, 640, 360), _box("点击重试", 640, 480)]
+                        return super().ocr_boxes(img, crop)
+
+                drv = LoadingNetErrDriver(popup_text)
+                runner = er.ExpeditionRunner(
+                    drv,
+                    dry_run=False,
+                    record_faults=False,
+                    battle_load_timeout_s=15.0,
+                    transition_poll_s=0.0,
+                    tap_wait_s=0.0,
+                    sleep_fn=lambda _: None,
+                )
+                with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+                    runner._start_battle_with_stamina_guard({"boss_id": "moroi", "boss_zh": "绝望的莫洛伊"})
+                self.assertEqual(ctx.exception.code, "NETWORK_ERROR_POPUP")
+                self.assertLessEqual(drv.ocr_polls, 4)
+
+    def test_default_fail_closed_does_not_auto_recover_on_network_error(self) -> None:
+        class NetErrOnLoadSim(FakeExpeditionSimulator):
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                if "start_battle" in label:
+                    self.state = "net_err_popup"
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                if self.state == "net_err_popup":
+                    return [_box("网络连接异常", 640, 320), _box("点击重试", 640, 480)]
+                return super().ocr_boxes(img, crop)
+
+        sim = NetErrOnLoadSim(
+            recruit_script={
+                "moroi": [{"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []}]
+            }
+        )
+        factory_calls: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            fault_dir = os.path.join(tmp, "faults")
+            runner = er.ExpeditionRunner(
+                sim,
+                dry_run=False,
+                bosses="moroi",
+                max_runs=1,
+                fault_dir=fault_dir,
+                refresh_wait_s=0.0,
+                battle_poll_interval_s=0.0,
+                transition_poll_s=0.0,
+                tap_wait_s=0.0,
+                sleep_fn=lambda _: None,
+                recovery_runner_factory=lambda **kw: factory_calls.append(kw) or None,
+            )
+            with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+                runner.run()
+            self.assertEqual(ctx.exception.code, "NETWORK_ERROR_POPUP")
+            self.assertEqual(factory_calls, [])
+            self.assertEqual(runner.net_recoveries_used, 0)
+            faults = ft.list_faults(status="OPEN", fault_dir=fault_dir)
+            self.assertEqual(len(faults), 1)
+            self.assertEqual(faults[0]["error_code"], "NETWORK_ERROR_POPUP")
+
+    def test_auto_recover_handles_network_error_and_resumes_on_map(self) -> None:
+        class OnceNetErrRecoverableSim(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__(
+                    recruit_script={
+                        "moroi": [
+                            {"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []},
+                            {"private_p1": [{"level": "阶段:3", "members": "(3/8)", "enter": "入场"}], "public_p1": []},
+                        ]
+                    }
+                )
+                self.net_fault_injected = False
+                self.force_stops: list[str] = []
+                self.launches: list[str] = []
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                if self.state == "net_err_popup" and "retry" in label:
+                    # 模拟 e7_recovery 点击重试后回到远征主地图
+                    self.taps.append((xy, label))
+                    self.state = "map"
+                    return
+                super().tap(xy, wait_s=wait_s, label=label)
+                if "start_battle" in label and not self.net_fault_injected:
+                    self.net_fault_injected = True
+                    self.state = "net_err_popup"
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                if self.state == "net_err_popup":
+                    return [_box("与服务器的连接已中断", 640, 320), _box("点击重试", 640, 480)]
+                return super().ocr_boxes(img, crop)
+
+            def force_stop(self, package: str) -> str:
+                self.force_stops.append(package)
+                return "ok"
+
+            def launch_app(self, package: str) -> str:
+                self.launches.append(package)
+                self.state = "map"
+                return "ok"
+
+        sim = OnceNetErrRecoverableSim()
+        with tempfile.TemporaryDirectory() as tmp:
+            fault_dir = os.path.join(tmp, "faults")
+            runner = er.ExpeditionRunner(
+                sim,
+                dry_run=False,
+                bosses="moroi",
+                max_runs=1,
+                auto_recover=True,
+                max_net_recoveries=2,
+                fault_dir=fault_dir,
+                refresh_wait_s=0.0,
+                battle_poll_interval_s=0.0,
+                transition_poll_s=0.0,
+                tap_wait_s=0.0,
+                sleep_fn=lambda _: None,
+            )
+            res = runner.run()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["runs_completed"], 1)
+            self.assertEqual(res["net_recoveries_used"], 1)
+            self.assertEqual(len(res["net_recovery_log"]), 1)
+            self.assertTrue(res["net_recovery_log"][0]["ok"])
+            self.assertFalse(res["safety"]["allow_skystone"])
+            self.assertTrue(res["strategy"]["once_per_room"])
+            self.assertFalse(os.path.exists(fault_dir))
+
+    def test_auto_recover_never_triggers_for_non_network_safety_errors(self) -> None:
+        class WrongPageDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                return [_box("圣域", 640, 360)]
+
+        rec_calls: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            fault_dir = os.path.join(tmp, "faults")
+            runner = er.ExpeditionRunner(
+                WrongPageDriver(),
+                dry_run=False,
+                auto_recover=True,
+                max_net_recoveries=2,
+                fault_dir=fault_dir,
+                sleep_fn=lambda _: None,
+                recovery_runner_factory=lambda **kw: rec_calls.append(kw) or None,
+            )
+            with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+                runner.run()
+            self.assertEqual(ctx.exception.code, "NOT_ON_EXPEDITION_MAP")
+            self.assertEqual(rec_calls, [])
+            self.assertEqual(runner.net_recoveries_used, 0)
+            faults = ft.list_faults(status="OPEN", fault_dir=fault_dir)
+            self.assertEqual(len(faults), 1)
+            self.assertEqual(faults[0]["error_code"], "NOT_ON_EXPEDITION_MAP")
+
+    def test_auto_recover_respects_max_net_recoveries_budget_and_records_fault(self) -> None:
+        class AlwaysNetErrDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.state = "net_err_popup"
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                if self.state == "map":
+                    return super().ocr_boxes(img, crop)
+                return [_box("网络连接异常", 640, 320), _box("点击重试", 640, 480)]
+
+        drv = AlwaysNetErrDriver()
+
+        class FakeRecoverRunner:
+            calls = 0
+
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            def recover(self, *, target: str = "lobby") -> dict[str, Any]:
+                FakeRecoverRunner.calls += 1
+                self.assert_target = target
+                # 第 1 次假装回到主地图，随后扫卡前再回到断线态触发第 2 次网络异常
+                drv.state = "map"
+                return {
+                    "ok": True,
+                    "status": "RECOVERED",
+                    "final_state": "EXPEDITION_MAP",
+                    "actions_executed": 1,
+                    "cold_restarts_used": 0,
+                }
+
+        # 让第 1 次恢复后 _is_on_map_page 通过，但下轮进入主循环再遇网络异常
+        orig_scan = er.ExpeditionRunner.scan_expedition_map
+
+        def _scan_raises_net(self_runner: er.ExpeditionRunner) -> dict[str, dict[str, Any]]:
+            drv.state = "net_err_popup"
+            raise er.ExpeditionSafetyError("NETWORK_ERROR_POPUP", "扫图后再次断线", {"ocr_text": "网络连接异常"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fault_dir = os.path.join(tmp, "faults")
+            runner = er.ExpeditionRunner(
+                drv,
+                dry_run=False,
+                auto_recover=True,
+                max_net_recoveries=1,
+                fault_dir=fault_dir,
+                sleep_fn=lambda _: None,
+                recovery_runner_factory=lambda **kw: FakeRecoverRunner(**kw),
+            )
+            er.ExpeditionRunner.scan_expedition_map = _scan_raises_net  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+                    runner.run()
+            finally:
+                er.ExpeditionRunner.scan_expedition_map = orig_scan  # type: ignore[method-assign]
+
+            self.assertEqual(ctx.exception.code, "NETWORK_ERROR_POPUP")
+            self.assertEqual(FakeRecoverRunner.calls, 1)
+            self.assertEqual(runner.net_recoveries_used, 1)
+            faults = ft.list_faults(status="OPEN", fault_dir=fault_dir)
+            self.assertEqual(len(faults), 1)
+            self.assertEqual(faults[0]["error_code"], "NETWORK_ERROR_POPUP")
+
+    def test_e7_cli_registers_faults_and_recover_and_routes_dry_run(self) -> None:
+        parser = e7_cli.build_parser()
+
+        # 1) recover --dry-run --json-out
+        args_rec = parser.parse_args(["recover", "--target", "expedition_map", "--dry-run", "--json-out"])
+        buf_rec = io.StringIO()
+        with redirect_stdout(buf_rec):
+            rc_rec = rec.run_cli(args_rec)
+        self.assertEqual(rc_rec, 0)
+        out_rec = json.loads(buf_rec.getvalue())
+        self.assertTrue(out_rec["ok"])
+        self.assertEqual(out_rec["mode"], "dry_run")
+        self.assertEqual(out_rec["target"], "expedition_map")
+        self.assertEqual(out_rec["actions_executed"], 0)
+
+        # 2) faults list --json-out（隔离临时目录）
+        with tempfile.TemporaryDirectory() as tmp:
+            args_flt = parser.parse_args(["faults", "list", "--fault-dir", tmp, "--json-out"])
+            buf_flt = io.StringIO()
+            with redirect_stdout(buf_flt):
+                rc_flt = ft.run_cli(args_flt)
+            self.assertEqual(rc_flt, 0)
+            out_flt = json.loads(buf_flt.getvalue())
+            self.assertTrue(out_flt["ok"])
+            self.assertEqual(out_flt["count"], 0)
+
+        # 3) expedition --auto-recover --max-net-recoveries 2 --dry-run --json-out
+        args_exp = parser.parse_args(
+            ["expedition", "--auto-recover", "--max-net-recoveries", "2", "--dry-run", "--json-out"]
+        )
+        buf_exp = io.StringIO()
+        with redirect_stdout(buf_exp):
+            rc_exp = er.run_cli(args_exp)
+        self.assertEqual(rc_exp, 0)
+        out_exp = json.loads(buf_exp.getvalue())
+        self.assertTrue(out_exp["ok"])
+        self.assertEqual(out_exp["actions_executed"], 0)
+        self.assertTrue(out_exp["strategy"]["auto_recover"])
+        self.assertEqual(out_exp["strategy"]["max_net_recoveries"], 2)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.14.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.15.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -31,6 +31,7 @@
 │  - shop-audit 商店清点   │ │                          │ │                          │
 │  - blessing-assign 塞槽  │ │                          │ │                          │
 │  - advent / expedition   │ │                          │ │                          │
+│  - recover / faults      │ │                          │ │                          │
 │  - delegate / inspect    │ │                          │ │                          │
 │  - fact-check            │ │                          │ │                          │
 │  - clean-bag/clean-vault │ │                          │ │                          │
@@ -169,6 +170,10 @@
       - **0.57ms 像素状态分类器（`classify_screen_pixels`）**：热路径彻底摆脱 4.3s 全屏 DBNet OCR（单步检测实测 `106×–365×` 提速、0 大模型读图、兼容 NumPy 与纯 Python 2D list、`frame=None` 优雅回退），覆盖 `r0_mean`/`lit_rows`（招募行亮起 `>=22.0`）、`map_green`（主地图右下绿按钮）、`slot_blue`（准备页 5 槽亮蓝）、`leaf_green`（体力弹窗绿叶）、`hp_green`（战斗顶栏首领血条）与 `tab_active_gold`（招募页 3 页签暖金激活校验）；
       - **防卡顿数据刷新就绪强门禁 + 13ms 单行微裁扫描**：`_wait_recruit_list_ready()` 严格区分「行已渲染（`row_mean>=22.0`）」「网络加载中（无行且无空提示，持续轮询不误判空列表）」与「服务器确认空列表（`r0_mean<15.0` 且 `(805,395,1025,440)` 明确读出 `没有招募`）」；`scan_recruit_rows_fast()` 仅对亮起行跑 4 框 13ms `ocr_line()`（阶段/人数/入场/发现者），空行 0 OCR 直接跳过；
       - **战斗零全屏 OCR 监控 + 3 远征 × 3 难度零死等轮转**：战斗期间只要 `hp_green >= 800` 全程 0 次全屏 `ocr_boxes()` + 纯像素 0.35s 双帧 AUTO 校验，血条消失后用微裁 `ocr_line()` 秒识结算并直点左下 `远征队列表 (129,660)`；默认开启 `--fast-rotate`（地图私邀 `poster_count > 0` 优先、阶段 `3/2/1` 全收且默认 `3>2>1` 优先、刷新冷却中 0 等待直切下只首领、`--max-refreshes` 默认 `1`、`--max-empty-cycles` 默认 `6`，可用 `--no-fast-rotate` 回退传统单首领深刷），全部硬安全红线（天空石永久硬禁、生命之叶 3 重硬锁与双确认、单房仅打 1 次四重硬锁、`--dry-run` 严格 0 点击）100% 保留，`test_expedition_runner.py` 扩展至 51 项回归测试全绿。
+    - **统一异常反馈单系统、分级重登异常自愈状态机与远征自愈闭环（v1.15.0）**：
+      - **统一异常反馈单系统（`scripts/fault_tracker.py` + `e7_cli.py faults`）**：提供 `list / show / resolve / export` 全套管理命令；按 `(script, error_code, page_state, normalized_message)` 生成 12 位稳定指纹去重累加 `count`（`FIXED` 再次复现自动重开 `OPEN`），全字段隐私/路径/IP/Token 自动脱敏、并发锁与原子写入 `index.json` + `OPEN_FAULTS.md`，默认存储目录 `E7_FAULT_DIR` 或 `~/.weicoz-e7/faults`；
+      - **分级重登/异常自愈状态机（`scripts/e7_recovery.py` + `e7_cli.py recover`）**：13 态画面分类器精准识别版本服失败、`code:301/302`、断线重试弹窗、标题页、登录公告/签到/促销弹窗、大厅、战斗菜单、赛季大厅、远征主地图与骑士团（拆出强促销弹窗词与常驻导航商店词消除假阳）；遇普通断线先点重试（`--max-tap-retries 2`），遇连续错误码或版本服失败在 `--max-cold-restarts 1` 上限内执行冷重启，重启后仍断联立即 Fail-Closed（`NETWORK_UNREACHABLE_AFTER_RESTART`）并自动写故障单；永久硬禁点击任何商店/礼包/天空石/召唤/充值/购买按钮，进游后按 `--target lobby|battle|season|expedition_map|guild_war` 安全导航，默认 `--dry-run` 严格 0 点击 0 重启；
+      - **远征执行期自动记单、进战网络快检与可选纯网络自愈**：`expedition_runner.py` 在 `--execute` 捕获 `ExpeditionSafetyError` 时自动调 `fault_tracker.record_fault()` 写单并在错误报告附带 `fault_ticket`（`--dry-run` 严格 0 写入，支持 `--no-record-faults`/`--fault-dir`）；`_start_battle_with_stamina_guard()` 进战加载轮询实时识别「网络连接异常 / 点击重试 / 与服务器的连接已中断」等弹窗立即返回 `NETWORK_ERROR_POPUP`；新增可选 `--auto-recover` 与 `--max-net-recoveries`（默认 `0` 保持 Fail-Closed，显式开启仅对纯网络类 `NETWORK_ERROR_POPUP` 调 `e7_recovery` 回到远征主地图续刷，绝不绕过天空石/生命之叶/`once_per_room`/干跑硬红线）。
 
 ---
 
@@ -232,9 +237,10 @@
 | `E7_ADB_PATH` / `E7_ADB_SERIAL` | 模拟器 `adb` 路径与设备序列号 | 纯 ADB 操作与清包入口 |
 | `E7_NEMU_FOLDER` / `E7_NEMU_INSTANCE_ID` | MuMu 12 安装目录与多开实例号（默认 `0`） | 启用 `external_renderer_ipc.dll` 共享内存极速截屏（约 5 ms/帧） |
 | `E7_CAPTURE_BACKEND` | 截屏通道策略 | `auto`（默认：`nemu_ipc` → `adb_stream` → `adb_pull`）或显式指定 |
-| `E7_PACKAGE_NAME` | 游戏包名 | 国际服默认 `com.stove.epic7.google` |
+| `E7_PACKAGE_NAME` / `E7_ANDROID_PACKAGE` | 游戏包名（抓包 / 重登自愈） | 国际服默认 `com.stove.epic7.google` |
 | `E7_PKTMON_COMP_ID` | Windows `pktmon` 网卡组件 ID | 留空先用 `capture --list-nics` 查询 |
 | `E7_LOG_DIR` | 清包截图与预演日志目录 | 默认当前目录 `e7_logs/` |
+| `E7_FAULT_DIR` | 统一异常反馈单存储目录 | 可选，默认 `~/.weicoz-e7/faults` |
 | `E7_HTTP_PROXY` | 官方公告核验可选 HTTP/HTTPS 代理 | 可选，供 `fact-check` 拉取 STOVE 公告（`--proxy` 优先覆盖） |
 | `E7_BLESSING_ICONS_DIR` | 星座的祝福 11 张属性/职业 ZNCC 模板目录 | 可选，覆盖默认 `references/blessing_icons/` |
 
@@ -271,8 +277,15 @@ python "$CLI" advent --diff hell --retreat --dry-run
 # 2.1) 远征队像素极速轮转与安全生命之叶补体（默认 --dry-run、--fast-rotate、--max-leifs 0，天空石永久硬禁）
 python "$CLI" expedition --bosses all --levels 1,2,3 --max-runs 30 --max-empty-cycles 6 --dry-run
 python "$CLI" expedition --bosses moroi,symaqus,gigantes --levels 1,2,3 --team-map "moroi=5,symaqus=3,gigantes=4" --dry-run
-python "$CLI" expedition --bosses all --max-runs 15 --max-leifs 2 --confirm-max-leifs 2 --out-dir "<logs>" --dry-run
+python "$CLI" expedition --bosses all --max-runs 15 --max-leifs 2 --confirm-max-leifs 2 --auto-recover --max-net-recoveries 2 --out-dir "<logs>" --dry-run
 python "$CLI" expedition --bosses moroi --no-fast-rotate --max-refreshes 8 --dry-run
+# 2.2) 分级重登异常自愈与统一异常反馈单管理（默认 --dry-run 严格 0 点击 0 重启）
+python "$CLI" recover --target expedition_map --dry-run --json-out
+python "$CLI" recover --target lobby --max-tap-retries 2 --max-cold-restarts 1 --dry-run
+python "$CLI" faults list --status OPEN --json-out
+python "$CLI" faults show FLT-xxxxxxxxxxxx --json-out
+python "$CLI" faults resolve FLT-xxxxxxxxxxxx --note "已修复根因" --commit <sha>
+python "$CLI" faults export --status ALL --out "<faults_export.json>"
 python "$CLI" delegate --mode advent --action start --energy-budget 400 --current-energy 480 --dry-run
 python "$CLI" delegate --action status --json-out
 python "$CLI" inspect --all --out-json "<inspect.json>" --out-blessing-json "<blessing_slots.json>" --out-md "<inspect.md>" --dry-run
@@ -327,6 +340,9 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 9. **远征队自动化单房只打 1 次、天空石永久硬禁与生命之叶 3 重像素硬锁红线**
    - `e7_cli.py expedition` 默认 `--dry-run` 严格 0 点击，显式 `--execute` 才操作实机；单房间强制 `once_per_room=True` 四重硬锁，绝不重复耗体复打同一房间；
    - **天空石永久硬禁（`ALLOW_SKYSTONE_HARD_LOCK=False`）**：拒绝一切天空石配置键或按钮禁词；默认 `--max-leifs 0` 遇行动力不足直接点取消 `(530,550)` 优雅停机；仅当 `--max-leifs N` 与 `--confirm-max-leifs N` 为相等正整数，且左卡 `(495,372)` 奶油黄选中边框 + 绿叶图标 + `80`/持有 `>0` 3 重像素硬锁全通过时才允许购买生命之叶，买后必复核顶栏天空石未下降（下降即 `SKYSTONE_DECREASED_ABORT` 熔断）。
+10. **重登自愈消费禁词硬锁与异常反馈单零隐私落盘红线**
+    - `e7_cli.py recover` 默认 `--dry-run`（0 点击 0 重启），`SKYSTONE_FORBIDDEN_KEYWORDS` 永久硬禁点击商店/礼包/天空石/召唤/充值/购买，冷重启硬上限 `--max-cold-restarts 1`，重启后仍断联立即 Fail-Closed 并写单绝不死循环；
+    - `expedition` 默认 `--max-net-recoveries 0`（不自动重登），显式开启 `--auto-recover --max-net-recoveries N` 时仅对纯网络类 `NETWORK_ERROR_POPUP` 触发自愈，绝不绕过任何天空石/生命之叶/`once_per_room`/干跑硬红线；`fault_tracker` 在 `--dry-run` 下严格 0 写入，所有故障单自动脱敏用户路径/IP/凭据。
 
 ---
 

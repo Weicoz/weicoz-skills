@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""《第七史诗》1280x720 国际服简中远征队像素极速轮转与安全补体模块（v1.14.0，开源零硬编码）。
+"""《第七史诗》1280x720 国际服简中远征队像素极速轮转与安全补体模块（v1.15.0，开源零硬编码）。
 
 全面复用 scripts/e7_fast_driver.py（E7FastDriver / FastScreenCapture / PersistentAdbShell /
-FastOcrEngine / wait_until），实现 0.57ms 像素门禁 + 13ms 微裁 OCR 的极速远征闭环：
+FastOcrEngine / wait_until）、scripts/fault_tracker.py 与 scripts/e7_recovery.py，实现 0.57ms 像素门禁 + 13ms 微裁 OCR 的极速远征闭环：
 1. 纯像素快速状态分类器 classify_screen_pixels（<1ms/帧，兼容 NumPy 与纯 Python 2D list，frame=None 优雅回退）：
    识别主地图、招募空列表/有房间、准备页、体力弹窗、战斗中、结算与黑屏加载，热路径彻底告别 4.3s 全屏 DBNet OCR。
 2. 防卡顿数据就绪强门禁 _wait_recruit_list_ready + 单行微裁扫描 scan_recruit_rows_fast：
    切换页签/刷新后严格区分「网络加载中」与「没有招募中的远征队」（绝不误判空列表），空行 0 OCR 直接跳过。
 3. 光/暗/水 3 远征 × 阶段 3/2/1 全难度时间优先极速轮转（默认 --fast-rotate）：
    地图私邀优先 -> 同页 3>2>1 全收不跳过 -> 空首领刷新冷却 0 等待直切下只 -> 跨首领多轮循环（--max-empty-cycles 6）。
-4. 战斗监控零全屏 OCR：首领绿血条在屏期间 0 次全屏 ocr_boxes() + 0.35s 双帧纯像素 AUTO 校验，
-   血条消失时用微裁 ocr_line 秒识结算并直点左下「远征队列表 (129,660)」。
-5. 完整保留全部硬安全红线：0 大模型读图、天空石永久硬禁（SKYSTONE_DECREASED_ABORT + 顶栏复核）、
+4. 战斗监控零全屏 OCR + 进战加载网络异常快检：首领绿血条在屏期间 0 次全屏 ocr_boxes() + 0.35s 双帧纯像素 AUTO 校验，
+   血条消失时微裁秒识结算直点「远征队列表 (129,660)」；进战加载轮询检出持续网络弹窗立即返回 NETWORK_ERROR_POPUP。
+5. 统一异常自动记单与可选网络断线自愈：实机执行期捕获 ExpeditionSafetyError 自动写 fault_tracker 单（--dry-run 严格 0 写）；
+   默认 Fail-Closed 不自动重登（--max-net-recoveries 0），显式开启 --auto-recover --max-net-recoveries N
+   仅对纯网络类 NETWORK_ERROR_POPUP 触发 e7_recovery 回到远征主地图续刷。
+6. 完整保留全部硬安全红线：0 大模型读图、天空石永久硬禁（SKYSTONE_DECREASED_ABORT + 顶栏复核）、
    生命之叶双标确认 + 3 重视觉硬锁、once_per_room=True 四重硬锁、被抢杀弹窗、灰态扫荡回退与 --dry-run 严格 0 点击。
 """
 from __future__ import annotations
@@ -31,6 +34,8 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import e7_fast_driver as fd
+import e7_recovery as er_rec
+import fault_tracker as ft
 
 try:
     import numpy as np  # type: ignore
@@ -38,7 +43,7 @@ except ImportError:
     np = None  # type: ignore
 
 
-EXPEDITION_SCHEMA_VERSION: str = "1.14.0"
+EXPEDITION_SCHEMA_VERSION: str = "1.15.0"
 EXPECTED_RESOLUTION: tuple[int, int] = fd.EXPECTED_RESOLUTION
 ALLOW_SKYSTONE_HARD_LOCK: bool = False
 
@@ -424,6 +429,13 @@ BATTLE_HUD_KEYWORDS: tuple[str, ...] = (
 )
 
 NETWORK_ERROR_KEYWORDS: tuple[str, ...] = (
+    "网络连接异常",
+    "点击重试",
+    "与服务器的连接已中断",
+    "连接已中断",
+    "网络不稳定",
+    "无法连接至版本服务器",
+    "网络连接失败",
     "重新连接",
     "连接不稳定",
     "网络连接",
@@ -435,6 +447,7 @@ NETWORK_ERROR_KEYWORDS: tuple[str, ...] = (
     "连接已断开",
     "重试连接",
 )
+_NETWORK_CODE_RE = re.compile(r"(?i)code\s*[:：]\s*\d+")
 
 SETTLE_STRONG_KEYWORDS: tuple[str, ...] = (
     "远征队列表",
@@ -653,6 +666,14 @@ class LiveExpeditionDriver:
             "capture_backend": self.fast.capturer.last_backend,
             "ok": True,
         }
+
+    def force_stop(self, package: str) -> str:
+        pkg = er_rec.resolve_android_package(package)
+        return self.fast.exec(f"am force-stop {pkg}")
+
+    def launch_app(self, package: str) -> str:
+        pkg = er_rec.resolve_android_package(package)
+        return self.fast.exec(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
 
     def close(self) -> None:
         self.fast.close()
@@ -2227,6 +2248,7 @@ def render_expedition_markdown_report(report: dict[str, Any]) -> str:
         f"- 天空石复核：{sky_line}",
         f"- 查看全部结果次数：`{report.get('claim_all_count', 0)}`",
         f"- 防卡顿重试次数：`{report.get('lag_retries', 0)}`",
+        f"- 网络自愈次数：`{report.get('net_recoveries_used', 0)}`",
         "",
         "## 首领与队伍映射",
         "",
@@ -2260,6 +2282,12 @@ def render_expedition_markdown_report(report: dict[str, Any]) -> str:
 
     if report.get("error"):
         lines.extend(["", "## 中止/告警信息", "", f"- `{report.get('code', 'ERROR')}`: {report.get('error')}"])
+        ticket = report.get("fault_ticket")
+        if isinstance(ticket, dict) and ticket.get("fault_id"):
+            lines.append(
+                f"- 故障反馈单：`{ticket.get('fault_id')}`"
+                f"（fingerprint=`{ticket.get('fingerprint', '')}`, count=`{ticket.get('count', 1)}`）"
+            )
     lines.append("")
     return "\n".join(lines)
 
@@ -2353,6 +2381,12 @@ class ExpeditionRunner:
         coord_overrides: dict[str, Any] | None = None,
         raw_config: dict[str, Any] | None = None,
         checkpoint_path: str = "",
+        record_faults: bool = True,
+        fault_dir: str | None = None,
+        auto_recover: bool = False,
+        max_net_recoveries: Any = 0,
+        android_package: str = "",
+        recovery_runner_factory: Callable[..., Any] | None = None,
         progress_cb: Callable[[str], None] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -2383,11 +2417,13 @@ class ExpeditionRunner:
         parsed_refreshes = _parse_strict_int(raw_refreshes, "max_refreshes")
         parsed_claim = _parse_strict_int(claim_interval, "claim_interval")
         parsed_empty_cycles = _parse_strict_int(raw_empty_cycles, "max_empty_cycles")
+        parsed_net_recoveries = _parse_strict_int(max_net_recoveries, "max_net_recoveries")
         assert (
             parsed_runs is not None
             and parsed_refreshes is not None
             and parsed_claim is not None
             and parsed_empty_cycles is not None
+            and parsed_net_recoveries is not None
         )
         if parsed_runs < 1:
             raise ValueError(f"max_runs 必须 >= 1，收到: {parsed_runs}")
@@ -2395,6 +2431,8 @@ class ExpeditionRunner:
             raise ValueError(f"max_refreshes 必须 >= 0，收到: {parsed_refreshes}")
         if parsed_empty_cycles < 1:
             raise ValueError(f"max_empty_cycles 必须 >= 1，收到: {parsed_empty_cycles}")
+        if parsed_net_recoveries < 0:
+            raise ValueError(f"max_net_recoveries 必须 >= 0，收到: {parsed_net_recoveries}")
         if float(refresh_wait_s) < 0:
             raise ValueError(f"refresh_wait_s 必须 >= 0，收到: {refresh_wait_s}")
         if float(empty_cycle_wait_s) < 0:
@@ -2433,6 +2471,12 @@ class ExpeditionRunner:
         self.tap_wait_s = max(0.0, eff_tap_wait_s)
         self.coords = resolve_expedition_coords(coord_overrides)
         self.checkpoint_path = str(checkpoint_path or "").strip()
+        self.record_faults = bool(record_faults)
+        self.fault_dir = str(fault_dir).strip() if fault_dir is not None and str(fault_dir).strip() else None
+        self.auto_recover = bool(auto_recover)
+        self.max_net_recoveries = parsed_net_recoveries
+        self.android_package = str(android_package or "").strip()
+        self._recovery_runner_factory = recovery_runner_factory
         self._progress_cb = progress_cb
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
@@ -2440,6 +2484,9 @@ class ExpeditionRunner:
         self.actions_executed: int = 0
         self.tap_log: list[dict[str, Any]] = []
         self.lag_retries: int = 0
+        self.net_recoveries_used: int = 0
+        self.net_recovery_log: list[dict[str, Any]] = []
+        self.last_fault_ticket: dict[str, Any] | None = None
         self.leifs_used: int = 0
         self.leif_refill_log: list[dict[str, Any]] = []
         self.skystones_before: int | None = None
@@ -2746,6 +2793,201 @@ class ExpeditionRunner:
                 stamina_coords=self.coords["stamina"],
             )["is_stamina_popup"]
         )
+
+    def _has_network_error_popup(self) -> bool:
+        """检测网络异常/断线重连/点击重试/版本服/错误码弹窗。"""
+        txt = join_boxes_text(self._last_boxes)
+        if not txt:
+            return False
+        if any(k in txt for k in NETWORK_ERROR_KEYWORDS):
+            return True
+        if _NETWORK_CODE_RE.search(txt):
+            return True
+        return False
+
+    def _infer_page_state(self) -> str:
+        """基于当前缓存的 OCR/像素信息推断脱敏页面状态（供 fault_tracker 记单）。"""
+        if self._has_network_error_popup():
+            return "NETWORK_ERROR"
+        if self._is_stamina_popup_open():
+            return "STAMINA_POPUP"
+        if self._has_room_unavailable_notice():
+            return "ROOM_UNAVAILABLE"
+        if self._is_on_prep_page():
+            return "PREP"
+        if self._is_on_room_page():
+            return "ROOM"
+        if self._is_on_recruit_page():
+            return "RECRUIT"
+        if self._is_on_map_page():
+            return "EXPEDITION_MAP"
+        if self._last_boxes and detect_settlement_state(self._last_boxes)["settled"]:
+            return "SETTLEMENT"
+        if self._last_boxes and is_in_battle_hud(self._last_boxes):
+            return "BATTLE"
+        px = self._last_pixel_info
+        if isinstance(px, dict) and px.get("available"):
+            if px.get("hp_green", 0) >= PIXEL_BATTLE_HP_GREEN_MIN_PX:
+                return "BATTLE"
+            if px.get("slot_blue", 0) >= PIXEL_PREP_SLOT_BLUE_MIN_PX:
+                return "PREP"
+        return "UNKNOWN"
+
+    def _build_repro_cmd(self) -> str:
+        """生成脱敏复现命令（不含用户私有路径、IP 或凭据）。"""
+        bosses_arg = ",".join(self.boss_filter) if self.boss_filter else "all"
+        levels_arg = ",".join(str(lv) for lv in self.allowed_levels)
+        parts = [
+            "python e7_cli.py expedition",
+            f"--bosses {bosses_arg}",
+            f"--levels {levels_arg}",
+            f"--max-runs {self.max_runs}",
+            f"--max-leifs {self.max_leifs}",
+        ]
+        if self.max_leifs > 0:
+            parts.append(f"--confirm-max-leifs {self.max_leifs}")
+        if not self.fast_rotate:
+            parts.append("--no-fast-rotate")
+        if self.auto_recover and self.max_net_recoveries > 0:
+            parts.append(f"--auto-recover --max-net-recoveries {self.max_net_recoveries}")
+        parts.append("--execute")
+        return " ".join(parts)
+
+    def record_safety_fault(
+        self,
+        exc: ExpeditionSafetyError,
+        *,
+        severity: str = "P1",
+    ) -> dict[str, Any] | None:
+        """实机执行期捕获 ExpeditionSafetyError 时幂等写入 fault_tracker 故障单（dry_run 严格 0 写入）。"""
+        if self.dry_run or not self.record_faults:
+            return None
+        cached = getattr(exc, "_recorded_fault_ticket", None)
+        if isinstance(cached, dict) and cached.get("fault_id"):
+            self.last_fault_ticket = dict(cached)
+            return dict(cached)
+
+        details = exc.details if isinstance(getattr(exc, "details", None), dict) else {}
+        page_state = str(details.get("page_state") or "").strip() or self._infer_page_state()
+        ocr_snippet = str(
+            details.get("ocr_snippet")
+            or details.get("ocr_text")
+            or details.get("last_ocr")
+            or join_boxes_text(self._last_boxes)
+        ).strip()
+        if len(ocr_snippet) > 400:
+            ocr_snippet = ocr_snippet[:400]
+        eff_sev = "P0" if exc.code in ("SKYSTONE_DECREASED_ABORT", "SKYSTONE_FORBIDDEN", "DRY_RUN_VIOLATION") else severity
+        try:
+            rec = ft.record_fault(
+                script="expedition_runner",
+                error_code=exc.code,
+                message=str(exc),
+                page_state=page_state,
+                ocr_snippet=ocr_snippet,
+                tap_log=list(self.tap_log),
+                repro_cmd=self._build_repro_cmd(),
+                severity=eff_sev,
+                fault_dir=self.fault_dir,
+            )
+        except OSError:
+            return None
+        ticket = {
+            "fault_id": str(rec.get("fault_id", "")),
+            "fingerprint": str(rec.get("fingerprint", "")),
+            "count": int(rec.get("count", 1)),
+            "status": str(rec.get("status", "OPEN")),
+        }
+        setattr(exc, "_recorded_fault_ticket", ticket)
+        self.last_fault_ticket = dict(ticket)
+        return ticket
+
+    def _build_recovery_driver(self) -> Any | None:
+        """为 e7_recovery 构造复用同一底层连接的安全恢复驱动。"""
+        drv = self.driver
+        if drv is None:
+            return None
+        if hasattr(drv, "force_stop") and hasattr(drv, "launch_app"):
+            return drv
+        fast_drv = getattr(drv, "fast", None)
+        if fast_drv is not None:
+            return er_rec.LiveRecoveryDriver(fast_driver=fast_drv, sleep_fn=self._sleep_fn)
+        return None
+
+    def _attempt_network_recovery(
+        self,
+        exc: ExpeditionSafetyError,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """仅在显式开启 --auto-recover 且仅针对纯网络类 NETWORK_ERROR_POPUP 时触发 e7_recovery 回远征主地图。"""
+        if self.dry_run:
+            return False, None
+        if not self.auto_recover or self.max_net_recoveries <= 0:
+            return False, None
+        if exc.code != "NETWORK_ERROR_POPUP":
+            return False, None
+        if self.net_recoveries_used >= self.max_net_recoveries:
+            return False, None
+
+        rec_driver = self._build_recovery_driver()
+        if rec_driver is None and self._recovery_runner_factory is None:
+            return False, None
+
+        attempt_no = self.net_recoveries_used + 1
+        self._emit(
+            f"[expedition] 检测到纯网络异常 {exc.code}，启动第 {attempt_no}/{self.max_net_recoveries} 次 "
+            f"e7_recovery 自动恢复并导航回远征主地图..."
+        )
+        if self._recovery_runner_factory is not None:
+            rec_runner = self._recovery_runner_factory(
+                driver=rec_driver,
+                dry_run=False,
+                record_faults=False,
+                fault_dir=self.fault_dir,
+                package=self.android_package,
+                sleep_fn=self._sleep_fn,
+                clock_fn=self._clock_fn,
+                progress_cb=self._progress_cb,
+            )
+        else:
+            rec_runner = er_rec.E7RecoveryRunner(
+                rec_driver,
+                dry_run=False,
+                record_faults=False,
+                fault_dir=self.fault_dir,
+                package=self.android_package,
+                sleep_fn=self._sleep_fn,
+                clock_fn=self._clock_fn,
+                progress_cb=self._progress_cb,
+            )
+
+        rec_res = rec_runner.recover(target="expedition_map")
+        self.net_recoveries_used += 1
+        summary = {
+            "attempt": attempt_no,
+            "trigger_code": exc.code,
+            "ok": bool(rec_res.get("ok")),
+            "status": str(rec_res.get("status", "")),
+            "final_state": str(rec_res.get("final_state", "")),
+            "error_code": str(rec_res.get("error_code", "")),
+            "actions_executed": int(rec_res.get("actions_executed", 0)),
+            "cold_restarts_used": int(rec_res.get("cold_restarts_used", 0)),
+        }
+        self.net_recovery_log.append(summary)
+
+        if not summary["ok"]:
+            return False, rec_res
+
+        # 回读核实已回到远征主地图，杜绝假成功盲刷
+        self._refresh_screen()
+        if not self._is_on_map_page():
+            summary["ok"] = False
+            summary["error_code"] = "RECOVERY_NOT_ON_EXPEDITION_MAP"
+            return False, rec_res
+        self._emit(
+            f"[expedition] 第 {attempt_no}/{self.max_net_recoveries} 次网络自愈成功"
+            f"（actions={summary['actions_executed']} restarts={summary['cold_restarts_used']}），已回到远征主地图继续刷本"
+        )
+        return True, rec_res
 
     def _is_in_battle_or_settled(self) -> bool:
         txt = join_boxes_text(self._last_boxes)
@@ -3631,10 +3873,11 @@ class ExpeditionRunner:
                     else f"prep_start_battle_{boss_info['boss_id']}_retry{attempt}"
                 )
                 self._safe_tap(start_xy, tap_label)
-                # 仅等待离开准备页或出现体力/不可用弹窗；一旦离开准备页绝不重按 (1110,668)
+                # 仅等待离开准备页或出现体力/网络异常/不可用弹窗；一旦离开准备页绝不重按 (1110,668)
                 changed = self._wait_until(
                     lambda: (
                         self._is_stamina_popup_open()
+                        or self._has_network_error_popup()
                         or self._has_room_unavailable_notice()
                         or not self._is_on_prep_page()
                     ),
@@ -3656,21 +3899,45 @@ class ExpeditionRunner:
                     return False, stop_reason
                 continue
 
+            if self._has_network_error_popup():
+                ocr_txt = join_boxes_text(self._last_boxes)
+                raise ExpeditionSafetyError(
+                    "NETWORK_ERROR_POPUP",
+                    f"{boss_info['boss_zh']} 点击「战斗开始」后检测到网络异常弹窗: {ocr_txt}",
+                    {"ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                )
+
             if self._has_room_unavailable_notice():
                 self._dismiss_room_unavailable_popup()
                 return False, "ROOM_UNAVAILABLE"
 
-            # 已离开准备页：零点击被动等待加载过场结束进入战斗/结算
+            # 已离开准备页：零点击被动等待加载过场结束进入战斗/结算（连续 2 帧网络异常弹窗防抖立即中止，防单帧弱网抖动误判）
+            net_err_streak = 0
+
+            def _battle_load_ready_or_net_err() -> bool:
+                nonlocal net_err_streak
+                if self._is_stamina_popup_open():
+                    net_err_streak = 0
+                    return True
+                if self._has_network_error_popup():
+                    net_err_streak += 1
+                    return net_err_streak >= 2
+                net_err_streak = 0
+                return self._is_in_battle_or_settled() or self._has_room_unavailable_notice()
+
             loaded = self._wait_until(
-                lambda: (
-                    self._is_in_battle_or_settled()
-                    or self._is_stamina_popup_open()
-                    or self._has_room_unavailable_notice()
-                ),
+                _battle_load_ready_or_net_err,
                 timeout_s=self.battle_load_timeout_s,
                 max_polls=30,
             )
             if not loaded:
+                if self._has_network_error_popup():
+                    ocr_txt = join_boxes_text(self._last_boxes)
+                    raise ExpeditionSafetyError(
+                        "NETWORK_ERROR_POPUP",
+                        f"{boss_info['boss_zh']} 进战加载期间检测到网络异常弹窗: {ocr_txt}",
+                        {"ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                    )
                 raise ExpeditionSafetyError(
                     "BATTLE_LOAD_TIMEOUT",
                     f"{boss_info['boss_zh']} 离开准备页后超过 {self.battle_load_timeout_s:.1f}s 未完成进战加载",
@@ -3680,6 +3947,13 @@ class ExpeditionRunner:
                 if not refilled:
                     return False, stop_reason
                 continue
+            if self._has_network_error_popup():
+                ocr_txt = join_boxes_text(self._last_boxes)
+                raise ExpeditionSafetyError(
+                    "NETWORK_ERROR_POPUP",
+                    f"{boss_info['boss_zh']} 进战加载期间检测到网络异常弹窗: {ocr_txt}",
+                    {"ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                )
             if self._has_room_unavailable_notice():
                 self._dismiss_room_unavailable_popup()
                 return False, "ROOM_UNAVAILABLE"
@@ -4219,6 +4493,9 @@ class ExpeditionRunner:
                 "skip_maxed": self.skip_maxed,
                 "max_lag_retries": self.max_lag_retries,
                 "max_unavailable_retries": self.max_unavailable_retries,
+                "record_faults": self.record_faults,
+                "auto_recover": self.auto_recover,
+                "max_net_recoveries": self.max_net_recoveries,
             },
             "team_map": dict(self.team_map),
             "team_names": dict(self.team_names),
@@ -4239,10 +4516,19 @@ class ExpeditionRunner:
     def build_error_report(self, exc: Exception) -> dict[str, Any]:
         """保留真实运行态（含已消耗生命之叶/已完成场次/天空石基线）生成异常审计报告。"""
         code = getattr(exc, "code", "RUNTIME_ERROR")
+        ticket: dict[str, Any] | None = None
+        if isinstance(exc, ExpeditionSafetyError) and not self.dry_run and self.record_faults:
+            ticket = self.record_safety_fault(exc)
         report = self._build_final_report(ok=False, stop_reason=str(code), env_info=self.env_info)
         report["mode"] = "dry_run" if self.dry_run else "execute"
         report["code"] = str(code)
         report["error"] = str(exc)
+        if ticket is not None:
+            report["fault_ticket"] = {
+                "fault_id": ticket["fault_id"],
+                "fingerprint": ticket["fingerprint"],
+                "count": ticket["count"],
+            }
         return report
 
     def run(self) -> dict[str, Any]:
@@ -4250,218 +4536,249 @@ class ExpeditionRunner:
         if self.dry_run:
             return self.build_dry_run_summary()
         if self.driver is None:
-            raise ExpeditionSafetyError("DRIVER_MISSING", "执行模式（--execute）缺少实机 driver")
+            exc = ExpeditionSafetyError("DRIVER_MISSING", "执行模式（--execute）缺少实机 driver")
+            self.record_safety_fault(exc)
+            raise exc
+        try:
+            return self._run_execute_loop()
+        except ExpeditionSafetyError as exc:
+            self.record_safety_fault(exc)
+            raise
 
-        self.env_info = self.driver.verify_env()
-        self._refresh_screen()
-        if not self._is_on_map_page():
-            raise ExpeditionSafetyError(
-                "NOT_ON_EXPEDITION_MAP",
-                "请先进入远征主地图页面（含「查看全部结果」/「我的通缉传单」）后再执行",
-                {"ocr_text": join_boxes_text(self._last_boxes)},
-            )
-
-        detected = self.scan_expedition_map()
-        if not detected:
-            raise ExpeditionSafetyError("NO_BOSSES_DETECTED", "远征主地图未识别到任何当期首领卡片")
-
-        queue = self._resolve_target_boss_queue(detected)
-        if not queue:
-            return self._build_final_report(
-                ok=True,
-                stop_reason="ALL_TARGET_BOSSES_MAXED_OR_MISSING",
-                env_info=self.env_info,
-            )
-
-        stop_reason = "MAX_RUNS_REACHED"
-        boss_idx = 0
-        empty_bosses_in_cycle = 0
-        empty_cycles = 0
-        skip_cd_on_rotate = self.fast_rotate and len(queue) > 1
-
-        while len(self.runs) < self.max_runs:
-            if empty_bosses_in_cycle >= len(queue):
-                empty_cycles += 1
-                empty_bosses_in_cycle = 0
-                if empty_cycles >= self.max_empty_cycles:
-                    stop_reason = "NO_CANDIDATES_ACROSS_ALL_BOSSES"
-                    break
-                self._emit(
-                    f"[expedition] 第 {empty_cycles}/{self.max_empty_cycles} 轮 3 远征均暂无房间，"
-                    f"等待 {self.empty_cycle_wait_s:.1f}s 后继续下一轮极速轮转..."
-                )
-                if self.empty_cycle_wait_s > 0:
-                    self._sleep_fn(self.empty_cycle_wait_s)
-
-            boss_info = queue[boss_idx % len(queue)]
-            self._enter_boss_recruit_from_map(boss_info)
-
-            found_any_for_boss = False
-            boss_stopped_globally = False
-            unavailable_streak = 0
-            excluded_candidates: set[tuple[Any, ...]] = set()
-            force_refresh_next = False
-
-            while len(self.runs) < self.max_runs:
-                if unavailable_streak >= self.max_unavailable_retries:
-                    self._emit(
-                        f"[expedition] {boss_info['boss_zh']} 连续 {unavailable_streak} 次房间不可用，轮转下一首领"
-                    )
-                    break
-
-                self._ensure_on_recruit_page_for_boss(boss_info)
-                candidate = self._find_candidate_with_refresh(
-                    boss_info,
-                    exclude_keys=excluded_candidates,
-                    force_refresh_first=force_refresh_next,
-                    skip_on_cooldown=skip_cd_on_rotate,
-                )
-                force_refresh_next = False
-                if candidate is None:
-                    break
-
-                room_state = self._enter_room_from_recruit(candidate)
-                if room_state == "UNAVAILABLE":
-                    unavailable_streak += 1
-                    excluded_candidates.add(make_candidate_key(candidate))
-                    if unavailable_streak >= 2:
-                        force_refresh_next = True
-                    continue
-
-                room_dedup_key = make_room_dedup_key(
-                    boss_info["boss_id"], candidate.get("level"), str(candidate.get("discoverer", ""))
-                )
-                if self.once_per_room and has_already_participated_on_room(self._last_boxes):
-                    self._emit(
-                        f"[expedition] {boss_info['boss_zh']} 房间已有「我的排名」(ALREADY_PARTICIPATED)，跳过不打第 2 次"
-                    )
-                    unavailable_streak += 1
-                    excluded_candidates.add(make_candidate_key(candidate))
-                    if room_dedup_key is not None:
-                        self.completed_room_keys.add(room_dedup_key)
-                    self._ensure_on_recruit_page_for_boss(boss_info)
-                    continue
-
-                run_index = len(self.runs) + 1
-                sweep_rec = self._try_sweep_in_room(boss_info, candidate, run_index)
-                if sweep_rec is not None:
-                    if "_stop_reason" in sweep_rec:
-                        stop_reason = str(sweep_rec["_stop_reason"])
-                        boss_stopped_globally = True
-                        break
-                    unavailable_streak = 0
-                    excluded_candidates.clear()
-                    if room_dedup_key is not None:
-                        self.completed_room_keys.add(room_dedup_key)
-                    found_any_for_boss = True
-                    empty_bosses_in_cycle = 0
-                    empty_cycles = 0
-                    self.runs.append(sweep_rec)
-                    self.runs_since_claim += 1
-                    self._emit(self._format_single_run_report(sweep_rec))
-                    self._persist_checkpoint("IN_PROGRESS")
-                else:
-                    self._tap_and_wait_arrival(
-                        tuple(self.coords["room"]["prep_battle_btn"]),
-                        f"room_prep_battle_{boss_info['boss_id']}",
-                        lambda: self._has_room_unavailable_notice() or self._is_on_prep_page(),
-                        fail_code="PAGE_TRANSITION_TIMEOUT",
-                        fail_message="点击「准备战斗」后进入准备页超时",
-                    )
-                    if self._has_room_unavailable_notice():
-                        self._dismiss_room_unavailable_popup()
-                        unavailable_streak += 1
-                        excluded_candidates.add(make_candidate_key(candidate))
-                        force_refresh_next = True
-                        self._ensure_on_recruit_page_for_boss(boss_info)
-                        continue
-
-                    if self.once_per_room and has_already_participated_on_prep(self._last_boxes):
-                        self._emit(
-                            f"[expedition] {boss_info['boss_zh']} 准备页剩余次数 <3 (ALREADY_PARTICIPATED)，立即退出绝不重复战斗"
+    def _run_execute_loop(self) -> dict[str, Any]:
+        assert self.driver is not None
+        while True:
+            try:
+                self.env_info = self.driver.verify_env()
+                self._refresh_screen()
+                if not self._is_on_map_page():
+                    if self._has_network_error_popup():
+                        ocr_txt = join_boxes_text(self._last_boxes)
+                        raise ExpeditionSafetyError(
+                            "NETWORK_ERROR_POPUP",
+                            f"进入远征前检测到网络异常弹窗: {ocr_txt}",
+                            {"ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
                         )
-                        unavailable_streak += 1
-                        excluded_candidates.add(make_candidate_key(candidate))
-                        if room_dedup_key is not None:
-                            self.completed_room_keys.add(room_dedup_key)
-                        self._ensure_on_recruit_page_for_boss(boss_info)
-                        continue
+                    raise ExpeditionSafetyError(
+                        "NOT_ON_EXPEDITION_MAP",
+                        "请先进入远征主地图页面（含「查看全部结果」/「我的通缉传单」）后再执行",
+                        {"ocr_text": join_boxes_text(self._last_boxes)},
+                    )
 
-                    self._select_team_on_prep(int(boss_info["team_id"]))
+                detected = self.scan_expedition_map()
+                if not detected:
+                    raise ExpeditionSafetyError("NO_BOSSES_DETECTED", "远征主地图未识别到任何当期首领卡片")
 
-                    t0 = self._clock_fn()
-                    leifs_before = self.leifs_used
-                    started, reason = self._start_battle_with_stamina_guard(boss_info)
-                    if not started:
-                        if reason == "ROOM_UNAVAILABLE":
-                            unavailable_streak += 1
-                            excluded_candidates.add(make_candidate_key(candidate))
-                            force_refresh_next = True
-                            self._ensure_on_recruit_page_for_boss(boss_info)
-                            continue
-                        stop_reason = reason or "OUT_OF_STAMINA"
-                        boss_stopped_globally = True
-                        break
+                queue = self._resolve_target_boss_queue(detected)
+                if not queue:
+                    return self._build_final_report(
+                        ok=True,
+                        stop_reason="ALL_TARGET_BOSSES_MAXED_OR_MISSING",
+                        env_info=self.env_info,
+                    )
 
-                    settle = self._monitor_battle_until_settled()
-                    duration_s = round(max(0.0, self._clock_fn() - t0), 2)
-                    rec = {
-                        "run_index": run_index,
-                        "boss_id": boss_info["boss_id"],
-                        "boss_zh": boss_info["boss_zh"],
-                        "level": int(candidate["level"]),
-                        "discoverer": str(candidate.get("discoverer", "")),
-                        "source_tab": str(candidate.get("source_tab", "public")),
-                        "team_id": int(boss_info["team_id"]),
-                        "sweep_used": False,
-                        "leifs_used_this_run": self.leifs_used - leifs_before,
-                        "duration_s": duration_s,
-                        "damage": settle.get("damage"),
-                        "outcome": settle.get("outcome", "SETTLED"),
-                        "timestamp": datetime.now().isoformat(timespec="seconds"),
-                    }
-                    unavailable_streak = 0
-                    excluded_candidates.clear()
-                    if room_dedup_key is not None:
-                        self.completed_room_keys.add(room_dedup_key)
-                    found_any_for_boss = True
-                    empty_bosses_in_cycle = 0
-                    empty_cycles = 0
-                    self.runs.append(rec)
-                    self.runs_since_claim += 1
-                    self._emit(self._format_single_run_report(rec))
-                    self._persist_checkpoint("IN_PROGRESS")
-                    self._exit_settlement()
+                stop_reason = "MAX_RUNS_REACHED"
+                boss_idx = 0
+                empty_bosses_in_cycle = 0
+                empty_cycles = 0
+                skip_cd_on_rotate = self.fast_rotate and len(queue) > 1
 
-                if self.claim_interval > 0 and self.runs_since_claim >= self.claim_interval:
-                    if not self._is_on_map_page_fast():
-                        self._return_to_map_from_recruit()
-                    self.claim_all_results_on_map()
-                    if len(self.runs) < self.max_runs:
-                        self._enter_boss_recruit_from_map(boss_info)
+                while len(self.runs) < self.max_runs:
+                    if empty_bosses_in_cycle >= len(queue):
+                        empty_cycles += 1
+                        empty_bosses_in_cycle = 0
+                        if empty_cycles >= self.max_empty_cycles:
+                            stop_reason = "NO_CANDIDATES_ACROSS_ALL_BOSSES"
+                            break
+                        self._emit(
+                            f"[expedition] 第 {empty_cycles}/{self.max_empty_cycles} 轮 3 远征均暂无房间，"
+                            f"等待 {self.empty_cycle_wait_s:.1f}s 后继续下一轮极速轮转..."
+                        )
+                        if self.empty_cycle_wait_s > 0:
+                            self._sleep_fn(self.empty_cycle_wait_s)
 
-                if len(self.runs) < self.max_runs and self._is_on_map_page_fast():
+                    boss_info = queue[boss_idx % len(queue)]
                     self._enter_boss_recruit_from_map(boss_info)
 
-            if boss_stopped_globally:
-                break
+                    found_any_for_boss = False
+                    boss_stopped_globally = False
+                    unavailable_streak = 0
+                    excluded_candidates: set[tuple[Any, ...]] = set()
+                    force_refresh_next = False
 
-            if not self._is_on_map_page_fast():
-                self._return_to_map_from_recruit()
-            if self.runs_since_claim > 0:
-                self.claim_all_results_on_map()
+                    while len(self.runs) < self.max_runs:
+                        if unavailable_streak >= self.max_unavailable_retries:
+                            self._emit(
+                                f"[expedition] {boss_info['boss_zh']} 连续 {unavailable_streak} 次房间不可用，轮转下一首领"
+                            )
+                            break
 
-            if len(self.runs) >= self.max_runs:
-                break
-            if not found_any_for_boss:
-                empty_bosses_in_cycle += 1
-            boss_idx += 1
+                        self._ensure_on_recruit_page_for_boss(boss_info)
+                        candidate = self._find_candidate_with_refresh(
+                            boss_info,
+                            exclude_keys=excluded_candidates,
+                            force_refresh_first=force_refresh_next,
+                            skip_on_cooldown=skip_cd_on_rotate,
+                        )
+                        force_refresh_next = False
+                        if candidate is None:
+                            break
 
-        if self._is_on_map_page_fast() and self.runs_since_claim > 0:
-            self.claim_all_results_on_map()
+                        room_state = self._enter_room_from_recruit(candidate)
+                        if room_state == "UNAVAILABLE":
+                            unavailable_streak += 1
+                            excluded_candidates.add(make_candidate_key(candidate))
+                            if unavailable_streak >= 2:
+                                force_refresh_next = True
+                            continue
 
-        self._persist_checkpoint(stop_reason)
-        return self._build_final_report(ok=True, stop_reason=stop_reason, env_info=self.env_info)
+                        room_dedup_key = make_room_dedup_key(
+                            boss_info["boss_id"], candidate.get("level"), str(candidate.get("discoverer", ""))
+                        )
+                        if self.once_per_room and has_already_participated_on_room(self._last_boxes):
+                            self._emit(
+                                f"[expedition] {boss_info['boss_zh']} 房间已有「我的排名」(ALREADY_PARTICIPATED)，跳过不打第 2 次"
+                            )
+                            unavailable_streak += 1
+                            excluded_candidates.add(make_candidate_key(candidate))
+                            if room_dedup_key is not None:
+                                self.completed_room_keys.add(room_dedup_key)
+                            self._ensure_on_recruit_page_for_boss(boss_info)
+                            continue
+
+                        run_index = len(self.runs) + 1
+                        sweep_rec = self._try_sweep_in_room(boss_info, candidate, run_index)
+                        if sweep_rec is not None:
+                            if "_stop_reason" in sweep_rec:
+                                stop_reason = str(sweep_rec["_stop_reason"])
+                                boss_stopped_globally = True
+                                break
+                            unavailable_streak = 0
+                            excluded_candidates.clear()
+                            if room_dedup_key is not None:
+                                self.completed_room_keys.add(room_dedup_key)
+                            found_any_for_boss = True
+                            empty_bosses_in_cycle = 0
+                            empty_cycles = 0
+                            self.runs.append(sweep_rec)
+                            self.runs_since_claim += 1
+                            self._emit(self._format_single_run_report(sweep_rec))
+                            self._persist_checkpoint("IN_PROGRESS")
+                        else:
+                            self._tap_and_wait_arrival(
+                                tuple(self.coords["room"]["prep_battle_btn"]),
+                                f"room_prep_battle_{boss_info['boss_id']}",
+                                lambda: self._has_room_unavailable_notice() or self._is_on_prep_page(),
+                                fail_code="PAGE_TRANSITION_TIMEOUT",
+                                fail_message="点击「准备战斗」后进入准备页超时",
+                            )
+                            if self._has_room_unavailable_notice():
+                                self._dismiss_room_unavailable_popup()
+                                unavailable_streak += 1
+                                excluded_candidates.add(make_candidate_key(candidate))
+                                force_refresh_next = True
+                                self._ensure_on_recruit_page_for_boss(boss_info)
+                                continue
+
+                            if self.once_per_room and has_already_participated_on_prep(self._last_boxes):
+                                self._emit(
+                                    f"[expedition] {boss_info['boss_zh']} 准备页剩余次数 <3 (ALREADY_PARTICIPATED)，立即退出绝不重复战斗"
+                                )
+                                unavailable_streak += 1
+                                excluded_candidates.add(make_candidate_key(candidate))
+                                if room_dedup_key is not None:
+                                    self.completed_room_keys.add(room_dedup_key)
+                                self._ensure_on_recruit_page_for_boss(boss_info)
+                                continue
+
+                            self._select_team_on_prep(int(boss_info["team_id"]))
+
+                            t0 = self._clock_fn()
+                            leifs_before = self.leifs_used
+                            started, reason = self._start_battle_with_stamina_guard(boss_info)
+                            if not started:
+                                if reason == "ROOM_UNAVAILABLE":
+                                    unavailable_streak += 1
+                                    excluded_candidates.add(make_candidate_key(candidate))
+                                    force_refresh_next = True
+                                    self._ensure_on_recruit_page_for_boss(boss_info)
+                                    continue
+                                stop_reason = reason or "OUT_OF_STAMINA"
+                                boss_stopped_globally = True
+                                break
+
+                            settle = self._monitor_battle_until_settled()
+                            duration_s = round(max(0.0, self._clock_fn() - t0), 2)
+                            rec = {
+                                "run_index": run_index,
+                                "boss_id": boss_info["boss_id"],
+                                "boss_zh": boss_info["boss_zh"],
+                                "level": int(candidate["level"]),
+                                "discoverer": str(candidate.get("discoverer", "")),
+                                "source_tab": str(candidate.get("source_tab", "public")),
+                                "team_id": int(boss_info["team_id"]),
+                                "sweep_used": False,
+                                "leifs_used_this_run": self.leifs_used - leifs_before,
+                                "duration_s": duration_s,
+                                "damage": settle.get("damage"),
+                                "outcome": settle.get("outcome", "SETTLED"),
+                                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                            }
+                            unavailable_streak = 0
+                            excluded_candidates.clear()
+                            if room_dedup_key is not None:
+                                self.completed_room_keys.add(room_dedup_key)
+                            found_any_for_boss = True
+                            empty_bosses_in_cycle = 0
+                            empty_cycles = 0
+                            self.runs.append(rec)
+                            self.runs_since_claim += 1
+                            self._emit(self._format_single_run_report(rec))
+                            self._persist_checkpoint("IN_PROGRESS")
+                            self._exit_settlement()
+
+                        if self.claim_interval > 0 and self.runs_since_claim >= self.claim_interval:
+                            if not self._is_on_map_page_fast():
+                                self._return_to_map_from_recruit()
+                            self.claim_all_results_on_map()
+                            if len(self.runs) < self.max_runs:
+                                self._enter_boss_recruit_from_map(boss_info)
+
+                        if len(self.runs) < self.max_runs and self._is_on_map_page_fast():
+                            self._enter_boss_recruit_from_map(boss_info)
+
+                    if boss_stopped_globally:
+                        break
+
+                    if not self._is_on_map_page_fast():
+                        self._return_to_map_from_recruit()
+                    if self.runs_since_claim > 0:
+                        self.claim_all_results_on_map()
+
+                    if len(self.runs) >= self.max_runs:
+                        break
+                    if not found_any_for_boss:
+                        empty_bosses_in_cycle += 1
+                    boss_idx += 1
+
+                if self._is_on_map_page_fast() and self.runs_since_claim > 0:
+                    self.claim_all_results_on_map()
+
+                self._persist_checkpoint(stop_reason)
+                return self._build_final_report(ok=True, stop_reason=stop_reason, env_info=self.env_info)
+            except ExpeditionSafetyError as exc:
+                recovered, rec_res = self._attempt_network_recovery(exc)
+                if recovered:
+                    continue
+                if rec_res is not None:
+                    exc.details["recovery"] = {
+                        "ok": bool(rec_res.get("ok")),
+                        "status": str(rec_res.get("status", "")),
+                        "final_state": str(rec_res.get("final_state", "")),
+                        "error_code": str(rec_res.get("error_code", "")),
+                        "cold_restarts_used": int(rec_res.get("cold_restarts_used", 0)),
+                    }
+                raise
 
     def _build_final_report(
         self,
@@ -4487,6 +4804,8 @@ class ExpeditionRunner:
             "skystones_after": self.skystones_after,
             "claim_all_count": self.claim_all_count,
             "lag_retries": self.lag_retries,
+            "net_recoveries_used": self.net_recoveries_used,
+            "net_recovery_log": list(self.net_recovery_log),
             "team_map": dict(self.team_map),
             "detected_bosses": self.detected_bosses,
             "safety": dict(self.safety),
@@ -4497,6 +4816,9 @@ class ExpeditionRunner:
                 "max_refreshes": self.max_refreshes,
                 "max_empty_cycles": self.max_empty_cycles,
                 "tap_wait_s": self.tap_wait_s,
+                "record_faults": self.record_faults,
+                "auto_recover": self.auto_recover,
+                "max_net_recoveries": self.max_net_recoveries,
             },
             "runs": list(self.runs),
             "tap_log": list(self.tap_log[-60:]),
@@ -4598,6 +4920,26 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--no-skip-maxed", dest="skip_maxed", action="store_false", default=None, help="不跳过地图已满额首领")
     p.add_argument("--battle-timeout", type=float, default=None, help="单场战斗最大监控秒数（默认 480）")
     p.add_argument("--battle-poll-interval", type=float, default=None, help="战斗状态轮询间隔秒数（默认 3.0）")
+    p.add_argument(
+        "--record-faults",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="执行期捕获安全异常时是否自动记录 fault_tracker 故障单（默认开启，可用 --no-record-faults 关闭；--dry-run 严禁写单）",
+    )
+    p.add_argument("--fault-dir", default=None, help="覆盖故障单存储目录（默认 E7_FAULT_DIR 或 ~/.weicoz-e7/faults）")
+    p.add_argument(
+        "--auto-recover",
+        action="store_true",
+        default=None,
+        help="显式开启纯网络异常（NETWORK_ERROR_POPUP）自动调用 e7_recovery 恢复回远征主地图续刷（默认关闭）",
+    )
+    p.add_argument(
+        "--max-net-recoveries",
+        type=int,
+        default=None,
+        help="允许网络异常自动重登恢复的最大次数（默认 0，即 Fail-Closed 不自动重登；须配合 --auto-recover 使用）",
+    )
+    p.add_argument("--package", default="", help="可选 Android 游戏包名（供 --auto-recover 使用，留空读 E7_ANDROID_PACKAGE）")
     p.add_argument("--config", default="", help="可选 JSON 配置文件（支持 coord_overrides 坐标覆写）")
     p.add_argument("--resume", default="", help="可选断点续跑 checkpoint JSON 路径")
     for flag in ("--adb", "--serial", "--nemu-folder", "--nemu-instance-id", "--out-dir", "--audit-log"):
@@ -4678,6 +5020,21 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
             )
         )
         coord_overrides = raw_cfg.get("coord_overrides")
+        record_faults = bool(_pick_cli_or_cfg(getattr(args, "record_faults", None), raw_cfg, "record_faults", True))
+        fault_dir = _pick_cli_or_cfg(getattr(args, "fault_dir", None), raw_cfg, "fault_dir", None)
+        auto_recover = bool(_pick_cli_or_cfg(getattr(args, "auto_recover", None), raw_cfg, "auto_recover", False))
+        raw_max_net_recoveries = _pick_cli_or_cfg(
+            getattr(args, "max_net_recoveries", None), raw_cfg, "max_net_recoveries", 0
+        )
+        android_package = str(
+            _pick_cli_or_cfg(
+                getattr(args, "package", None) or None,
+                raw_cfg,
+                "package",
+                "",
+            )
+            or ""
+        ).strip()
 
         if eff_driver is None and is_execute:
             inst_raw = str(getattr(args, "nemu_instance_id", "") or "").strip()
@@ -4714,7 +5071,12 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
             coord_overrides=coord_overrides,
             raw_config=raw_cfg,
             checkpoint_path=checkpoint_path,
-            progress_cb=lambda msg: print(msg, flush=True),
+            record_faults=record_faults,
+            fault_dir=fault_dir,
+            auto_recover=auto_recover,
+            max_net_recoveries=raw_max_net_recoveries,
+            android_package=android_package,
+            progress_cb=(None if getattr(args, "json_out", False) else (lambda msg: print(msg, flush=True))),
         )
         res = runner.run()
         written = write_expedition_reports(res, json_path=audit_log)
