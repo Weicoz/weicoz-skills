@@ -11,6 +11,7 @@ import functools
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -33,8 +34,17 @@ def fallback(ctx: "Ctx") -> str:
     """跨 skill 调用的回退规则：被引用的 skill 可能已分层为仅手动调用或已收纳。"""
     return (
         f"所读 skill 指示使用其他 skill 时，先按常规方式调用；调用被拒绝（仅限用户手动调用）或找不到时，"
-        f"完整读取 `{ctx.lib}/<skill名>/SKILL.md` 并按其执行，不得据此判定该 skill 未安装。"
+        f"若 `{ctx.gen}/<skill名>/SKILL.md` 存在则先读取该桩并按其前置说明执行，"
+        f"否则完整读取 `{ctx.lib}/<skill名>/SKILL.md` 并按其执行，不得据此判定该 skill 未安装。"
     )
+
+
+def resolve_preamble(ctx: "Ctx", raw: str | None) -> Path | None:
+    """解析 Hub 可选字段 stub_preamble：相对路径以 manifest 所在目录（ctx.root）为基准。"""
+    if not raw or not str(raw).strip():
+        return None
+    p = expand(str(raw).strip())
+    return p if p.is_absolute() else (ctx.root / p)
 
 
 def expand(p: str) -> Path:
@@ -162,10 +172,17 @@ def write_manual(ctx: Ctx, name: str, hub: str, note: str) -> None:
     lib = ctx.lib / name
     d = ctx.gen / name
     (d / "agents").mkdir(parents=True, exist_ok=True)
+    pre = resolve_preamble(ctx, ctx.hubs.get(hub, {}).get("stub_preamble"))
+    pre_line = (
+        f"0. 执行前必须先完整读取 `{pre}` 并严格遵守其中约束；与本桩或原 SKILL.md 冲突时以该文件为准。\n"
+        if pre
+        else ""
+    )
     (d / "SKILL.md").write_text(
         f"---\nname: {name}\ndescription: {fm_escape(note)}\ndisable-model-invocation: true\n---\n{MARK}\n\n"
         f"# {name}（L3 手动调用桩，所属 {hub}）\n\n"
         f"本 skill 的完整说明位于 `{lib}/SKILL.md`。\n\n"
+        f"{pre_line}"
         f"1. 执行前必须完整读取该文件，并按其指引执行。\n"
         f"2. 该文件中的相对路径（scripts/、references/ 等）以 `{lib}/` 为基准。\n"
         f"3. 该文件的 frontmatter（如 context、allowed-tools）在桩模式下不自动生效，需要时按其意图手动遵守。\n"
@@ -189,9 +206,16 @@ def write_hub(ctx: Ctx, hub: str, spec: dict) -> None:
     see = spec.get("see_also", [])
     see_line = f"\n同领域的常驻或桩 skill（可直接调用）：{'、'.join(f'`{s}`' for s in see)}。\n" if see else ""
     intro = f"{spec['intro']}\n\n" if spec.get("intro") else ""
+    pre = resolve_preamble(ctx, spec.get("stub_preamble"))
+    pre_block = (
+        f"> 前置约束：执行本 Hub 下任何 skill 前，必须先完整读取 `{pre}` 并严格遵守其中约束；"
+        f"与本 Hub 或原 SKILL.md 冲突时以该文件为准。\n\n"
+        if pre
+        else ""
+    )
     (d / "SKILL.md").write_text(
         f"---\nname: {hub}\ndescription: {fm_escape(spec.get('description', ''))}\n---\n{MARK}\n\n"
-        f"# {hub}（领域 Hub）\n\n{intro}"
+        f"# {hub}（领域 Hub）\n\n{intro}{pre_block}"
         "## 用法\n\n"
         "1. 按“何时用”列选出最匹配的 1–2 个 skill；近义项按说明里的优先级取舍。\n"
         "2. 用文件读取工具完整读取所选 skill 的 SKILL.md，再按其指引执行。\n"
@@ -242,6 +266,10 @@ def plan_actions(ctx: Ctx) -> tuple[list[tuple], list[str]]:
     for name in sorted(managed):
         if ctx.original_target(name) is None:
             warns.append(f"{name}：任何发现目录中都没有原始软链，已跳过")
+    for hub, spec in sorted(ctx.hubs.items()):
+        pre = resolve_preamble(ctx, spec.get("stub_preamble"))
+        if pre is not None and not pre.exists():
+            warns.append(f"{hub}：stub_preamble 文件不存在：{pre}")
     for d in ctx.dirs:
         for name in sorted(managed):
             p = d / name
@@ -279,11 +307,14 @@ def plan_actions(ctx: Ctx) -> tuple[list[tuple], list[str]]:
                 continue
             if not (p.is_symlink() and os.readlink(p) == tgt):
                 acts.append(("link", d, hub, tgt))
-        # 已从 manifest 移除的旧 Hub/桩链接：恢复原始或清除
+        # 已从 manifest 移除的旧 Hub/桩链接：原始目标仍有效才恢复，否则清除防留死链
         for p in d.iterdir():
             if ctx.is_ours(p) and p.name not in managed and p.name not in ctx.hubs:
                 orig = ctx.lib.joinpath(p.name)
-                acts.append(("link", d, p.name, os.readlink(orig)) if orig.is_symlink() else ("unlink", d, p.name, None))
+                if orig.is_symlink() and orig.exists():
+                    acts.append(("link", d, p.name, os.readlink(orig)))
+                else:
+                    acts.append(("unlink", d, p.name, None))
     return acts, warns
 
 
@@ -319,6 +350,20 @@ def cmd_apply(ctx: Ctx, dry: bool) -> None:
             relink(d / name, tgt, dry)
         else:
             unlink(d / name, dry)
+    if not dry:
+        # 清理已移出 L2/L3 且目标悬空的 library 软链，以及不再受管的孤立 generated 目录
+        active_lib = set(ctx.l2) | set(ctx.l3)
+        if ctx.lib.is_dir():
+            for lp in list(ctx.lib.iterdir()):
+                if lp.is_symlink() and lp.name not in active_lib and not lp.exists():
+                    lp.unlink()
+        active_gen = set(ctx.l2) | (set(ctx.l3) if ctx.l3_manual else set()) | set(ctx.hubs)
+        if ctx.gen.is_dir():
+            for gd in list(ctx.gen.iterdir()):
+                if gd.is_dir() and not gd.is_symlink() and gd.name not in active_gen:
+                    sf = gd / "SKILL.md"
+                    if sf.exists() and MARK in sf.read_text(encoding="utf-8", errors="ignore"):
+                        shutil.rmtree(gd)
     print(("[预演] " if dry else "") + f"共 {len(acts)} 项动作")
     for d, s in summary.items():
         print(f"  {d}：改链 {s['link']}，移除 {s['unlink']}")
@@ -326,7 +371,10 @@ def cmd_apply(ctx: Ctx, dry: bool) -> None:
 
 def cmd_ensure(ctx: Ctx) -> None:
     """会话启动钩子用：无漂移、无引用缺口时静默退出；有漂移时 apply；各输出一行结果。不得阻断会话。"""
-    acts, _ = plan_actions(ctx)
+    acts, warns = plan_actions(ctx)
+    for w in warns:
+        if "stub_preamble" in w:
+            print(f"weicoz-skill-tiers：[警告] {w}")
     if acts:
         import contextlib
         import io

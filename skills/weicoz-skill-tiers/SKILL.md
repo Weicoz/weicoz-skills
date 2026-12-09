@@ -1,6 +1,6 @@
 ---
 name: weicoz-skill-tiers
-version: 1.7.0
+version: 1.8.0
 description: skill 分层管理：L1 常驻、L2 短描述桩、L3 由领域 Hub 收纳并可手动 /name 调用，大幅减少常驻上下文的 skill 描述量。只改各 harness 发现目录的软链与生成文件，不改原 skill，Claude Code/Codex/DSH/Kimi/Grok/Antigravity 通用。用于“skill 太多占上下文”“调整或撤销分层”“新装 skill 后分层”“忘了某个 skill 叫什么／找不到某个 skill”“skill 调用被拒绝”“统计 skill 使用次数与常用度”。
 ---
 
@@ -24,7 +24,7 @@ description: skill 分层管理：L1 常驻、L2 短描述桩、L3 由领域 Hub
 
 L3 禁止模型自动调用。其他 skill 让模型调用某个 L3 skill 时，宿主会拒绝，或者报告找不到。为此设三道回退：
 
-1. **桩与 Hub 内**：生成的 L2 桩、L3 桩和 Hub 正文都写有回退规则：调用被拒绝或找不到时，读 `library/<name>/SKILL.md` 并执行。
+1. **桩与 Hub 内**：生成的 L2 桩、L3 桩和 Hub 正文都写有回退规则：调用被拒绝或找不到时，若 `generated/<name>/SKILL.md` 存在则先读桩（保留前置约束），否则读 `library/<name>/SKILL.md` 并执行。
 2. **全局规则**：在各 harness 共用的全局规则文件中写入同一条回退规则，覆盖 L1 与未分层 skill。把该文件列进 manifest 的 `global_rules`，`status` 会检查它是否已写入。参考写法：
    > Skill 调用被拒或找不到时读 `~/.agents/skill-tiers/library/<name>/SKILL.md` 执行，不得判定未安装。
 3. **提升到 L2**：`deps` 列出 L1 与未分层 skill 对 L3 的引用。核对确属模型自动调用后，把被引用的 skill 移到 L2。如果是让用户手动输入 `/name`，无需处理。
@@ -65,7 +65,7 @@ python3 "$T" stats [--top N]       # 统计使用 skill 次数、计算常用度
 | `backups/snapshot-*.json` | 每次 apply 前的快照 |
 | `installed.json` | 各发现目录原本装有的 skill，调层时按原范围恢复 |
 
-manifest 字段：`discovery_dirs`（省略时用内置默认列表）、`global_rules`、`l1`、`l2`、`hubs`、`l3_manual`（默认 `true`）、`l3_manual_exclude_dirs`。
+manifest 字段：`discovery_dirs`（省略时用内置默认列表）、`global_rules`、`l1`、`l2`、`hubs`、`l3_manual`（默认 `true`）、`l3_manual_exclude_dirs`。Hub 可选字段 `stub_preamble` 指定前导约束文件（相对路径以 `manifest.json` 所在目录为基准），会同时写入 Hub 与该 Hub 下所有 L3 手动调用桩的首条前置步骤；文件缺失时仅打印警告不中断会话启动；修改 `stub_preamble` 后需手动运行 `apply` 重写桩正文。`apply` 会自动跳过已失效目标的恢复并清理悬空 `library/` 软链与孤立 `generated/` 目录。
 
 ## 约束
 

@@ -1,7 +1,7 @@
 ---
 name: weicoz-ask-dev
-version: 1.3.1
-description: 这套开发 skill 的导航：先读当前仓库状态判断所处节点，再说明这一步该用哪个 skill、为什么、下一步去哪。覆盖 Matt 主流程与 weicoz 外挂（实现、审查、验证、体检）、Web 与小游戏两条分支、委派与 worktree。用于用户问“现在该干什么”“下一步用哪个 skill”“这种情况用什么”“这套 skill 怎么用”，或接手一个不熟的项目时。
+version: 1.3.2
+description: 这套开发 skill 的导航：先读当前仓库状态判断所处节点，再说明这一步该用哪个 skill、为什么、下一步去哪。覆盖 Matt 主流程与 weicoz/pstack 外挂（实现、审查、验证、体检）、Web 与小游戏两条分支、委派与 worktree。用于用户问“现在该干什么”“下一步用哪个 skill”“这种情况用什么”“这套 skill 怎么用”，或接手一个不熟的项目时。
 ---
 
 # 问路：现在在哪，下一步用什么
@@ -119,6 +119,13 @@ Matt 的主流程照用，只在实现、审查、验证三处换成 weicoz 的�
 | 动手前验证可行性 | `spike` | 一次性实验，不进主线代码 |
 | 没听懂上一句 | `wait-what` | 让上一条消息换种说法重讲 |
 | 找以前做过的事 | `weicoz-session-recall` | 检索各 harness 的历史会话，只读 |
+| 改动前评估影响面 | `blast-radius` | 查调用链与波及范围（pstack 外挂） |
+| 复杂状态机或并发不变量建模 | `statechart` | 形式化状态图与不变量校验（pstack 外挂） |
+| 两三种设计方案拿不准 | `arena` | 同题多方案对抗评比（pstack 外挂） |
+| 提交前清理 AI 味代码与多余注释 | `deslop` | 仅清理风格噪点，不改行为（pstack 外挂） |
+| 高风险改动追加深度审查 | `thermos` | 排在 `weicoz-code-review` 之后，不替代它（pstack 外挂） |
+
+若希望整段新会话切换为 Poteto 全套工程风格，直接在会话开头调用 `/poteto-mode`（该会话不再按本文节点走）；其余 pstack 技能见 `weicoz-hub-pstack`（以上外挂需另装 pstack，并可经 `weicoz-skill-tiers` 收纳为 Hub）。
 
 ## 6. 谁来做
 

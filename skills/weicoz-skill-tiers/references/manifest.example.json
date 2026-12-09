@@ -20,6 +20,7 @@
   "weicoz-hub-seo": {
    "description": "SEO 领域索引：审计、技术 SEO、外链、排名。涉及 SEO 时先用此 Hub 选 skill。",
    "intro": "",
+   "stub_preamble": "",
    "see_also": [],
    "skills": {
     "seo-audit": "全站 SEO 审计（总入口）",
