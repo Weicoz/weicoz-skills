@@ -619,6 +619,9 @@ class TestExpeditionPolicyAndParsers(unittest.TestCase):
         self.assertEqual(er.EXP_ROOM_COORDS["friend_sweep_count_roi"], (948, 569, 1260, 599))
         self.assertEqual(er.EXP_SETTLE_COORDS["list_btn"], (129, 660))
         self.assertEqual(er.EXP_SETTLE_COORDS["confirm_btn"], (1168, 660))
+        self.assertEqual(er.EXP_BATTLE_COORDS["auto_battle_btn"], (1126, 36))
+        self.assertEqual(er.EXP_BATTLE_COORDS["auto_battle_roi"], (1100, 14, 1154, 60))
+        self.assertEqual(er.EXP_BATTLE_COORDS["pause_btn"], (1240, 36))
 
         ov = er.resolve_expedition_coords({"map": {"claim_all_btn": [860, 660]}})
         self.assertEqual(ov["map"]["claim_all_btn"], (860, 660))
@@ -1039,7 +1042,7 @@ class TestExpeditionFlowRecoveryBattleAndAudit(unittest.TestCase):
             loading_black_polls=4,
             auto_initially_off=True,
             disconnect_before_settle=True,
-            battle_polls_before_settle=2,
+            battle_polls_before_settle=3,
             settle_steps=2,
             settle_lands_on="room",
         )
@@ -1760,6 +1763,119 @@ class TestExpeditionFlowRecoveryBattleAndAudit(unittest.TestCase):
         # 虽然列表仍持续展示 epic7#mhc6xe 的 3 阶段莫洛伊房间，但去重键严格拦截第 2 次入场！
         self.assertEqual(res["runs_completed"], 1)
         self.assertIn(("moroi", 3, "epic7#mhc6xe"), runner.completed_room_keys)
+
+    def test_auto_spinning_white_arrow_detected_as_on_zero_taps(self) -> None:
+        # 实机 auto_before_tap + auto_spin_1：旋转白/青白箭头无纯绿/暖金块，双帧差 > 3.0 -> 0 点击不误关
+        roi = er.EXP_BATTLE_COORDS["auto_battle_roi"]
+        f_a = _blank_frame(fill=(45, 55, 60))
+        _paint_rect(f_a, (1106, 18, 1126, 52), (220, 235, 225))  # 旋转位置 A（青白色）
+        f_b = _blank_frame(fill=(45, 55, 60))
+        _paint_rect(f_b, (1126, 22, 1148, 56), (220, 235, 225))  # 旋转位置 B（青白色）
+
+        hud_boxes = [_box("Lv.90", 780, 19), _box("伤害量", 1070, 91), _box("50,000", 1070, 125)]
+        self.assertTrue(er.is_auto_icon_spinning(f_a, f_b, roi))
+        self.assertFalse(er.is_auto_icon_spinning(f_a, f_a, roi))
+        self.assertTrue(er.is_auto_battle_enabled(f_a, hud_boxes, roi, frame2=f_b))
+
+        snap_idx = [0]
+        poll_idx = [0]
+
+        class SpinningAutoDriver(FakeExpeditionSimulator):
+            def snap(self) -> Any:
+                snap_idx[0] += 1
+                return f_a if snap_idx[0] % 2 == 1 else f_b
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                poll_idx[0] += 1
+                if poll_idx[0] <= 3:
+                    return list(hud_boxes)
+                return [
+                    _box("狂暴化", 642, 188),
+                    _box("伤害量", 638, 333),
+                    _box("306.687", 639, 385),
+                    _box("远征队列表", 129, 660),
+                ]
+
+        drv = SpinningAutoDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            battle_poll_interval_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        runner._last_frame = f_a
+        runner._last_boxes = list(hud_boxes)
+        settle = runner._monitor_battle_until_settled()
+        self.assertTrue(settle["settled"])
+        # 旋转中绝不误点 AUTO 按钮！
+        self.assertEqual([t for t in drv.taps if t[1] == "battle_enable_auto"], [])
+
+    def test_auto_static_white_icon_and_stalled_damage_taps_once_after_two_polls(self) -> None:
+        # 1) 静止银白图标 + 伤害停滞：首帧不盲点，连续 2 次 HUD 轮询确认后才点 1 次 (1126,36)，单场最多点 1 次
+        static_frame = _make_battle_frame(auto_on=False)
+        stalled_hud = [_box("Lv.90", 780, 19), _box("伤害量", 1070, 91), _box("50,000", 1070, 125)]
+        poll_idx = [0]
+        taps_after_poll: list[int] = []
+
+        class StalledAutoDriver(FakeExpeditionSimulator):
+            def snap(self) -> Any:
+                return static_frame
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                taps_after_poll.append(len(self.taps))
+                poll_idx[0] += 1
+                if poll_idx[0] <= 4:
+                    return list(stalled_hud)
+                return [_box("狂暴化", 642, 188), _box("远征队列表", 129, 660)]
+
+        drv = StalledAutoDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            battle_poll_interval_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        runner._last_frame = static_frame
+        runner._last_boxes = list(stalled_hud)
+        settle = runner._monitor_battle_until_settled()
+        self.assertTrue(settle["settled"])
+        # 第 1 次 poll 结束后仍 0 点击；第 2 次后恰好点击 1 次 (1126,36)，后续绝不重复点击
+        self.assertEqual(taps_after_poll[0], 0)
+        auto_taps = [pt for pt, lbl in drv.taps if lbl == "battle_enable_auto"]
+        self.assertEqual(auto_taps, [(1126, 36)])
+
+        # 2) 伤害持续增长时即使静止帧也不误点 AUTO
+        dmg_seq = ["50,000", "120,000", "210,000"]
+        d_idx = [0]
+
+        class GrowingDamageDriver(FakeExpeditionSimulator):
+            def snap(self) -> Any:
+                return static_frame
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                if d_idx[0] < len(dmg_seq):
+                    dmg = dmg_seq[d_idx[0]]
+                    d_idx[0] += 1
+                    return [_box("Lv.90", 780, 19), _box("伤害量", 1070, 91), _box(dmg, 1070, 125)]
+                return [_box("狂暴化", 642, 188), _box("远征队列表", 129, 660)]
+
+        drv_grow = GrowingDamageDriver()
+        r_grow = er.ExpeditionRunner(
+            drv_grow,
+            dry_run=False,
+            battle_poll_interval_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        r_grow._last_frame = static_frame
+        r_grow._last_boxes = [_box("Lv.90", 780, 19), _box("伤害量", 1070, 91), _box("10,000", 1070, 125)]
+        r_grow._monitor_battle_until_settled()
+        self.assertEqual([t for t in drv_grow.taps if t[1] == "battle_enable_auto"], [])
 
     def test_code_quality_hygiene_and_no_dead_constants(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")

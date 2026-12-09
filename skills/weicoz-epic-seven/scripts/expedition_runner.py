@@ -69,6 +69,8 @@ STAMINA_LEAF_GREEN_MIN_PX: int = 40
 TEAM_SLOT_HIGHLIGHT_MIN_PX: int = 30
 TEAM_SLOT_HIGHLIGHT_MARGIN_PX: int = 25
 AUTO_BATTLE_ACTIVE_MIN_PX: int = 25
+AUTO_BATTLE_SPIN_MIN_DIFF: float = 3.0
+AUTO_BATTLE_SPIN_SAMPLE_DELAY_S: float = 0.35
 
 VALID_EXPEDITION_LEVELS: tuple[int, ...] = (1, 2, 3)
 VALID_TEAM_SLOTS: tuple[int, ...] = (1, 2, 3, 4, 5)
@@ -263,9 +265,9 @@ EXP_STAMINA_COORDS: dict[str, Any] = {
 }
 
 EXP_BATTLE_COORDS: dict[str, Any] = {
-    "auto_battle_btn": (1105, 42),
-    "auto_battle_roi": (1060, 14, 1158, 74),
-    "pause_btn": (1240, 42),
+    "auto_battle_btn": (1126, 36),
+    "auto_battle_roi": (1100, 14, 1154, 60),
+    "pause_btn": (1240, 36),
 }
 
 EXP_SETTLE_COORDS: dict[str, Any] = {
@@ -1671,8 +1673,65 @@ def detect_settlement_state(boxes: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def is_auto_battle_enabled(frame: Any, boxes: Sequence[dict[str, Any]], auto_roi: tuple[int, int, int, int]) -> bool:
-    """判断战斗右上角自动战斗是否已开启（严格限制低蓝通道/高饱和色差，绝不把银白 OFF 图标误判为 ON）。"""
+def is_auto_icon_spinning(
+    frame1: Any,
+    frame2: Any,
+    roi: tuple[int, int, int, int],
+    *,
+    min_mean_diff: float = AUTO_BATTLE_SPIN_MIN_DIFF,
+) -> bool:
+    """双帧旋转检测：E7 自动战斗 🔄A 开启时为旋转白/青白箭头（实机 0.4s 平均差 ~50.26，静止 ~0.0）。"""
+    if frame1 is None or frame2 is None:
+        return False
+    c1 = fd.crop_roi(frame1, roi)
+    c2 = fd.crop_roi(frame2, roi)
+    if np is not None and isinstance(c1, np.ndarray) and isinstance(c2, np.ndarray):
+        if c1.size == 0 or c1.shape != c2.shape:
+            return False
+        mean_diff = float(np.abs(c1.astype(np.float32) - c2.astype(np.float32)).mean())
+        return mean_diff >= float(min_mean_diff)
+    if not c1 or not c2 or len(c1) != len(c2):
+        return False
+    total_diff = 0
+    total_vals = 0
+    for row1, row2 in zip(c1, c2):
+        if len(row1) != len(row2):
+            return False
+        for p1, p2 in zip(row1, row2):
+            total_diff += abs(int(p1[0]) - int(p2[0])) + abs(int(p1[1]) - int(p2[1])) + abs(int(p1[2]) - int(p2[2]))
+            total_vals += 3
+    if total_vals == 0:
+        return False
+    return (total_diff / total_vals) >= float(min_mean_diff)
+
+
+def _extract_battle_hud_damage(boxes: Sequence[dict[str, Any]]) -> int | None:
+    """读取战斗右上角 HUD「伤害量」下方/近邻实时累计伤害（用于判断战斗是否推进中）。"""
+    for box in boxes:
+        cx = int(box.get("cx", 0))
+        cy = int(box.get("cy", 0))
+        if cx < 940 or cy < 60 or cy > 175:
+            continue
+        txt = str(box.get("text") or "").strip()
+        if not txt or "伤害量" in txt:
+            continue
+        val = _parse_grouped_damage_int(txt)
+        if val is not None:
+            return val
+        if txt.isdigit():
+            return int(txt)
+    return None
+
+
+def is_auto_battle_enabled(
+    frame: Any,
+    boxes: Sequence[dict[str, Any]],
+    auto_roi: tuple[int, int, int, int],
+    *,
+    frame2: Any = None,
+    min_spin_diff: float = AUTO_BATTLE_SPIN_MIN_DIFF,
+) -> bool:
+    """判断战斗右上角自动战斗是否已开启（优先双帧旋转检测 + 高饱和色块，绝不把静止银白 OFF 误判为 ON）。"""
     full_text = join_boxes_text(boxes)
     if "自动战斗关闭" in full_text or "手动战斗" in full_text:
         return False
@@ -1680,6 +1739,8 @@ def is_auto_battle_enabled(frame: Any, boxes: Sequence[dict[str, Any]], auto_roi
         return True
     if frame is None:
         return False
+    if frame2 is not None and is_auto_icon_spinning(frame, frame2, auto_roi, min_mean_diff=min_spin_diff):
+        return True
     crop = fd.crop_roi(frame, auto_roi)
     if np is not None and isinstance(crop, np.ndarray):
         if crop.ndim < 3 or crop.size == 0:
@@ -3013,11 +3074,57 @@ class ExpeditionRunner:
             "使用生命之叶补体后仍连续弹出体力不足，已 Fail-Closed 中止",
         )
 
-    def _monitor_battle_until_settled(self) -> dict[str, Any]:
-        """监控战斗：确保自动战斗开启，轮询直到出现真实结算页或超时 Fail-Closed。"""
+    def _ensure_auto_battle_enabled(self, auto_state: dict[str, Any]) -> bool:
+        """双帧旋转校验 + 连续 2 次静态战斗 HUD 门禁：旋转中绝不误关，静止停滞单场最多点 1 次 (1126,36)。"""
+        if auto_state.get("tapped"):
+            return False
+        if not self._last_boxes:
+            return False
+        hud_active = is_in_battle_hud(self._last_boxes) or any(
+            k in join_boxes_text(self._last_boxes).upper() for k in BATTLE_HUD_KEYWORDS
+        )
+        if not hud_active:
+            return False
+
+        cur_dmg = _extract_battle_hud_damage(self._last_boxes)
+        prev_dmg = auto_state.get("last_hud_damage")
+        if cur_dmg is not None:
+            auto_state["last_hud_damage"] = cur_dmg
+            if prev_dmg is not None and cur_dmg > prev_dmg:
+                auto_state["static_streak"] = 0
+                return False
+
         auto_roi = tuple(self.coords["battle"]["auto_battle_roi"])
         auto_btn = tuple(self.coords["battle"]["auto_battle_btn"])
-        checked_auto = False
+        if is_auto_battle_enabled(self._last_frame, self._last_boxes, auto_roi):
+            auto_state["static_streak"] = 0
+            return False
+
+        # 隔 0.35s 采第 2 帧校验 🔄A 白色旋转箭头（旋转中绝不误点）
+        frame2 = None
+        if self.driver is not None and self._last_frame is not None:
+            self._sleep_fn(AUTO_BATTLE_SPIN_SAMPLE_DELAY_S)
+            frame2 = self.driver.snap()
+        if frame2 is not None and is_auto_battle_enabled(
+            self._last_frame, self._last_boxes, auto_roi, frame2=frame2
+        ):
+            auto_state["static_streak"] = 0
+            return False
+
+        auto_state["static_streak"] = int(auto_state.get("static_streak", 0)) + 1
+        if auto_state["static_streak"] >= 2:
+            self._safe_tap(auto_btn, "battle_enable_auto")
+            auto_state["tapped"] = True
+            return True
+        return False
+
+    def _monitor_battle_until_settled(self) -> dict[str, Any]:
+        """监控战斗：双帧校验自动战斗状态，轮询直到出现真实结算页或超时 Fail-Closed。"""
+        auto_state: dict[str, Any] = {
+            "tapped": False,
+            "static_streak": 0,
+            "last_hud_damage": None,
+        }
 
         deadline = self._clock_fn() + max(0.0, self.battle_timeout_s)
         max_polls = (
@@ -3031,10 +3138,8 @@ class ExpeditionRunner:
                 settle = detect_settlement_state(self._last_boxes)
                 if settle["settled"]:
                     return settle
-                if not settle.get("network_error") and not checked_auto:
-                    checked_auto = True
-                    if not is_auto_battle_enabled(self._last_frame, self._last_boxes, auto_roi):
-                        self._safe_tap(auto_btn, "battle_enable_auto")
+                if not settle.get("network_error"):
+                    self._ensure_auto_battle_enabled(auto_state)
             if self.battle_poll_interval_s > 0:
                 if self._clock_fn() >= deadline:
                     break
