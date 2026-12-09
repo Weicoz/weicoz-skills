@@ -3059,6 +3059,67 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
         self.assertEqual([pt for pt, _ in drv.taps], [(129, 660)])
         self.assertTrue(runner._is_on_recruit_page_fast())
 
+    def test_stamina_popup_with_background_truncated_cannot_join_prioritizes_leif_triple_lock(self) -> None:
+        # 还原 Wave 5d 史托玛库斯 Lv3（体力 5/360）：半透明「行动力不足」弹窗遮挡准备页「辅助英雄无法参与」成残片「无法参与」
+        # 1) _start_battle_with_stamina_guard() 必须先判 _is_stamina_popup_open() 走生命之叶 3 重硬锁，严禁误点 room_unavailable_confirm
+        class StaminaWithOccludedBgDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                boxes = super().ocr_boxes(img, crop)
+                if self.state == "stamina_popup":
+                    boxes = list(boxes) + [_box("无法参与", 1030, 560)]
+                return boxes
+
+        sim = StaminaWithOccludedBgDriver(
+            recruit_script={
+                "symaqus": [
+                    {"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []}
+                ]
+            },
+            stamina_triggers=[{"on_attempt": 1, "kind": "live_dual_card"}],
+            skystones=21547,
+        )
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            bosses="symaqus",
+            max_runs=1,
+            max_leifs=1,
+            confirm_max_leifs=1,
+            refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["runs_completed"], 1)
+        self.assertEqual(res["leifs_used"], 1)
+        labels = [lbl for _, lbl in sim.taps]
+        self.assertIn("stamina_select_leif_card", labels)
+        self.assertIn("stamina_buy_leif_1", labels)
+        self.assertNotIn("room_unavailable_confirm", labels)
+
+        # 2) _ensure_on_recruit_page_for_boss() 若遇体力不足弹窗仍悬停在准备页上方，先安全取消 (533,550) 再逐级退回招募页
+        sim_rec = StaminaWithOccludedBgDriver(skystones=21547)
+        sim_rec.state = "stamina_popup"
+        sim_rec.current_boss = "symaqus"
+        sim_rec.active_stamina_case = {"kind": "live_dual_card"}
+        runner_rec = er.ExpeditionRunner(
+            sim_rec,
+            dry_run=False,
+            bosses="symaqus",
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        runner_rec._ensure_on_recruit_page_for_boss({"boss_id": "symaqus", "boss_zh": "绝望的史托玛库斯", "tap": (950, 225)})
+        rec_labels = [lbl for _, lbl in sim_rec.taps]
+        self.assertEqual(rec_labels[0], "stamina_recover_cancel")
+        self.assertIn("prep_recover_back", rec_labels)
+        self.assertIn("room_recover_back", rec_labels)
+        self.assertEqual(sim_rec.state, "recruit")
+
 
 if __name__ == "__main__":
     unittest.main()

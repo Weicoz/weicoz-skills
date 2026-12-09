@@ -3105,6 +3105,13 @@ class ExpeditionRunner:
         self._refresh_screen()
         if self._is_on_recruit_page():
             return
+        if self._is_stamina_popup_open():
+            stamina_info = classify_stamina_popup(
+                self._last_boxes,
+                frame=self._last_frame,
+                stamina_coords=self.coords["stamina"],
+            )
+            self._cancel_stamina_popup(stamina_info, "stamina_recover_cancel")
         if self._has_room_unavailable_notice():
             self._dismiss_room_unavailable_popup()
         if self._is_on_prep_page():
@@ -3643,15 +3650,15 @@ class ExpeditionRunner:
                     f"{boss_info['boss_zh']} 点击「战斗开始」后仍停留在准备页",
                 )
 
-            if self._has_room_unavailable_notice():
-                self._dismiss_room_unavailable_popup()
-                return False, "ROOM_UNAVAILABLE"
-
             if self._is_stamina_popup_open():
                 refilled, stop_reason = self._handle_stamina_popup(self._last_boxes, frame=self._last_frame)
                 if not refilled:
                     return False, stop_reason
                 continue
+
+            if self._has_room_unavailable_notice():
+                self._dismiss_room_unavailable_popup()
+                return False, "ROOM_UNAVAILABLE"
 
             # 已离开准备页：零点击被动等待加载过场结束进入战斗/结算
             loaded = self._wait_until(
@@ -3668,14 +3675,14 @@ class ExpeditionRunner:
                     "BATTLE_LOAD_TIMEOUT",
                     f"{boss_info['boss_zh']} 离开准备页后超过 {self.battle_load_timeout_s:.1f}s 未完成进战加载",
                 )
-            if self._has_room_unavailable_notice():
-                self._dismiss_room_unavailable_popup()
-                return False, "ROOM_UNAVAILABLE"
             if self._is_stamina_popup_open():
                 refilled, stop_reason = self._handle_stamina_popup(self._last_boxes, frame=self._last_frame)
                 if not refilled:
                     return False, stop_reason
                 continue
+            if self._has_room_unavailable_notice():
+                self._dismiss_room_unavailable_popup()
+                return False, "ROOM_UNAVAILABLE"
             return True, ""
 
         raise ExpeditionSafetyError(
