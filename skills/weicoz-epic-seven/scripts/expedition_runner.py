@@ -2903,15 +2903,15 @@ class ExpeditionRunner:
         return ticket
 
     def _build_recovery_driver(self) -> Any | None:
-        """为 e7_recovery 构造复用同一底层连接的安全恢复驱动。"""
+        """为 e7_recovery 构造复用同一底层连接的安全恢复驱动（优先包装 LiveRecoveryDriver 保留分辨率门禁）。"""
         drv = self.driver
         if drv is None:
             return None
-        if hasattr(drv, "force_stop") and hasattr(drv, "launch_app"):
-            return drv
         fast_drv = getattr(drv, "fast", None)
         if fast_drv is not None:
             return er_rec.LiveRecoveryDriver(fast_driver=fast_drv, sleep_fn=self._sleep_fn)
+        if hasattr(drv, "force_stop") and hasattr(drv, "launch_app"):
+            return drv
         return None
 
     def _attempt_network_recovery(
@@ -2937,30 +2937,56 @@ class ExpeditionRunner:
             f"[expedition] 检测到纯网络异常 {exc.code}，启动第 {attempt_no}/{self.max_net_recoveries} 次 "
             f"e7_recovery 自动恢复并导航回远征主地图..."
         )
-        if self._recovery_runner_factory is not None:
-            rec_runner = self._recovery_runner_factory(
-                driver=rec_driver,
-                dry_run=False,
-                record_faults=False,
-                fault_dir=self.fault_dir,
-                package=self.android_package,
-                sleep_fn=self._sleep_fn,
-                clock_fn=self._clock_fn,
-                progress_cb=self._progress_cb,
+        try:
+            if self._recovery_runner_factory is not None:
+                rec_runner = self._recovery_runner_factory(
+                    driver=rec_driver,
+                    dry_run=False,
+                    record_faults=False,
+                    fault_dir=self.fault_dir,
+                    package=self.android_package,
+                    sleep_fn=self._sleep_fn,
+                    clock_fn=self._clock_fn,
+                    progress_cb=self._progress_cb,
+                )
+            else:
+                rec_runner = er_rec.E7RecoveryRunner(
+                    rec_driver,
+                    dry_run=False,
+                    record_faults=False,
+                    fault_dir=self.fault_dir,
+                    package=self.android_package,
+                    sleep_fn=self._sleep_fn,
+                    clock_fn=self._clock_fn,
+                    progress_cb=self._progress_cb,
+                )
+            rec_res = rec_runner.recover(target="expedition_map")
+        except er_rec.RecoverySafetyError as r_exc:
+            self.net_recoveries_used += 1
+            wrapped_code = f"RECOVERY_{r_exc.code}"
+            self.net_recovery_log.append(
+                {
+                    "attempt": attempt_no,
+                    "trigger_code": exc.code,
+                    "ok": False,
+                    "status": "SAFETY_ABORT",
+                    "final_state": "UNKNOWN",
+                    "error_code": wrapped_code,
+                    "actions_executed": 0,
+                    "cold_restarts_used": 0,
+                }
             )
-        else:
-            rec_runner = er_rec.E7RecoveryRunner(
-                rec_driver,
-                dry_run=False,
-                record_faults=False,
-                fault_dir=self.fault_dir,
-                package=self.android_package,
-                sleep_fn=self._sleep_fn,
-                clock_fn=self._clock_fn,
-                progress_cb=self._progress_cb,
-            )
-
-        rec_res = rec_runner.recover(target="expedition_map")
+            raise ExpeditionSafetyError(
+                wrapped_code,
+                str(r_exc),
+                {
+                    "trigger_code": exc.code,
+                    "recovery_error_code": r_exc.code,
+                    "recovery_details": dict(getattr(r_exc, "details", {}) or {}),
+                    "ocr_text": join_boxes_text(self._last_boxes),
+                    "page_state": self._infer_page_state(),
+                },
+            ) from r_exc
         self.net_recoveries_used += 1
         summary = {
             "attempt": attempt_no,

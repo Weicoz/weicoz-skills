@@ -3521,6 +3521,280 @@ class TestExpeditionV115FaultsAndAutoRecovery(unittest.TestCase):
         self.assertTrue(out_exp["strategy"]["auto_recover"])
         self.assertEqual(out_exp["strategy"]["max_net_recoveries"], 2)
 
+    def test_attempt_network_recovery_wraps_recovery_safety_error_and_records_fault(self) -> None:
+        class RecoverySafetyErrorDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__(
+                    recruit_script={
+                        "moroi": [
+                            {"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []}
+                        ]
+                    },
+                    skystones=12345,
+                )
+                self.state = "net_err_popup"
+
+            def ocr_boxes(
+                self, img: Any = None, crop: tuple[int, int, int, int] | None = None
+            ) -> list[dict[str, Any]]:
+                if self.state == "net_err_popup":
+                    return [_box("网络连接异常", 640, 320), _box("点击重试", 640, 480)]
+                return super().ocr_boxes(img, crop)
+
+            def force_stop(self, package: str) -> str:
+                raise rec.RecoverySafetyError(
+                    "RESOLUTION_MISMATCH",
+                    "当前截屏分辨率为 1920x1080，必须为 1280x720",
+                    {"width": 1920, "height": 1080},
+                )
+
+            def launch_app(self, package: str) -> str:
+                return "ok"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fault_dir = os.path.join(tmp, "faults")
+            out_dir = os.path.join(tmp, "audit")
+            os.makedirs(out_dir, exist_ok=True)
+            ckpt_path = os.path.join(out_dir, "expedition_checkpoint.json")
+            er.save_checkpoint(
+                ckpt_path,
+                {
+                    "schema_version": er.EXPEDITION_SCHEMA_VERSION,
+                    "runs_completed": 1,
+                    "leifs_used": 2,
+                    "skystones_before": 12345,
+                    "skystones_after": 12345,
+                    "claim_all_count": 1,
+                    "runs": [{"run_index": 1, "boss_id": "moroi", "boss_zh": "绝望的莫洛伊", "level": 3}],
+                },
+            )
+
+            # 1) runner.run() 直接验证：RecoverySafetyError 被包装为 ExpeditionSafetyError 并记单
+            class RaisingRecoverRunner:
+                def __init__(self, **_kw: Any) -> None:
+                    pass
+
+                def recover(self, *, target: str = "lobby") -> dict[str, Any]:
+                    _ = target
+                    raise rec.RecoverySafetyError(
+                        "RESOLUTION_MISMATCH",
+                        "当前截屏分辨率为 1920x1080，必须为 1280x720",
+                        {"width": 1920, "height": 1080},
+                    )
+
+            runner = er.ExpeditionRunner(
+                RecoverySafetyErrorDriver(),
+                dry_run=False,
+                auto_recover=True,
+                max_net_recoveries=2,
+                max_leifs=2,
+                confirm_max_leifs=2,
+                fault_dir=fault_dir,
+                checkpoint_path=ckpt_path,
+                sleep_fn=lambda _: None,
+                recovery_runner_factory=lambda **kw: RaisingRecoverRunner(**kw),
+            )
+            with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+                runner.run()
+            self.assertEqual(ctx.exception.code, "RECOVERY_RESOLUTION_MISMATCH")
+            self.assertEqual(runner.net_recoveries_used, 1)
+            self.assertEqual(len(runner.net_recovery_log), 1)
+            self.assertFalse(runner.net_recovery_log[0]["ok"])
+            self.assertEqual(runner.net_recovery_log[0]["error_code"], "RECOVERY_RESOLUTION_MISMATCH")
+            rep = runner.build_error_report(ctx.exception)
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["code"], "RECOVERY_RESOLUTION_MISMATCH")
+            self.assertEqual(rep["leifs_used"], 2)
+            self.assertEqual(rep["runs_completed"], 1)
+            self.assertEqual(rep["skystones_before"], 12345)
+            self.assertIn("fault_ticket", rep)
+            self.assertEqual(rep["fault_ticket"]["count"], 1)
+
+            # 2) run_cli 完整链路验证：经真实 E7RecoveryRunner 抛出 RecoverySafetyError -> 写审计 JSON/checkpoint/故障单
+            class RaisingOcrDriver(RecoverySafetyErrorDriver):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self._calls = 0
+
+                def ocr_boxes(
+                    self, img: Any = None, crop: tuple[int, int, int, int] | None = None
+                ) -> list[dict[str, Any]]:
+                    self._calls += 1
+                    if self._calls == 1:
+                        return [_box("网络连接异常", 640, 320), _box("点击重试", 640, 480)]
+                    raise rec.RecoverySafetyError(
+                        "RESOLUTION_MISMATCH",
+                        "当前截屏分辨率为 1920x1080，必须为 1280x720",
+                        {"width": 1920, "height": 1080},
+                    )
+
+            audit_json = os.path.join(out_dir, "err_audit.json")
+            parser = er.build_parser()
+            args = parser.parse_args(
+                [
+                    "expedition",
+                    "--execute",
+                    "--auto-recover",
+                    "--max-net-recoveries",
+                    "2",
+                    "--max-leifs",
+                    "2",
+                    "--confirm-max-leifs",
+                    "2",
+                    "--resume",
+                    ckpt_path,
+                    "--fault-dir",
+                    fault_dir,
+                    "--audit-log",
+                    audit_json,
+                    "--json-out",
+                ]
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = er.run_cli(args, driver=RaisingOcrDriver())
+            self.assertEqual(rc, 1)
+            cli_rep = json.loads(buf.getvalue())
+            self.assertEqual(cli_rep["code"], "RECOVERY_RESOLUTION_MISMATCH")
+            self.assertEqual(cli_rep["leifs_used"], 2)
+            self.assertEqual(cli_rep["runs_completed"], 1)
+            self.assertEqual(cli_rep["skystones_before"], 12345)
+            self.assertEqual(cli_rep["net_recoveries_used"], 1)
+            self.assertIn("fault_ticket", cli_rep)
+            self.assertTrue(os.path.isfile(audit_json))
+            saved_ckpt = er.load_checkpoint(ckpt_path)
+            self.assertEqual(saved_ckpt["stop_reason"], "RECOVERY_RESOLUTION_MISMATCH")
+            self.assertEqual(saved_ckpt["leifs_used"], 2)
+            faults = ft.list_faults(status="OPEN", fault_dir=fault_dir)
+            self.assertTrue(any(f["error_code"] == "RECOVERY_RESOLUTION_MISMATCH" for f in faults))
+
+    def test_build_recovery_driver_prefers_live_recovery_driver_when_fast_present(self) -> None:
+        dummy_fast = object()
+
+        class DualCapDriver:
+            def __init__(self) -> None:
+                self.fast = dummy_fast
+
+            def force_stop(self, package: str) -> str:
+                return package
+
+            def launch_app(self, package: str) -> str:
+                return package
+
+        runner_live = er.ExpeditionRunner(DualCapDriver(), dry_run=True, sleep_fn=lambda _: None)
+        wrapped = runner_live._build_recovery_driver()
+        self.assertIsInstance(wrapped, rec.LiveRecoveryDriver)
+        assert isinstance(wrapped, rec.LiveRecoveryDriver)
+        self.assertIs(wrapped.fast, dummy_fast)
+
+        class StubOnlyDriver:
+            def force_stop(self, package: str) -> str:
+                return package
+
+            def launch_app(self, package: str) -> str:
+                return package
+
+        stub = StubOnlyDriver()
+        runner_stub = er.ExpeditionRunner(stub, dry_run=True, sleep_fn=lambda _: None)
+        self.assertIs(runner_stub._build_recovery_driver(), stub)
+
+    def test_battle_load_phase_single_frame_glitch_passes_and_two_frame_popup_aborts(self) -> None:
+        # 子例 A：离开准备页 -> 黑屏加载 -> 单帧网络抖动 -> 下帧进战，必须平滑通过不误中断
+        class LoadPhaseGlitchDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.state = "prep"
+                self.load_polls = 0
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                self.taps.append((xy, label))
+                if "start_battle" in label:
+                    self.state = "loading_phase"
+
+            def snap(self) -> Any:
+                if self.state == "battle_entered":
+                    return _blank_frame(fill=(80, 90, 100))
+                return _blank_frame(fill=(5, 5, 5))
+
+            def ocr_boxes(
+                self, img: Any = None, crop: tuple[int, int, int, int] | None = None
+            ) -> list[dict[str, Any]]:
+                if self.state == "loading_phase":
+                    self.load_polls += 1
+                    if self.load_polls == 1:
+                        # 第 1 帧离开准备页进入黑屏加载（完成 changed 阶段，进入 _battle_load_ready_or_net_err）
+                        return []
+                    if self.load_polls == 2:
+                        # 加载阶段第 1 帧网络抖动
+                        return [_box("网络连接异常", 640, 320), _box("点击重试", 640, 480)]
+                    # 下 1 帧自动恢复进入战斗
+                    self.state = "battle_entered"
+                    return [_box("AUTO", 1105, 42), _box("回合", 200, 42)]
+                if self.state == "battle_entered":
+                    return [_box("AUTO", 1105, 42), _box("回合", 200, 42)]
+                return super().ocr_boxes(img, crop)
+
+        drv_glitch = LoadPhaseGlitchDriver()
+        runner_glitch = er.ExpeditionRunner(
+            drv_glitch,
+            dry_run=False,
+            record_faults=False,
+            battle_load_timeout_s=15.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        started, reason = runner_glitch._start_battle_with_stamina_guard(
+            {"boss_id": "moroi", "boss_zh": "绝望的莫洛伊"}
+        )
+        self.assertTrue(started)
+        self.assertEqual(reason, "")
+        self.assertGreaterEqual(drv_glitch.load_polls, 3)
+
+        # 子例 B：离开准备页 -> 黑屏加载 -> 连续 2 帧网络弹窗，必须立即抛 NETWORK_ERROR_POPUP
+        class LoadPhasePersistentNetErrDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.state = "prep"
+                self.load_polls = 0
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                self.taps.append((xy, label))
+                if "start_battle" in label:
+                    self.state = "loading_phase"
+
+            def snap(self) -> Any:
+                return _blank_frame(fill=(5, 5, 5))
+
+            def ocr_boxes(
+                self, img: Any = None, crop: tuple[int, int, int, int] | None = None
+            ) -> list[dict[str, Any]]:
+                if self.state == "loading_phase":
+                    self.load_polls += 1
+                    if self.load_polls == 1:
+                        # 第 1 帧纯黑屏离开准备页，确保后续进入 _battle_load_ready_or_net_err()
+                        return []
+                    return [_box("与服务器的连接已中断", 640, 320), _box("点击重试", 640, 480)]
+                return super().ocr_boxes(img, crop)
+
+        drv_err = LoadPhasePersistentNetErrDriver()
+        runner_err = er.ExpeditionRunner(
+            drv_err,
+            dry_run=False,
+            record_faults=False,
+            battle_load_timeout_s=15.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+            runner_err._start_battle_with_stamina_guard(
+                {"boss_id": "moroi", "boss_zh": "绝望的莫洛伊"}
+            )
+        self.assertEqual(ctx.exception.code, "NETWORK_ERROR_POPUP")
+        # 1 帧黑屏 + 连续 2 帧弹窗 = 3 帧立即熔断（远低于 max_polls=30）
+        self.assertEqual(drv_err.load_polls, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
