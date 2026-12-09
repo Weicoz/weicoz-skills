@@ -1,0 +1,1675 @@
+#!/usr/bin/env python3
+"""《第七史诗》重登/异常自愈状态机（v1.0.0，开源零硬编码）。
+
+全面复用 e7_fast_driver.py（通过可注入 RecoveryDriverProtocol 支持 100% 离线单测，
+本模块内零 mock）与 fault_tracker.py，提供：
+1. 13 态画面分类器 classify_recovery_screen(boxes, frame_info=None)：精准识别
+   版本服失败、code:301/302、网络重试弹窗、标题页、登录公告/签到/消费弹窗、
+   大厅、战斗菜单、赛季大厅、远征地图/招募/结算、骑士团大厅/团战与未知过渡页。
+2. 分级自愈状态机 E7RecoveryRunner：
+   - 默认 dry_run=True（严格 0 点击、0 am force-stop、0 外部副作用）；
+   - 永久硬禁点击商店/礼包/天空石/召唤/充值/购买按钮（SKYSTONE_FORBIDDEN_KEYWORDS）；
+   - 遇普通断线重试弹窗先点重试（max_tap_retries=2）；
+   - 遇连续 2 次 code:301/302 或重试耗尽/无法连接版本服时执行冷重启（严格受 max_cold_restarts=1 限制）；
+   - 冷重启后仍持续报 VERSION_SERVER_ERROR / NETWORK_CODE_ERROR 立即 Fail-Closed
+     （NETWORK_UNREACHABLE_AFTER_RESTART）并自动调用 fault_tracker.record_fault() 留证，绝不死循环；
+   - 成功进游戏后安全清弹窗并按目标导航至 lobby / battle / season / expedition_map / guild_war。
+3. 标准 CLI 挂钩（register_subparser / run_cli / main），注册 `recover` 子命令。
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import json
+import os
+import re
+import sys
+import time
+from typing import Any, Callable, Protocol, Sequence
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import e7_fast_driver as fd  # noqa: E402
+import fault_tracker as ft  # noqa: E402
+
+RECOVERY_SCHEMA_VERSION: str = "1.0.0"
+EXPECTED_RESOLUTION: tuple[int, int] = (1280, 720)
+ENV_ANDROID_PACKAGE: str = "E7_ANDROID_PACKAGE"
+DEFAULT_ANDROID_PACKAGE: str = "com.stove.epic7.google"
+VALID_TARGETS: tuple[str, ...] = ("lobby", "battle", "season", "expedition_map", "guild_war")
+
+_ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+_NETWORK_CODE_RE = re.compile(r"(?i)code\s*[:：]\s*(\d+)")
+_CURRENCY_PRICE_RE = re.compile(
+    r"(?i)(?:(?:us|nt|hk)?[¥￥$]\s*\d+(?:[.,]\d+)?|"
+    r"\b(?:cny|usd|krw|jpy|twd|hkd)\s*[:：]?\s*\d+(?:[.,]\d+)?|"
+    r"\d+(?:[.,]\d+)?\s*(?:元|cny|usd|krw)\b)"
+)
+
+# 强促销/购买弹窗关键词（无条件压过大厅与骑士团大厅锚点，强制拦截为消费弹窗）
+STRONG_COMMERCE_POPUP_KEYWORDS: tuple[str, ...] = (
+    "礼包",
+    "组合包",
+    "购买",
+    "立即购买",
+    "充值",
+    "特惠",
+    "限时特惠",
+    "限时礼包",
+    "推荐礼包",
+    "月卡",
+    "支付",
+    "氪金",
+    "花费",
+    "消耗天空石",
+    "使用天空石",
+    "立即前往",
+    "前往商店",
+    "pack",
+    "package",
+    "buy",
+    "purchase",
+    "topup",
+    "recharge",
+)
+
+# 大厅/骑士团等界面常驻导航消费入口词（不单独在大厅/骑士团大厅触发弹窗，但 check_tap_safety 仍永久硬禁点击）
+NAV_COMMERCE_KEYWORDS: tuple[str, ...] = (
+    "商店",
+    "商城",
+    "天空石",
+    "召唤",
+    "shop",
+    "store",
+    "skystone",
+    "summon",
+)
+
+# 永久硬禁消费/商店/抽卡/购买关键词全集（绝不允许任何恢复动作误点消费入口）
+SKYSTONE_FORBIDDEN_KEYWORDS: tuple[str, ...] = (
+    *STRONG_COMMERCE_POPUP_KEYWORDS,
+    *NAV_COMMERCE_KEYWORDS,
+)
+
+# 允许在登录公告/签到/礼包弹窗上点击的安全关闭按钮词（移除「不再显示」复选框防反复勾选，必须通过禁词校验）
+SAFE_POPUP_CLOSE_KEYWORDS: tuple[str, ...] = (
+    "点击关闭",
+    "关闭",
+    "取消",
+    "跳过",
+    "稍后再说",
+    "下次再说",
+    "close",
+    "cancel",
+    "skip",
+)
+
+# 仅在非消费/非礼包普通签到或公告弹窗中允许点击的确认/领取词
+SAFE_NON_COMMERCE_ACK_KEYWORDS: tuple[str, ...] = (
+    "领取",
+    "全部领取",
+    "确认",
+    "确定",
+    "知道了",
+)
+
+VERSION_SERVER_KEYWORDS: tuple[str, ...] = (
+    "无法连接至版本服务器",
+    "网络连接失败",
+    "连接至版本服务器失败",
+    "版本服务器",
+)
+
+NETWORK_RETRY_KEYWORDS: tuple[str, ...] = (
+    "网络连接异常",
+    "与服务器的连接已中断",
+    "连接已中断",
+    "重新连接",
+    "点击重试",
+    "网络不稳定",
+)
+
+RETRY_BUTTON_KEYWORDS: tuple[str, ...] = (
+    "点击重试",
+    "重试",
+    "重新连接",
+    "确认",
+    "确定",
+    "retry",
+)
+
+TITLE_SCREEN_KEYWORDS: tuple[str, ...] = (
+    "轻触",
+    "点击画面",
+    "点击屏幕",
+    "tap to start",
+    "touch to start",
+    "tap screen",
+    "smilegate",
+    "修复资源",
+    "点击开始",
+)
+
+STRONG_POPUP_KEYWORDS: tuple[str, ...] = (
+    "本日不再显示",
+    "今日不再显示",
+    "不再显示",
+    "今日不再",
+    "点击关闭",
+    "每日签到",
+    "签到奖励",
+    "更新公告",
+    "维护公告",
+    "限时礼包",
+    "推荐礼包",
+    "特惠礼包",
+    "通知",
+)
+
+SOFT_POPUP_KEYWORDS: tuple[str, ...] = (
+    "公告",
+    "活动",
+    "签到",
+)
+
+LOBBY_KEYWORDS: tuple[str, ...] = ("秘密商店", "圣域", "光辉里程碑", "战斗", "史诗通行券")
+BATTLE_MENU_KEYWORDS: tuple[str, ...] = ("赛季", "一般", "讨伐", "深渊")
+SEASON_LOBBY_KEYWORDS: tuple[str, ...] = ("暗影商会", "暗影情报商人委托", "远征队", "降临")
+EXPEDITION_MAP_KEYWORDS: tuple[str, ...] = ("我的通缉传单", "远征队期限")
+EXPEDITION_RECRUIT_KEYWORDS: tuple[str, ...] = ("非公开招募", "公开招募")
+EXPEDITION_SETTLE_KEYWORDS: tuple[str, ...] = ("远征队列表", "战斗结果")
+GUILD_WAR_KEYWORDS: tuple[str, ...] = ("要塞", "战争准备", "敌方骑士团")
+GUILD_LOBBY_KEYWORDS: tuple[str, ...] = ("骑士团团战", "骑士团大厅", "骑士团成员", "骑士团捐献")
+
+# 1280x720 国际服简体中文默认导航坐标（运行时优先用当前屏 OCR 框中心坐标，未命中时回退）
+DEFAULT_RECOVERY_COORDS: dict[str, tuple[int, int]] = {
+    "title_tap": (640, 360),
+    "retry_default": (640, 455),
+    "popup_close_bottom": (640, 694),
+    "back_top_left": (48, 34),
+    "lobby_battle": (1210, 324),
+    "lobby_guild": (1010, 650),
+    "battle_tab_season": (308, 120),
+    "season_expedition": (640, 360),
+    "guild_war_entry": (640, 360),
+}
+
+# 大厅左上角玩家头像禁点区（严禁在大厅点击左上返回键坐标）
+LOBBY_AVATAR_FORBIDDEN_RECT: tuple[int, int, int, int] = (0, 0, 95, 75)
+
+TARGET_STATE_MAP: dict[str, str] = {
+    "lobby": "LOBBY",
+    "battle": "BATTLE_MENU",
+    "season": "SEASON_LOBBY",
+    "expedition_map": "EXPEDITION_MAP",
+    "guild_war": "GUILD_WAR",
+}
+
+
+class RecoverySafetyError(RuntimeError):
+    """自愈状态机安全红线/硬锁触发异常。"""
+
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.details = details or {}
+
+
+class RecoveryDriverProtocol(Protocol):
+    """自愈驱动协议（生产复用 E7FastDriver，单测可完全离线注入桩）。"""
+
+    def snap(self) -> Any:
+        ...
+
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+        ...
+
+    def swipe(
+        self,
+        start_xy: tuple[int, int],
+        end_xy: tuple[int, int],
+        duration_ms: int = 350,
+        wait_s: float = 0.0,
+        label: str = "",
+    ) -> None:
+        ...
+
+    def keyevent_back(self, wait_s: float = 1.0, label: str = "") -> None:
+        ...
+
+    def ocr_boxes(
+        self,
+        img: Any = None,
+        crop: tuple[int, int, int, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        ...
+
+    def force_stop(self, package: str) -> str:
+        ...
+
+    def launch_app(self, package: str) -> str:
+        ...
+
+    def close(self) -> None:
+        ...
+
+
+def resolve_android_package(package: str = "") -> str:
+    """动态解析游戏包名：入参 > E7_ANDROID_PACKAGE > com.stove.epic7.google，并校验包名合法性。"""
+    pkg = (package or os.environ.get(ENV_ANDROID_PACKAGE, "")).strip() or DEFAULT_ANDROID_PACKAGE
+    if not _ANDROID_PACKAGE_RE.fullmatch(pkg):
+        raise RecoverySafetyError(
+            "INVALID_ANDROID_PACKAGE",
+            f"非法 Android 包名: {pkg!r}",
+            {"package": pkg},
+        )
+    return pkg
+
+
+class LiveRecoveryDriver:
+    """实机恢复驱动：全面复用 e7_fast_driver.py（FastScreenCapture + PersistentAdbShell + FastOcrEngine）。"""
+
+    def __init__(
+        self,
+        *,
+        adb: str = "",
+        serial: str = "",
+        nemu_folder: str = "",
+        nemu_instance_id: int | None = None,
+        backend: str = "",
+        out_dir: str = "",
+        fast_driver: fd.E7FastDriver | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if fast_driver is not None:
+            self.fast = fast_driver
+        else:
+            self.fast = fd.E7FastDriver(
+                adb=adb,
+                serial=serial,
+                nemu_folder=nemu_folder,
+                nemu_instance_id=nemu_instance_id,
+                backend=backend,
+                out_dir=out_dir,
+            )
+        self._sleep_fn = sleep_fn
+
+    def snap(self) -> Any:
+        return self.fast.snap()
+
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+        _ = label
+        self.fast.tap(xy, wait_s=0.0)
+        if wait_s > 0:
+            self._sleep_fn(wait_s)
+
+    def swipe(
+        self,
+        start_xy: tuple[int, int],
+        end_xy: tuple[int, int],
+        duration_ms: int = 350,
+        wait_s: float = 0.0,
+        label: str = "",
+    ) -> None:
+        _ = label
+        self.fast.swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=0.0)
+        if wait_s > 0:
+            self._sleep_fn(wait_s)
+
+    def keyevent_back(self, wait_s: float = 1.0, label: str = "") -> None:
+        _ = label
+        self.fast.exec("input keyevent 4")
+        if wait_s > 0:
+            self._sleep_fn(wait_s)
+
+    def ocr_boxes(
+        self,
+        img: Any = None,
+        crop: tuple[int, int, int, int] | None = None,
+    ) -> list[dict[str, Any]]:
+        frame = self.snap() if img is None else img
+        if frame is None:
+            return []
+        try:
+            w, h = fd.frame_size(frame)
+        except (TypeError, IndexError):
+            w, h = 0, 0
+        if (w, h) != EXPECTED_RESOLUTION:
+            raise RecoverySafetyError(
+                "RESOLUTION_MISMATCH",
+                f"当前截屏分辨率为 {w}x{h}，必须为 {EXPECTED_RESOLUTION[0]}x{EXPECTED_RESOLUTION[1]}，拒绝继续盲点默认坐标",
+                {"width": w, "height": h, "expected": list(EXPECTED_RESOLUTION)},
+            )
+        ox, oy = 0, 0
+        sub = frame
+        if crop is not None:
+            sub = fd.crop_roi(frame, crop)
+            ox, oy = int(crop[0]), int(crop[1])
+        ts = self.fast.ocr._get_ts()
+        raw_res = ts.detect_and_ocr(sub) or []
+        out: list[dict[str, Any]] = []
+        for item in raw_res:
+            pts = getattr(item, "box", None)
+            if pts is None and isinstance(item, dict):
+                pts = item.get("box")
+            text = self.fast.ocr._unwrap_text(item)
+            score_val = getattr(item, "score", None)
+            if score_val is None and isinstance(item, dict):
+                score_val = item.get("score", 1.0)
+            score = round(float(score_val if score_val is not None else 1.0), 3)
+            if pts is not None and len(pts) >= 2:
+                xs = [float(p[0]) for p in pts]
+                ys = [float(p[1]) for p in pts]
+                x1, x2 = int(min(xs) + ox), int(max(xs) + ox)
+                y1, y2 = int(min(ys) + oy), int(max(ys) + oy)
+                cx = int(round((min(xs) + max(xs)) / 2 + ox))
+                cy = int(round((min(ys) + max(ys)) / 2 + oy))
+            else:
+                x1, y1, x2, y2, cx, cy = ox, oy, ox, oy, ox, oy
+            if text:
+                out.append(
+                    {
+                        "text": text,
+                        "score": score,
+                        "cx": cx,
+                        "cy": cy,
+                        "box": [x1, y1, x2, y2],
+                    }
+                )
+        out.sort(key=lambda d: (d["cy"] // 25, d["cx"]))
+        return out
+
+    def force_stop(self, package: str) -> str:
+        pkg = resolve_android_package(package)
+        return self.fast.exec(f"am force-stop {pkg}")
+
+    def launch_app(self, package: str) -> str:
+        pkg = resolve_android_package(package)
+        return self.fast.exec(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+
+    def close(self) -> None:
+        self.fast.close()
+
+
+# ============================================================================
+# 安全守卫与纯函数画面分类器（100% 离线可测）
+# ============================================================================
+
+
+def _normalize_boxes(boxes: Sequence[Any] | None) -> list[dict[str, Any]]:
+    norm: list[dict[str, Any]] = []
+    if not boxes:
+        return norm
+    for item in boxes:
+        if isinstance(item, str):
+            txt = item.strip()
+            if txt:
+                norm.append({"text": txt, "score": 1.0, "cx": None, "cy": None, "box": None})
+            continue
+        if not isinstance(item, dict):
+            continue
+        txt = str(item.get("text", "") or "").strip()
+        if not txt:
+            continue
+        bx = item.get("box")
+        cx = item.get("cx")
+        cy = item.get("cy")
+        if (cx is None or cy is None) and isinstance(bx, (list, tuple)) and len(bx) == 4:
+            try:
+                cx = int(round((float(bx[0]) + float(bx[2])) / 2))
+                cy = int(round((float(bx[1]) + float(bx[3])) / 2))
+            except (TypeError, ValueError):
+                cx, cy = None, None
+        norm.append(
+            {
+                "text": txt,
+                "score": float(item.get("score", 1.0) or 1.0),
+                "cx": int(cx) if cx is not None else None,
+                "cy": int(cy) if cy is not None else None,
+                "box": list(bx) if isinstance(bx, (list, tuple)) and len(bx) == 4 else None,
+            }
+        )
+    return norm
+
+
+def find_strong_commerce_keywords(text: str) -> list[str]:
+    """检测文本是否命中强促销/购买弹窗词或货币价签（无条件压过大厅与骑士团大厅锚点）。"""
+    raw = str(text or "")
+    compact = re.sub(r"\s+", "", raw).lower()
+    hits: list[str] = []
+    for kw in STRONG_COMMERCE_POPUP_KEYWORDS:
+        kw_low = kw.lower()
+        if kw_low in compact and kw not in hits:
+            hits.append(kw)
+    if _CURRENCY_PRICE_RE.search(raw) and "CURRENCY_PRICE" not in hits:
+        hits.append("CURRENCY_PRICE")
+    return hits
+
+
+def find_forbidden_keywords(text: str, *, allow_lobby_secret_shop_anchor: bool = False) -> list[str]:
+    """检测文本是否命中永久硬禁消费关键词（含强促销词、常驻导航商店/召唤词及货币价签）。"""
+    raw = str(text or "")
+    if allow_lobby_secret_shop_anchor:
+        raw = raw.replace("秘密商店", "")
+    compact = re.sub(r"\s+", "", raw).lower()
+    hits: list[str] = []
+    for kw in SKYSTONE_FORBIDDEN_KEYWORDS:
+        kw_low = kw.lower()
+        if kw_low in compact and kw not in hits:
+            hits.append(kw)
+    if _CURRENCY_PRICE_RE.search(raw) and "CURRENCY_PRICE" not in hits:
+        hits.append("CURRENCY_PRICE")
+    return hits
+
+
+def _box_xy(box: dict[str, Any]) -> tuple[int, int] | None:
+    cx = box.get("cx")
+    cy = box.get("cy")
+    if cx is not None and cy is not None:
+        return (int(cx), int(cy))
+    return None
+
+
+def _find_safe_box(
+    boxes: list[dict[str, Any]],
+    keywords: Sequence[str],
+    *,
+    reject_forbidden: bool = True,
+) -> dict[str, Any] | None:
+    for kw in keywords:
+        kw_low = kw.lower()
+        for item in boxes:
+            txt = item["text"]
+            if kw_low in txt.lower():
+                if reject_forbidden and find_forbidden_keywords(txt):
+                    continue
+                return item
+    return None
+
+
+def _box_contains_or_near(box: dict[str, Any], xy: tuple[int, int], pad: int = 24) -> bool:
+    bx = box.get("box")
+    x, y = xy
+    if bx is not None and len(bx) == 4:
+        x1, y1, x2, y2 = bx
+        return (x1 - pad) <= x <= (x2 + pad) and (y1 - pad) <= y <= (y2 + pad)
+    bxy = _box_xy(box)
+    if bxy is not None:
+        return abs(bxy[0] - x) <= pad and abs(bxy[1] - y) <= pad
+    return False
+
+
+def check_tap_safety(
+    boxes: Sequence[Any] | None,
+    xy: tuple[int, int],
+    *,
+    label: str = "",
+    current_state: str = "",
+) -> tuple[bool, list[str]]:
+    """点击前安全门禁：严禁命中消费/商店/天空石/购买按钮，严禁在大厅点击左上头像区。"""
+    norm = _normalize_boxes(boxes)
+    label_hits = find_forbidden_keywords(label)
+    if label_hits:
+        return False, label_hits
+
+    if current_state == "LOBBY":
+        ax1, ay1, ax2, ay2 = LOBBY_AVATAR_FORBIDDEN_RECT
+        if ax1 <= xy[0] <= ax2 and ay1 <= xy[1] <= ay2:
+            return False, ["LOBBY_AVATAR_FORBIDDEN"]
+
+    for item in norm:
+        if _box_contains_or_near(item, xy, pad=22):
+            hits = find_forbidden_keywords(item["text"])
+            if hits:
+                return False, hits
+    return True, []
+
+
+def _extract_network_code(joined_text: str) -> str:
+    m = _NETWORK_CODE_RE.search(joined_text)
+    return m.group(1) if m else ""
+
+
+def _build_snippet(boxes: list[dict[str, Any]], max_chars: int = 240) -> str:
+    joined = " | ".join(b["text"] for b in boxes if b.get("text"))
+    if len(joined) > max_chars:
+        return joined[: max_chars - 3] + "..."
+    return joined
+
+
+def classify_recovery_screen(
+    boxes: Sequence[Any] | None,
+    frame_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """根据当前帧 OCR 框（及可选帧元数据）精准分类 13 种游戏画面与可安全操作坐标。"""
+    norm = _normalize_boxes(boxes)
+    snippet = _build_snippet(norm)
+    joined = " ".join(b["text"] for b in norm)
+    joined_lower = joined.lower()
+    finfo = frame_info or {}
+
+    base: dict[str, Any] = {
+        "state": "UNKNOWN",
+        "confidence": 0.0,
+        "matched_keywords": [],
+        "error_code": "",
+        "retry_xy": None,
+        "close_xy": None,
+        "forbidden_popup": False,
+        "action_hint": "wait",
+        "ocr_snippet": snippet,
+    }
+
+    if not norm:
+        if finfo.get("is_black") or (
+            isinstance(finfo.get("mean_luma"), (int, float)) and float(finfo["mean_luma"]) < 8.0
+        ):
+            base["action_hint"] = "wait_black_screen"
+        return base
+
+    # 1. VERSION_SERVER_ERROR（最高优先级：无法连接版本服 / 网络连接失败）
+    ver_hits = [kw for kw in VERSION_SERVER_KEYWORDS if kw in joined]
+    net_code = _extract_network_code(joined)
+    if ver_hits:
+        retry_box = _find_safe_box(norm, RETRY_BUTTON_KEYWORDS)
+        base.update(
+            {
+                "state": "VERSION_SERVER_ERROR",
+                "confidence": 0.98,
+                "matched_keywords": ver_hits,
+                "error_code": net_code,
+                "retry_xy": _box_xy(retry_box) if retry_box else None,
+                "action_hint": "cold_restart_or_fail_closed",
+            }
+        )
+        return base
+
+    # 2. NETWORK_CODE_ERROR（提取 code : 301 / code: 302 等网络错误码）
+    if net_code:
+        retry_box = _find_safe_box(norm, RETRY_BUTTON_KEYWORDS)
+        base.update(
+            {
+                "state": "NETWORK_CODE_ERROR",
+                "confidence": 0.97,
+                "matched_keywords": [f"code:{net_code}"],
+                "error_code": net_code,
+                "retry_xy": _box_xy(retry_box) if retry_box else DEFAULT_RECOVERY_COORDS["retry_default"],
+                "action_hint": "retry_then_cold_restart",
+            }
+        )
+        return base
+
+    # 3. NETWORK_RETRY_POPUP（普通断线/网络连接异常重试弹窗）
+    retry_hits = [kw for kw in NETWORK_RETRY_KEYWORDS if kw in joined]
+    if retry_hits:
+        retry_box = _find_safe_box(norm, RETRY_BUTTON_KEYWORDS)
+        base.update(
+            {
+                "state": "NETWORK_RETRY_POPUP",
+                "confidence": 0.95,
+                "matched_keywords": retry_hits,
+                "retry_xy": _box_xy(retry_box) if retry_box else DEFAULT_RECOVERY_COORDS["retry_default"],
+                "action_hint": "tap_retry",
+            }
+        )
+        return base
+
+    # 预先评估大厅/骑士团大厅锚点与弹窗/消费信号（强促销与强弹窗判定严格高于 TITLE_SCREEN）
+    lobby_hits = [kw for kw in LOBBY_KEYWORDS if kw in joined]
+    is_lobby_anchored = len(lobby_hits) >= 2 or any(kw in joined for kw in ("圣域", "光辉里程碑"))
+    guild_lobby_hits = [kw for kw in GUILD_LOBBY_KEYWORDS if kw in joined]
+    is_guild_anchored = bool(guild_lobby_hits)
+
+    strong_popup_hits = [kw for kw in STRONG_POPUP_KEYWORDS if kw in joined]
+    soft_popup_hits = [kw for kw in SOFT_POPUP_KEYWORDS if kw in joined]
+    strong_commerce_hits = find_strong_commerce_keywords(joined)
+    commerce_hits = find_forbidden_keywords(joined, allow_lobby_secret_shop_anchor=True)
+
+    # 4. LOGIN_POPUP（优先于 TITLE_SCREEN）：
+    # - 强促销/购买词（含价格正则）与强弹窗词无条件压过大厅与骑士团大厅锚点触发 LOGIN_POPUP；
+    # - 常驻导航词（如大厅「商店」「召唤」、骑士团「成员商店」）在已锚定大厅/骑士团大厅时不触发弹窗。
+    is_popup = (
+        bool(strong_commerce_hits)
+        or bool(strong_popup_hits)
+        or (bool(soft_popup_hits) and not is_lobby_anchored and not is_guild_anchored)
+        or (bool(commerce_hits) and not is_lobby_anchored and not is_guild_anchored)
+    )
+    if is_popup:
+        forbidden_popup = bool(strong_commerce_hits or commerce_hits)
+        close_box = _find_safe_box(norm, SAFE_POPUP_CLOSE_KEYWORDS, reject_forbidden=True)
+        # 仅当非消费/非礼包弹窗时才允许点「确认/领取」；消费弹窗严禁点确认/购买，只能点明确关闭或 keyevent_back
+        if close_box is None and not forbidden_popup:
+            close_box = _find_safe_box(norm, SAFE_NON_COMMERCE_ACK_KEYWORDS, reject_forbidden=True)
+        close_xy = _box_xy(close_box) if close_box else None
+        matched = list(dict.fromkeys(strong_popup_hits + soft_popup_hits + strong_commerce_hits + commerce_hits))
+        base.update(
+            {
+                "state": "LOGIN_POPUP",
+                "confidence": 0.92,
+                "matched_keywords": matched,
+                "close_xy": close_xy,
+                "forbidden_popup": forbidden_popup,
+                "action_hint": "tap_safe_close" if close_xy else "keyevent_back",
+            }
+        )
+        return base
+
+    # 5. TITLE_SCREEN（标题页 / 轻触进入：严禁含消费词的画面落入标题盲点）
+    title_hits = [kw for kw in TITLE_SCREEN_KEYWORDS if kw.lower() in joined_lower]
+    if title_hits and not is_lobby_anchored and not commerce_hits:
+        base.update(
+            {
+                "state": "TITLE_SCREEN",
+                "confidence": 0.94,
+                "matched_keywords": title_hits,
+                "action_hint": "tap_title_center",
+            }
+        )
+        return base
+
+    # 6. EXPEDITION_RECRUIT（远征招募页）
+    recruit_hits = [kw for kw in EXPEDITION_RECRUIT_KEYWORDS if kw in joined]
+    if recruit_hits:
+        base.update(
+            {
+                "state": "EXPEDITION_RECRUIT",
+                "confidence": 0.95,
+                "matched_keywords": recruit_hits,
+                "action_hint": "return_to_expedition_map",
+            }
+        )
+        return base
+
+    # 7. EXPEDITION_SETTLE（远征结算页）
+    settle_hits = [kw for kw in EXPEDITION_SETTLE_KEYWORDS if kw in joined]
+    if settle_hits:
+        base.update(
+            {
+                "state": "EXPEDITION_SETTLE",
+                "confidence": 0.94,
+                "matched_keywords": settle_hits,
+                "action_hint": "return_to_expedition_map",
+            }
+        )
+        return base
+
+    # 8. EXPEDITION_MAP（远征队主地图）
+    exp_map_hits = [kw for kw in EXPEDITION_MAP_KEYWORDS if kw in joined]
+    if exp_map_hits:
+        base.update(
+            {
+                "state": "EXPEDITION_MAP",
+                "confidence": 0.96,
+                "matched_keywords": exp_map_hits,
+                "action_hint": "at_expedition_map",
+            }
+        )
+        return base
+
+    # 9. SEASON_LOBBY（赛季大厅）
+    season_hits = [kw for kw in SEASON_LOBBY_KEYWORDS if kw in joined]
+    if (
+        any(kw in joined for kw in ("暗影商会", "暗影情报商人委托"))
+        or ("远征队" in joined and "降临" in joined)
+        or len(season_hits) >= 2
+    ):
+        base.update(
+            {
+                "state": "SEASON_LOBBY",
+                "confidence": 0.95,
+                "matched_keywords": season_hits,
+                "action_hint": "at_season_lobby",
+            }
+        )
+        return base
+
+    # 10. GUILD_WAR（骑士团团战战场/备战页）
+    gw_hits = [kw for kw in GUILD_WAR_KEYWORDS if kw in joined]
+    if gw_hits:
+        base.update(
+            {
+                "state": "GUILD_WAR",
+                "confidence": 0.95,
+                "matched_keywords": gw_hits,
+                "action_hint": "at_guild_war",
+            }
+        )
+        return base
+
+    # 11. GUILD_LOBBY（骑士团大厅）
+    guild_lobby_hits = [kw for kw in GUILD_LOBBY_KEYWORDS if kw in joined]
+    if guild_lobby_hits and not is_lobby_anchored:
+        base.update(
+            {
+                "state": "GUILD_LOBBY",
+                "confidence": 0.92,
+                "matched_keywords": guild_lobby_hits,
+                "action_hint": "enter_guild_war_or_back",
+            }
+        )
+        return base
+
+    # 12. BATTLE_MENU（战斗菜单）
+    battle_hits = [kw for kw in BATTLE_MENU_KEYWORDS if kw in joined]
+    if len(battle_hits) >= 2 or any(kw in joined for kw in ("讨伐", "深渊")):
+        base.update(
+            {
+                "state": "BATTLE_MENU",
+                "confidence": 0.94,
+                "matched_keywords": battle_hits,
+                "action_hint": "at_battle_menu",
+            }
+        )
+        return base
+
+    # 13. LOBBY（大厅）
+    if is_lobby_anchored or ("秘密商店" in joined):
+        base.update(
+            {
+                "state": "LOBBY",
+                "confidence": 0.95,
+                "matched_keywords": lobby_hits,
+                "action_hint": "at_lobby",
+            }
+        )
+        return base
+
+    return base
+
+
+def format_recovery_markdown(result: dict[str, Any]) -> str:
+    """将恢复执行结果渲染为简洁清晰的 Markdown 审计报告。"""
+    lines: list[str] = [
+        "# Epic Seven Recovery Audit Report",
+        "",
+        f"- Schema Version: `{result.get('schema_version', RECOVERY_SCHEMA_VERSION)}`",
+        f"- Mode: `{result.get('mode', 'dry_run')}` | OK: `{result.get('ok', False)}` | Status: `{result.get('status', '')}`",
+        f"- Target: `{result.get('target', '')}` | Final State: `{result.get('final_state', '')}`",
+        f"- Package: `{result.get('package', '')}` | Error Code: `{result.get('error_code', '') or 'NONE'}`",
+        (
+            f"- Stats: steps={result.get('steps_taken', 0)}, actions={result.get('actions_executed', 0)}, "
+            f"tap_retries={result.get('tap_retries_used', 0)}, cold_restarts={result.get('cold_restarts_used', 0)}, "
+            f"elapsed={result.get('elapsed_s', 0.0):.3f}s"
+        ),
+        "",
+    ]
+    fault_rec = result.get("fault_record")
+    if isinstance(fault_rec, dict) and fault_rec.get("fault_id"):
+        lines.append(
+            f"> 已自动写入故障反馈单：`{fault_rec['fault_id']}` "
+            f"(`{fault_rec.get('error_code', '')}`, count={fault_rec.get('count', 1)})"
+        )
+        lines.append("")
+
+    action_log = result.get("action_log") or []
+    if action_log:
+        lines.extend(
+            [
+                "## 执行轨迹（Action Log）",
+                "",
+                "| Step | Screen State | Action | Detail |",
+                "| ---: | :--- | :--- | :--- |",
+            ]
+        )
+        for entry in action_log:
+            detail = str(entry.get("detail", "")).replace("|", "\\|").replace("\n", " ")
+            lines.append(
+                f"| {entry.get('step', 0)} | `{entry.get('state', '')}` | `{entry.get('action', '')}` | {detail} |"
+            )
+        lines.append("")
+    else:
+        lines.append("> 未执行任何设备动作（0 点击 / 0 重启）。")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# ============================================================================
+# 分级自愈状态机 E7RecoveryRunner
+# ============================================================================
+
+
+class E7RecoveryRunner:
+    """《第七史诗》分级重登/断线/弹窗自愈与目标导航状态机。"""
+
+    def __init__(
+        self,
+        driver: RecoveryDriverProtocol | None = None,
+        *,
+        dry_run: bool = True,
+        max_tap_retries: int = 2,
+        max_cold_restarts: int = 1,
+        max_steps: int = 25,
+        max_unknown_streak: int = 4,
+        boot_unknown_streak: int = 20,
+        record_faults: bool = True,
+        fault_dir: str | None = None,
+        package: str = "",
+        cold_restart_wait_s: float = 2.0,
+        post_launch_wait_s: float = 8.0,
+        step_wait_s: float = 0.8,
+        coord_overrides: dict[str, Sequence[int]] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        if max_tap_retries < 0:
+            raise ValueError("max_tap_retries 不得为负数")
+        if max_cold_restarts < 0:
+            raise ValueError("max_cold_restarts 不得为负数")
+        if max_steps < 1:
+            raise ValueError("max_steps 必须 >= 1")
+        if max_unknown_streak < 1:
+            raise ValueError("max_unknown_streak 必须 >= 1")
+        if boot_unknown_streak < 1:
+            raise ValueError("boot_unknown_streak 必须 >= 1")
+        if post_launch_wait_s < 0:
+            raise ValueError("post_launch_wait_s 不得为负数")
+
+        self.driver = driver
+        self.dry_run = bool(dry_run)
+        self.max_tap_retries = int(max_tap_retries)
+        self.max_cold_restarts = int(max_cold_restarts)
+        self.max_steps = int(max_steps)
+        self.max_unknown_streak = int(max_unknown_streak)
+        self.boot_unknown_streak = int(boot_unknown_streak)
+        self.record_faults = bool(record_faults)
+        self.fault_dir = fault_dir
+        self.package = resolve_android_package(package)
+        self.cold_restart_wait_s = float(cold_restart_wait_s)
+        self.post_launch_wait_s = float(post_launch_wait_s)
+        self.step_wait_s = float(step_wait_s)
+        self.sleep_fn = sleep_fn
+        self.clock_fn = clock_fn
+        self.progress_cb = progress_cb
+
+        self.coords: dict[str, tuple[int, int]] = dict(DEFAULT_RECOVERY_COORDS)
+        if coord_overrides:
+            for k, v in coord_overrides.items():
+                if isinstance(v, (list, tuple)) and len(v) == 2:
+                    self.coords[str(k)] = (int(v[0]), int(v[1]))
+
+    def _emit(self, msg: str) -> None:
+        if self.progress_cb is not None:
+            self.progress_cb(msg)
+
+    def _require_live_driver(self) -> RecoveryDriverProtocol:
+        if self.dry_run:
+            raise RecoverySafetyError("DRY_RUN_VIOLATION", "dry_run 模式下严禁触碰实机驱动")
+        if self.driver is None:
+            raise RecoverySafetyError("DRIVER_NOT_CONFIGURED", "execute 模式必须提供 driver")
+        return self.driver
+
+    def _safe_tap(
+        self,
+        boxes: list[dict[str, Any]],
+        xy: tuple[int, int],
+        *,
+        label: str,
+        current_state: str,
+        wait_s: float | None = None,
+    ) -> None:
+        drv = self._require_live_driver()
+        ok, hits = check_tap_safety(boxes, xy, label=label, current_state=current_state)
+        if not ok:
+            raise RecoverySafetyError(
+                "FORBIDDEN_TAP_BLOCKED",
+                f"安全门禁拦截点击 ({xy[0]}, {xy[1]}) label={label!r}，命中禁词/禁区: {hits}",
+                {"xy": list(xy), "label": label, "state": current_state, "hits": hits},
+            )
+        drv.tap(xy, wait_s=self.step_wait_s if wait_s is None else wait_s, label=label)
+
+    def _safe_back(self, *, label: str, wait_s: float | None = None) -> None:
+        drv = self._require_live_driver()
+        drv.keyevent_back(wait_s=self.step_wait_s if wait_s is None else wait_s, label=label)
+
+    def _perform_cold_restart(self) -> dict[str, str]:
+        drv = self._require_live_driver()
+        stop_out = str(drv.force_stop(self.package) or "")
+        if self.cold_restart_wait_s > 0:
+            self.sleep_fn(self.cold_restart_wait_s)
+        launch_out = str(drv.launch_app(self.package) or "")
+        if self.post_launch_wait_s > 0:
+            self.sleep_fn(self.post_launch_wait_s)
+        return {"force_stop_out": stop_out, "launch_out": launch_out}
+
+    def _record_failure_fault(
+        self,
+        *,
+        error_code: str,
+        message: str,
+        page_state: str,
+        ocr_snippet: str,
+        action_log: list[dict[str, Any]],
+        target: str,
+        severity: str = "P0",
+    ) -> dict[str, Any] | None:
+        if not self.record_faults:
+            return None
+        repro = (
+            f"python e7_recovery.py recover --target {target} --execute "
+            f"--max-tap-retries {self.max_tap_retries} --max-cold-restarts {self.max_cold_restarts}"
+        )
+        return ft.record_fault(
+            script="e7_recovery",
+            error_code=error_code,
+            message=message,
+            page_state=page_state,
+            ocr_snippet=ocr_snippet,
+            tap_log=action_log,
+            repro_cmd=repro,
+            severity=severity,
+            fault_dir=self.fault_dir,
+        )
+
+    def _find_nav_xy(
+        self,
+        boxes: list[dict[str, Any]],
+        keywords: Sequence[str],
+        fallback_key: str,
+    ) -> tuple[int, int]:
+        box = _find_safe_box(boxes, keywords, reject_forbidden=True)
+        if box is not None:
+            bxy = _box_xy(box)
+            if bxy is not None:
+                return bxy
+        return self.coords[fallback_key]
+
+    def _build_dry_run_plan(self, target: str, t0: float) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "schema_version": RECOVERY_SCHEMA_VERSION,
+            "ok": True,
+            "mode": "dry_run",
+            "status": "DRY_RUN_PLAN",
+            "target": target,
+            "target_state": TARGET_STATE_MAP[target],
+            "final_state": "DRY_RUN_NOT_EXECUTED",
+            "error_code": "",
+            "message": "dry-run 演练完成：严格 0 点击、0 am force-stop、0 外部副作用；传 --execute 可启动实机自愈。",
+            "package": self.package,
+            "steps_taken": 0,
+            "actions_executed": 0,
+            "tap_retries_used": 0,
+            "cold_restarts_used": 0,
+            "elapsed_s": round(max(0.0, self.clock_fn() - t0), 4),
+            "action_log": [],
+            "fault_record": None,
+            "safety_policy": {
+                "dry_run_default": True,
+                "zero_side_effects_in_dry_run": True,
+                "max_tap_retries": self.max_tap_retries,
+                "max_cold_restarts": self.max_cold_restarts,
+                "max_steps": self.max_steps,
+                "forbidden_keywords_count": len(SKYSTONE_FORBIDDEN_KEYWORDS),
+                "skystone_and_shop_hard_locked": True,
+                "lobby_avatar_guard_enabled": True,
+                "fail_closed_on_post_restart_network_error": True,
+            },
+            "plan": {
+                "step_1": "识别当前画面状态（13 态分类器）",
+                "step_2": f"普通断线弹窗点击重试（上限 {self.max_tap_retries} 次）",
+                "step_3": f"连续 2 次 code:301/302、重试耗尽或版本服报错时冷重启 {self.package}（上限 {self.max_cold_restarts} 次）",
+                "step_4": "冷重启后仍断线/版本服报错立即 Fail-Closed（NETWORK_UNREACHABLE_AFTER_RESTART）并写 fault_tracker 反馈单",
+                "step_5": f"安全关闭登录公告/签到弹窗（严禁误点商店/礼包/天空石），导航至目标 {target} ({TARGET_STATE_MAP[target]})",
+            },
+        }
+        result["audit_markdown"] = format_recovery_markdown(result)
+        return result
+
+    def _navigate_from_ingame(
+        self,
+        state: str,
+        target: str,
+        boxes: list[dict[str, Any]],
+    ) -> tuple[str, str]:
+        """在已进游戏状态下执行一步导航，返回 (action_name, detail)。"""
+        # 远征结算页 / 招募页先退回远征主地图
+        if state == "EXPEDITION_SETTLE":
+            btn = _find_safe_box(boxes, ("远征队列表", "离开", "返回", "确认", "确定"), reject_forbidden=True)
+            if btn is not None and _box_xy(btn) is not None:
+                xy = _box_xy(btn)
+                assert xy is not None
+                self._safe_tap(boxes, xy, label="expedition_settle_exit", current_state=state)
+                return "tap_settle_exit", f"tap {list(xy)} ({btn['text']})"
+            self._safe_back(label="expedition_settle_back")
+            return "keyevent_back", "from EXPEDITION_SETTLE"
+
+        if state == "EXPEDITION_RECRUIT":
+            btn = _find_safe_box(boxes, ("取消", "关闭", "返回"), reject_forbidden=True)
+            if btn is not None and _box_xy(btn) is not None:
+                xy = _box_xy(btn)
+                assert xy is not None
+                self._safe_tap(boxes, xy, label="expedition_recruit_exit", current_state=state)
+                return "tap_recruit_exit", f"tap {list(xy)} ({btn['text']})"
+            self._safe_back(label="expedition_recruit_back")
+            return "keyevent_back", "from EXPEDITION_RECRUIT"
+
+        if target == "lobby":
+            self._safe_back(label=f"back_to_lobby_from_{state}")
+            return "keyevent_back", f"navigate toward LOBBY from {state}"
+
+        if target == "battle":
+            if state == "LOBBY":
+                xy = self._find_nav_xy(boxes, ("战斗",), "lobby_battle")
+                self._safe_tap(boxes, xy, label="lobby_to_battle", current_state=state)
+                return "tap_battle", f"tap {list(xy)}"
+            self._safe_back(label=f"back_to_battle_from_{state}")
+            return "keyevent_back", f"navigate toward BATTLE_MENU from {state}"
+
+        if target == "season":
+            if state == "LOBBY":
+                xy = self._find_nav_xy(boxes, ("战斗",), "lobby_battle")
+                self._safe_tap(boxes, xy, label="lobby_to_battle", current_state=state)
+                return "tap_battle", f"tap {list(xy)}"
+            if state == "BATTLE_MENU":
+                xy = self._find_nav_xy(boxes, ("赛季",), "battle_tab_season")
+                self._safe_tap(boxes, xy, label="battle_to_season", current_state=state)
+                return "tap_season", f"tap {list(xy)}"
+            self._safe_back(label=f"back_to_season_from_{state}")
+            return "keyevent_back", f"navigate toward SEASON_LOBBY from {state}"
+
+        if target == "expedition_map":
+            if state == "LOBBY":
+                xy = self._find_nav_xy(boxes, ("战斗",), "lobby_battle")
+                self._safe_tap(boxes, xy, label="lobby_to_battle", current_state=state)
+                return "tap_battle", f"tap {list(xy)}"
+            if state == "BATTLE_MENU":
+                xy = self._find_nav_xy(boxes, ("赛季",), "battle_tab_season")
+                self._safe_tap(boxes, xy, label="battle_to_season", current_state=state)
+                return "tap_season", f"tap {list(xy)}"
+            if state == "SEASON_LOBBY":
+                xy = self._find_nav_xy(boxes, ("远征队",), "season_expedition")
+                self._safe_tap(boxes, xy, label="season_to_expedition", current_state=state)
+                return "tap_expedition", f"tap {list(xy)}"
+            self._safe_back(label=f"back_to_expedition_from_{state}")
+            return "keyevent_back", f"navigate toward EXPEDITION_MAP from {state}"
+
+        if target == "guild_war":
+            if state == "LOBBY":
+                xy = self._find_nav_xy(boxes, ("骑士团",), "lobby_guild")
+                self._safe_tap(boxes, xy, label="lobby_to_guild", current_state=state)
+                return "tap_guild", f"tap {list(xy)}"
+            if state == "GUILD_LOBBY":
+                xy = self._find_nav_xy(boxes, ("骑士团团战", "团战"), "guild_war_entry")
+                self._safe_tap(boxes, xy, label="guild_to_war", current_state=state)
+                return "tap_guild_war", f"tap {list(xy)}"
+            self._safe_back(label=f"back_to_guild_war_from_{state}")
+            return "keyevent_back", f"navigate toward GUILD_WAR from {state}"
+
+        raise ValueError(f"未知目标: {target!r}")
+
+    def recover(self, target: str = "lobby") -> dict[str, Any]:
+        """执行分级异常恢复并导航到目标页面。"""
+        clean_target = str(target or "lobby").strip().lower()
+        if clean_target not in VALID_TARGETS:
+            raise ValueError(f"不支持的目标 target={target!r}，必须为 {VALID_TARGETS} 之一")
+
+        t0 = self.clock_fn()
+        if self.dry_run:
+            return self._build_dry_run_plan(clean_target, t0)
+
+        drv = self._require_live_driver()
+        goal_state = TARGET_STATE_MAP[clean_target]
+
+        action_log: list[dict[str, Any]] = []
+        tap_retries_used = 0
+        cold_restarts_used = 0
+        actions_executed = 0
+        consecutive_code_errors = 0
+        restarted_for_network = False
+        in_cold_boot_phase = False
+        unknown_streak = 0
+        popup_streak = 0
+        last_state = "UNKNOWN"
+        last_snippet = ""
+
+        def _finalize(
+            *,
+            ok: bool,
+            status: str,
+            error_code: str,
+            message: str,
+            steps_taken: int,
+            fault_record: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            res: dict[str, Any] = {
+                "schema_version": RECOVERY_SCHEMA_VERSION,
+                "ok": ok,
+                "mode": "execute",
+                "status": status,
+                "target": clean_target,
+                "target_state": goal_state,
+                "final_state": last_state,
+                "error_code": error_code,
+                "message": message,
+                "package": self.package,
+                "steps_taken": steps_taken,
+                "actions_executed": actions_executed,
+                "tap_retries_used": tap_retries_used,
+                "cold_restarts_used": cold_restarts_used,
+                "elapsed_s": round(max(0.0, self.clock_fn() - t0), 4),
+                "action_log": action_log,
+                "fault_record": fault_record,
+                "safety_policy": {
+                    "dry_run_default": True,
+                    "skystone_and_shop_hard_locked": True,
+                    "max_tap_retries": self.max_tap_retries,
+                    "max_cold_restarts": self.max_cold_restarts,
+                    "max_steps": self.max_steps,
+                },
+            }
+            res["audit_markdown"] = format_recovery_markdown(res)
+            return res
+
+        for step in range(1, self.max_steps + 1):
+            frame = drv.snap()
+            raw_boxes = drv.ocr_boxes(frame)
+            norm_boxes = _normalize_boxes(raw_boxes)
+            cls = classify_recovery_screen(norm_boxes)
+            state = cls["state"]
+            last_state = state
+            last_snippet = cls["ocr_snippet"]
+
+            self._emit(f"[recover] step={step}/{self.max_steps} state={state} code={cls['error_code']}")
+
+            if state == goal_state:
+                action_log.append(
+                    {
+                        "step": step,
+                        "state": state,
+                        "action": "reached_target",
+                        "detail": f"已到达目标状态 {goal_state}",
+                    }
+                )
+                return _finalize(
+                    ok=True,
+                    status="RECOVERED",
+                    error_code="",
+                    message=f"成功恢复并到达目标页面 {clean_target} ({goal_state})",
+                    steps_taken=step,
+                )
+
+            # ---- A. 严重网络/版本服错误 ----
+            if state == "VERSION_SERVER_ERROR":
+                in_cold_boot_phase = False
+                unknown_streak = 0
+                popup_streak = 0
+                if cold_restarts_used >= self.max_cold_restarts:
+                    err_code = (
+                        "NETWORK_UNREACHABLE_AFTER_RESTART"
+                        if cold_restarts_used > 0
+                        else "COLD_RESTART_BUDGET_EXHAUSTED"
+                    )
+                    msg = (
+                        f"冷重启后仍无法连接至版本服务器（{cls['ocr_snippet'] or state}），"
+                        "确认为网络/代理节点或官方维护故障，已 Fail-Closed 终止。"
+                    )
+                    action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": err_code})
+                    fault = self._record_failure_fault(
+                        error_code=err_code,
+                        message=msg,
+                        page_state=state,
+                        ocr_snippet=last_snippet,
+                        action_log=action_log,
+                        target=clean_target,
+                        severity="P0",
+                    )
+                    return _finalize(
+                        ok=False,
+                        status="FAILED",
+                        error_code=err_code,
+                        message=msg,
+                        steps_taken=step,
+                        fault_record=fault,
+                    )
+
+                self._perform_cold_restart()
+                cold_restarts_used += 1
+                actions_executed += 1
+                restarted_for_network = True
+                in_cold_boot_phase = True
+                tap_retries_used = 0
+                consecutive_code_errors = 0
+                action_log.append(
+                    {
+                        "step": step,
+                        "state": state,
+                        "action": "cold_restart",
+                        "detail": f"force-stop & launch {self.package} ({cold_restarts_used}/{self.max_cold_restarts})",
+                    }
+                )
+                continue
+
+            # ---- B. code:301 / code:302 网络错误码 ----
+            if state == "NETWORK_CODE_ERROR":
+                in_cold_boot_phase = False
+                unknown_streak = 0
+                popup_streak = 0
+                consecutive_code_errors += 1
+                code_tag = cls.get("error_code") or "unknown"
+
+                if restarted_for_network and cold_restarts_used >= self.max_cold_restarts:
+                    err_code = "NETWORK_UNREACHABLE_AFTER_RESTART"
+                    msg = (
+                        f"冷重启后仍持续返回网络错误 code:{code_tag}，"
+                        "确认为网络/代理节点或官方维护故障，已 Fail-Closed 终止。"
+                    )
+                    action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": f"{err_code} (code:{code_tag})"})
+                    fault = self._record_failure_fault(
+                        error_code=err_code,
+                        message=msg,
+                        page_state=state,
+                        ocr_snippet=last_snippet,
+                        action_log=action_log,
+                        target=clean_target,
+                        severity="P0",
+                    )
+                    return _finalize(
+                        ok=False,
+                        status="FAILED",
+                        error_code=err_code,
+                        message=msg,
+                        steps_taken=step,
+                        fault_record=fault,
+                    )
+
+                need_restart = consecutive_code_errors >= 2 or tap_retries_used >= self.max_tap_retries
+                if need_restart:
+                    if cold_restarts_used < self.max_cold_restarts:
+                        self._perform_cold_restart()
+                        cold_restarts_used += 1
+                        actions_executed += 1
+                        restarted_for_network = True
+                        in_cold_boot_phase = True
+                        tap_retries_used = 0
+                        consecutive_code_errors = 0
+                        action_log.append(
+                            {
+                                "step": step,
+                                "state": state,
+                                "action": "cold_restart",
+                                "detail": f"code:{code_tag} 连续触发冷重启 ({cold_restarts_used}/{self.max_cold_restarts})",
+                            }
+                        )
+                        continue
+                    err_code = (
+                        "NETWORK_UNREACHABLE_AFTER_RESTART"
+                        if cold_restarts_used > 0
+                        else "COLD_RESTART_BUDGET_EXHAUSTED"
+                    )
+                    msg = f"code:{code_tag} 重试与冷重启预算耗尽（max_cold_restarts={self.max_cold_restarts}）"
+                    action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": err_code})
+                    fault = self._record_failure_fault(
+                        error_code=err_code,
+                        message=msg,
+                        page_state=state,
+                        ocr_snippet=last_snippet,
+                        action_log=action_log,
+                        target=clean_target,
+                        severity="P0",
+                    )
+                    return _finalize(
+                        ok=False,
+                        status="FAILED",
+                        error_code=err_code,
+                        message=msg,
+                        steps_taken=step,
+                        fault_record=fault,
+                    )
+
+                # 首次遇 code:301/302 且有 tap 重试额度：尝试 1 次点击重试，若复现立即升级冷重启
+                retry_xy = cls["retry_xy"] or self.coords["retry_default"]
+                self._safe_tap(norm_boxes, retry_xy, label=f"network_code_{code_tag}_retry", current_state=state)
+                tap_retries_used += 1
+                actions_executed += 1
+                action_log.append(
+                    {
+                        "step": step,
+                        "state": state,
+                        "action": "tap_retry",
+                        "detail": f"code:{code_tag} tap {list(retry_xy)} ({tap_retries_used}/{self.max_tap_retries})",
+                    }
+                )
+                continue
+
+            # ---- C. 普通网络断线重试弹窗 ----
+            if state == "NETWORK_RETRY_POPUP":
+                in_cold_boot_phase = False
+                unknown_streak = 0
+                popup_streak = 0
+                consecutive_code_errors = 0
+                if tap_retries_used < self.max_tap_retries:
+                    retry_xy = cls["retry_xy"] or self.coords["retry_default"]
+                    self._safe_tap(norm_boxes, retry_xy, label="network_popup_retry", current_state=state)
+                    tap_retries_used += 1
+                    actions_executed += 1
+                    action_log.append(
+                        {
+                            "step": step,
+                            "state": state,
+                            "action": "tap_retry",
+                            "detail": f"tap {list(retry_xy)} ({tap_retries_used}/{self.max_tap_retries})",
+                        }
+                    )
+                    continue
+
+                if cold_restarts_used < self.max_cold_restarts:
+                    self._perform_cold_restart()
+                    cold_restarts_used += 1
+                    actions_executed += 1
+                    restarted_for_network = True
+                    in_cold_boot_phase = True
+                    tap_retries_used = 0
+                    action_log.append(
+                        {
+                            "step": step,
+                            "state": state,
+                            "action": "cold_restart",
+                            "detail": f"重试耗尽升级冷重启 {self.package} ({cold_restarts_used}/{self.max_cold_restarts})",
+                        }
+                    )
+                    continue
+
+                err_code = (
+                    "NETWORK_UNREACHABLE_AFTER_RESTART"
+                    if restarted_for_network
+                    else "NETWORK_RETRY_EXHAUSTED"
+                )
+                msg = f"网络重试与冷重启均耗尽仍断线（tap_retries={tap_retries_used}, cold_restarts={cold_restarts_used}）"
+                action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": err_code})
+                fault = self._record_failure_fault(
+                    error_code=err_code,
+                    message=msg,
+                    page_state=state,
+                    ocr_snippet=last_snippet,
+                    action_log=action_log,
+                    target=clean_target,
+                    severity="P0",
+                )
+                return _finalize(
+                    ok=False,
+                    status="FAILED",
+                    error_code=err_code,
+                    message=msg,
+                    steps_taken=step,
+                    fault_record=fault,
+                )
+
+            # ---- D. 标题页（轻触进入）----
+            if state == "TITLE_SCREEN":
+                in_cold_boot_phase = False
+                unknown_streak = 0
+                popup_streak = 0
+                consecutive_code_errors = 0
+                xy = self.coords["title_tap"]
+                self._safe_tap(norm_boxes, xy, label="title_screen_enter", current_state=state)
+                actions_executed += 1
+                action_log.append({"step": step, "state": state, "action": "tap_title", "detail": f"tap {list(xy)}"})
+                continue
+
+            # ---- E. 登录公告 / 签到 / 推送弹窗（含商店防误买守卫）----
+            if state == "LOGIN_POPUP":
+                in_cold_boot_phase = False
+                unknown_streak = 0
+                consecutive_code_errors = 0
+                popup_streak += 1
+                close_xy = cls.get("close_xy")
+                forbidden_popup = bool(cls.get("forbidden_popup"))
+
+                # 若存在明确安全关闭坐标且弹窗连续处理次数不高，校验后点击；否则一律走 keyevent_back
+                if close_xy is not None and popup_streak <= 3:
+                    safe_ok, hits = check_tap_safety(norm_boxes, close_xy, label="popup_safe_close", current_state=state)
+                    if safe_ok:
+                        self._safe_tap(norm_boxes, close_xy, label="popup_safe_close", current_state=state)
+                        actions_executed += 1
+                        action_log.append(
+                            {
+                                "step": step,
+                                "state": state,
+                                "action": "tap_popup_close",
+                                "detail": f"safe close at {list(close_xy)} (forbidden_popup={forbidden_popup})",
+                            }
+                        )
+                        continue
+                    action_log.append(
+                        {
+                            "step": step,
+                            "state": state,
+                            "action": "guard_blocked_popup_tap",
+                            "detail": f"blocked {list(close_xy)} hits={hits}, fallback keyevent_back",
+                        }
+                    )
+
+                self._safe_back(label="popup_keyevent_back")
+                actions_executed += 1
+                action_log.append(
+                    {
+                        "step": step,
+                        "state": state,
+                        "action": "keyevent_back",
+                        "detail": f"dismiss popup safely via BACK (forbidden_popup={forbidden_popup})",
+                    }
+                )
+                continue
+
+            # ---- F. 未知页 / 黑屏 / 加载中（冷重启启动阶段采用宽容 boot_unknown_streak）----
+            if state == "UNKNOWN":
+                unknown_streak += 1
+                eff_unknown_limit = self.boot_unknown_streak if in_cold_boot_phase else self.max_unknown_streak
+                if unknown_streak >= eff_unknown_limit:
+                    err_code = "UNKNOWN_SCREEN_TIMEOUT"
+                    msg = (
+                        f"连续 {unknown_streak} 步处于未知/加载/黑屏界面"
+                        f"（上限 {eff_unknown_limit}，boot_phase={in_cold_boot_phase}），已 Fail-Closed 终止。"
+                    )
+                    action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": err_code})
+                    fault = self._record_failure_fault(
+                        error_code=err_code,
+                        message=msg,
+                        page_state=state,
+                        ocr_snippet=last_snippet,
+                        action_log=action_log,
+                        target=clean_target,
+                        severity="P1",
+                    )
+                    return _finalize(
+                        ok=False,
+                        status="FAILED",
+                        error_code=err_code,
+                        message=msg,
+                        steps_taken=step,
+                        fault_record=fault,
+                    )
+                if self.step_wait_s > 0:
+                    self.sleep_fn(self.step_wait_s)
+                action_log.append(
+                    {
+                        "step": step,
+                        "state": state,
+                        "action": "wait_loading",
+                        "detail": f"unknown streak {unknown_streak}/{eff_unknown_limit} (boot_phase={in_cold_boot_phase})",
+                    }
+                )
+                continue
+
+            # ---- G. 已进入游戏内可识别界面：重置断线计数并按目标导航 ----
+            in_cold_boot_phase = False
+            unknown_streak = 0
+            popup_streak = 0
+            consecutive_code_errors = 0
+            restarted_for_network = False
+            tap_retries_used = 0
+
+            act_name, detail = self._navigate_from_ingame(state, clean_target, norm_boxes)
+            actions_executed += 1
+            action_log.append({"step": step, "state": state, "action": act_name, "detail": detail})
+
+        # 超出 max_steps 熔断
+        err_code = "MAX_STEPS_EXCEEDED"
+        msg = f"超过最大恢复步数上限 max_steps={self.max_steps}，最终停留在 {last_state}，未到达 {goal_state}。"
+        action_log.append({"step": self.max_steps, "state": last_state, "action": "fail_closed", "detail": err_code})
+        fault = self._record_failure_fault(
+            error_code=err_code,
+            message=msg,
+            page_state=last_state,
+            ocr_snippet=last_snippet,
+            action_log=action_log,
+            target=clean_target,
+            severity="P1",
+        )
+        return _finalize(
+            ok=False,
+            status="FAILED",
+            error_code=err_code,
+            message=msg,
+            steps_taken=self.max_steps,
+            fault_record=fault,
+        )
+
+
+# ============================================================================
+# CLI 挂钩契约（register_subparser / run_cli / main）
+# ============================================================================
+
+
+def _write_text_file(path: str, content: str) -> None:
+    if not path:
+        return
+    ft._atomic_write_text(path, content)
+
+
+def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
+    """向 e7_cli.py 注册 `recover` 子命令。"""
+    p = subparsers.add_parser(
+        "recover",
+        help="《第七史诗》重登/断线/弹窗分级自愈与目标导航（默认 --dry-run，0 点击 0 重启）",
+    )
+    p.add_argument(
+        "--target",
+        choices=list(VALID_TARGETS),
+        default="lobby",
+        help="恢复后导航目标页面（lobby / battle / season / expedition_map / guild_war，默认 lobby）",
+    )
+    p.add_argument("--dry-run", action="store_true", help="只输出恢复计划与安全声明（默认开启，0 副作用）")
+    p.add_argument("--execute", action="store_true", help="显式开启实机执行模式")
+    p.add_argument("--max-tap-retries", type=int, default=2, help="普通网络重试弹窗最大点击次数（默认 2）")
+    p.add_argument("--max-cold-restarts", type=int, default=1, help="最大冷重启次数硬上限（默认 1）")
+    p.add_argument("--max-steps", type=int, default=25, help="最大状态机步数熔断上限（默认 25）")
+    p.add_argument("--post-launch-wait", type=float, default=8.0, help="冷重启 launch_app 后的启动等待秒数（默认 8.0）")
+    p.add_argument("--boot-unknown-streak", type=int, default=20, help="冷重启启动阶段宽容未知/黑屏步数上限（默认 20）")
+    p.add_argument(
+        "--record-faults",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="失败时是否自动写入 fault_tracker 反馈单（默认开启，可用 --no-record-faults 关闭）",
+    )
+    p.add_argument("--fault-dir", default=None, help="覆盖故障单存储目录（默认 E7_FAULT_DIR）")
+    p.add_argument("--package", default="", help="Android 游戏包名（默认 E7_ANDROID_PACKAGE 或 com.stove.epic7.google）")
+    for flag in ("--adb", "--serial", "--nemu-folder", "--nemu-instance-id", "--out-dir", "--audit-log", "--md-out"):
+        p.add_argument(flag, default="")
+    p.add_argument("--json-out", action="store_true", help="输出标准 JSON 格式审计结果")
+    return p
+
+
+def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
+    """`recover` 子命令统一执行入口（兼容 e7_cli.py 与独立脚本运行）。"""
+    is_execute = bool(getattr(args, "execute", False)) and not bool(getattr(args, "dry_run", False))
+    target = str(getattr(args, "target", "lobby") or "lobby").strip().lower()
+    out_dir = str(getattr(args, "out_dir", "") or "").strip()
+    audit_log = str(getattr(args, "audit_log", "") or "").strip()
+    md_out = str(getattr(args, "md_out", "") or "").strip()
+    json_out = bool(getattr(args, "json_out", False))
+
+    # --dry-run 时默认零落盘：仅 --execute 才由 --out-dir 自动派生审计路径；显式传 --audit-log/--md-out 除外
+    if is_execute and not audit_log and out_dir:
+        ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
+        audit_log = os.path.join(out_dir, f"recovery_audit_{ts_tag}.json")
+
+    owns_driver = False
+    eff_driver = driver
+    try:
+        if eff_driver is None and is_execute:
+            inst_raw = getattr(args, "nemu_instance_id", "")
+            eff_driver = LiveRecoveryDriver(
+                adb=str(getattr(args, "adb", "") or "").strip(),
+                serial=str(getattr(args, "serial", "") or "").strip(),
+                nemu_folder=str(getattr(args, "nemu_folder", "") or "").strip(),
+                nemu_instance_id=int(inst_raw) if str(inst_raw).strip() != "" else None,
+                out_dir=out_dir,
+            )
+            owns_driver = True
+
+        runner = E7RecoveryRunner(
+            eff_driver,
+            dry_run=not is_execute,
+            max_tap_retries=int(getattr(args, "max_tap_retries", 2)),
+            max_cold_restarts=int(getattr(args, "max_cold_restarts", 1)),
+            max_steps=int(getattr(args, "max_steps", 25)),
+            boot_unknown_streak=int(getattr(args, "boot_unknown_streak", 20)),
+            post_launch_wait_s=float(getattr(args, "post_launch_wait", 8.0)),
+            record_faults=bool(getattr(args, "record_faults", True)),
+            fault_dir=getattr(args, "fault_dir", None),
+            package=str(getattr(args, "package", "") or ""),
+            progress_cb=(None if json_out else (lambda msg: print(msg, flush=True))),
+        )
+        res = runner.recover(target=target)
+
+        if audit_log:
+            _write_text_file(audit_log, json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+        if md_out:
+            _write_text_file(md_out, res.get("audit_markdown", ""))
+
+        if json_out:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[recover] mode={res['mode']} target={res['target']} ok={res['ok']} "
+                f"status={res['status']} final={res['final_state']} actions={res['actions_executed']} "
+                f"restarts={res['cold_restarts_used']}"
+            )
+        return 0 if res.get("ok") else 1
+    except (RecoverySafetyError, ValueError, TypeError, OSError) as exc:
+        err = {
+            "schema_version": RECOVERY_SCHEMA_VERSION,
+            "mode": "execute" if is_execute else "dry_run",
+            "target": target,
+            "ok": False,
+            "status": "ERROR",
+            "error_code": getattr(exc, "code", "INVALID_CONFIG"),
+            "error": str(exc),
+        }
+        if audit_log:
+            _write_text_file(audit_log, json.dumps(err, ensure_ascii=False, indent=2) + "\n")
+        if json_out:
+            print(json.dumps(err, ensure_ascii=False, indent=2))
+        else:
+            print(f"[recover] 中止: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if owns_driver and eff_driver is not None:
+            eff_driver.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="《第七史诗》重登/异常自愈状态机 CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    register_subparser(sub)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv or (raw_argv[0] != "recover" and raw_argv[0] not in ("-h", "--help")):
+        raw_argv = ["recover", *raw_argv]
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+    return run_cli(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
