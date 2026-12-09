@@ -454,6 +454,128 @@ class TestBlessingExecutionAndSafety(unittest.TestCase):
             self.assertFalse(p2["ok"])
             self.assertEqual(p2["code"], "BLESSING_VALIDATION_FAILED")
 
+    def test_p1_1_fribbels_herodata_all_12_zodiac_keys(self) -> None:
+        expected_map = {
+            "ram": "aries",
+            "bull": "taurus",
+            "twins": "gemini",
+            "crab": "cancer",
+            "lion": "leo",
+            "maiden": "virgo",
+            "scales": "libra",
+            "scorpion": "scorpio",
+            "archer": "sagittarius",
+            "goat": "capricorn",
+            "waterbearer": "aquarius",
+            "fish": "pisces",
+        }
+        for fribbels_key, canon in expected_map.items():
+            self.assertEqual(br.normalize_zodiac(fribbels_key), canon)
+
+        plan = {
+            "check_12_passed": True,
+            "check_15_passed": True,
+            "constellations": [
+                {
+                    "name": "白羊座",
+                    "zodiac": "ram",
+                    "slots": [
+                        {
+                            "slot_no": 1,
+                            "hero": "HeroRam",
+                            "required_attribute": "fire",
+                            "required_role": "knight",
+                            "multiplier": 2,
+                            "expected_es": 420,
+                        },
+                        {
+                            "slot_no": 2,
+                            "hero": "HeroRam2",
+                            "required_attribute": "ice",
+                            "required_role": "mage",
+                            "multiplier": 1,
+                            "expected_es": 400,
+                        },
+                    ],
+                },
+                {
+                    "name": "双鱼座",
+                    "zodiac": "fish",
+                    "slots": [
+                        {
+                            "slot_no": 1,
+                            "hero": "HeroFish",
+                            "required_attribute": "dark",
+                            "required_role": "assassin",
+                            "multiplier": 2,
+                            "expected_es": 410,
+                        }
+                    ],
+                },
+            ],
+        }
+        hd = {
+            "HeroRam": {"attribute": "fire", "role": "knight", "zodiac": "ram"},
+            "HeroRam2": {"attribute": "ice", "role": "mage", "zodiac": "ram"},
+            "HeroFish": {"attribute": "dark", "role": "assassin", "zodiac": "fish"},
+        }
+        validated = br.validate_blessing_plan(plan, herodata=hd, require_herodata=True)
+        self.assertEqual(validated["constellations"][0]["zodiac"], "aries")
+        self.assertEqual(validated["constellations"][1]["zodiac"], "pisces")
+
+    def test_p2_3_preserve_tab_index_and_flat_slots_skip_universal(self) -> None:
+        # 1) 跳过第 2 座（index=1）时，第 3 座（tab_index=2）必须点击第 3 个星座页签而非第 2 个
+        plan_skip = {
+            "check_12_passed": True,
+            "check_15_passed": True,
+            "constellations": [
+                {
+                    "name": "Aries",
+                    "slots": [{"slot_no": 1, "hero": "Zio", "hero_zh": "智武", "required_attribute": "dark", "required_role": "mage", "multiplier": 2, "expected_es": 400}],
+                },
+                {
+                    "name": "Taurus",
+                    "skip": True,
+                    "slots": [{"slot_no": 1, "hero": "SkippedHero", "multiplier": 1, "expected_es": 300}],
+                },
+                {
+                    "name": "Gemini",
+                    "slots": [{"slot_no": 1, "hero": "Belian", "hero_zh": "伯里安", "required_attribute": "light", "required_role": "knight", "multiplier": 2, "expected_es": 400}],
+                },
+            ],
+        }
+        hd = {
+            "Zio": {"attribute": "dark", "role": "mage", "zodiac": "ram"},
+            "Belian": {"attribute": "light", "role": "knight", "zodiac": "twins"},
+        }
+        tab0 = br.BLESSING_RUNNER_COORDS["constellation_tabs"][0]
+        tab1 = br.BLESSING_RUNNER_COORDS["constellation_tabs"][1]
+        tab2 = br.BLESSING_RUNNER_COORDS["constellation_tabs"][2]
+        driver = _FakeBlessingDriver(
+            score_by_tab={tab0: "祝福等级 2 总分 1,680", tab2: "祝福等级 2 总分 1,700"},
+            hero_row_texts=["智武 Lv60", "伯里安 Lv60"],
+        )
+        res = br.run_blessing_assignment(plan_source=plan_skip, herodata=hd, driver=driver, dry_run=False)
+        self.assertTrue(res["ok"])
+        self.assertIn(tab0, driver.taps)
+        self.assertNotIn(tab1, driver.taps)
+        self.assertIn(tab2, driver.taps)
+
+        # 2) 平铺 slots 结构支持 skip_universal=True 且保留后续星座原始 tab_index
+        flat_plan = {
+            "skip_universal": True,
+            "check_12_passed": True,
+            "check_15_passed": True,
+            "slots": [
+                {"constellation": "Aries", "slot_no": 1, "hero": "Zio", "required_attribute": "dark", "required_role": "mage", "multiplier": 2, "expected_es": 400},
+                {"constellation": "通用星座", "slot_no": 1, "hero": "UnivHero", "multiplier": 1, "expected_es": 350},
+                {"constellation": "Gemini", "slot_no": 1, "hero": "Belian", "required_attribute": "light", "required_role": "knight", "multiplier": 2, "expected_es": 400},
+            ],
+        }
+        norm_flat = br.normalize_blessing_plan(flat_plan)
+        self.assertEqual([c["name"] for c in norm_flat["constellations"]], ["Aries", "Gemini"])
+        self.assertEqual([c["tab_index"] for c in norm_flat["constellations"]], [0, 2])
+
 
 if __name__ == "__main__":
     unittest.main()

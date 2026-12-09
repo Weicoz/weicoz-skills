@@ -1014,8 +1014,8 @@ def run_daily_with_recovery(
         rec_ok = (
             rec_st.get("state") == "succeeded"
             and not rec_timed_out
-            and rec_parsed.get("recovered", True) is True
-            and str(rec_parsed.get("big_month_card") or "ok") in ("ok", "recovered")
+            and rec_parsed.get("recovered") is True
+            and str(rec_parsed.get("big_month_card") or "") in ("ok", "recovered")
         )
         if rec_ok:
             summary["claim"] = "ok"

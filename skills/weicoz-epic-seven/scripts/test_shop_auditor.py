@@ -249,6 +249,7 @@ class TestConfirmedPurchaseSafetyGates(unittest.TestCase):
     def test_skystone_popup_detection_cancels_and_aborts(self) -> None:
         driver = _FakeShopDriver(
             balance=600,
+            card_texts=["魔罗戈拉\n1/1\n200 暗影硬币"],
             popup_text="确认购买 魔罗戈拉 消耗 200 天空石",
         )
         with self.assertRaises(sa.ShopSafetyError) as ctx:
@@ -277,6 +278,7 @@ class TestConfirmedPurchaseSafetyGates(unittest.TestCase):
     def test_popup_forbidden_keyword_triggers_cancel(self) -> None:
         driver = _FakeShopDriver(
             balance=600,
+            card_texts=["魔罗戈拉\n1/1\n200 暗影硬币"],
             popup_text="确认重置 魔罗戈拉 200",
         )
         with self.assertRaises(sa.ShopSafetyError) as ctx:
@@ -387,6 +389,113 @@ class TestConfirmedPurchaseSafetyGates(unittest.TestCase):
             p2 = json.loads(buf2.getvalue())
             self.assertFalse(p2["ok"])
             self.assertEqual(p2["code"], "APPROVAL_REQUIRED")
+
+    def test_p1_3_multipage_scan_resets_scroll_and_purchase_navigates_and_verifies_slot(self) -> None:
+        class _MultiPageShopDriver:
+            def __init__(self) -> None:
+                self.balance = 1000
+                self.page = 0
+                self.pages: list[list[str]] = [
+                    ["魔罗戈拉\n1/1\n200 暗影硬币", "银河书签\n1/1\n180 暗影硬币"],
+                    ["传说强化石\n2/2\n100 暗影硬币", "企鹅\n3/3\n50 暗影硬币"],
+                    ["上级变换石选择箱\n1/1\n250 暗影硬币", "催化剂选择箱\n1/1\n120 暗影硬币"],
+                ]
+                self.taps: list[tuple[int, int]] = []
+                self.swipes: list[tuple[tuple[int, int], tuple[int, int]]] = []
+                self._active_slot = 0
+                self._qty = 1
+
+            def snap(self) -> Any:
+                return [[(0, 0, 0)]]
+
+            def swipe(
+                self,
+                start_xy: tuple[int, int],
+                end_xy: tuple[int, int],
+                duration_ms: int = 300,
+                wait_s: float = 0.25,
+            ) -> None:
+                s = (int(start_xy[0]), int(start_xy[1]))
+                e = (int(end_xy[0]), int(end_xy[1]))
+                self.swipes.append((s, e))
+                if s[1] > e[1]:
+                    self.page = min(len(self.pages) - 1, self.page + 1)
+                elif s[1] < e[1]:
+                    self.page = max(0, self.page - 1)
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08) -> None:
+                pt = (int(xy[0]), int(xy[1]))
+                self.taps.append(pt)
+                if pt[0] == sa.SHOP_COORDS["card_buy_btn_x"]:
+                    self._active_slot = sa.SHOP_COORDS["card_buy_btn_ys"].index(pt[1])
+                    self._qty = 1
+                elif pt == sa.SHOP_COORDS["popup_qty_plus_tap"]:
+                    self._qty += 1
+                elif pt == sa.SHOP_COORDS["popup_confirm_tap"]:
+                    raw = self.pages[self.page][self._active_slot]
+                    rec = sa.parse_shop_card_ocr(raw, default_currency="暗影硬币")
+                    cost = int(rec["unit_price"]) * self._qty
+                    self.balance -= cost
+                    new_rem = int(rec["remaining"]) - self._qty
+                    sold = "\n已售罄" if new_rem == 0 else ""
+                    self.pages[self.page][self._active_slot] = (
+                        f"{rec['name']}\n{new_rem}/{rec['limit_max']}{sold}\n{rec['unit_price']} 暗影硬币"
+                    )
+
+            def ocr_line(self, box: tuple[int, int, int, int] | None = None, img: Any = None) -> str:
+                if box == sa.SHOP_COORDS["balance_roi"]:
+                    return f"{self.balance:,}"
+                return ""
+
+            def ocr_full(self, box: tuple[int, int, int, int] | None = None, scale: int = 1, img: Any = None) -> str:
+                if box == sa.SHOP_COORDS["popup_panel_roi"]:
+                    raw = self.pages[self.page][self._active_slot]
+                    rec = sa.parse_shop_card_ocr(raw, default_currency="暗影硬币")
+                    total = int(rec["unit_price"]) * self._qty
+                    return f"确认购买 {rec['name']} 消耗 {total} 暗影硬币"
+                if box in sa.SHOP_COORDS["card_rois"]:
+                    idx = sa.SHOP_COORDS["card_rois"].index(box)
+                    cur = self.pages[self.page]
+                    return cur[idx] if idx < len(cur) else ""
+                return ""
+
+        drv = _MultiPageShopDriver()
+        scan = sa.scan_shop_inventory(shop_type="shadow_merchant", driver=drv, dry_run=False, max_pages=3)
+        self.assertEqual(scan["pages_scanned"], 3)
+        # 扫描完成后必须滚回第 0 页顶部
+        self.assertEqual(drv.page, 0)
+        self.assertEqual(len(scan["items"]), 6)
+
+        # 跨页乱序购买：先买第 2 页槽 0，再回买第 1 页槽 0（需滚回顶再翻至第 1 页）
+        res = sa.execute_approved_purchases(
+            driver=drv,
+            scan_result=scan,
+            approved_items=[
+                {"name": "上级变换石选择箱", "quantity": 1, "expected_unit_price": 250},
+                {"name": "传说强化石", "quantity": 1, "expected_unit_price": 100},
+            ],
+            dry_run=False,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["final_balance"], 650)
+        self.assertEqual([x["name"] for x in res["executed_purchases"]], ["上级变换石选择箱", "传说强化石"])
+        self.assertTrue(all(x["readback_verified"] for x in res["executed_purchases"]))
+
+        # 卡片品名错位时必须在点击购买前直接 Fail-Closed 拦截（0 点击）
+        bad_drv = _FakeShopDriver(
+            balance=600,
+            card_texts=["企鹅\n3/3\n50 暗影硬币"],
+            popup_text="确认购买 魔罗戈拉 200 暗影硬币",
+        )
+        with self.assertRaises(sa.ShopSafetyError) as ctx:
+            sa.execute_approved_purchases(
+                driver=bad_drv,
+                scan_result=self._base_scan(),
+                approved_items=[{"name": "魔罗戈拉", "quantity": 1, "expected_unit_price": 200}],
+                dry_run=False,
+            )
+        self.assertEqual(ctx.exception.code, "CARD_SLOT_MISMATCH")
+        self.assertEqual(len(bad_drv.taps), 0)
 
 
 if __name__ == "__main__":

@@ -655,6 +655,24 @@ class TestLockRunner(unittest.TestCase):
             self.assertEqual(rc2, 2)
             self.assertIn("UNLOCK_CONFIRM_REQUIRED", err_buf.getvalue())
 
+    def test_19_p2_1_adb_lock_driver_uses_discover_adb_and_nemu(self) -> None:
+        from unittest.mock import patch
+
+        fake_disc = {
+            "adb_path": "/mock/mumu/adb",
+            "nemu_folder": "/mock/mumu",
+            "nemu_dll": "",
+            "serial": "127.0.0.1:16384",
+            "aes_config_json": "",
+            "sources": {"adb_path": "aes_config", "nemu_folder": "aes_config", "serial": "aes_config"},
+        }
+        with patch.object(lr.fd, "discover_adb_and_nemu", return_value=fake_disc) as mock_disc:
+            drv = lr.AdbLockDriver(capturer=object(), shell=object(), ocr_engine=object())
+        mock_disc.assert_called_once_with(adb_path="", nemu_folder="", serial="")
+        self.assertEqual(drv.adb, "/mock/mumu/adb")
+        self.assertEqual(drv.serial, "127.0.0.1:16384")
+        self.assertEqual(drv.nemu_folder, "/mock/mumu")
+
 
 if __name__ == "__main__":
     unittest.main()

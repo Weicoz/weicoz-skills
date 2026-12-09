@@ -178,49 +178,11 @@ _ROLE_ALIASES: dict[str, str] = {
     "": "any",
 }
 
+# 复用 screen_inspector._ZODIAC_ALIASES（含 Fribbels herodata.json 12 个星座键：
+# ram/bull/twins/crab/lion/maiden/scales/scorpion/archer/goat/waterbearer/fish）并补齐通用星座别名
 _ZODIAC_ALIASES: dict[str, str] = {
-    "aries": "aries",
-    "白羊": "aries",
-    "白羊座": "aries",
-    "牡羊": "aries",
-    "牡羊座": "aries",
-    "taurus": "taurus",
-    "金牛": "taurus",
-    "金牛座": "taurus",
-    "gemini": "gemini",
-    "双子": "gemini",
-    "双子座": "gemini",
-    "cancer": "cancer",
-    "巨蟹": "cancer",
-    "巨蟹座": "cancer",
-    "leo": "leo",
-    "狮子": "leo",
-    "狮子座": "leo",
-    "virgo": "virgo",
-    "处女": "virgo",
-    "处女座": "virgo",
-    "libra": "libra",
-    "天秤": "libra",
-    "天秤座": "libra",
-    "scorpio": "scorpio",
-    "天蝎": "scorpio",
-    "天蝎座": "scorpio",
-    "sagittarius": "sagittarius",
-    "射手": "sagittarius",
-    "射手座": "sagittarius",
-    "人马": "sagittarius",
-    "人马座": "sagittarius",
-    "capricorn": "capricorn",
-    "摩羯": "capricorn",
-    "摩羯座": "capricorn",
+    **si._ZODIAC_ALIASES,
     "魔羯": "capricorn",
-    "魔羯座": "capricorn",
-    "aquarius": "aquarius",
-    "水瓶": "aquarius",
-    "水瓶座": "aquarius",
-    "pisces": "pisces",
-    "双鱼": "pisces",
-    "双鱼座": "pisces",
     "universal": "any",
     "通用": "any",
     "通用星座": "any",
@@ -412,10 +374,15 @@ def normalize_blessing_plan(plan_source: str | Mapping[str, Any]) -> dict[str, A
         for c_idx, c in enumerate(raw["constellations"]):
             if not isinstance(c, Mapping):
                 continue
-            if c.get("skip") or (skip_universal and c.get("is_universal")):
-                continue
             cname = str(c.get("name") or c.get("constellation") or f"Constellation_{c_idx + 1}").strip()
             is_univ = bool(c.get("is_universal") or c.get("universal") or normalize_zodiac(cname) == "any")
+            if c.get("skip") or (skip_universal and is_univ):
+                continue
+            raw_tab = c.get("tab_index", c_idx)
+            try:
+                tab_index = int(raw_tab)
+            except (TypeError, ValueError):
+                tab_index = c_idx
             czodiac = "any" if is_univ else normalize_zodiac(c.get("zodiac") or c.get("required_zodiac") or cname)
             g_attr = normalize_attribute(c.get("required_attribute") or c.get("attribute") or "")
             g_role = normalize_role(c.get("required_role") or c.get("role") or "")
@@ -466,6 +433,7 @@ def normalize_blessing_plan(plan_source: str | Mapping[str, Any]) -> dict[str, A
             constellations_out.append(
                 {
                     "index": len(constellations_out),
+                    "tab_index": tab_index,
                     "name": cname,
                     "zodiac": czodiac,
                     "is_universal": is_univ,
@@ -485,10 +453,22 @@ def normalize_blessing_plan(plan_source: str | Mapping[str, Any]) -> dict[str, A
                 order.append(cname)
             grouped[cname].append(dict(s))
         for c_idx, cname in enumerate(order):
-            is_univ = normalize_zodiac(cname) == "any"
+            group_slots = grouped[cname]
+            is_univ = bool(
+                any(s.get("is_universal") or s.get("universal") for s in group_slots)
+                or normalize_zodiac(cname) == "any"
+            )
+            if skip_universal and is_univ:
+                continue
+            raw_tab = next((s.get("tab_index") for s in group_slots if s.get("tab_index") is not None), c_idx)
+            try:
+                tab_index = int(raw_tab)
+            except (TypeError, ValueError):
+                tab_index = c_idx
             czodiac = "any" if is_univ else normalize_zodiac(cname)
+            out_idx = len(constellations_out)
             norm_slots = []
-            for s_idx, s in enumerate(grouped[cname]):
+            for s_idx, s in enumerate(group_slots):
                 mult_raw = s.get("multiplier", s.get("score_multiplier", 1.0))
                 try:
                     mult = float(mult_raw)
@@ -499,7 +479,7 @@ def normalize_blessing_plan(plan_source: str | Mapping[str, Any]) -> dict[str, A
                 norm_slots.append(
                     {
                         "constellation": cname,
-                        "constellation_index": c_idx,
+                        "constellation_index": out_idx,
                         "slot_no": int(s.get("slot_no", s_idx + 1) or (s_idx + 1)),
                         "slot_index": s_idx,
                         "hero": str(s.get("hero") or s.get("target_hero") or s.get("name") or "").strip(),
@@ -518,7 +498,8 @@ def normalize_blessing_plan(plan_source: str | Mapping[str, Any]) -> dict[str, A
                 )
             constellations_out.append(
                 {
-                    "index": c_idx,
+                    "index": out_idx,
+                    "tab_index": tab_index,
                     "name": cname,
                     "zodiac": czodiac,
                     "is_universal": is_univ,
@@ -1060,7 +1041,7 @@ def run_blessing_assignment(
 
     try:
         for c in validated["constellations"]:
-            c_idx = int(c["index"])
+            c_idx = int(c.get("tab_index", c["index"]))
             cname = c["name"]
             tabs = cfg["constellation_tabs"]
             tab_xy = tabs[min(c_idx, len(tabs) - 1)]

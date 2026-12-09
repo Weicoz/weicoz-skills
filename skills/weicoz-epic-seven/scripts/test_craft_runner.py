@@ -90,6 +90,7 @@ class FakeCraftDriver:
         forge_cards: list[str] | None = None,
         gem_texts: list[str] | None = None,
         conversion_preview: str = "穿透套装 鞋子 速度 传说 70/70 品质 100%",
+        conversion_confirm_popup: str = "确认装备炼制\n确定",
         conversion_results: list[str] | None = None,
         lock_crop_before: Any = None,
         lock_crop_after: Any = None,
@@ -109,6 +110,7 @@ class FakeCraftDriver:
         self._gem_texts = list(gem_texts if gem_texts is not None else ["6 / 1"])
         self._gem_idx = 0
         self.conversion_preview = conversion_preview
+        self.conversion_confirm_popup = conversion_confirm_popup
         self._conv_results = list(conversion_results or [GOOD_CONVERSION_SPEED_BOOTS])
         self._conv_res_idx = 0
         self._lock_before = lock_crop_before if lock_crop_before is not None else _make_bgr_crop(UNLOCKED_PX)
@@ -159,6 +161,9 @@ class FakeCraftDriver:
 
     def read_conversion_preview_text(self) -> str:
         return self.conversion_preview
+
+    def read_conversion_confirm_popup_text(self) -> str:
+        return self.conversion_confirm_popup
 
     def read_conversion_result_text(self) -> str:
         idx = min(self._conv_res_idx, len(self._conv_results) - 1)
@@ -615,6 +620,76 @@ class TestCraftRunner(unittest.TestCase):
             with redirect_stderr(err):
                 rc3 = cr.run_craft_cli(args_bad)
             self.assertEqual(rc3, 2)
+
+    def test_22_p0_1_conversion_gold_ocr_none_fails_closed(self) -> None:
+        drv = FakeCraftDriver(
+            gem_texts=["6 / 1"],
+            gold_texts=["无法识别"],
+            conversion_preview="穿透套装 鞋子 速度 传说 70/70 品质 100%",
+        )
+        sm = cr.CraftStateMachine(
+            mode="conversion",
+            driver=drv,
+            dry_run=False,
+            set_name="PenetrationSet",
+            slot="boots",
+            main_stat="Speed",
+            min_gold_reserve=50_000_000,
+        )
+        with self.assertRaises(cr.CraftSafetyError) as ctx:
+            sm.run()
+        self.assertEqual(ctx.exception.code, "RESOURCE_READ_FAILED")
+        self.assertEqual(len(drv.taps), 0)
+
+    def test_23_p0_1_conversion_confirm_popup_forbidden_and_missing_keyword_aborts(self) -> None:
+        for bad_popup in (
+            "确认 出售 装备 100,000",
+            "消耗 200 天空石 确认",
+            "萃取 选中装备",
+            "删除 确认",
+            "",
+            "未知异常弹窗内容",
+        ):
+            drv = FakeCraftDriver(
+                gem_texts=["6 / 1"],
+                gold_texts=["90,000,000"],
+                conversion_preview="穿透套装 鞋子 速度 传说 70/70 品质 100%",
+                conversion_confirm_popup=bad_popup,
+            )
+            sm = cr.CraftStateMachine(
+                mode="conversion",
+                driver=drv,
+                dry_run=False,
+                set_name="PenetrationSet",
+                slot="boots",
+                main_stat="Speed",
+            )
+            with self.assertRaises(cr.CraftSafetyError) as ctx:
+                sm.run()
+            self.assertEqual(ctx.exception.code, "CONVERSION_CONFIRM_POPUP_FAILED")
+            self.assertIn((cr.CONVERSION_COORDS["cancel_btn"], "conversion_popup_cancel:1"), drv.taps)
+            self.assertEqual(
+                len([t for t in drv.taps if t[0] == cr.CONVERSION_COORDS["confirm_btn"]]),
+                0,
+            )
+
+    def test_24_p2_1_adb_craft_driver_uses_discover_adb_and_nemu(self) -> None:
+        from unittest.mock import patch
+
+        fake_disc = {
+            "adb_path": "/mock/mumu/adb",
+            "nemu_folder": "/mock/mumu",
+            "nemu_dll": "",
+            "serial": "127.0.0.1:16384",
+            "aes_config_json": "",
+            "sources": {"adb_path": "aes_config", "nemu_folder": "aes_config", "serial": "aes_config"},
+        }
+        with patch.object(cr.fd, "discover_adb_and_nemu", return_value=fake_disc) as mock_disc:
+            drv = cr.AdbCraftDriver(capturer=object(), shell=object(), ocr_engine=object())
+        mock_disc.assert_called_once_with(adb_path="", nemu_folder="", serial="")
+        self.assertEqual(drv.adb, "/mock/mumu/adb")
+        self.assertEqual(drv.serial, "127.0.0.1:16384")
+        self.assertEqual(drv.nemu_folder, "/mock/mumu")
 
 
 if __name__ == "__main__":

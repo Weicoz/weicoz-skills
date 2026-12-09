@@ -57,6 +57,7 @@ FORGE_PAGE_GUARD_KEYWORDS: tuple[str, ...] = ("钢铁工坊", "制作装备")
 CONVERSION_PAGE_GUARD_TOWER: str = "炼金术师之塔"
 CONVERSION_PAGE_GUARD_TITLES: tuple[str, ...] = ("装备炼制", "炼制装备")
 FORBIDDEN_KEYWORDS: tuple[str, ...] = ("出售", "萃取", "删除", "天空石")
+CONVERSION_CONFIRM_KEYWORDS: tuple[str, ...] = ("装备炼制", "炼制装备", "炼制", "制作", "确认", "确定")
 EPIC_GRADE_KEYWORDS: tuple[str, ...] = ("传说", "Epic")
 LOWER_GRADE_KEYWORDS: tuple[str, ...] = ("英雄", "稀有", "高级", "一般", "Heroic", "Rare")
 
@@ -167,6 +168,7 @@ CONVERSION_COORDS: dict[str, Any] = {
     "gold_roi": (680, 10, 960, 52),
     "gem_roi": (740, 520, 1060, 590),
     "preview_roi": (220, 110, 1060, 620),
+    "confirm_popup_roi": (340, 180, 940, 640),
     "craft_btn": (1110, 655),
     "confirm_btn": (795, 610),
     "cancel_btn": (485, 610),
@@ -530,6 +532,32 @@ def verify_conversion_preview(
     }
 
 
+def verify_conversion_confirm_popup(ocr_text: str) -> dict[str, Any]:
+    """炼金塔点击制作后的二次确认弹窗全量校验：严禁禁词且必须含确认关键字（Fail-Closed）。"""
+    raw = str(ocr_text or "").strip()
+    compact = _compact(raw)
+    reasons: list[str] = []
+    if not compact:
+        reasons.append("确认弹窗 OCR 为空")
+    forbidden_hits = [kw for kw in FORBIDDEN_KEYWORDS if kw in compact]
+    ok_no_forbidden = len(forbidden_hits) == 0
+    if not ok_no_forbidden:
+        reasons.append(f"确认弹窗检出危险禁词: {forbidden_hits}")
+    confirm_hits = [kw for kw in CONVERSION_CONFIRM_KEYWORDS if kw in compact]
+    ok_confirm_kw = len(confirm_hits) > 0
+    if compact and not ok_confirm_kw:
+        reasons.append(f"确认弹窗缺少预期确认关键字（需含其一: {CONVERSION_CONFIRM_KEYWORDS}）")
+    return {
+        "ok": bool(compact and ok_no_forbidden and ok_confirm_kw),
+        "ok_no_forbidden": ok_no_forbidden,
+        "ok_confirm_keyword": ok_confirm_kw,
+        "forbidden_hits": forbidden_hits,
+        "confirm_hits": confirm_hits,
+        "reasons": reasons,
+        "raw_text": raw,
+    }
+
+
 def _resolve_parsed_stat(ui_name: str, has_pct: bool) -> str:
     if ui_name == "攻击力":
         return "AttackPercent" if has_pct else "Attack"
@@ -754,6 +782,7 @@ class CraftDriver(Protocol):
     def read_lock_icon_crop(self, mode: str) -> Any: ...
     def read_conversion_gem_text(self) -> str: ...
     def read_conversion_preview_text(self) -> str: ...
+    def read_conversion_confirm_popup_text(self) -> str: ...
     def read_conversion_result_text(self) -> str: ...
 
 
@@ -772,9 +801,10 @@ class AdbCraftDriver:
         shell: fd.PersistentAdbShell | None = None,
         ocr_engine: fd.FastOcrEngine | None = None,
     ) -> None:
-        self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
-        self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
-        self.nemu_folder = fd.resolve_nemu_folder(nemu_folder, self.adb)
+        disc = fd.discover_adb_and_nemu(adb_path=adb, nemu_folder=nemu_folder, serial=serial)
+        self.adb = str(disc["adb_path"] or "adb")
+        self.serial = str(disc["serial"] or "")
+        self.nemu_folder = str(disc["nemu_folder"] or "") or fd.resolve_nemu_folder(nemu_folder, self.adb)
         self.nemu_instance_id = nemu_instance_id
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self.capturer = capturer or fd.FastScreenCapture(
@@ -844,6 +874,9 @@ class AdbCraftDriver:
 
     def read_conversion_preview_text(self) -> str:
         return self.ocr.ocr_full(self._frame(), CONVERSION_COORDS["preview_roi"])
+
+    def read_conversion_confirm_popup_text(self) -> str:
+        return self.ocr.ocr_full(self._frame(), CONVERSION_COORDS["confirm_popup_roi"])
 
     def read_conversion_result_text(self) -> str:
         return self.ocr.ocr_full(self._frame(), CONVERSION_COORDS["result_card_roi"])
@@ -1210,11 +1243,11 @@ class CraftStateMachine:
             gem_val = parse_resource_amount(gem_raw, prefer_ratio_left=True)
             gold_raw = self.driver.read_gold_text("conversion")
             gold_val = parse_resource_amount(gold_raw)
-            if gem_val is None:
+            if gem_val is None or gold_val is None:
                 raise CraftSafetyError(
                     "RESOURCE_READ_FAILED",
-                    f"无法解析转换根源/转换石余额（gem={gem_raw!r}），Fail-Closed 熔断。",
-                    {"gem_raw": gem_raw},
+                    f"无法解析炼金塔转换石或金币余额（gem={gem_raw!r}, gold={gold_raw!r}），Fail-Closed 熔断。",
+                    {"gem_raw": gem_raw, "gold_raw": gold_raw},
                 )
             snap = {
                 "batch_index": idx,
@@ -1228,7 +1261,7 @@ class CraftStateMachine:
                 self.stop_reason = "GEM_RESERVE_REACHED"
                 self._emit_progress({"event": "stopped_reserve", "reason": self.stop_reason, **snap})
                 break
-            if gold_val is not None and (gold_val - CONVERSION_GOLD_COST) < self.plan["min_gold_reserve"]:
+            if (gold_val - CONVERSION_GOLD_COST) < self.plan["min_gold_reserve"]:
                 self.stop_reason = "GOLD_RESERVE_REACHED"
                 self._emit_progress({"event": "stopped_reserve", "reason": self.stop_reason, **snap})
                 break
@@ -1250,6 +1283,17 @@ class CraftStateMachine:
                 )
 
             self.driver.tap(CONVERSION_COORDS["craft_btn"], wait_s=0.3, label=f"conversion_craft:{idx}")
+            self.driver.refresh_frame()
+            popup_reader = getattr(self.driver, "read_conversion_confirm_popup_text", None)
+            popup_txt = str(popup_reader() or "") if callable(popup_reader) else ""
+            popup_chk = verify_conversion_confirm_popup(popup_txt)
+            if not popup_chk["ok"]:
+                self.driver.tap(CONVERSION_COORDS["cancel_btn"], wait_s=0.25, label=f"conversion_popup_cancel:{idx}")
+                raise CraftSafetyError(
+                    "CONVERSION_CONFIRM_POPUP_FAILED",
+                    f"炼金塔确认弹窗校验失败（{'; '.join(popup_chk['reasons'])}），已点击取消并熔断。",
+                    popup_chk,
+                )
             self.driver.tap(CONVERSION_COORDS["confirm_btn"], wait_s=0.5, label=f"conversion_confirm:{idx}")
             self.batches_executed += 1
 

@@ -619,6 +619,7 @@ def normalize_mod_task(
         quality = float((r.get("mod_gem") or {}).get("expected_roll_quality", 0.50))
         exp_val = round(exp_min + (exp_max - exp_min) * quality, 2)
 
+    can_recalc = bool(substats) and source_value > 0 and (exp_val is not None and exp_val > 0)
     calc_eff, calc_net = _infer_effective_gs_gain(
         substats,
         from_stat,
@@ -628,20 +629,26 @@ def normalize_mod_task(
         r,
     )
     has_eff_key = "effective_gs_gain" in raw and raw["effective_gs_gain"] is not None
-    eff_gain = _safe_float(raw.get("effective_gs_gain"), None) if has_eff_key else calc_eff
+    raw_eff = _safe_float(raw.get("effective_gs_gain"), None) if has_eff_key else None
+    if can_recalc:
+        eff_gain = min(raw_eff, calc_eff) if raw_eff is not None else calc_eff
+    else:
+        eff_gain = raw_eff if has_eff_key else calc_eff
+
     net_raw_present = any(
         k in raw and raw[k] is not None
         for k in ("net_total_gs_delta", "total_gs_delta", "tot_gs_delta")
     )
+    raw_net: float | None = None
     if net_raw_present:
-        net_val: float | None = None
         for k in ("net_total_gs_delta", "total_gs_delta", "tot_gs_delta"):
             if k in raw and raw[k] is not None:
-                net_val = _safe_float(raw[k], None)
+                raw_net = _safe_float(raw[k], None)
                 break
-        net_delta = net_val
+    if can_recalc:
+        net_delta = min(raw_net, calc_net) if raw_net is not None else calc_net
     else:
-        net_delta = calc_net
+        net_delta = raw_net if net_raw_present else calc_net
 
     allow_speed_raw = raw.get("allow_speed_mod", False)
     allow_speed_mod = isinstance(allow_speed_raw, bool) and allow_speed_raw is True
@@ -681,6 +688,8 @@ def normalize_mod_task(
         "expected_value": exp_val,
         "effective_gs_gain": eff_gain,
         "net_total_gs_delta": net_delta,
+        "calc_effective_gs_gain": calc_eff if can_recalc else None,
+        "calc_net_total_gs_delta": calc_net if can_recalc else None,
         "hero": str(raw.get("hero") or ""),
         "hero_zh": str(raw.get("hero_zh") or raw.get("hero") or ""),
         "hero_role": hero_role,
@@ -923,11 +932,19 @@ def _check_task_gates_without_inventory(
             "code": "GATE_INSUFFICIENT_GS_GAIN",
             "message": f"有效 GS 增益 {eff_gain} < {min_eff_gain:.1f}，不符合打石门槛",
         })
-    if net_delta is None or float(net_delta) < MIN_NET_TOTAL_GS_DELTA_FLOOR:
+    calc_net = task.get("calc_net_total_gs_delta")
+    if (
+        net_delta is None
+        or float(net_delta) < MIN_NET_TOTAL_GS_DELTA_FLOOR
+        or (calc_net is not None and float(calc_net) < MIN_NET_TOTAL_GS_DELTA_FLOOR)
+    ):
         violations.append({
             "gate": "G3",
             "code": "GATE_NEGATIVE_TOTAL_GS",
-            "message": f"净总 GS 变化 {net_delta} < {MIN_NET_TOTAL_GS_DELTA_FLOOR:.1f}，违反零负总 GS 守卫",
+            "message": (
+                f"净总 GS 变化 {net_delta} (重算={calc_net}) < "
+                f"{MIN_NET_TOTAL_GS_DELTA_FLOOR:.1f}，违反零负总 GS 守卫"
+            ),
         })
 
     # 门禁 6：等级、强化、品质与止损装守卫
@@ -1118,6 +1135,18 @@ def _stat_pair_in_text(stat_type: str, val_tok: str, raw_text: str, compact_text
 def _stat_name_in_text(stat_type: str, compact_text: str) -> bool:
     aliases = STAT_UI_ALIASES.get(stat_type, (STAT_UI_ZH.get(stat_type, stat_type),))
     return any(_compact_text(alias) in compact_text for alias in aliases if alias)
+
+
+def _gem_card_matches_stat(stat_type: str, compact_text: str) -> bool:
+    """区分百分比与固定值变换石卡片：_PCT_STATS 须含 %/％，_FLAT_STATS 须排除 %/％。"""
+    if not _stat_name_in_text(stat_type, compact_text):
+        return False
+    has_pct = ("%" in compact_text) or ("％" in compact_text)
+    if stat_type in _PCT_STATS:
+        return has_pct
+    if stat_type in _FLAT_STATS:
+        return not has_pct
+    return True
 
 
 def verify_mod_page_header(text: str) -> tuple[bool, list[str]]:
@@ -1527,9 +1556,10 @@ class AdbModDriver:
         capturer: fd.FastScreenCapture | None = None,
         shell: fd.PersistentAdbShell | None = None,
     ) -> None:
-        self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
-        self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
-        self.nemu_folder = fd.resolve_nemu_folder(nemu_folder, self.adb)
+        disc = fd.discover_adb_and_nemu(adb_path=adb, nemu_folder=nemu_folder, serial=serial)
+        self.adb = str(disc["adb_path"] or "adb")
+        self.serial = str(disc["serial"] or "")
+        self.nemu_folder = str(disc["nemu_folder"] or "") or fd.resolve_nemu_folder(nemu_folder, self.adb)
         self.nemu_instance_id = nemu_instance_id
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self._ocr_fn = ocr_fn
@@ -1883,7 +1913,7 @@ class ModStateMachine:
                     if not card_txt:
                         continue
                     compact = _compact_text(card_txt)
-                    has_stat = _stat_name_in_text(task["to_stat"], compact)
+                    has_stat = _gem_card_matches_stat(task["to_stat"], compact)
                     has_wrong_grade = ("下级" in compact if task["gem_grade"] == "greater" else "上级" in compact)
                     has_grade = (grade_zh in compact) or (not has_wrong_grade)
                     if has_stat and has_grade:

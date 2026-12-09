@@ -510,6 +510,7 @@ def scan_shop_inventory(
     pages_scanned = 0
 
     page_limit = 1 if dry_run else max(1, int(max_pages))
+    swipes_down = 0
     for page in range(page_limit):
         pages_scanned += 1
         new_in_page = 0
@@ -534,7 +535,14 @@ def scan_shop_inventory(
             if new_in_page == 0:
                 break
             driver.swipe(cfg["list_scroll_start"], cfg["list_scroll_end"], duration_ms=320, wait_s=0.30)
+            swipes_down += 1
             driver.snap()
+
+    # 多页扫描结束后复位滚屏回顶部，防止后续购买按页/槽错位
+    if swipes_down > 0:
+        for _ in range(swipes_down):
+            driver.swipe(cfg["list_scroll_end"], cfg["list_scroll_start"], duration_ms=320, wait_s=0.30)
+        driver.snap()
 
     return {
         "mode": "dry_run" if dry_run else "execute_scan",
@@ -789,6 +797,7 @@ def execute_approved_purchases(
             items_by_norm[_norm_text(str(it["name"]))] = dict(it)
 
     cur_balance = report.get("current_balance")
+    current_page = 0
     executed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     aborted = False
@@ -869,8 +878,43 @@ def execute_approved_purchases(
                 _emit(f"[shop {idx}/{len(approved)}] 跳过 {req_name}：余额不足（需 {expected_cost}，余 {cur_balance}）")
                 continue
 
-            # 点击商品卡片购买按钮，唤出确认弹窗
+            # 翻至目标页并校验当前卡片品名一致后再点击购买（防多页错位误买）
+            target_page = max(0, int(card.get("page", 0) or 0))
+            if target_page != current_page:
+                if target_page < current_page:
+                    for _ in range(current_page):
+                        driver.swipe(cfg["list_scroll_end"], cfg["list_scroll_start"], duration_ms=320, wait_s=0.30)
+                    current_page = 0
+                while current_page < target_page:
+                    driver.swipe(cfg["list_scroll_start"], cfg["list_scroll_end"], duration_ms=320, wait_s=0.30)
+                    current_page += 1
+            driver.snap()
+
             slot_idx = int(card.get("slot_index", 0))
+            card_box = cfg["card_rois"][min(slot_idx, len(cfg["card_rois"]) - 1)]
+            pre_card_txt = str(driver.ocr_full(card_box) or "") if hasattr(driver, "ocr_full") else ""
+            pre_card_parsed = parse_shop_card_ocr(
+                pre_card_txt,
+                default_currency=str(card.get("currency") or "event_token"),
+                slot_index=slot_idx,
+                page=target_page,
+            )
+            req_norm = _norm_text(req_name)
+            pre_norm_full = _norm_text(pre_card_txt)
+            pre_norm_name = _norm_text(str(pre_card_parsed.get("name") or ""))
+            if not pre_norm_full or (req_norm not in pre_norm_full and pre_norm_name != req_norm):
+                raise ShopSafetyError(
+                    f"点击购买前卡片品名校验失败：期望 {req_name!r}（页 {target_page} 槽 {slot_idx}），实读 {pre_card_txt!r}",
+                    code="CARD_SLOT_MISMATCH",
+                    details={
+                        "expected_name": req_name,
+                        "target_page": target_page,
+                        "slot_index": slot_idx,
+                        "observed_text": pre_card_txt,
+                    },
+                )
+
+            # 点击商品卡片购买按钮，唤出确认弹窗
             ys = cfg["card_buy_btn_ys"]
             btn_y = ys[min(slot_idx, len(ys) - 1)]
             driver.tap((int(cfg["card_buy_btn_x"]), int(btn_y)), wait_s=0.25)

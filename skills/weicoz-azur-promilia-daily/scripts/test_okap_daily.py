@@ -272,6 +272,37 @@ class TestOkapDaily(unittest.TestCase):
         self.assertEqual(cleaned["Authorization"], "[REDACTED]")
         self.assertEqual(cleaned["nested"][0]["token"], "[REDACTED]")
 
+    def test_p2_2_big_month_card_recovery_empty_or_unparseable_result_fails_closed(self):
+        for bad_result in ("", "   ", "non-json plain output", "{}"):
+            fake = _FakeMcpClient(
+                responses=[
+                    {
+                        "state": "failed",
+                        "error": "TimeoutError: page_big_month_card 30s timeout",
+                        "logs": ["HomeDailyTask completed", "CommissionDailyTask completed"],
+                        "completed_tasks": ["HomeDailyTask", "CommissionDailyTask"],
+                    },
+                    {
+                        "state": "succeeded",
+                        "result": bad_result,
+                    },
+                ]
+            )
+            result, exit_code = run_daily_with_recovery(
+                fake,
+                homestead=True,
+                commission=True,
+                claim=True,
+                watch=True,
+                poll_interval=0.1,
+            )
+            self.assertEqual(exit_code, 1, f"bad_result={bad_result!r} 必须 Fail-Closed 返回 1")
+            self.assertEqual(result["state"], "partial_failure")
+            self.assertFalse(result["big_month_card_recovery"]["recovered"])
+            self.assertEqual(result["summary"]["homestead"], "ok")
+            self.assertEqual(result["summary"]["commission"], "ok")
+            self.assertEqual(result["warnings"][0]["code"], "BIG_MONTH_CARD_TIMEOUT")
+
 
 if __name__ == "__main__":
     unittest.main()

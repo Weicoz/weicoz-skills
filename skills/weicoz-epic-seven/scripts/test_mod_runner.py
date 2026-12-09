@@ -312,7 +312,8 @@ class FakeModDriver:
         if 0 <= cell_idx < len(self._gem_catalog):
             st = self._gem_catalog[cell_idx]
             grade_zh = "上级" if self.selected_gem_grade == "greater" else "下级"
-            return f"{grade_zh}{mr.STAT_UI_ZH[st]}变换石"
+            pct = "%" if st in mr._PCT_STATS else ""
+            return f"{grade_zh}{mr.STAT_UI_ZH[st]}{pct}变换石"
         return ""
 
     def read_gem_stock_text(self) -> str:
@@ -1278,7 +1279,10 @@ class TestModRunner(unittest.TestCase):
 
         for trial in range(550):
             to_st, lo, hi = rng.choice(target_pool)
-            other_pool = [s for s in ("Speed", "CriticalHitChancePercent", "HealthPercent") if s != to_st]
+            if to_st in ("EffectivenessPercent", "EffectResistancePercent"):
+                other_pool = ["Speed", "DefensePercent", "HealthPercent"]
+            else:
+                other_pool = [s for s in ("Speed", "CriticalHitChancePercent", "HealthPercent") if s != to_st]
             subs = [
                 {"type": other_pool[0], "value": 16, "rolls": 4, "modified": False},
                 {"type": other_pool[1], "value": 14, "rolls": 3, "modified": False},
@@ -1376,6 +1380,107 @@ class TestModRunner(unittest.TestCase):
                 self.assertIsNone(user_path_re.search(src), f"{fname} 含硬编码用户路径")
                 self.assertIsNone(private_ip_re.search(src), f"{fname} 含私有 IP")
                 self.assertIsNone(cred_re.search(src), f"{fname} 含硬编码凭据")
+
+    # 26. P1-2: 外部计划篡改/过期 net_total_gs_delta 与 effective_gs_gain 不得绕过 G3 负总 GS 守卫
+    def test_26_p1_2_tampered_net_total_gs_cannot_bypass_g3(self) -> None:
+        raw_tampered = _make_valid_task(
+            item_id="p1_2_tampered",
+            from_stat="AttackPercent",
+            to_stat="HealthPercent",
+            expected_min=6,
+            expected_max=10,
+            expected_value=8,
+            effective_gs_gain=12.0,
+            net_total_gs_delta=5.0,
+            hero_role="",
+            substats=[
+                {"type": "Speed", "value": 15, "rolls": 4, "modified": False},
+                {"type": "AttackPercent", "value": 20, "rolls": 3, "modified": False},
+                {"type": "DefensePercent", "value": 12, "rolls": 2, "modified": False},
+                {"type": "EffectivenessPercent", "value": 8, "rolls": 1, "modified": False},
+            ],
+        )
+        norm = mr.normalize_mod_task(raw_tampered, rules=self.rules)
+        self.assertLess(norm["calc_net_total_gs_delta"], 0.0)
+        self.assertLess(norm["net_total_gs_delta"], 0.0)
+        res = mr.validate_mod_plan(
+            [norm],
+            gem_inventory={"SpeedSet:HealthPercent": 10},
+            rules=self.rules,
+        )
+        self.assertFalse(res["all_passed"])
+        codes = {v["code"] for v in res["task_results"][0]["violations"]}
+        self.assertIn("GATE_NEGATIVE_TOTAL_GS", codes)
+
+    # 27. P2-4: _select_target_gem_and_verify_stock 严格区分百分比与固定值变换石卡片
+    def test_27_p2_4_gem_card_distinguishes_percent_vs_flat(self) -> None:
+        self.assertTrue(mr._gem_card_matches_stat("AttackPercent", "上级攻击力%变换石"))
+        self.assertFalse(mr._gem_card_matches_stat("AttackPercent", "上级攻击力变换石"))
+        self.assertTrue(mr._gem_card_matches_stat("Attack", "上级攻击力变换石"))
+        self.assertFalse(mr._gem_card_matches_stat("Attack", "上级攻击力%变换石"))
+
+        # 单元格 0 为固定攻击力，单元格 1 为百分比攻击力%，目标 AttackPercent 必须跳过 0 选中 1
+        t_pct = _make_valid_task(
+            item_id="p2_4_pct",
+            from_stat="Defense",
+            to_stat="AttackPercent",
+            expected_min=5.0,
+            expected_max=9.0,
+            expected_value=7.0,
+            substats=[
+                {"type": "Speed", "value": 16, "rolls": 4, "modified": False},
+                {"type": "CriticalHitChancePercent", "value": 12, "rolls": 2, "modified": False},
+                {"type": "CriticalHitDamagePercent", "value": 14, "rolls": 2, "modified": False},
+                {"type": "Defense", "value": 30, "rolls": 1, "modified": False},
+            ],
+        )
+        drv = FakeModDriver(tasks=[t_pct], gem_stock={"SpeedSet:AttackPercent": 6})
+        drv._gem_catalog = ["Attack", "AttackPercent"]
+        sm = mr.ModStateMachine(
+            [t_pct],
+            driver=drv,
+            gem_inventory={"SpeedSet:AttackPercent": 6},
+            rules=self.rules,
+            dry_run=False,
+        )
+        drv.active_task = mr.normalize_mod_task(t_pct, rules=self.rules)
+        cell_idx, stock = sm._select_target_gem_and_verify_stock(drv.active_task)
+        self.assertEqual(cell_idx, 1)
+        self.assertEqual(stock, 6)
+
+        # 若目录中仅有固定攻击力，搜索 AttackPercent 必须 Fail-Closed 抛 TARGET_GEM_NOT_FOUND
+        drv_only_flat = FakeModDriver(tasks=[t_pct], gem_stock={"SpeedSet:AttackPercent": 6})
+        drv_only_flat._gem_catalog = ["Attack", "Health", "Defense"]
+        sm2 = mr.ModStateMachine(
+            [t_pct],
+            driver=drv_only_flat,
+            gem_inventory={"SpeedSet:AttackPercent": 6},
+            rules=self.rules,
+            dry_run=False,
+        )
+        drv_only_flat.active_task = mr.normalize_mod_task(t_pct, rules=self.rules)
+        with self.assertRaises(mr.ModSafetyError) as ctx:
+            sm2._select_target_gem_and_verify_stock(drv_only_flat.active_task)
+        self.assertEqual(ctx.exception.code, "TARGET_GEM_NOT_FOUND")
+
+    # 28. P2-1: AdbModDriver 统一接入 discover_adb_and_nemu 零硬编码探测
+    def test_28_p2_1_adb_mod_driver_uses_discover_adb_and_nemu(self) -> None:
+        from unittest.mock import patch
+
+        fake_disc = {
+            "adb_path": "/mock/mumu/adb",
+            "nemu_folder": "/mock/mumu",
+            "nemu_dll": "",
+            "serial": "127.0.0.1:16384",
+            "aes_config_json": "",
+            "sources": {"adb_path": "aes_config", "nemu_folder": "aes_config", "serial": "aes_config"},
+        }
+        with patch.object(mr.fd, "discover_adb_and_nemu", return_value=fake_disc) as mock_disc:
+            drv = mr.AdbModDriver(capturer=object(), shell=object(), ocr_engine=object())
+        mock_disc.assert_called_once_with(adb_path="", nemu_folder="", serial="")
+        self.assertEqual(drv.adb, "/mock/mumu/adb")
+        self.assertEqual(drv.serial, "127.0.0.1:16384")
+        self.assertEqual(drv.nemu_folder, "/mock/mumu")
 
 
 if __name__ == "__main__":

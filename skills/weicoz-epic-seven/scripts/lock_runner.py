@@ -937,9 +937,10 @@ class AdbLockDriver:
         shell: fd.PersistentAdbShell | None = None,
         ocr_engine: fd.FastOcrEngine | None = None,
     ) -> None:
-        self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
-        self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
-        self.nemu_folder = fd.resolve_nemu_folder(nemu_folder, self.adb)
+        disc = fd.discover_adb_and_nemu(adb_path=adb, nemu_folder=nemu_folder, serial=serial)
+        self.adb = str(disc["adb_path"] or "adb")
+        self.serial = str(disc["serial"] or "")
+        self.nemu_folder = str(disc["nemu_folder"] or "") or fd.resolve_nemu_folder(nemu_folder, self.adb)
         self.nemu_instance_id = nemu_instance_id
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self.capturer = capturer or fd.FastScreenCapture(
