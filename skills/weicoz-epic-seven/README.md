@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.8.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.9.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -25,6 +25,7 @@
 │  - regear-report 14项审核│ │  - MCP: autoepicseven    │ │  - MCP: fribbels         │
 │  - regear-plan 多波编排  │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 │  - equip 全自动零金换装  │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
+│  - advent 降临编队/监控  │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 │  - clean-bag/clean-vault │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 │  - driver-status 体检     │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
 └──────────────────────────┘ └──────────────────────────┘ └──────────────────────────┘
@@ -32,7 +33,7 @@
 
 - **零耦合集成**：本 Skill 不硬编码任何下游仓库路径、私有 IP、凭据或账号 ID；所有外部工具均通过环境变量（`E7_AES_CTL`、`E7_AES_API_URL`、`E7_FRIBBELS_CTL`、`E7_FRIBBELS_DIR` 等）或 MCP 服务约定解耦协作。
 - **跨仓 0 漂移校验**：`references/gear_rules.json` 对外暴露标准 JSON Schema 与 `gear_eval.load_gear_rules()` 接口；`scripts/golden_cases.json` 供 `weicoz-skills` 与 `Fribbels-Epic-7-Optimizer` 共同执行回归校验。
-- **公共高速实机驱动底座（`scripts/e7_fast_driver.py`）**：将实机验证 100% 稳定的高速能力抽象为统一底座，统一赋能 `equip_runner.py`、`reforge_runner.py`、`batch_enhancer.py` 与 `adb_cleaner.py`：
+- **公共高速实机驱动底座（`scripts/e7_fast_driver.py`）**：将实机验证 100% 稳定的高速能力抽象为统一底座，统一赋能 `equip_runner.py`、`advent_runner.py`、`reforge_runner.py`、`batch_enhancer.py` 与 `adb_cleaner.py`：
   - `FastScreenCapture`：优先 MuMu 12/15 `nemu_ipc` 共享内存直读（~11ms，OpenGL bottom-up 自动 `cv2.flip(0)` + `RGBA2BGR`，`snap()` 零落盘返回内存 BGR ndarray），异常或缺失 DLL 时平滑降级 `adb_stream` → `adb_pull`；
   - `PersistentAdbShell`：持久 `adb shell` 管道（~36ms/tap、断线自动重连、0% 漏点，支持 `tap()`/`swipe()`/`exec()`，严禁默认走 MuMu 15 `nemu_ipc` 触控）；
   - `FastOcrEngine` + `wait_until` + `has_gold_coin_pixels`：懒加载 `pponnxcr` / `OCR_MODEL.zhs`（强制 `CPUExecutionProvider`），提供 `ocr_line()`（~10ms 单行区）、`ocr_lines()`（批量识别）、`find_bright_bands()`（0.2ms NumPy 亮带切行）、`ocr_full()`（低置信/歧义兜底）、`wait_until()` 轻量内存轮询与非 OCR 视觉金币像素守卫。
@@ -129,6 +130,11 @@
       - **官方实证纠偏（STOVE 公告 10773265, 2025-06-05）**：废除历史错误前提（12 星座×5 槽=60 槽、仅按图鉴星座分组、无属性/职业校验）；确认祝福面板实际仅有 **6 个祝福星座**（5 属性 Boss 各 1 座 + 1 通用星座，每座 5 槽共 **30 槽**；通用星座可选跳过即 25 槽），每个槽位各自拥有「**星座 + 属性 + 职业**」硬限制与 `1×/2×` 倍率，噩梦仅需 2 级祝福 `1600` 分，支持天空石重置（冷却 7 天）；
       - **`regear_report.py` Check #12 硬校验升级**：`DEFAULT_BLESSING_SLOTS` 改为 `30`（向后兼容显式 `expected_slots` 与 `skip_universal`）；当槽位声明 `required_zodiac`/`constellation`、`required_attribute`/`element`、`required_role`/`class` 时，结合 `herodata.json`（兼容 Fribbels `ram/bull/...` 星座键与 `assassin/manauser` 职业键及中英文别名）严格校验英雄真实星座/属性/职业，任一不符报 **P0 阻断**；若槽位未声明属性/职业限制则给出显式 **WARN**（`BLESSING_SLOT_CONSTRAINT_UNDECLARED`，提示必须先实屏核验当季 6 座 30 槽属性与职业图标再填槽），并按 `1×/2×` 倍率加权重算逐槽与分星座 ES；
       - **`regear_pipeline.py` Phase B `fill_blessing_slots` 升级**：默认 6 座×5 槽=30 槽（支持 `slots` / `constellations` / `heroes` 三种格式与 `skip_universal` 跳过通用星座），支持槽位级 `constellation`/`required_attribute`/`required_role`/`multiplier`(1或2) 按 MRV 最少候选 + `2×` 倍率优先自动过滤选人并优先为 `2×` 槽分配高 ES 剩余装备，同步更新 `references/regear-policy-template.json` 至 schema `1.8`。
+    - **降临本通用编队/导航/宠物托管与战斗结算监控自动化沉淀（v1.9.0）**：
+      - **新增通用模块 `scripts/advent_runner.py` + `e7_cli.py advent`**（完全基于 `scripts/e7_fast_driver.py` 复用 `nemu_ipc` + 持久 `adb shell` + `FastOcrEngine`，零硬编码个人路径/账号/私有 IP）：
+        - **Layer A 可复用原语**：大厅入场清弹窗、战斗→赛季→降临导航与难度切换（`hard/hell/epic_hell`）、宠物同行配置 `(88,639)->(482,616)` 与托管入口 `(224,679)`、3队×4选3 菱形槽位（12 槽几何不变量）与战力 OCR 增量守卫、属性+职业双筛选 0 翻页选人（先点 `all` 复位防反选）、黄色 `+` 防重选与误入详情页「传送英雄」自动 `keyevent 4` 自愈、跨队占位检测与先覆盖释放自动排程/指引、同队槽位互换、备战页 `(616,658)` 与战斗中 `? (1004,40)` 攻掠首领读取、战斗监控状态机（`CLEAR`/`FAILED`/`跳过`/阶段追踪/心跳血量）、零损耗安全撤退（暂停 `1240,40` → 放弃战斗 `639,274` → 结束 `748,460`）以及结算页离开 `(126,660)` / 下一个难度 `(1180,593)`；
+        - **Layer B 声明式编队与执行**：支持 `--plan <json>` 或 `--team1/--team2/--team3` 与 `--diff`/`--navigate`/`--pet`/`--team-setup`/`--boss-guide`/`--battle`/`--retreat`；默认 `--dry-run` 严格 0 点击输出完整执行计划，显式 `--execute` 才执行实机点击；全链路硬守卫严禁自动消耗生命之叶或天空石购买/恢复行动力；
+      - **补全 2026-12-09 实屏标定坐标模板**：在 `references/adb-ops-templates.md` 新增 §10「降临本（战斗→赛季→降临）3队×4选3编队、宠物托管与战斗监控实测坐标模板」与 5 项实屏防踩坑清单，并配套 `scripts/test_advent_runner.py` 全量离线单测。
 
 ---
 
@@ -220,6 +226,9 @@ python "$CLI" audit --json "<export.json>"
 python "$CLI" regear-plan --policy "<policy.json>" --base "<base.json>" --raw "<raw.json>" --dry-run
 python "$CLI" regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --rationales "<rationales.json>" --out-html "<review.html>" --out-audit-json "<audit.json>" --strict-exit
 python "$CLI" equip --base "<base.json>" --plan "<plan.json>" --raw-export "<raw.json>" --summary "<summary.json>" --waves "Wave1-T0,Wave2-T1" --only "Mediator Kawerik" --checkpoint "<equip_ckpt.json>" --dry-run
+python "$CLI" advent --plan "<advent_plan.json>" --diff hell --navigate --pet --team-setup --battle --dry-run
+python "$CLI" advent --diff hard --team1 "front:英雄A:ice:knight,back:英雄B:ice:manauser,top:英雄C:ice:ranger" --team-setup --dry-run
+python "$CLI" advent --diff hell --retreat --dry-run
 
 # 3) 安全清仓与背包内置筛选（默认 --dry-run，必须先列明细表获授权 + 单件垃圾装金丝雀验证后才可执行）
 python "$CLI" clean-bag --dry-run
@@ -253,6 +262,9 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 6. **星座的祝福先实屏核对当季 6 座 30 槽再填槽（硬红线）**
    - 依 STOVE 官方公告 10773265（2025-06-05）与实证，祝福面板为 **6 座×5 槽=30 槽**（5 属性 Boss 各 1 座 + 1 通用星座，通用星座可选跳过即 25 槽），每槽带「星座 + 属性 + 职业」硬限制与 `1×/2×` 倍率，噩梦仅需 2 级祝福 `1600` 分且支持天空石重置（冷却 7 天）；
    - 启用 Phase B 填槽或运行 `regear-report --blessing-json` 前，**必须先实屏核对当季 6 座 30 槽的属性/职业/倍率图标**并写入策略 `slots`；严禁沿用旧版 12 星座 60 槽假设或跳过属性/职业核验盲填。
+7. **降临本自动化零自动买体力硬红线**
+   - `e7_cli.py advent` 默认 `--dry-run` 严格 0 点击，显式 `--execute` 才操作实机；
+   - 策略校验（`assert_no_auto_stamina_refill`）、开战前、战斗轮询与结算期全链路禁止自动消耗生命之叶（叶子）或天空石购买/恢复行动力，检测到行动力不足/买体力弹窗立即安全取消/关闭并中止（`STAMINA_EXHAUSTED_ABORT`）。
 
 ---
 
@@ -260,7 +272,7 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 
 ```powershell
 # 1) 字节码编译检查
-python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/e7_fast_driver.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/batch_selector.py skills/weicoz-epic-seven/scripts/reforge_runner.py skills/weicoz-epic-seven/scripts/vault_mover.py skills/weicoz-epic-seven/scripts/regear_report.py skills/weicoz-epic-seven/scripts/regear_pipeline.py skills/weicoz-epic-seven/scripts/equip_runner.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_fast_driver.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_batch_selector.py skills/weicoz-epic-seven/scripts/test_reforge_runner.py skills/weicoz-epic-seven/scripts/test_vault_mover.py skills/weicoz-epic-seven/scripts/test_regear_report.py skills/weicoz-epic-seven/scripts/test_regear_pipeline.py skills/weicoz-epic-seven/scripts/test_equip_runner.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
+python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/e7_fast_driver.py skills/weicoz-epic-seven/scripts/advent_runner.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/batch_selector.py skills/weicoz-epic-seven/scripts/reforge_runner.py skills/weicoz-epic-seven/scripts/vault_mover.py skills/weicoz-epic-seven/scripts/regear_report.py skills/weicoz-epic-seven/scripts/regear_pipeline.py skills/weicoz-epic-seven/scripts/equip_runner.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_fast_driver.py skills/weicoz-epic-seven/scripts/test_advent_runner.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_batch_selector.py skills/weicoz-epic-seven/scripts/test_reforge_runner.py skills/weicoz-epic-seven/scripts/test_vault_mover.py skills/weicoz-epic-seven/scripts/test_regear_report.py skills/weicoz-epic-seven/scripts/test_regear_pipeline.py skills/weicoz-epic-seven/scripts/test_equip_runner.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
 
 # 2) 全量单元测试 + 18 类历史 Bug 属性测试（纯标准库零依赖）
 python -m unittest discover -s skills/weicoz-epic-seven/scripts -p "test_*.py" -v
