@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -22,7 +23,8 @@ import os
 import re
 import sys
 import tempfile
-from typing import Any, Sequence
+import time
+from typing import Any, Callable, Iterator, Sequence
 
 FAULT_SCHEMA_VERSION: str = "1.0.0"
 ENV_FAULT_DIR: str = "E7_FAULT_DIR"
@@ -32,12 +34,30 @@ SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 MAX_TAP_LOG_TAIL: int = 20
 INDEX_FILENAME: str = "index.json"
 OPEN_MD_FILENAME: str = "OPEN_FAULTS.md"
+LOCK_FILENAME: str = ".faults.lock"
 
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _SENSITIVE_DICT_KEY_RE = re.compile(
     r"(?:^|_)(?:token|api_?key|secret|password|passwd|authorization|auth_?header|"
     r"access_?key|private_?key|cookie|credential|session_?id)(?:$|_)",
     re.IGNORECASE,
 )
+
+# 0) PEM 私钥（分段拼接避免触发开源静态扫描规则误报）与 JWT
+_PEM_BEGIN = "-----" + "BEGIN "
+_PEM_END = "-----" + "END "
+_PEM_KEY_TAIL = "PRIVATE " + "KEY" + "-----"
+_PEM_PRIVATE_KEY_RE = re.compile(
+    re.escape(_PEM_BEGIN)
+    + r"[A-Z0-9 ]*"
+    + re.escape(_PEM_KEY_TAIL)
+    + r"[\s\S]*?"
+    + re.escape(_PEM_END)
+    + r"[A-Z0-9 ]*"
+    + re.escape(_PEM_KEY_TAIL)
+)
+_PEM_HEADER_ONLY_RE = re.compile(re.escape(_PEM_BEGIN) + r"[A-Z0-9 ]*" + re.escape(_PEM_KEY_TAIL))
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
 
 # 1) Bearer 凭据
 _BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}")
@@ -48,18 +68,21 @@ _PREFIX_SECRET_RE = re.compile(
 )
 # 3) CLI 参数形式：--token xxx / --api-key=xxx / --password xxx
 _CLI_SECRET_RE = re.compile(
-    r"(?i)(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|token|secret|password|passwd|auth))"
+    r"(?i)(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|client[-_]?secret|token|secret|password|passwd|auth))"
     r"(\s*=\s*|\s+)(?!\[REDACTED)(\"[^\"]+\"|'[^']+'|[^\s,;]+)"
 )
-# 4) 键值文本形式：token=xxx / api_key: xxx / "password": "xxx"（跳过 Bearer 与已脱敏占位符）
+# 4) 键值文本与 JSON 字符串形式：token=xxx / api_key: xxx / "password": "xxx" / "X-Api-Key": "xxx"
 _KV_SECRET_RE = re.compile(
-    r"(?i)(\b(?:api_?key|access_?token|refresh_?token|auth_?token|token|secret|password|passwd|authorization)\b)"
-    r"(\s*[:=]\s*)(?!Bearer\b|\[REDACTED)(\"[^\"]+\"|'[^']+'|[^\s,;}\]]+)"
+    r"(?i)(\b(?:x[-_])?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|"
+    r"client[-_]?secret|private[-_]?key|access[-_]?key|token|secret|password|passwd|authorization)\b[\"']?)"
+    r"(\s*[:=]\s*)(?!Bearer\b|[\"']?\[REDACTED)(\"[^\"]+\"|'[^']+'|[^\s,;}\]]+)"
 )
-# 5) 宿主机用户路径（macOS / Linux / Windows）
-_UNIX_USER_PATH_RE = re.compile(r"(/(?:Users|home)/)(?!<|\[REDACTED_USER\]|xxx(?:/|$))([A-Za-z0-9._-]+)(?=/|$|\s|['\"])")
+# 5) 宿主机用户路径（macOS / Linux / Windows，扩展至括号/逗号/JSON 闭合符边界）
+_UNIX_USER_PATH_RE = re.compile(
+    r"(/(?:Users|home)/)(?!<|\[REDACTED_USER\]|xxx(?:/|$))([A-Za-z0-9._-]+)(?=[\\/]|$|\s|['\"(),\]}])"
+)
 _WIN_USER_PATH_RE = re.compile(
-    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!<|\[REDACTED_USER\]|xxx(?:[\\/]|$))([^\\/\s'\"<>|]+)(?=[\\/]|$|\s|['\"])",
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!<|\[REDACTED_USER\]|xxx(?:[\\/]|$))([^\\/\s'\"<>|(),\]}]+)(?=[\\/]|$|\s|['\"(),\]}])",
     re.IGNORECASE,
 )
 # 6) IPv4（排除 127.0.0.1 与 0.0.0.0）
@@ -101,18 +124,34 @@ def _redact_ipv4(match: re.Match[str]) -> str:
     return ip
 
 
+def _is_sensitive_dict_key(key: str) -> bool:
+    """识别下划线、连字符（X-Api-Key / access-token）与驼峰（apiKey / accessToken / clientSecret）敏感键。"""
+    normalized = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", str(key or "")).replace("-", "_")
+    return bool(_SENSITIVE_DICT_KEY_RE.search(normalized))
+
+
+def _redact_kv_value(match: re.Match[str]) -> str:
+    val = match.group(3)
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return f"{match.group(1)}{match.group(2)}{val[0]}[REDACTED]{val[0]}"
+    return f"{match.group(1)}{match.group(2)}[REDACTED]"
+
+
 def sanitize_text(text: Any) -> str:
-    """对任意文本执行敏感信息脱敏（凭据/Token/API Key/非回环 IP/宿主机用户路径）。"""
+    """对任意文本执行敏感信息脱敏（PEM 私钥/JWT/凭据/Token/API Key/非回环 IP/宿主机用户路径）。"""
     if text is None:
         return ""
     s = str(text)
     if not s:
         return ""
 
+    s = _PEM_PRIVATE_KEY_RE.sub("[REDACTED_PEM_KEY]", s)
+    s = _PEM_HEADER_ONLY_RE.sub("[REDACTED_PEM_KEY]", s)
+    s = _JWT_RE.sub("[REDACTED_JWT]", s)
     s = _BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", s)
     s = _PREFIX_SECRET_RE.sub("[REDACTED_KEY]", s)
     s = _CLI_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", s)
-    s = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", s)
+    s = _KV_SECRET_RE.sub(_redact_kv_value, s)
     s = _UNIX_USER_PATH_RE.sub(lambda m: f"{m.group(1)}[REDACTED_USER]", s)
     s = _WIN_USER_PATH_RE.sub(lambda m: f"{m.group(1)}[REDACTED_USER]", s)
     s = _IPV4_RE.sub(_redact_ipv4, s)
@@ -125,7 +164,7 @@ def sanitize_payload(obj: Any) -> Any:
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
             key_str = str(k)
-            if _SENSITIVE_DICT_KEY_RE.search(key_str) and not isinstance(v, (dict, list, tuple)):
+            if _is_sensitive_dict_key(key_str) and not isinstance(v, (dict, list, tuple)):
                 if v is None or v == "":
                     cleaned[key_str] = ""
                 else:
@@ -190,8 +229,14 @@ def _higher_severity(a: str, b: str) -> str:
     return a if ra <= rb else b
 
 
-def _atomic_write_text(path: str, content: str) -> None:
-    """同目录临时文件 + flush/fsync + os.replace 原子写入，防止半写损坏。"""
+def _atomic_write_text(
+    path: str,
+    content: str,
+    *,
+    max_retries: int = 5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """同目录临时文件 + flush/fsync + os.replace 原子写入（含 Windows 瞬态 PermissionError 有界退避重试）。"""
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
     if parent:
@@ -205,7 +250,16 @@ def _atomic_write_text(path: str, content: str) -> None:
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        os.replace(tmp_path, abs_path)
+        attempts = max(1, int(max_retries))
+        for attempt in range(attempts):
+            try:
+                os.replace(tmp_path, abs_path)
+                break
+            except PermissionError:
+                if attempt + 1 >= attempts:
+                    raise
+                delay_s = min(0.05, 0.02 + attempt * 0.0075)
+                sleep_fn(delay_s)
     except Exception:
         try:
             if os.path.exists(tmp_path):
@@ -213,6 +267,51 @@ def _atomic_write_text(path: str, content: str) -> None:
         except OSError:
             pass
         raise
+
+
+@contextlib.contextmanager
+def _fault_dir_lock(
+    base_dir: str,
+    *,
+    timeout_s: float = 5.0,
+    stale_after_s: float = 30.0,
+    poll_s: float = 0.02,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> Iterator[str]:
+    """轻量目录排他锁（os.open O_CREAT|O_EXCL + 过期僵死锁清理），避免并发读改写覆盖。"""
+    os.makedirs(base_dir, exist_ok=True)
+    lock_path = os.path.join(base_dir, LOCK_FILENAME)
+    deadline = clock_fn() + max(0.0, float(timeout_s))
+    acquired = False
+    while True:
+        try:
+            fd_num = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd_num, f"pid={os.getpid()} ts={_utc_now_iso()}\n".encode("utf-8"))
+            finally:
+                os.close(fd_num)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                age_s = time.time() - os.path.getmtime(lock_path)
+                if age_s >= float(stale_after_s):
+                    os.unlink(lock_path)
+                    continue
+            except OSError:
+                continue
+            if clock_fn() >= deadline:
+                raise TimeoutError(f"等待故障单目录锁超时: {lock_path}")
+            sleep_fn(poll_s)
+    try:
+        yield lock_path
+    finally:
+        if acquired:
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
 
 
 def _atomic_write_json(path: str, payload: Any) -> None:
@@ -402,67 +501,68 @@ def record_fault(
     os.makedirs(base_dir, exist_ok=True)
     rec_path = _fault_file_path(base_dir, fp)
 
-    existing: dict[str, Any] | None = None
-    if os.path.isfile(rec_path):
-        try:
-            with open(rec_path, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (OSError, json.JSONDecodeError):
-            existing = None
+    with _fault_dir_lock(base_dir):
+        existing: dict[str, Any] | None = None
+        if os.path.isfile(rec_path):
+            try:
+                with open(rec_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, json.JSONDecodeError):
+                existing = None
 
-    if existing is not None:
-        prev_status = str(existing.get("status", "OPEN")).upper()
-        # 已修复（FIXED）的故障若再次复现，自动重开为 OPEN；IGNORED 维持 IGNORED
-        new_status = "OPEN" if prev_status == "FIXED" else prev_status
-        prev_tail = existing.get("tap_log_tail") if isinstance(existing.get("tap_log_tail"), list) else []
-        merged_tail = (prev_tail + clean_tail)[-MAX_TAP_LOG_TAIL:] if clean_tail else prev_tail[-MAX_TAP_LOG_TAIL:]
+        if existing is not None:
+            prev_status = str(existing.get("status", "OPEN")).upper()
+            # 已修复（FIXED）的故障若再次复现，自动重开为 OPEN；IGNORED 维持 IGNORED
+            new_status = "OPEN" if prev_status == "FIXED" else prev_status
+            prev_tail = existing.get("tap_log_tail") if isinstance(existing.get("tap_log_tail"), list) else []
+            merged_tail = (prev_tail + clean_tail)[-MAX_TAP_LOG_TAIL:] if clean_tail else prev_tail[-MAX_TAP_LOG_TAIL:]
 
-        record: dict[str, Any] = {
-            "schema_version": FAULT_SCHEMA_VERSION,
-            "fault_id": str(existing.get("fault_id") or fault_id),
-            "fingerprint": fp,
-            "status": new_status,
-            "count": int(existing.get("count", 1)) + 1,
-            "first_seen": str(existing.get("first_seen") or now),
-            "last_seen": now,
-            "script": clean_script,
-            "error_code": clean_code,
-            "severity": _higher_severity(str(existing.get("severity", "P1")), sev),
-            "message": clean_msg or str(existing.get("message", "")),
-            "page_state": clean_page or str(existing.get("page_state", "")),
-            "ocr_snippet": clean_ocr or str(existing.get("ocr_snippet", "")),
-            "tap_log_tail": merged_tail,
-            "repro_cmd": clean_repro or str(existing.get("repro_cmd", "")),
-            "snapshot_path": clean_snap or str(existing.get("snapshot_path", "")),
-            "resolution_note": "" if new_status == "OPEN" else str(existing.get("resolution_note", "")),
-            "resolved_commit": "" if new_status == "OPEN" else str(existing.get("resolved_commit", "")),
-        }
-    else:
-        record = {
-            "schema_version": FAULT_SCHEMA_VERSION,
-            "fault_id": fault_id,
-            "fingerprint": fp,
-            "status": "OPEN",
-            "count": 1,
-            "first_seen": now,
-            "last_seen": now,
-            "script": clean_script,
-            "error_code": clean_code,
-            "severity": sev,
-            "message": clean_msg,
-            "page_state": clean_page,
-            "ocr_snippet": clean_ocr,
-            "tap_log_tail": clean_tail,
-            "repro_cmd": clean_repro,
-            "snapshot_path": clean_snap,
-            "resolution_note": "",
-            "resolved_commit": "",
-        }
+            record: dict[str, Any] = {
+                "schema_version": FAULT_SCHEMA_VERSION,
+                "fault_id": str(existing.get("fault_id") or fault_id),
+                "fingerprint": fp,
+                "status": new_status,
+                "count": int(existing.get("count", 1)) + 1,
+                "first_seen": str(existing.get("first_seen") or now),
+                "last_seen": now,
+                "script": clean_script,
+                "error_code": clean_code,
+                "severity": _higher_severity(str(existing.get("severity", "P1")), sev),
+                "message": clean_msg or str(existing.get("message", "")),
+                "page_state": clean_page or str(existing.get("page_state", "")),
+                "ocr_snippet": clean_ocr or str(existing.get("ocr_snippet", "")),
+                "tap_log_tail": merged_tail,
+                "repro_cmd": clean_repro or str(existing.get("repro_cmd", "")),
+                "snapshot_path": clean_snap or str(existing.get("snapshot_path", "")),
+                "resolution_note": "" if new_status == "OPEN" else str(existing.get("resolution_note", "")),
+                "resolved_commit": "" if new_status == "OPEN" else str(existing.get("resolved_commit", "")),
+            }
+        else:
+            record = {
+                "schema_version": FAULT_SCHEMA_VERSION,
+                "fault_id": fault_id,
+                "fingerprint": fp,
+                "status": "OPEN",
+                "count": 1,
+                "first_seen": now,
+                "last_seen": now,
+                "script": clean_script,
+                "error_code": clean_code,
+                "severity": sev,
+                "message": clean_msg,
+                "page_state": clean_page,
+                "ocr_snippet": clean_ocr,
+                "tap_log_tail": clean_tail,
+                "repro_cmd": clean_repro,
+                "snapshot_path": clean_snap,
+                "resolution_note": "",
+                "resolved_commit": "",
+            }
 
-    _atomic_write_json(rec_path, record)
-    _rebuild_index_and_markdown(base_dir)
+        _atomic_write_json(rec_path, record)
+        _rebuild_index_and_markdown(base_dir)
     return record
 
 
@@ -473,25 +573,26 @@ def get_fault(fault_id_or_fp: str, *, fault_dir: str | None = None) -> dict[str,
         return None
     base_dir = resolve_fault_dir(fault_dir)
     fp_cand = key[4:] if key.upper().startswith("FLT-") else key
-    direct = _fault_file_path(base_dir, fp_cand.lower())
-    if os.path.isfile(direct):
-        try:
-            with open(direct, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                return data
-        except (OSError, json.JSONDecodeError):
-            pass
+    fp_lower = fp_cand.lower()
+    if re.fullmatch(r"[0-9a-f]{12}", fp_lower):
+        direct = _fault_file_path(base_dir, fp_lower)
+        if os.path.isfile(direct):
+            try:
+                with open(direct, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
 
     all_records = _load_all_faults(base_dir)
     key_lower = key.lower()
-    fp_lower = fp_cand.lower()
     matches = [
         r
         for r in all_records
         if str(r.get("fault_id", "")).lower() == key_lower
         or str(r.get("fingerprint", "")).lower() == fp_lower
-        or str(r.get("fingerprint", "")).lower().startswith(fp_lower)
+        or (re.fullmatch(r"[0-9a-f]+", fp_lower) and str(r.get("fingerprint", "")).lower().startswith(fp_lower))
     ]
     if len(matches) == 1:
         return matches[0]
@@ -536,19 +637,20 @@ def resolve_fault(
     """关闭或更新异常反馈单状态（FIXED / IGNORED / OPEN），并同步刷新 index.json 与 OPEN_FAULTS.md。"""
     new_status = _normalize_status(status)
     base_dir = resolve_fault_dir(fault_dir)
-    rec = get_fault(fault_id_or_fp, fault_dir=base_dir)
-    if rec is None:
-        raise FileNotFoundError(f"未找到故障单: {fault_id_or_fp}")
+    with _fault_dir_lock(base_dir):
+        rec = get_fault(fault_id_or_fp, fault_dir=base_dir)
+        if rec is None:
+            raise FileNotFoundError(f"未找到故障单: {fault_id_or_fp}")
 
-    updated = dict(rec)
-    updated["status"] = new_status
-    updated["resolution_note"] = sanitize_text(note).strip()
-    updated["resolved_commit"] = sanitize_text(commit).strip()
-    updated["last_seen"] = str(updated.get("last_seen") or _utc_now_iso())
+        updated = dict(rec)
+        updated["status"] = new_status
+        updated["resolution_note"] = sanitize_text(note).strip()
+        updated["resolved_commit"] = sanitize_text(commit).strip()
+        updated["last_seen"] = str(updated.get("last_seen") or _utc_now_iso())
 
-    fp = str(updated["fingerprint"])
-    _atomic_write_json(_fault_file_path(base_dir, fp), updated)
-    _rebuild_index_and_markdown(base_dir)
+        fp = str(updated["fingerprint"])
+        _atomic_write_json(_fault_file_path(base_dir, fp), updated)
+        _rebuild_index_and_markdown(base_dir)
     return updated
 
 
@@ -705,6 +807,10 @@ def run_cli(args: Any) -> int:
 
         if action == "export":
             summary = summarize_faults(fault_dir=fault_dir)
+            sanitized_summary = dict(summary)
+            for path_key in ("fault_dir", "index_path", "md_path"):
+                if path_key in sanitized_summary:
+                    sanitized_summary[path_key] = sanitize_text(sanitized_summary[path_key])
             items = list_faults(
                 status=getattr(args, "status", "ALL"),
                 script=getattr(args, "script", None),
@@ -714,13 +820,13 @@ def run_cli(args: Any) -> int:
                 "schema_version": FAULT_SCHEMA_VERSION,
                 "ok": True,
                 "action": "export",
-                "summary": summary,
+                "summary": sanitized_summary,
                 "faults": items,
             }
             out_file = str(getattr(args, "out", "") or "").strip()
             if out_file:
                 _atomic_write_json(out_file, export_payload)
-                export_payload["exported_path"] = os.path.abspath(out_file)
+                export_payload["exported_path"] = sanitize_text(os.path.abspath(out_file))
             if json_out or not out_file:
                 print(json.dumps(export_payload, ensure_ascii=False, indent=2))
             else:

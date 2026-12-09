@@ -385,6 +385,129 @@ class TestFaultTracker(unittest.TestCase):
             rc_missing = ft.main(["show", "FLT-nonexistent00", "--fault-dir", self.fault_dir])
         self.assertEqual(rc_missing, 1)
 
+    def test_sanitize_json_kv_hyphen_and_camel_keys(self) -> None:
+        raw_json_str = '{"password": "super_secret_pwd", "apiKey": "myKey999", "X-Api-Key": "hdrKey123"}'
+        cleaned_str = ft.sanitize_text(raw_json_str)
+        self.assertNotIn("super_secret_pwd", cleaned_str)
+        self.assertNotIn("myKey999", cleaned_str)
+        self.assertNotIn("hdrKey123", cleaned_str)
+        parsed = json.loads(cleaned_str)
+        self.assertEqual(parsed["password"], "[REDACTED]")
+        self.assertEqual(parsed["apiKey"], "[REDACTED]")
+        self.assertEqual(parsed["X-Api-Key"], "[REDACTED]")
+
+        payload = {
+            "X-Api-Key": "secret-a",
+            "access-token": "secret-b",
+            "apiKey": "secret-c",
+            "accessToken": "secret-d",
+            "clientSecret": "secret-e",
+            "normalField": "keep_me",
+        }
+        cleaned_payload = ft.sanitize_payload(payload)
+        for k in ("X-Api-Key", "access-token", "apiKey", "accessToken", "clientSecret"):
+            self.assertEqual(cleaned_payload[k], "[REDACTED]", f"key={k} not redacted")
+        self.assertEqual(cleaned_payload["normalField"], "keep_me")
+
+    def test_sanitize_pem_jwt_and_bracketed_user_paths(self) -> None:
+        pem_head = "-----" + "BEGIN RSA " + "PRIVATE " + "KEY" + "-----"
+        pem_foot = "-----" + "END RSA " + "PRIVATE " + "KEY" + "-----"
+        fake_pem = f"{pem_head}\nMIIEowIBAAKCAQEA1234567890\n{pem_foot}"
+        fake_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
+        unix_paren = "(/" + "Users" + "/" + "alice" + ")"
+        linux_arr = '[/' + "home" + "/" + "bob" + "]"
+        win_json = '{"p": "C:' + "\\" + "Users" + "\\" + "carol" + '"}'
+
+        raw = f"pem={fake_pem} jwt={fake_jwt} u={unix_paren} l={linux_arr} w={win_json}"
+        cleaned = ft.sanitize_text(raw)
+        self.assertNotIn("MIIEowIBAAKCAQEA1234567890", cleaned)
+        self.assertNotIn("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV", cleaned)
+        self.assertNotIn("alice", cleaned)
+        self.assertNotIn("bob", cleaned)
+        self.assertNotIn("carol", cleaned)
+        self.assertIn("[REDACTED_PEM_KEY]", cleaned)
+        self.assertIn("[REDACTED_JWT]", cleaned)
+        self.assertIn("[REDACTED_USER]", cleaned)
+
+    def test_export_cli_sanitizes_summary_paths(self) -> None:
+        ft.record_fault("e7_recovery", "ERR_EXPORT", "export check", fault_dir=self.fault_dir)
+        fake_summary = {
+            "schema_version": ft.FAULT_SCHEMA_VERSION,
+            "fault_dir": "C:" + "\\" + "Users" + "\\" + "secretowner" + "\\faults",
+            "total_count": 1,
+            "open_count": 1,
+            "fixed_count": 0,
+            "ignored_count": 0,
+            "top_recurring": [],
+            "index_path": "/" + "Users" + "/" + "secretowner" + "/faults/index.json",
+            "md_path": "/" + "home" + "/" + "secretowner" + "/faults/OPEN_FAULTS.md",
+        }
+        out_json = os.path.join(self._tmp.name, "sanitized_export.json")
+        parent = argparse.ArgumentParser()
+        sub = parent.add_subparsers(dest="cmd", required=True)
+        ft.register_subparser(sub)
+        buf = io.StringIO()
+        with mock.patch("fault_tracker.summarize_faults", return_value=fake_summary):
+            with redirect_stdout(buf):
+                rc = ft.run_cli(
+                    parent.parse_args(
+                        ["faults", "export", "--out", out_json, "--fault-dir", self.fault_dir, "--json-out"]
+                    )
+                )
+        self.assertEqual(rc, 0)
+        exported = json.loads(buf.getvalue())
+        self.assertNotIn("secretowner", json.dumps(exported))
+        self.assertIn("[REDACTED_USER]", exported["summary"]["fault_dir"])
+        self.assertIn("[REDACTED_USER]", exported["summary"]["index_path"])
+        self.assertIn("[REDACTED_USER]", exported["summary"]["md_path"])
+        with open(out_json, "r", encoding="utf-8") as fh:
+            file_text = fh.read()
+        self.assertNotIn("secretowner", file_text)
+
+    def test_atomic_write_retries_on_transient_permission_error(self) -> None:
+        target = os.path.join(self.fault_dir, "retry_perm.json")
+        real_replace = os.replace
+        calls = {"n": 0}
+        sleeps: list[float] = []
+
+        def flaky_replace(src: str, dst: str) -> None:
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise PermissionError("transient lock")
+            real_replace(src, dst)
+
+        with mock.patch("fault_tracker.os.replace", side_effect=flaky_replace):
+            ft._atomic_write_text(target, '{"ok": true}\n', max_retries=5, sleep_fn=sleeps.append)
+
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertTrue(all(0.02 <= s <= 0.05 for s in sleeps))
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.loads(fh.read()), {"ok": True})
+
+    def test_fault_dir_lock_cleans_stale_lock_and_releases(self) -> None:
+        os.makedirs(self.fault_dir, exist_ok=True)
+        lock_path = os.path.join(self.fault_dir, ft.LOCK_FILENAME)
+        with open(lock_path, "w", encoding="utf-8") as fh:
+            fh.write("stale lock\n")
+        # 把 mtime 设为 120 秒前模拟僵死进程遗留锁
+        old_ts = os.path.getmtime(lock_path) - 120.0
+        os.utime(lock_path, (old_ts, old_ts))
+
+        rec = ft.record_fault("e7_recovery", "LOCK_TEST", "stale lock recovery", fault_dir=self.fault_dir)
+        self.assertEqual(rec["count"], 1)
+        self.assertFalse(os.path.exists(lock_path))
+
+    def test_get_fault_blocks_path_traversal(self) -> None:
+        outside_path = os.path.join(self._tmp.name, "outside.json")
+        with open(outside_path, "w", encoding="utf-8") as fh:
+            json.dump({"fault_id": "LEAKED", "fingerprint": "000000000000"}, fh)
+        os.makedirs(self.fault_dir, exist_ok=True)
+
+        self.assertIsNone(ft.get_fault("../outside", fault_dir=self.fault_dir))
+        self.assertIsNone(ft.get_fault("..\\outside", fault_dir=self.fault_dir))
+        self.assertIsNone(ft.get_fault("FLT-../outside", fault_dir=self.fault_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,17 +42,24 @@ VALID_TARGETS: tuple[str, ...] = ("lobby", "battle", "season", "expedition_map",
 
 _ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 _NETWORK_CODE_RE = re.compile(r"(?i)code\s*[:：]\s*(\d+)")
+_CURRENCY_PRICE_RE = re.compile(
+    r"(?i)(?:(?:us|nt|hk)?[¥￥$]\s*\d+(?:[.,]\d+)?|"
+    r"\b(?:cny|usd|krw|jpy|twd|hkd)\s*[:：]?\s*\d+(?:[.,]\d+)?|"
+    r"\d+(?:[.,]\d+)?\s*(?:元|cny|usd|krw)\b)"
+)
 
 # 永久硬禁消费/商店/抽卡/购买关键词（绝不允许任何恢复动作误点消费入口）
 SKYSTONE_FORBIDDEN_KEYWORDS: tuple[str, ...] = (
     "商店",
     "商城",
     "礼包",
+    "组合包",
     "天空石",
     "召唤",
     "充值",
     "购买",
     "立即购买",
+    "立即前往",
     "前往商店",
     "特惠",
     "限时特惠",
@@ -76,12 +83,8 @@ SKYSTONE_FORBIDDEN_KEYWORDS: tuple[str, ...] = (
     "recharge",
 )
 
-# 允许在登录公告/签到/礼包弹窗上点击的安全关闭词（必须同时通过禁词校验）
+# 允许在登录公告/签到/礼包弹窗上点击的安全关闭按钮词（移除「不再显示」复选框防反复勾选，必须通过禁词校验）
 SAFE_POPUP_CLOSE_KEYWORDS: tuple[str, ...] = (
-    "本日不再显示",
-    "今日不再显示",
-    "不再显示",
-    "今日不再",
     "点击关闭",
     "关闭",
     "取消",
@@ -131,10 +134,11 @@ TITLE_SCREEN_KEYWORDS: tuple[str, ...] = (
     "轻触",
     "点击画面",
     "点击屏幕",
-    "tap",
+    "tap to start",
+    "touch to start",
+    "tap screen",
     "smilegate",
     "修复资源",
-    "touch to start",
     "点击开始",
 )
 
@@ -158,24 +162,6 @@ SOFT_POPUP_KEYWORDS: tuple[str, ...] = (
     "公告",
     "活动",
     "签到",
-)
-
-COMMERCE_POPUP_SIGNALS: tuple[str, ...] = (
-    "礼包",
-    "商城",
-    "商店",
-    "天空石",
-    "召唤",
-    "充值",
-    "购买",
-    "特惠",
-    "月卡",
-    "shop",
-    "pack",
-    "skystone",
-    "summon",
-    "purchase",
-    "buy",
 )
 
 LOBBY_KEYWORDS: tuple[str, ...] = ("秘密商店", "圣域", "光辉里程碑", "战斗", "史诗通行券")
@@ -290,16 +276,6 @@ class LiveRecoveryDriver:
         if fast_driver is not None:
             self.fast = fast_driver
         else:
-            capturer = fd.FastScreenCapture(
-                adb=adb,
-                serial=serial,
-                nemu_folder=nemu_folder,
-                nemu_instance_id=nemu_instance_id,
-                backend=backend,
-                out_dir=out_dir,
-            )
-            shell = fd.PersistentAdbShell(adb, serial)
-            ocr_engine = fd.FastOcrEngine()
             self.fast = fd.E7FastDriver(
                 adb=adb,
                 serial=serial,
@@ -307,9 +283,6 @@ class LiveRecoveryDriver:
                 nemu_instance_id=nemu_instance_id,
                 backend=backend,
                 out_dir=out_dir,
-                capturer=capturer,
-                shell=shell,
-                ocr_engine=ocr_engine,
             )
         self._sleep_fn = sleep_fn
 
@@ -347,6 +320,18 @@ class LiveRecoveryDriver:
         crop: tuple[int, int, int, int] | None = None,
     ) -> list[dict[str, Any]]:
         frame = self.snap() if img is None else img
+        if frame is None:
+            return []
+        try:
+            w, h = fd.frame_size(frame)
+        except (TypeError, IndexError):
+            w, h = 0, 0
+        if (w, h) != EXPECTED_RESOLUTION:
+            raise RecoverySafetyError(
+                "RESOLUTION_MISMATCH",
+                f"当前截屏分辨率为 {w}x{h}，必须为 {EXPECTED_RESOLUTION[0]}x{EXPECTED_RESOLUTION[1]}，拒绝继续盲点默认坐标",
+                {"width": w, "height": h, "expected": list(EXPECTED_RESOLUTION)},
+            )
         ox, oy = 0, 0
         sub = frame
         if crop is not None:
@@ -440,7 +425,7 @@ def _normalize_boxes(boxes: Sequence[Any] | None) -> list[dict[str, Any]]:
 
 
 def find_forbidden_keywords(text: str, *, allow_lobby_secret_shop_anchor: bool = False) -> list[str]:
-    """检测文本是否命中永久硬禁消费关键词（商店/礼包/天空石/召唤/充值/购买）。"""
+    """检测文本是否命中永久硬禁消费关键词（商店/礼包/组合包/天空石/召唤/充值/购买/货币价签）。"""
     raw = str(text or "")
     if allow_lobby_secret_shop_anchor:
         raw = raw.replace("秘密商店", "")
@@ -450,6 +435,8 @@ def find_forbidden_keywords(text: str, *, allow_lobby_secret_shop_anchor: bool =
         kw_low = kw.lower()
         if kw_low in compact and kw not in hits:
             hits.append(kw)
+    if _CURRENCY_PRICE_RE.search(raw) and "CURRENCY_PRICE" not in hits:
+        hits.append("CURRENCY_PRICE")
     return hits
 
 
@@ -605,36 +592,20 @@ def classify_recovery_screen(
         )
         return base
 
-    # 预先评估大厅锚点，避免把大厅左侧的「活动/公告/秘密商店」图标误判为登录弹窗
+    # 预先评估大厅锚点与弹窗/消费信号（消费与强弹窗判定严格高于 TITLE_SCREEN，防止含 tap 的促销页绕过禁买）
     lobby_hits = [kw for kw in LOBBY_KEYWORDS if kw in joined]
     is_lobby_anchored = len(lobby_hits) >= 2 or any(kw in joined for kw in ("圣域", "光辉里程碑"))
 
-    # 4. TITLE_SCREEN（标题页 / 轻触进入）
-    title_hits = [kw for kw in TITLE_SCREEN_KEYWORDS if kw.lower() in joined_lower]
-    if title_hits and not is_lobby_anchored:
-        base.update(
-            {
-                "state": "TITLE_SCREEN",
-                "confidence": 0.94,
-                "matched_keywords": title_hits,
-                "action_hint": "tap_title_center",
-            }
-        )
-        return base
-
-    # 5. LOGIN_POPUP（登录公告/通知/签到/活动弹窗，或商城/礼包推送弹窗）
     strong_popup_hits = [kw for kw in STRONG_POPUP_KEYWORDS if kw in joined]
     soft_popup_hits = [kw for kw in SOFT_POPUP_KEYWORDS if kw in joined]
     commerce_hits = find_forbidden_keywords(joined, allow_lobby_secret_shop_anchor=True)
 
-    # 判定是否为弹窗：
-    # a) 命中强弹窗关键词（不再显示/今日不再/每日签到/更新公告/通知/限时礼包/点击关闭等）；
-    # b) 命中软弹窗关键词（公告/活动/签到）且当前不是纯大厅主界面；
-    # c) 命中消费/礼包促销弹窗词且不是纯大厅主界面（例如商城推荐弹窗只有「礼包」「立即购买」）。
+    # 4. LOGIN_POPUP（优先于 TITLE_SCREEN：强弹窗/消费礼包弹窗/半透明覆盖大厅的促销弹窗均先拦截）
+    # 既然 allow_lobby_secret_shop_anchor=True 已剥离大厅「秘密商店」，任何 commerce_hits 必须直接触发弹窗拦截
     is_popup = (
-        bool(strong_popup_hits)
+        bool(commerce_hits)
+        or bool(strong_popup_hits)
         or (bool(soft_popup_hits) and not is_lobby_anchored)
-        or (bool(commerce_hits) and not is_lobby_anchored and not any(kw in joined for kw in EXPEDITION_MAP_KEYWORDS + SEASON_LOBBY_KEYWORDS))
     )
     if is_popup:
         forbidden_popup = bool(commerce_hits)
@@ -652,6 +623,19 @@ def classify_recovery_screen(
                 "close_xy": close_xy,
                 "forbidden_popup": forbidden_popup,
                 "action_hint": "tap_safe_close" if close_xy else "keyevent_back",
+            }
+        )
+        return base
+
+    # 5. TITLE_SCREEN（标题页 / 轻触进入：严禁含消费词的画面落入标题盲点）
+    title_hits = [kw for kw in TITLE_SCREEN_KEYWORDS if kw.lower() in joined_lower]
+    if title_hits and not is_lobby_anchored and not commerce_hits:
+        base.update(
+            {
+                "state": "TITLE_SCREEN",
+                "confidence": 0.94,
+                "matched_keywords": title_hits,
+                "action_hint": "tap_title_center",
             }
         )
         return base
@@ -829,10 +813,12 @@ class E7RecoveryRunner:
         max_cold_restarts: int = 1,
         max_steps: int = 25,
         max_unknown_streak: int = 4,
+        boot_unknown_streak: int = 20,
         record_faults: bool = True,
         fault_dir: str | None = None,
         package: str = "",
         cold_restart_wait_s: float = 2.0,
+        post_launch_wait_s: float = 8.0,
         step_wait_s: float = 0.8,
         coord_overrides: dict[str, Sequence[int]] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -847,6 +833,10 @@ class E7RecoveryRunner:
             raise ValueError("max_steps 必须 >= 1")
         if max_unknown_streak < 1:
             raise ValueError("max_unknown_streak 必须 >= 1")
+        if boot_unknown_streak < 1:
+            raise ValueError("boot_unknown_streak 必须 >= 1")
+        if post_launch_wait_s < 0:
+            raise ValueError("post_launch_wait_s 不得为负数")
 
         self.driver = driver
         self.dry_run = bool(dry_run)
@@ -854,10 +844,12 @@ class E7RecoveryRunner:
         self.max_cold_restarts = int(max_cold_restarts)
         self.max_steps = int(max_steps)
         self.max_unknown_streak = int(max_unknown_streak)
+        self.boot_unknown_streak = int(boot_unknown_streak)
         self.record_faults = bool(record_faults)
         self.fault_dir = fault_dir
         self.package = resolve_android_package(package)
         self.cold_restart_wait_s = float(cold_restart_wait_s)
+        self.post_launch_wait_s = float(post_launch_wait_s)
         self.step_wait_s = float(step_wait_s)
         self.sleep_fn = sleep_fn
         self.clock_fn = clock_fn
@@ -909,6 +901,8 @@ class E7RecoveryRunner:
         if self.cold_restart_wait_s > 0:
             self.sleep_fn(self.cold_restart_wait_s)
         launch_out = str(drv.launch_app(self.package) or "")
+        if self.post_launch_wait_s > 0:
+            self.sleep_fn(self.post_launch_wait_s)
         return {"force_stop_out": stop_out, "launch_out": launch_out}
 
     def _record_failure_fault(
@@ -1095,6 +1089,7 @@ class E7RecoveryRunner:
         actions_executed = 0
         consecutive_code_errors = 0
         restarted_for_network = False
+        in_cold_boot_phase = False
         unknown_streak = 0
         popup_streak = 0
         last_state = "UNKNOWN"
@@ -1168,12 +1163,13 @@ class E7RecoveryRunner:
 
             # ---- A. 严重网络/版本服错误 ----
             if state == "VERSION_SERVER_ERROR":
+                in_cold_boot_phase = False
                 unknown_streak = 0
                 popup_streak = 0
-                if restarted_for_network or cold_restarts_used >= self.max_cold_restarts:
+                if cold_restarts_used >= self.max_cold_restarts:
                     err_code = (
                         "NETWORK_UNREACHABLE_AFTER_RESTART"
-                        if restarted_for_network
+                        if cold_restarts_used > 0
                         else "COLD_RESTART_BUDGET_EXHAUSTED"
                     )
                     msg = (
@@ -1203,6 +1199,7 @@ class E7RecoveryRunner:
                 cold_restarts_used += 1
                 actions_executed += 1
                 restarted_for_network = True
+                in_cold_boot_phase = True
                 tap_retries_used = 0
                 consecutive_code_errors = 0
                 action_log.append(
@@ -1217,12 +1214,13 @@ class E7RecoveryRunner:
 
             # ---- B. code:301 / code:302 网络错误码 ----
             if state == "NETWORK_CODE_ERROR":
+                in_cold_boot_phase = False
                 unknown_streak = 0
                 popup_streak = 0
                 consecutive_code_errors += 1
                 code_tag = cls.get("error_code") or "unknown"
 
-                if restarted_for_network:
+                if restarted_for_network and cold_restarts_used >= self.max_cold_restarts:
                     err_code = "NETWORK_UNREACHABLE_AFTER_RESTART"
                     msg = (
                         f"冷重启后仍持续返回网络错误 code:{code_tag}，"
@@ -1254,6 +1252,7 @@ class E7RecoveryRunner:
                         cold_restarts_used += 1
                         actions_executed += 1
                         restarted_for_network = True
+                        in_cold_boot_phase = True
                         tap_retries_used = 0
                         consecutive_code_errors = 0
                         action_log.append(
@@ -1265,7 +1264,11 @@ class E7RecoveryRunner:
                             }
                         )
                         continue
-                    err_code = "COLD_RESTART_BUDGET_EXHAUSTED"
+                    err_code = (
+                        "NETWORK_UNREACHABLE_AFTER_RESTART"
+                        if cold_restarts_used > 0
+                        else "COLD_RESTART_BUDGET_EXHAUSTED"
+                    )
                     msg = f"code:{code_tag} 重试与冷重启预算耗尽（max_cold_restarts={self.max_cold_restarts}）"
                     action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": err_code})
                     fault = self._record_failure_fault(
@@ -1303,6 +1306,7 @@ class E7RecoveryRunner:
 
             # ---- C. 普通网络断线重试弹窗 ----
             if state == "NETWORK_RETRY_POPUP":
+                in_cold_boot_phase = False
                 unknown_streak = 0
                 popup_streak = 0
                 consecutive_code_errors = 0
@@ -1326,6 +1330,7 @@ class E7RecoveryRunner:
                     cold_restarts_used += 1
                     actions_executed += 1
                     restarted_for_network = True
+                    in_cold_boot_phase = True
                     tap_retries_used = 0
                     action_log.append(
                         {
@@ -1364,6 +1369,7 @@ class E7RecoveryRunner:
 
             # ---- D. 标题页（轻触进入）----
             if state == "TITLE_SCREEN":
+                in_cold_boot_phase = False
                 unknown_streak = 0
                 popup_streak = 0
                 consecutive_code_errors = 0
@@ -1375,6 +1381,7 @@ class E7RecoveryRunner:
 
             # ---- E. 登录公告 / 签到 / 推送弹窗（含商店防误买守卫）----
             if state == "LOGIN_POPUP":
+                in_cold_boot_phase = False
                 unknown_streak = 0
                 consecutive_code_errors = 0
                 popup_streak += 1
@@ -1417,12 +1424,16 @@ class E7RecoveryRunner:
                 )
                 continue
 
-            # ---- F. 未知页 / 黑屏 / 加载中 ----
+            # ---- F. 未知页 / 黑屏 / 加载中（冷重启启动阶段采用宽容 boot_unknown_streak）----
             if state == "UNKNOWN":
                 unknown_streak += 1
-                if unknown_streak >= self.max_unknown_streak:
+                eff_unknown_limit = self.boot_unknown_streak if in_cold_boot_phase else self.max_unknown_streak
+                if unknown_streak >= eff_unknown_limit:
                     err_code = "UNKNOWN_SCREEN_TIMEOUT"
-                    msg = f"连续 {unknown_streak} 步处于未知/加载/黑屏界面，已 Fail-Closed 终止。"
+                    msg = (
+                        f"连续 {unknown_streak} 步处于未知/加载/黑屏界面"
+                        f"（上限 {eff_unknown_limit}，boot_phase={in_cold_boot_phase}），已 Fail-Closed 终止。"
+                    )
                     action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": err_code})
                     fault = self._record_failure_fault(
                         error_code=err_code,
@@ -1448,12 +1459,13 @@ class E7RecoveryRunner:
                         "step": step,
                         "state": state,
                         "action": "wait_loading",
-                        "detail": f"unknown streak {unknown_streak}/{self.max_unknown_streak}",
+                        "detail": f"unknown streak {unknown_streak}/{eff_unknown_limit} (boot_phase={in_cold_boot_phase})",
                     }
                 )
                 continue
 
             # ---- G. 已进入游戏内可识别界面：重置断线计数并按目标导航 ----
+            in_cold_boot_phase = False
             unknown_streak = 0
             popup_streak = 0
             consecutive_code_errors = 0
@@ -1495,12 +1507,7 @@ class E7RecoveryRunner:
 def _write_text_file(path: str, content: str) -> None:
     if not path:
         return
-    abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(abs_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(content)
+    ft._atomic_write_text(path, content)
 
 
 def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
@@ -1520,6 +1527,8 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--max-tap-retries", type=int, default=2, help="普通网络重试弹窗最大点击次数（默认 2）")
     p.add_argument("--max-cold-restarts", type=int, default=1, help="最大冷重启次数硬上限（默认 1）")
     p.add_argument("--max-steps", type=int, default=25, help="最大状态机步数熔断上限（默认 25）")
+    p.add_argument("--post-launch-wait", type=float, default=8.0, help="冷重启 launch_app 后的启动等待秒数（默认 8.0）")
+    p.add_argument("--boot-unknown-streak", type=int, default=20, help="冷重启启动阶段宽容未知/黑屏步数上限（默认 20）")
     p.add_argument(
         "--record-faults",
         action=argparse.BooleanOptionalAction,
@@ -1543,7 +1552,8 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
     md_out = str(getattr(args, "md_out", "") or "").strip()
     json_out = bool(getattr(args, "json_out", False))
 
-    if not audit_log and out_dir:
+    # --dry-run 时默认零落盘：仅 --execute 才由 --out-dir 自动派生审计路径；显式传 --audit-log/--md-out 除外
+    if is_execute and not audit_log and out_dir:
         ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
         audit_log = os.path.join(out_dir, f"recovery_audit_{ts_tag}.json")
 
@@ -1567,6 +1577,8 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
             max_tap_retries=int(getattr(args, "max_tap_retries", 2)),
             max_cold_restarts=int(getattr(args, "max_cold_restarts", 1)),
             max_steps=int(getattr(args, "max_steps", 25)),
+            boot_unknown_streak=int(getattr(args, "boot_unknown_streak", 20)),
+            post_launch_wait_s=float(getattr(args, "post_launch_wait", 8.0)),
             record_faults=bool(getattr(args, "record_faults", True)),
             fault_dir=getattr(args, "fault_dir", None),
             package=str(getattr(args, "package", "") or ""),

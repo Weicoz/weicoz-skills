@@ -129,6 +129,7 @@ class TestE7Recovery(unittest.TestCase):
             "fault_dir": self.fault_dir,
             "sleep_fn": lambda _s: None,
             "cold_restart_wait_s": 0.0,
+            "post_launch_wait_s": 0.0,
             "step_wait_s": 0.0,
         }
         defaults.update(kwargs)
@@ -233,7 +234,7 @@ class TestE7Recovery(unittest.TestCase):
                 [_box("发生错误 code : 301"), _box("确认", 640, 465)],
                 [],  # 冷重启后加载黑屏
                 [_box("Smilegate"), _box("点击屏幕")],
-                [_box("维护公告"), _box("不再显示", 230, 660)],
+                [_box("维护公告"), _box("不再显示", 230, 660), _box("点击关闭", 1150, 80)],
                 [_box("秘密商店", 55, 220), _box("圣域", 380, 120), _box("战斗", 1208, 325)],
                 [_box("一般", 126, 120), _box("赛季", 310, 122), _box("讨伐", 400, 320)],
                 [_box("暗影商会", 220, 200), _box("远征队", 560, 380), _box("降临", 980, 380)],
@@ -336,6 +337,7 @@ class TestE7Recovery(unittest.TestCase):
                     _box("推荐礼包", 640, 150),
                     _box("立即购买", 640, 520),
                     _box("今日不再显示", 220, 660),
+                    _box("关闭", 1140, 85),
                 ],
                 [_box("秘密商店", 55, 220), _box("圣域", 380, 120), _box("战斗", 1210, 324)],
             ]
@@ -343,13 +345,14 @@ class TestE7Recovery(unittest.TestCase):
         runner = self._make_runner(drv)
         res = runner.recover(target="lobby")
         self.assertTrue(res["ok"])
-        self.assertEqual(drv.taps, [((220, 660), "popup_safe_close")])
+        self.assertEqual(drv.taps, [((1140, 85), "popup_safe_close")])
         self.assertNotIn((640, 520), [xy for xy, _ in drv.taps])
+        self.assertNotIn((220, 660), [xy for xy, _ in drv.taps])
 
     def test_login_announcement_and_checkin_popups_dismissed_safely(self) -> None:
         drv = FakeRecoveryDriver(
             [
-                [_box("更新公告"), _box("今日不再", 210, 650)],
+                [_box("更新公告"), _box("今日不再", 210, 650), _box("关闭", 1150, 80)],
                 [_box("每日签到"), _box("领取", 640, 580)],
                 [_box("秘密商店", 55, 220), _box("圣域", 380, 120), _box("战斗", 1210, 324)],
             ]
@@ -357,7 +360,7 @@ class TestE7Recovery(unittest.TestCase):
         runner = self._make_runner(drv)
         res = runner.recover(target="lobby")
         self.assertTrue(res["ok"])
-        self.assertEqual([xy for xy, _ in drv.taps], [(210, 650), (640, 580)])
+        self.assertEqual([xy for xy, _ in drv.taps], [(1150, 80), (640, 580)])
 
     def test_expedition_settle_and_recruit_restore_to_expedition_map(self) -> None:
         drv_settle = FakeRecoveryDriver(
@@ -533,6 +536,203 @@ class TestE7Recovery(unittest.TestCase):
         main_data = json.loads(buf.getvalue())
         self.assertEqual(main_data["mode"], "dry_run")
         self.assertEqual(main_data["target"], "guild_war")
+
+    def test_p0_bare_tap_and_commerce_popup_never_classified_as_title_screen(self) -> None:
+        # 1) 裸子串 "tap"（如促销文案或玩家昵称 "TapMaster"）绝不触发 TITLE_SCREEN
+        self.assertNotIn("tap", rec.TITLE_SCREEN_KEYWORDS)
+        cls_nick = rec.classify_recovery_screen([_box("TapMaster"), _box("欢迎回来")])
+        self.assertEqual(cls_nick["state"], "UNKNOWN")
+
+        # 2) 促销弹窗即便含 "Tap to Start" / "轻触"，因命中消费词必须严格优先判 LOGIN_POPUP(forbidden_popup=True)
+        cls_promo = rec.classify_recovery_screen(
+            [_box("Tap to Start"), _box("限时礼包"), _box("￥328", 640, 360)]
+        )
+        self.assertEqual(cls_promo["state"], "LOGIN_POPUP")
+        self.assertTrue(cls_promo["forbidden_popup"])
+        self.assertIsNone(cls_promo["close_xy"])
+
+        # 3) 状态机遇到该弹窗绝不盲点 (640, 360)，仅执行 keyevent_back
+        drv = FakeRecoveryDriver(
+            [
+                [_box("Tap to buy"), _box("组合包"), _box("$9.99", 640, 360)],
+                [_box("秘密商店", 55, 220), _box("圣域", 380, 120), _box("战斗", 1210, 324)],
+            ]
+        )
+        res = self._make_runner(drv).recover(target="lobby")
+        self.assertTrue(res["ok"])
+        self.assertEqual(drv.taps, [])
+        self.assertEqual(drv.backs, ["popup_keyevent_back"])
+
+    def test_p1_translucent_commerce_popup_over_lobby_and_currency_price_guards(self) -> None:
+        # 确认死常量 COMMERCE_POPUP_SIGNALS 已删除
+        self.assertFalse(hasattr(rec, "COMMERCE_POPUP_SIGNALS"))
+
+        # 半透明礼包/组合包/价签弹窗叠加在大厅锚点上时，绝不得被 is_lobby_anchored 抑制回落 LOBBY
+        price_samples = ["￥328", "¥68", "$19.99", "CNY 128", "USD 4.99", "KRW 11000", "68元", "超值组合包", "立即前往"]
+        for sample in price_samples:
+            boxes = [
+                _box("秘密商店", 55, 220),
+                _box("圣域", 380, 120),
+                _box("光辉里程碑", 55, 160),
+                _box("战斗", 1210, 324),
+                _box(sample, 640, 480),
+            ]
+            cls = rec.classify_recovery_screen(boxes)
+            self.assertEqual(cls["state"], "LOGIN_POPUP", f"sample={sample!r} misclassified as {cls['state']}")
+            self.assertTrue(cls["forbidden_popup"], f"sample={sample!r} must set forbidden_popup=True")
+
+        # 状态机目标为 battle 时，若大厅被半透明价签礼包弹窗覆盖，严禁直接盲点战斗按钮
+        drv = FakeRecoveryDriver(
+            [
+                [
+                    _box("秘密商店", 55, 220),
+                    _box("圣域", 380, 120),
+                    _box("战斗", 1210, 324),
+                    _box("新英雄组合包", 640, 260),
+                    _box("¥198", 640, 520),
+                ],
+                [_box("秘密商店", 55, 220), _box("圣域", 380, 120), _box("战斗", 1210, 324)],
+                [_box("一般", 126, 120), _box("赛季", 308, 120), _box("讨伐", 400, 320)],
+            ]
+        )
+        res = self._make_runner(drv).recover(target="battle")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["final_state"], "BATTLE_MENU")
+        self.assertEqual(drv.backs, ["popup_keyevent_back"])
+        self.assertEqual(drv.taps, [((1210, 324), "lobby_to_battle")])
+
+    def test_p1_cold_restart_post_launch_wait_and_boot_unknown_streak(self) -> None:
+        sleeps: list[float] = []
+        # 冷重启后连续 12 帧黑屏加载，超过常规 max_unknown_streak=4，但在 boot_unknown_streak=20 内
+        frames: list[list[dict[str, Any]]] = [
+            [_box("无法连接至版本服务器")],
+            *([[]] * 12),
+            [_box("Smilegate"), _box("轻触画面开始")],
+            [_box("秘密商店", 55, 220), _box("圣域", 380, 120), _box("战斗", 1210, 324)],
+        ]
+        drv = FakeRecoveryDriver(frames)
+        runner = rec.E7RecoveryRunner(
+            drv,
+            dry_run=False,
+            max_cold_restarts=1,
+            max_steps=25,
+            max_unknown_streak=4,
+            boot_unknown_streak=20,
+            cold_restart_wait_s=2.0,
+            post_launch_wait_s=8.0,
+            step_wait_s=0.5,
+            fault_dir=self.fault_dir,
+            sleep_fn=sleeps.append,
+        )
+        res = runner.recover(target="lobby")
+        self.assertTrue(res["ok"], f"unexpected failure: {res}")
+        self.assertEqual(res["cold_restarts_used"], 1)
+        # 确认冷重启依次等待 cold_restart_wait_s=2.0 与 post_launch_wait_s=8.0
+        self.assertEqual(sleeps[0], 2.0)
+        self.assertEqual(sleeps[1], 8.0)
+
+    def test_p1_live_driver_init_delegates_directly_to_e7_fast_driver(self) -> None:
+        fake_fast = _StubFastDriver()
+        with mock.patch("e7_recovery.fd.E7FastDriver", return_value=fake_fast) as mock_ctor:
+            live = rec.LiveRecoveryDriver(
+                adb="",
+                serial="127.0.0.1:16384",
+                nemu_folder="/virtual/mumu",
+                nemu_instance_id=0,
+                backend="nemu_ipc",
+                out_dir="/virtual/out",
+            )
+        self.assertIs(live.fast, fake_fast)
+        mock_ctor.assert_called_once_with(
+            adb="",
+            serial="127.0.0.1:16384",
+            nemu_folder="/virtual/mumu",
+            nemu_instance_id=0,
+            backend="nemu_ipc",
+            out_dir="/virtual/out",
+        )
+
+    def test_p2_popup_close_prefers_close_button_and_skips_checkbox(self) -> None:
+        # 1) 仅有复选框「本日不再显示」无明确关闭按钮 -> close_xy 必须为 None，防止反复勾选复选框
+        cls_only_cb = rec.classify_recovery_screen([_box("更新公告"), _box("本日不再显示", 220, 650)])
+        self.assertEqual(cls_only_cb["state"], "LOGIN_POPUP")
+        self.assertIsNone(cls_only_cb["close_xy"])
+        self.assertEqual(cls_only_cb["action_hint"], "keyevent_back")
+
+        # 2) 同时存在复选框与「点击关闭」按钮 -> 必须选「点击关闭」坐标
+        cls_both = rec.classify_recovery_screen(
+            [_box("更新公告"), _box("今日不再显示", 220, 650), _box("点击关闭", 640, 694)]
+        )
+        self.assertEqual(cls_both["close_xy"], (640, 694))
+
+    def test_p2_max_cold_restarts_2_allows_two_restarts_before_fail_closed(self) -> None:
+        # 1) 版本服报错 + max_cold_restarts=2 -> 执行满 2 次冷重启，第 3 次仍报错才 Fail-Closed
+        drv_ver = FakeRecoveryDriver(
+            [
+                [_box("无法连接至版本服务器")],
+                [_box("无法连接至版本服务器")],
+                [_box("无法连接至版本服务器")],
+            ]
+        )
+        res_ver = self._make_runner(drv_ver, max_cold_restarts=2).recover(target="lobby")
+        self.assertFalse(res_ver["ok"])
+        self.assertEqual(res_ver["error_code"], "NETWORK_UNREACHABLE_AFTER_RESTART")
+        self.assertEqual(res_ver["cold_restarts_used"], 2)
+        self.assertEqual(len(drv_ver.force_stops), 2)
+
+        # 2) code:301 + max_cold_restarts=2 -> 第 1 次冷重启后再连续 2 次 code:301 允许第 2 次冷重启
+        drv_301 = FakeRecoveryDriver(
+            [
+                [_box("code : 301"), _box("确认", 640, 460)],
+                [_box("code : 301"), _box("确认", 640, 460)],
+                [_box("code : 301"), _box("确认", 640, 460)],
+                [_box("code : 301"), _box("确认", 640, 460)],
+                [_box("code : 301"), _box("确认", 640, 460)],
+            ]
+        )
+        res_301 = self._make_runner(drv_301, max_tap_retries=2, max_cold_restarts=2).recover(target="lobby")
+        self.assertFalse(res_301["ok"])
+        self.assertEqual(res_301["error_code"], "NETWORK_UNREACHABLE_AFTER_RESTART")
+        self.assertEqual(res_301["cold_restarts_used"], 2)
+        self.assertEqual(len(drv_301.force_stops), 2)
+
+    def test_p2_live_driver_ocr_boxes_none_fallback_and_resolution_guard(self) -> None:
+        stub_fast = _StubFastDriver()
+        stub_fast.snap = lambda: None  # type: ignore[method-assign]
+        live = rec.LiveRecoveryDriver(fast_driver=stub_fast, sleep_fn=lambda _s: None)  # type: ignore[arg-type]
+        self.assertEqual(live.ocr_boxes(), [])
+
+        # 非 1280x720 帧（例如 100x50）必须立即抛 RESOLUTION_MISMATCH
+        bad_frame = [[(0, 0, 0)] * 100 for _ in range(50)]
+        with self.assertRaises(rec.RecoverySafetyError) as ctx:
+            live.ocr_boxes(img=bad_frame)
+        self.assertEqual(ctx.exception.code, "RESOLUTION_MISMATCH")
+
+    def test_p2_dry_run_with_out_dir_does_not_write_files_unless_explicit(self) -> None:
+        out_dir = os.path.join(self._tmp.name, "dry_out")
+        os.makedirs(out_dir, exist_ok=True)
+        parent = argparse.ArgumentParser()
+        sub = parent.add_subparsers(dest="cmd", required=True)
+        rec.register_subparser(sub)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = rec.run_cli(parent.parse_args(["recover", "--target", "lobby", "--out-dir", out_dir, "--json-out"]))
+        self.assertEqual(rc, 0)
+        # 默认 dry-run 传 --out-dir 不得自动落盘任何文件
+        self.assertEqual(os.listdir(out_dir), [])
+
+        # 显式传 --audit-log 时才原子写盘
+        explicit_audit = os.path.join(out_dir, "explicit.json")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc2 = rec.run_cli(
+                parent.parse_args(
+                    ["recover", "--target", "lobby", "--audit-log", explicit_audit, "--json-out"]
+                )
+            )
+        self.assertEqual(rc2, 0)
+        self.assertTrue(os.path.isfile(explicit_audit))
 
 
 if __name__ == "__main__":
