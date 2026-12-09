@@ -1176,6 +1176,152 @@ class TestEquipRunner(unittest.TestCase):
         pop_labels = [lb for _, lb in drv_pop.taps]
         self.assertNotIn("filter_sub1:Speed", pop_labels)
 
+    def test_set_popup_absolute_anchor_pixel_prefilter_and_fade_in_retry(self) -> None:
+        self.assertEqual(er.EQUIP_COORDS["set_popup_black_patch"], (360, 200, 460, 400))
+        self.assertEqual(er.EQUIP_COORDS["set_popup_atk_roi"], (175, 196, 330, 238))
+        self.assertEqual(er.EQUIP_COORDS["set_popup_spd_roi"], (470, 250, 625, 294))
+
+        # 1) 纯像素预筛单元测试：闭态深海蓝 (B=74, G=47, R=26) -> False；开态纯黑底 (B=9, G=13, R=11) -> True
+        blue_bg = [[(74, 47, 26) for _ in range(32)] for _ in range(32)]
+        black_bg = [[(9, 13, 11) for _ in range(32)] for _ in range(32)]
+        self.assertFalse(er.is_set_popup_dark_backdrop(blue_bg))
+        self.assertTrue(er.is_set_popup_dark_backdrop(black_bg))
+
+        # 2) AdbEquipDriver.is_set_popup_open 闭态 0 OCR 短路 + 开态黑底 OCR 绝对确认 + 暗屏淡入不误判
+        ocr_calls: list[tuple[int, int, int, int]] = []
+        ocr_map: dict[tuple[int, int, int, int], str] = {}
+
+        def fake_ocr(_frame: str, roi: tuple[int, int, int, int]) -> str:
+            ocr_calls.append(roi)
+            return ocr_map.get(roi, "")
+
+        drv = er.AdbEquipDriver(
+            adb="adb",
+            serial="offline-mock",
+            ocr_fn=fake_ocr,
+            ocr_adapter=object(),  # type: ignore[arg-type]
+            capturer=object(),  # type: ignore[arg-type]
+        )
+        drv._frame_path = "mock.png"
+
+        def _make_frame(bgr: tuple[int, int, int]) -> Any:
+            if er.np is not None:
+                arr = er.np.zeros((420, 640, 3), dtype=er.np.uint8)
+                arr[:, :] = bgr
+                return arr
+            return [[bgr for _ in range(640)] for _ in range(420)]
+
+        # 2a) 闭态深海蓝底：0ms 像素预筛直接 False，0 次 OCR 调用
+        drv._bgr_cache = _make_frame((74, 47, 26))
+        ocr_calls.clear()
+        self.assertFalse(drv.is_set_popup_open())
+        self.assertEqual(len(ocr_calls), 0)
+
+        # 2b) 开态纯黑底 + 攻击套装 ROI 命中 -> True（仅 1 次 OCR）
+        drv._bgr_cache = _make_frame((9, 13, 11))
+        ocr_map = {er.EQUIP_COORDS["set_popup_atk_roi"]: "）攻击套装"}
+        ocr_calls.clear()
+        self.assertTrue(drv.is_set_popup_open())
+        self.assertEqual(ocr_calls, [er.EQUIP_COORDS["set_popup_atk_roi"]])
+
+        # 2c) 开态纯黑底 + 攻击区偶发漏读，速度套装 ROI 兜底命中 -> True
+        ocr_map = {
+            er.EQUIP_COORDS["set_popup_atk_roi"]: "",
+            er.EQUIP_COORDS["set_popup_spd_roi"]: "速度套装",
+        }
+        ocr_calls.clear()
+        self.assertTrue(drv.is_set_popup_open())
+        self.assertEqual(
+            ocr_calls,
+            [er.EQUIP_COORDS["set_popup_atk_roi"], er.EQUIP_COORDS["set_popup_spd_roi"]],
+        )
+
+        # 2d) 暗屏淡入态（黑底但双 ROI 无文字）-> False，绝不误判为弹窗已打开
+        ocr_map = {}
+        ocr_calls.clear()
+        self.assertFalse(drv.is_set_popup_open())
+        self.assertEqual(len(ocr_calls), 2)
+
+        # 3) _apply_slot_filters：淡入期首击被吞不误放行 -> 自动重试打开；且若选项后已关闭则直接通过不报 SET_POPUP_CLOSE_TIMEOUT
+        w_it = er._normalize_target_item(
+            "Weapon",
+            _make_item("sp-w", "Weapon", "SpeedSet", "Attack", 525, [("Speed", 14)]),
+        )
+        w_it["minimal_subs"] = ["Speed"]
+
+        class FadeInSetPopupDriver(FakeEquipDriver):
+            def __init__(self, *, already_closed_before_close: bool = False) -> None:
+                super().__init__()
+                self.tap_waits: list[tuple[str, float]] = []
+                self._open_taps = 0
+                self._is_open = False
+                self._already_closed_before_close = already_closed_before_close
+                self._fade_counter = 0
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                self.tap_waits.append((label, wait_s))
+                if label.startswith("filter_set_open"):
+                    self._open_taps += 1
+                    # 第 1 次点击在淡入期被吞（is_set_popup_open 保持 False），第 2 次重试真正打开
+                    if self._open_taps >= 2:
+                        self._is_open = True
+                elif label.startswith("filter_set:") and self._already_closed_before_close:
+                    self._is_open = False
+                elif label.startswith("filter_set_close"):
+                    self._is_open = False
+
+            def is_set_popup_open(self) -> bool:
+                return self._is_open
+
+            def capture_roi_signature(self, roi: tuple[int, int, int, int]) -> Any:
+                # 模拟淡入期每帧像素持续变化：旧相对差分会误判已打开，新绝对判定必须忽略它
+                self._fade_counter += 1
+                v = (self._fade_counter * 30) % 255
+                return [[(v, v, v) for _ in range(4)] for _ in range(4)]
+
+        drv_fade = FadeInSetPopupDriver(already_closed_before_close=False)
+        sm_fade = er.EquipStateMachine(drv_fade, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        lag_c = {"lag_retries": 0}
+        state_fade: dict[str, Any] = {"set": None, "main": None, "subs": [None, None, None, None]}
+        sm_fade._apply_slot_filters(w_it, state_fade, force_tab_reset=True, lag_counter=lag_c)
+        fade_labels = [lb for _, lb in drv_fade.taps]
+        self.assertIn("filter_set_open", fade_labels)
+        self.assertIn("filter_set_open_retry1", fade_labels)
+        self.assertIn("filter_set_close", fade_labels)
+        self.assertLess(fade_labels.index("filter_set_open_retry1"), fade_labels.index("filter_set_all"))
+        self.assertEqual(lag_c["lag_retries"], 1)
+        self.assertEqual(state_fade["set"], "SpeedSet")
+
+        # 若到达关闭步前弹窗已处于关闭态，直接放行不报错也不多点 (450, 100)
+        drv_closed = FadeInSetPopupDriver(already_closed_before_close=True)
+        sm_closed = er.EquipStateMachine(drv_closed, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        sm_closed._apply_slot_filters(
+            w_it,
+            {"set": None, "main": None, "subs": [None, None, None, None]},
+            force_tab_reset=True,
+        )
+        closed_labels = [lb for _, lb in drv_closed.taps]
+        self.assertNotIn("filter_set_close", closed_labels)
+
+        # 验证实机模式 (tap_wait_s > 0) 下 All / 目标套装间隔放宽至 0.16s 防吞点击
+        drv_live_w = FadeInSetPopupDriver(already_closed_before_close=False)
+        drv_live_w._open_taps = 1  # 首击直接打开
+        sm_live_w = er.EquipStateMachine(drv_live_w, [], dry_run=False, tap_wait_s=0.08, poll_interval_s=0.0)
+        orig_sleep = er.time.sleep
+        er.time.sleep = lambda _s: None  # type: ignore[assignment]
+        try:
+            sm_live_w._apply_slot_filters(
+                w_it,
+                {"set": None, "main": None, "subs": [None, None, None, None]},
+                force_tab_reset=True,
+            )
+        finally:
+            er.time.sleep = orig_sleep  # type: ignore[assignment]
+        wait_by_label = dict(drv_live_w.tap_waits)
+        self.assertAlmostEqual(wait_by_label["filter_set_all"], 0.16)
+        self.assertAlmostEqual(wait_by_label["filter_set:SpeedSet"], 0.16)
+
     def test_code_quality_and_hygiene(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
         for fname in ("equip_runner.py", "e7_cli.py", "test_equip_runner.py"):

@@ -65,6 +65,8 @@ SET_POPUP_DIFF_MIN_MAD: float = 8.0
 GRID_READY_MIN_MEAN: float = 22.0
 GRID_READY_MIN_STD: float = 12.0
 CHANGE_GEAR_ACTIVE_MIN_PIXELS: int = 350
+SET_POPUP_DARK_MAX_BLUE: float = 35.0
+SET_POPUP_DARK_MAX_LUMA: float = 35.0
 RIGHT_SIDE_SLOTS: frozenset[str] = frozenset({"Necklace", "Ring", "Boots"})
 HERO_LIST_SLOT_YS: tuple[int, ...] = (145, 204, 263, 325, 387, 447, 507, 567)
 HERO_LIST_PROBE_YS: tuple[int, ...] = (263, 325, 387, 447, 507, 567, 145, 204)
@@ -196,6 +198,9 @@ EQUIP_COORDS: dict[str, Any] = {
     "filter_popup_close_safe": (450, 100),
     "stat_popup_check_roi": (620, 248, 1160, 290),
     "set_popup_roi": (140, 150, 580, 360),
+    "set_popup_black_patch": (360, 200, 460, 400),
+    "set_popup_atk_roi": (175, 196, 330, 238),
+    "set_popup_spd_roi": (470, 250, 625, 294),
     "grid_ready_roi": (735, 260, 1235, 625),
     "grid_xs": (780, 882, 984, 1086, 1188),
     "grid_ys": (310, 445, 580),
@@ -1252,6 +1257,47 @@ def is_equip_grid_populated(
     return mean_v >= min_mean and (var_v ** 0.5) >= min_std
 
 
+def is_set_popup_dark_backdrop(
+    crop: Any,
+    *,
+    max_blue: float = SET_POPUP_DARK_MAX_BLUE,
+    max_luma: float = SET_POPUP_DARK_MAX_LUMA,
+) -> bool:
+    """0ms 纯像素预筛套装弹窗黑底（闭态深海蓝 B≈74 直接返回 False，免除 OCR 开销）。"""
+    if crop is None:
+        return True
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.size == 0:
+            return True
+        sample = crop[::4, ::4]
+        if sample.size == 0:
+            return True
+        if sample.ndim == 3 and sample.shape[2] >= 3:
+            b_mean = float(sample[:, :, 0].mean(dtype=np.float32))
+            luma_mean = float(sample[:, :, :3].mean(dtype=np.float32))
+            return b_mean < max_blue and luma_mean < max_luma
+        luma_mean = float(sample.mean(dtype=np.float32))
+        return luma_mean < max_luma
+    blues: list[float] = []
+    lumas: list[float] = []
+    for r_idx in range(0, len(crop), 4):
+        row = crop[r_idx]
+        for c_idx in range(0, len(row), 4):
+            px = row[c_idx]
+            if isinstance(px, (tuple, list)) and len(px) >= 3:
+                blues.append(float(px[0]))
+                lumas.append((float(px[0]) + float(px[1]) + float(px[2])) / 3.0)
+            else:
+                lumas.append(float(px))
+    if not lumas:
+        return True
+    luma_mean = sum(lumas) / len(lumas)
+    if blues:
+        blue_mean = sum(blues) / len(blues)
+        return blue_mean < max_blue and luma_mean < max_luma
+    return luma_mean < max_luma
+
+
 def has_active_button_pixels(
     crop: Any,
     *,
@@ -1630,11 +1676,29 @@ class AdbEquipDriver:
         txt = self.read_stat_popup_check_text()
         return ("全部" in txt) or ("生命值" in txt)
 
+    def is_set_popup_open(self) -> bool:
+        """套装多选弹窗绝对状态判定：先 0ms 黑底像素预筛，命中黑底再用攻击/速度套装双 ROI OCR 确认。"""
+        self._ensure_frame()
+        if self._bgr_cache is not None:
+            x1, y1, x2, y2 = EQUIP_COORDS["set_popup_black_patch"]
+            if not is_set_popup_dark_backdrop(_crop_rect(self._bgr_cache, y1, y2, x1, x2)):
+                return False
+        elif self._gray_cache is not None:
+            if not is_set_popup_dark_backdrop(
+                be._crop_2d(self._gray_cache, EQUIP_COORDS["set_popup_black_patch"])
+            ):
+                return False
+        atk_txt = self._ocr_single_roi(EQUIP_COORDS["set_popup_atk_roi"])
+        if ("攻击" in atk_txt) or ("套装" in atk_txt):
+            return True
+        spd_txt = self._ocr_single_roi(EQUIP_COORDS["set_popup_spd_roi"])
+        return ("速度" in spd_txt) or ("套装" in spd_txt)
+
     def is_equip_grid_ready(self) -> bool:
         self._ensure_frame()
         if self._bgr_cache is not None:
             x1, y1, x2, y2 = EQUIP_COORDS["grid_ready_roi"]
-            return is_equip_grid_populated(self._bgr_cache[y1:y2, x1:x2])
+            return is_equip_grid_populated(_crop_rect(self._bgr_cache, y1, y2, x1, x2))
         if self._gray_cache is not None:
             return is_equip_grid_populated(be._crop_2d(self._gray_cache, EQUIP_COORDS["grid_ready_roi"]))
         return True
@@ -1644,7 +1708,7 @@ class AdbEquipDriver:
         if self._bgr_cache is None:
             return None
         x1, y1, x2, y2 = EQUIP_COORDS["change_gear_btn_roi"]
-        return has_active_button_pixels(self._bgr_cache[y1:y2, x1:x2])
+        return has_active_button_pixels(_crop_rect(self._bgr_cache, y1, y2, x1, x2))
 
     def capture_roi_signature(self, roi: tuple[int, int, int, int]) -> Any:
         self._ensure_frame()
@@ -2405,6 +2469,7 @@ class EquipStateMachine:
         slot = str(item["slot"])
         w_btn = 0.14 if self.tap_wait_s > 0 else 0.0
         w_opt = 0.14 if self.tap_wait_s > 0 else 0.0
+        w_set_opt = 0.16 if self.tap_wait_s > 0 else 0.0
 
         if force_tab_reset:
             if slot != "Weapon":
@@ -2414,73 +2479,106 @@ class EquipStateMachine:
         # 切换部位页签会自动重置主能力值
         filter_state["main"] = None
 
-        # 1) 套装（多选不自动关闭：All -> 目标套装 -> (450, 100)；同英雄连续槽位套装不变直接跳过）
+        # 1) 套装（多选不自动关闭：All -> 目标套装 -> (450, 100)；优先绝对锚点 is_set_popup_open）
         target_set = str(item.get("set") or "").strip()
         if filter_state.get("set") != target_set:
             set_open_fn = getattr(self.driver, "is_set_popup_open", None)
-            set_roi = EQUIP_COORDS["set_popup_roi"]
-            has_sig = callable(getattr(self.driver, "capture_roi_signature", None))
-            if has_sig:
-                self.driver.refresh_frame()
-            set_before_sig = self._capture_roi_sig(set_roi)
-            if callable(set_open_fn) or set_before_sig is not None:
-                def _is_set_open() -> bool:
-                    if callable(set_open_fn):
-                        return bool(set_open_fn())
-                    return is_roi_visually_changed(
-                        set_before_sig,
-                        self._capture_roi_sig(set_roi),
-                        min_mad=SET_POPUP_DIFF_MIN_MAD,
-                    )
-
+            if callable(set_open_fn):
                 self._tap_and_wait_arrival(
                     EQUIP_COORDS["filter_btns"]["set"],
                     "filter_set_open",
-                    _is_set_open,
+                    lambda: bool(set_open_fn()),
                     tap_wait_s=w_btn,
                     timeout_s=1.8,
                     interval_s=PAGE_POLL_INTERVAL_S,
                     max_retries=2,
                     max_polls=16,
+                    on_retry_before_tap=lambda _: bool(set_open_fn()),
                     fail_code="SET_POPUP_OPEN_TIMEOUT",
                     fail_message="套装筛选弹窗打开确认超时",
                     lag_counter=lag_counter,
                 )
-            else:
-                self._safe_tap(EQUIP_COORDS["filter_btns"]["set"], "filter_set_open", wait_s=w_btn)
-
-            self._safe_tap(EQUIP_SET_FILTER_COORDS["All"], "filter_set_all", wait_s=w_opt)
-            if target_set in EQUIP_SET_FILTER_COORDS:
-                self._safe_tap(EQUIP_SET_FILTER_COORDS[target_set], f"filter_set:{target_set}", wait_s=w_opt)
-
-            if has_sig:
+                self._safe_tap(EQUIP_SET_FILTER_COORDS["All"], "filter_set_all", wait_s=w_set_opt)
+                if target_set in EQUIP_SET_FILTER_COORDS:
+                    self._safe_tap(
+                        EQUIP_SET_FILTER_COORDS[target_set],
+                        f"filter_set:{target_set}",
+                        wait_s=w_set_opt,
+                    )
                 self.driver.refresh_frame()
-            set_open_sig = self._capture_roi_sig(set_roi)
-            if callable(set_open_fn) or set_open_sig is not None:
-                def _is_set_closed() -> bool:
-                    if callable(set_open_fn):
-                        return not bool(set_open_fn())
-                    return is_roi_visually_changed(
-                        set_open_sig,
-                        self._capture_roi_sig(set_roi),
-                        min_mad=SET_POPUP_DIFF_MIN_MAD,
+                if bool(set_open_fn()):
+                    self._tap_and_wait_arrival(
+                        EQUIP_COORDS["set_popup_close_safe"],
+                        "filter_set_close",
+                        lambda: not bool(set_open_fn()),
+                        tap_wait_s=w_btn,
+                        timeout_s=1.8,
+                        interval_s=PAGE_POLL_INTERVAL_S,
+                        max_retries=2,
+                        max_polls=16,
+                        on_retry_before_tap=lambda _: not bool(set_open_fn()),
+                        fail_code="SET_POPUP_CLOSE_TIMEOUT",
+                        fail_message="套装筛选弹窗关闭确认超时",
+                        lag_counter=lag_counter,
+                    )
+            else:
+                set_roi = EQUIP_COORDS["set_popup_roi"]
+                has_sig = callable(getattr(self.driver, "capture_roi_signature", None))
+                if has_sig:
+                    self.driver.refresh_frame()
+                set_before_sig = self._capture_roi_sig(set_roi)
+                if set_before_sig is not None:
+                    self._tap_and_wait_arrival(
+                        EQUIP_COORDS["filter_btns"]["set"],
+                        "filter_set_open",
+                        lambda: is_roi_visually_changed(
+                            set_before_sig,
+                            self._capture_roi_sig(set_roi),
+                            min_mad=SET_POPUP_DIFF_MIN_MAD,
+                        ),
+                        tap_wait_s=w_btn,
+                        timeout_s=1.8,
+                        interval_s=PAGE_POLL_INTERVAL_S,
+                        max_retries=2,
+                        max_polls=16,
+                        fail_code="SET_POPUP_OPEN_TIMEOUT",
+                        fail_message="套装筛选弹窗打开确认超时",
+                        lag_counter=lag_counter,
+                    )
+                else:
+                    self._safe_tap(EQUIP_COORDS["filter_btns"]["set"], "filter_set_open", wait_s=w_btn)
+
+                self._safe_tap(EQUIP_SET_FILTER_COORDS["All"], "filter_set_all", wait_s=w_set_opt)
+                if target_set in EQUIP_SET_FILTER_COORDS:
+                    self._safe_tap(
+                        EQUIP_SET_FILTER_COORDS[target_set],
+                        f"filter_set:{target_set}",
+                        wait_s=w_set_opt,
                     )
 
-                self._tap_and_wait_arrival(
-                    EQUIP_COORDS["set_popup_close_safe"],
-                    "filter_set_close",
-                    _is_set_closed,
-                    tap_wait_s=w_btn,
-                    timeout_s=1.8,
-                    interval_s=PAGE_POLL_INTERVAL_S,
-                    max_retries=2,
-                    max_polls=16,
-                    fail_code="SET_POPUP_CLOSE_TIMEOUT",
-                    fail_message="套装筛选弹窗关闭确认超时",
-                    lag_counter=lag_counter,
-                )
-            else:
-                self._safe_tap(EQUIP_COORDS["set_popup_close_safe"], "filter_set_close", wait_s=w_btn)
+                if has_sig:
+                    self.driver.refresh_frame()
+                set_open_sig = self._capture_roi_sig(set_roi)
+                if set_open_sig is not None:
+                    self._tap_and_wait_arrival(
+                        EQUIP_COORDS["set_popup_close_safe"],
+                        "filter_set_close",
+                        lambda: is_roi_visually_changed(
+                            set_open_sig,
+                            self._capture_roi_sig(set_roi),
+                            min_mad=SET_POPUP_DIFF_MIN_MAD,
+                        ),
+                        tap_wait_s=w_btn,
+                        timeout_s=1.8,
+                        interval_s=PAGE_POLL_INTERVAL_S,
+                        max_retries=2,
+                        max_polls=16,
+                        fail_code="SET_POPUP_CLOSE_TIMEOUT",
+                        fail_message="套装筛选弹窗关闭确认超时",
+                        lag_counter=lag_counter,
+                    )
+                else:
+                    self._safe_tap(EQUIP_COORDS["set_popup_close_safe"], "filter_set_close", wait_s=w_btn)
             filter_state["set"] = target_set
 
         # 2) 主能力值（仅右三部位需要；单选点中自动关闭，带开闭确认）
