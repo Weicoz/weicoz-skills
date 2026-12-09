@@ -1,11 +1,11 @@
 ---
 name: weicoz-azur-promilia-daily
-version: 1.0.0
+version: 1.1.0
 description: >-
   通过 ok-ap（ok-script）本地 MCP 编排《蓝色星原：旅谣》（AzurPromilia）日常流水线：
   支持隔离桌面下的提权互动启动、纯 OCR 巡检主力角色「星赐」缺口并自动映射首领挑战/武备获取关卡
   （默认排除基础训练）、自动备份并切换游戏内自动战斗防 CombatTeamError、
-  以及家园升级弹窗/切页超时/副本中断后的确定性续跑与一键急停。
+  以及家园升级弹窗/切页超时/大月卡 30s 跳转超时有界自愈与副本中断后的确定性续跑和一键急停。
   用于“跑 ok-ap 日常”“跑家园和每日委托”“看角色星赐缺什么就打什么”等场景；
   家园劳作与奇波牧场重配委派 weicoz-azur-promilia-homestead。
 ---
@@ -43,7 +43,7 @@ python "$CLI" scan-xingci --slots 4 --exclude-basic-training
 # 3) 备份并写入目标委托与自动战斗策略（未在 ok-ap 绑定角色头像时务必开启 --in-game-auto）
 python "$CLI" configure --stage "焚灼之域" --in-game-auto true
 
-# 4) 启动完整日常（自动清家园升级弹窗、支持副本中断续跑与 F4 切页恢复）
+# 4) 启动完整日常（自动清家园升级弹窗、支持副本中断续跑、F4 切页恢复与大月卡 30s 超时 1 次有界自愈）
 python "$CLI" run --homestead --commission --claim --watch
 
 # 5) 随时查看当前屏幕/运行态或一键停止
@@ -75,6 +75,7 @@ python "$CLI" stop --run-id <run_id>
 5. **处理弹窗与长加载的确定性自愈**：
    - **家园升级 / 收获弹窗**：`HomeDailyTask.claim()` 后若弹「~收获物品~」或「~家园等级提升~」，先循环点击 `safe_box` 清空弹窗再回 `page_main`；发现家园升级时，在最终汇报提示可用 `weicoz-azur-promilia-homestead` 重配新槽位。
    - **`F4` 委托页 5 秒过渡超时**：若 `DailyTask` 在完成 `家园每日` 后因 `page_commission` 加载超过 5s 报 `Unknown page`，核对当前已到达 `page_commission` 后直接续跑 `CommissionDailyTask` + `ClaimDailyTask`，不重复跑家园。
+   - **大月卡 `page_big_month_card` 30s 跳转超时有界自愈（v1.1.0 新增）**：`ClaimDailyTask` 尾步跳转 `page_big_month_card` 触发 30s 超时时，脚本自动识别特征日志/异常并执行**最多 1 次**独立恢复序列（清弹窗 / `Esc` 回 `page_main` → 核验主界面就绪 → 单独补领大月卡，**严禁重跑已完成的 `HomeDailyTask` 与 `CommissionDailyTask`**）。若重试仍超时，返回 `state: "partial_failure"` 并保留前置已完成日常状态，输出结构化告警 `warnings: [{"code": "BIG_MONTH_CARD_TIMEOUT", "unclaimed": true, "action_required": "手动核对大月卡页"}]`，绝不伪装全通、绝不回显 MCP Bearer Token。
    - **副本中途中断/游戏重启**：续跑前先检测 `_game_auto_combat_enabled(frame)`；已在副本内时先调用 `_finish_commission` 领完本轮 3 倍宝箱再继续清剩余体力；若游戏重拉停在登录/加载页，等 `page_main` 就绪再进本。
 6. **用户喊「停掉」立即响应**：立刻调用 `stop` 终止 MCP 运行态、取消本地监听任务并核验运行态归零；不强杀游戏进程，如实汇报已消耗体力与已完成/未完成项。
 7. **`status` 只读防误拉游戏**：游戏未运行时不得直接调用 `ok-ap` MCP `run_code`（框架 `prepare()` 会自动拉起游戏打断用户其他任务）；`okap_daily.py status` 已前置检测游戏进程，未运行时仅返回配置与连接态。

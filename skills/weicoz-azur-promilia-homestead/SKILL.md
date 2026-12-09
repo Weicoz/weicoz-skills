@@ -1,9 +1,10 @@
 ---
 name: weicoz-azur-promilia-homestead
-version: 1.0.0
+version: 1.1.0
 description: >-
   通过 orca computer 在 Windows 上读取并重新配置《蓝色星原：旅谣》（AzurPromilia）家园的劳作管理与奇波牧场，
-  内置纯 Python 确定性最优配队算法（匈牙利最大权匹配 + 牧场去童工满编）与批扫/干跑/闭环核验脚本。
+  内置纯本地 OCR + HSV/像素模板解析器（零 LLM 读图依赖 + Fail-Closed 单格小图复核）、
+  确定性最优配队算法（匈牙利最大权匹配 + 牧场去童工满编）与批扫/解析/干跑/闭环核验脚本。
   用于有新奇波入库、家园升级/新开建筑或野外矿点、或奇波餐桌（喂食箱）耗粮过快需要重新推算最省资源、利益最大化配队时复用。
 ---
 
@@ -13,24 +14,27 @@ description: >-
 
 ## 0. 脚本化极速路径（优先使用，省 Token、零手算误差）
 
-本 Skill 自带纯 Python 3.10+ 标准库脚本（零第三方依赖），位于 `<skill-dir>/scripts/`：
+本 Skill 自带脚本位于 `<skill-dir>/scripts/`：
 - `scripts/coords.py`：`1920×1080` 基准坐标表、自适应分辨率缩放与小屋网格 `(row, col)` 坐标计算。
+- `scripts/local_parser.py`（v1.1.0 新增）：纯本地小屋截图 OCR（自动探测 `pponnxcr`，零硬编码路径）+ HSV/RGB 像素模板解析器，识别皇冠（`gold/silver/bronze/none`）、阶段、状态、9 工种数值与正负词条；带 **Fail-Closed 置信度守卫**（默认 `< 0.80` 或数值不可解析时绝不猜值，打标 `needs_review: true` 并导出单格小图至 `review_crops/`），输出标准 `roster.json` 与 `parse_report.json`。
 - `scripts/optimize.py`：匈牙利最大权二分匹配（劳作全局最优）+ 牧场去童工/保掉落多样性/保优先物种计算器，输出分阶段 `plan.json` 与 Markdown 摘要。
-- `scripts/homestead.py`：封装 `orca computer` 的一键 `preflight` / `scan` / `apply`（默认 `--dry-run`，加 `--execute` 实操）/ `verify`。
+- `scripts/homestead.py`：封装 `orca computer` 的一键 `preflight` / `scan`（支持 `--auto-parse`）/ `parse` / `apply`（默认 `--dry-run`，加 `--execute` 实操）/ `verify`。
 - `scripts/config.default.json`：家园建筑/矿点/牧场槽位配置模板（升级家园或新开矿点时修改对应数量）。
 
 可选环境变量（见仓库 `.env.example`）：
 - `AZUR_PROMILIA_APP`：目标窗口/进程选择器，默认 `AzurPromilia`。
 - `OK_AP_LOG_PATH`：可选，若本机同时运行 `ok-ap`，指向其 `ok-script.log` 供 `preflight` 排查抢焦冲突；留空跳过检查。
 
-**标准 5 步命令流**（游戏窗口位于前台且停在「家园中枢」）：
+**标准 5 步命令流（v1.1.0 纯本地解析优先，零模型读图）**（游戏窗口位于前台且停在「家园中枢」）：
 ```powershell
 $S = '<skill-dir>\scripts'
 # 1) 体检游戏窗口分辨率、截图能力与可选 ok-ap 空闲态
 python "$S\homestead.py" preflight
-# 2) 一键批扫家园现状 + 全部奇波小屋（仅增抓新奇波时可加 --cabins-only）
-python "$S\homestead.py" scan --out-dir .\run --max-cabins 6
-# 3) 派 1 个只读 research 子代理读 run\manifest.json 中的小屋截图，直接输出 run\roster.json
+# 2) 一键批扫家园现状 + 全部奇波小屋，并自动本地解析输出 run\roster.json 与 run\parse_report.json
+python "$S\homestead.py" scan --out-dir .\run --max-cabins 6 --auto-parse
+#    （亦可分步对已有 manifest.json 离线解析；无 pponnxcr 时可加 --fallback-needs-review 仅导单格小图）
+python "$S\homestead.py" parse --manifest .\run\manifest.json --out-roster .\run\roster.json
+# 3) 检查 run\parse_report.json：仅当 needs_review_count > 0 时，人工或只读子代理复核 run\review_crops\ 极小单格图并补齐对应格
 # 4) 确定性推算最优劳作 + 牧场方案（无 LLM 手算误差）
 python "$S\optimize.py" --roster .\run\roster.json --config "$S\config.default.json" --out .\run\plan.json --markdown .\run\plan.md
 # 5) 先干跑核对坐标与计数，确认后再实操并自动回读验证
@@ -39,7 +43,7 @@ python "$S\homestead.py" apply --plan .\run\plan.json --execute
 python "$S\homestead.py" verify --out-dir .\run\verify
 ```
 
-**`roster.json` 约定格式（由 `research` 子代理输出）**：
+**`roster.json` 约定格式（由 `local_parser.py` 本地解析产出，`needs_review` 字段兼容 `optimize.py`）**：
 ```json
 {
   "cabin_rows": {"1": 7, "2": 7, "3": 7, "4": 7, "5": 5},
@@ -65,8 +69,9 @@ python "$S\homestead.py" verify --out-dir .\run\verify
    - 遇 `window_not_focused` 报错时，严禁循环重试 `--restore-window`，立刻停止并提示用户切前台。
 2. **过渡动画防抓黑屏/模糊**：
    - 切换全屏子界面有约 0.3–0.6s 过渡动画。严禁依赖 `click` 自带截屏判读新页面；脚本统一用 `--no-screenshot` + 等待 + `get-app-state --screenshot-format jpeg --screenshot-max-edge 1280` 抓图。
-3. **控制主上下文图片体积**：
-   - 扫描小屋产生 **≥4 张截图**时，必须委派只读 `research` 子代理逐张读取并输出 `roster.json`，主会话只消费纯文本结果，避免长上下文看图降速。
+3. **纯本地解析优先与主上下文零大图堆叠**：
+   - 小屋解析默认走 `homestead.py parse` / `scan --auto-parse`（`local_parser.py` 纯本地 OCR + HSV 模板），严禁把整屏小屋截图直接塞进主上下文。
+   - 仅当 `parse_report.json` 中存在 `needs_review_count > 0`（置信度 `< 0.80` 或数值不可解析）时，才对 `review_crops/` 中导出的单格小图做人工或只读子代理定点复核。
 
 ## 2. 基准 1920×1080 坐标与 9 工种真值对照
 
