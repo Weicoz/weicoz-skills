@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **98 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **99 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -201,6 +201,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-mac-rescue`](skills/weicoz-mac-rescue/) | 1.0.0 | 卡顿与磁盘满的现场急救：swap 吃盘、僵尸启动项、进程泄漏、系统进程误判 |
 | [`weicoz-harness-config-sync`](skills/weicoz-harness-config-sync/) | 2.0.5 | 同步 Codex / DSH / agy / Kimi Code 与可选 Shell 配置，支持预览、冲突保护、设备覆盖与回滚 |
 | [`weicoz-skill-tiers`](skills/weicoz-skill-tiers/) | 1.8.0 | skill 分层：L1 常驻、L2 短描述桩、L3 领域 Hub 收纳且可手动 /name 调用；支持 Hub 级 stub_preamble 前置护栏、桩优先回退与悬空软链清理；含 status、sources、stats |
+| [`weicoz-pstack-sync`](skills/weicoz-pstack-sync/) | 1.0.0 | 无克隆增量同步上游 pstack-claude 技能集与代理参考文档：基于 GitHub Git Trees API 按目录 SHA 增改删、自动冲突保护并衔接 weicoz-skill-tiers 分层与护栏 |
 | [`weicoz-dsh-repos-update-check`](skills/weicoz-dsh-repos-update-check/) | 1.0.0 | 只读检查 DSH 本体与已装插件仓库的更新和实装差异 |
 | [`weicoz-frp-port-dispatch`](skills/weicoz-frp-port-dispatch/) | 1.0.0 | 配置、迁移与排查 FRP 端口转发与开机自启 |
 | [`weicoz-claude-citadel-routing`](skills/weicoz-claude-citadel-routing/) | 1.1.1 | 排查 Bettbox 域名打不开、Fake-IP、WebRTC 串流与错误出口，维护 Claude Citadel 单主源分流规则并验证实网结果 |

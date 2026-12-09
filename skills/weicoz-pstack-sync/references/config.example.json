@@ -1,0 +1,22 @@
+{
+  "repo": "michael-denyer/pstack-claude",
+  "branch": "main",
+  "skills_prefix": "plugins/pstack/skills/",
+  "agents_prefix": "plugins/pstack/agents/",
+  "hub_name": "weicoz-hub-pstack",
+  "preamble_rel": "preambles/pstack.md",
+  "presets": [
+    "Default"
+  ],
+  "skip": [
+    "tdd"
+  ],
+  "rename": {
+    "teach": "pstack-teach"
+  },
+  "l2_skills": {
+    "blast-radius": "改动代码前评估调用链与波及影响面；重构或高风险变更前用（pstack）",
+    "statechart": "把复杂状态机、流程分支或并发不变量建模并形式化校验（产物与 Lake 副本放仓库外 scratch 目录，pstack）",
+    "deslop": "提交前清理分支 diff 中的 AI 味代码、冗余注释与多余防御（只改工作区、不提交不推送，pstack）"
+  }
+}
