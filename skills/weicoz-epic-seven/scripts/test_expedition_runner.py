@@ -3795,6 +3795,101 @@ class TestExpeditionV115FaultsAndAutoRecovery(unittest.TestCase):
         # 1 帧黑屏 + 连续 2 帧弹窗 = 3 帧立即熔断（远低于 max_polls=30）
         self.assertEqual(drv_err.load_polls, 3)
 
+    def test_claim_all_delayed_modal_under_fast_tap_wait_closes_cleanly_and_respects_zero_interval(self) -> None:
+        # 还原 FLT-53ae0c0d33dd / FLT-9e7a0518015d：--fast-rotate 下 tap_wait_s=0.15s，
+        # 点击「查看全部结果 (861,665)」后第 1 次轮询仍为主地图，第 2 次轮询才弹出奖励弹窗（顶标题 + 底部点击关闭）；
+        # claim_all_results_on_map() 必须轮询等到弹窗并点 (640,690) 关净回主地图后才返回，后续 map_open 不超时
+        now = [0.0]
+
+        def _fake_sleep(dt: float) -> None:
+            now[0] += float(dt)
+
+        class DelayedClaimModalDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.claim_tapped = False
+                self.polls_after_claim = 0
+                self.modal_open = False
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                now[0] += float(wait_s)
+                if self.modal_open:
+                    self.taps.append(((int(xy[0]), int(xy[1])), label))
+                    if _near(xy, (640, 690), tol=40):
+                        self.modal_open = False
+                        self.state = "map"
+                    return
+                if self.state == "map" and _near(xy, er.EXP_MAP_COORDS["claim_all_btn"]):
+                    self.taps.append(((int(xy[0]), int(xy[1])), label))
+                    self.claim_tapped = True
+                    self.polls_after_claim = 0
+                    return
+                super().tap(xy, wait_s=wait_s, label=label)
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                if self.claim_tapped and not self.modal_open and self.state == "map":
+                    self.polls_after_claim += 1
+                    if self.polls_after_claim == 2:
+                        self.modal_open = True
+                        self.claim_tapped = False
+                if self.modal_open:
+                    return [
+                        _box("查看全部结果", 640, 145),
+                        _box("点击关闭", 640, 690),
+                        _box("我的通缉传单", 1115, 665),
+                    ]
+                return super().ocr_boxes(img, crop)
+
+        drv = DelayedClaimModalDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            record_faults=False,
+            fast_rotate=True,
+            tap_wait_s=0.15,
+            transition_poll_s=0.08,
+            sleep_fn=_fake_sleep,
+            clock_fn=lambda: now[0],
+        )
+        ok = runner.claim_all_results_on_map()
+        self.assertTrue(ok)
+        self.assertFalse(drv.modal_open)
+        close_taps = [pt for pt, lbl in drv.taps if lbl.startswith("claim_all_click_close")]
+        self.assertEqual(close_taps, [(640, 690)])
+
+        # 弹窗已关净，紧随其后的 map_open 正常进入招募页绝不报 ENTER_RECRUIT_TIMEOUT
+        runner._enter_boss_recruit_from_map(
+            {"boss_id": "moroi", "boss_zh": "痛苦的追随者莫洛伊", "tap": (450, 225)}
+        )
+        self.assertEqual(drv.state, "recruit")
+
+        # 子例 B：--claim-interval 0 时，循环换首领与收尾均不得主动触发 claim_all
+        sim_zero = FakeExpeditionSimulator(
+            recruit_script={
+                "moroi": [{"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []}],
+                "symaqus": [{"private_p1": [], "public_p1": []}],
+            }
+        )
+        runner_zero = er.ExpeditionRunner(
+            sim_zero,
+            dry_run=False,
+            record_faults=False,
+            bosses="moroi,symaqus",
+            max_runs=1,
+            max_refreshes=0,
+            claim_interval=0,
+            refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        res_zero = runner_zero.run()
+        self.assertTrue(res_zero["ok"])
+        self.assertEqual(res_zero["runs_completed"], 1)
+        self.assertEqual(res_zero["claim_all_count"], 0)
+        self.assertNotIn("map_claim_all_results", [lbl for _, lbl in sim_zero.taps])
+
 
 if __name__ == "__main__":
     unittest.main()

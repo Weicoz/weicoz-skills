@@ -4391,7 +4391,7 @@ class ExpeditionRunner:
         )
 
     def claim_all_results_on_map(self) -> bool:
-        """在远征主地图点击「查看全部结果 (861, 665)」领奖（支持「×点击关闭」提示与半透明底层地图隔离）。"""
+        """在远征主地图点击「查看全部结果 (861, 665)」领奖：轮询等待弹窗弹出并确认彻底关闭回干净主地图。"""
         if not self._is_on_map_page():
             self._refresh_screen()
         if not self._is_on_map_page():
@@ -4404,13 +4404,9 @@ class ExpeditionRunner:
         btn_roi = tuple(self.coords["map"]["claim_modal_btn_roi"])
         close_fallback_xy = tuple(self.coords["map"]["claim_close_btn"])
 
-        def _is_claim_modal_closed() -> bool:
-            has_close_hint = find_box_by_keywords(self._last_boxes, ("点击关闭",), min_y=620, max_y=720) is not None
-            has_top_title = find_box_by_keywords(self._last_boxes, ("查看全部结果",), min_y=0, max_y=220) is not None
-            return (not has_close_hint) and (not has_top_title) and self._is_on_map_page()
-
-        for step in range(4):
-            _, boxes = self._refresh_screen()
+        def _inspect_claim_modal(
+            boxes: Sequence[dict[str, Any]],
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, bool]:
             modal_btn = find_box_by_keywords(
                 boxes,
                 ("全部领取", "领取", "确认", "关闭"),
@@ -4435,23 +4431,75 @@ class ExpeditionRunner:
                 or top_title_box is not None
                 or any(k in full_text for k in CLAIM_MODAL_KEYWORDS)
             )
-            if modal_btn is not None:
-                self._safe_tap((int(modal_btn["cx"]), int(modal_btn["cy"])), f"claim_all_step_{step + 1}")
-            elif close_hint_box is not None:
-                self._safe_tap(
-                    (int(close_hint_box["cx"]), int(close_hint_box["cy"])),
-                    f"claim_all_click_close_{step + 1}",
-                )
-                if self._wait_until(_is_claim_modal_closed, max_polls=4):
+            return modal_btn, close_hint_box, top_title_box, modal_visible
+
+        def _is_claim_modal_open() -> bool:
+            _, _, _, modal_visible = _inspect_claim_modal(self._last_boxes)
+            return bool(modal_visible or not self._is_on_map_page())
+
+        def _is_claim_modal_closed() -> bool:
+            modal_btn, close_hint_box, top_title_box, modal_visible = _inspect_claim_modal(self._last_boxes)
+            return (
+                modal_btn is None
+                and close_hint_box is None
+                and top_title_box is None
+                and (not modal_visible)
+                and self._is_on_map_page()
+            )
+
+        # 极速模式下 tap_wait_s=0.15s，服务端返回「查看全部结果」弹窗通常需 0.8~1.5s，先轮询等待弹窗弹出
+        modal_appeared = self._wait_until(
+            _is_claim_modal_open,
+            timeout_s=min(2.5, self.transition_timeout_s),
+            interval_s=min(0.25, self.transition_poll_s) if self.transition_poll_s > 0 else 0.0,
+            max_polls=4 if self.transition_poll_s <= 0 else 10,
+            min_polls=2,
+        )
+
+        if modal_appeared:
+            for step in range(4):
+                if step > 0:
+                    self._refresh_screen()
+                boxes = self._last_boxes
+                modal_btn, close_hint_box, top_title_box, modal_visible = _inspect_claim_modal(boxes)
+                if modal_btn is not None:
+                    self._safe_tap((int(modal_btn["cx"]), int(modal_btn["cy"])), f"claim_all_step_{step + 1}")
+                    if self._wait_until(
+                        _is_claim_modal_closed,
+                        timeout_s=min(3.0, self.transition_timeout_s),
+                        max_polls=6,
+                    ):
+                        break
+                elif close_hint_box is not None:
+                    self._safe_tap(
+                        (int(close_hint_box["cx"]), int(close_hint_box["cy"])),
+                        f"claim_all_click_close_{step + 1}",
+                    )
+                    if self._wait_until(
+                        _is_claim_modal_closed,
+                        timeout_s=min(3.0, self.transition_timeout_s),
+                        max_polls=6,
+                    ):
+                        break
+                elif top_title_box is not None:
+                    self._safe_tap(close_fallback_xy, f"claim_all_close_fallback_{step + 1}")
+                    if self._wait_until(
+                        _is_claim_modal_closed,
+                        timeout_s=min(3.0, self.transition_timeout_s),
+                        max_polls=6,
+                    ):
+                        break
+                elif modal_visible or not self._is_on_map_page():
+                    self._safe_tap(tuple(self.coords["map"]["claim_confirm_btn"]), f"claim_all_fallback_{step + 1}")
+                    if self._wait_until(
+                        _is_claim_modal_closed,
+                        timeout_s=min(3.0, self.transition_timeout_s),
+                        max_polls=6,
+                    ):
+                        break
+                else:
                     break
-            elif top_title_box is not None:
-                self._safe_tap(close_fallback_xy, f"claim_all_close_fallback_{step + 1}")
-                if self._wait_until(_is_claim_modal_closed, max_polls=4):
-                    break
-            elif modal_visible or not self._is_on_map_page():
-                self._safe_tap(tuple(self.coords["map"]["claim_confirm_btn"]), f"claim_all_fallback_{step + 1}")
-            else:
-                break
+
         self._emit(f"[expedition] 已执行「查看全部结果」领取奖励（累计第 {self.claim_all_count} 次）")
         return True
 
@@ -4778,7 +4826,7 @@ class ExpeditionRunner:
 
                     if not self._is_on_map_page_fast():
                         self._return_to_map_from_recruit()
-                    if self.runs_since_claim > 0:
+                    if self.claim_interval > 0 and self.runs_since_claim > 0:
                         self.claim_all_results_on_map()
 
                     if len(self.runs) >= self.max_runs:
@@ -4787,7 +4835,7 @@ class ExpeditionRunner:
                         empty_bosses_in_cycle += 1
                     boss_idx += 1
 
-                if self._is_on_map_page_fast() and self.runs_since_claim > 0:
+                if self.claim_interval > 0 and self._is_on_map_page_fast() and self.runs_since_claim > 0:
                     self.claim_all_results_on_map()
 
                 self._persist_checkpoint(stop_reason)
