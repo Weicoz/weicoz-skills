@@ -248,13 +248,17 @@ EXP_STAMINA_COORDS: dict[str, Any] = {
     "title_roi": (500, 130, 780, 190),
     "leif_card_tap": (495, 372),
     "leif_card_roi": (380, 305, 610, 440),
-    "leif_border_roi": (420, 303, 570, 315),
+    "leif_border_roi": (420, 285, 570, 320),
+    "leif_border_bottom_roi": (420, 430, 570, 460),
     "leif_icon_roi": (395, 325, 465, 405),
     "skystone_card_tap": (785, 372),
     "skystone_card_roi": (665, 305, 895, 440),
-    "skystone_border_roi": (705, 303, 855, 315),
-    "cancel_btn": (530, 550),
-    "buy_btn": (745, 550),
+    "skystone_border_roi": (705, 285, 855, 320),
+    "skystone_border_bottom_roi": (705, 430, 855, 460),
+    "cancel_btn": (533, 550),
+    "cancel_btn_roi": (445, 520, 625, 585),
+    "buy_btn": (748, 550),
+    "buy_btn_roi": (660, 520, 840, 585),
     "close_btn": (960, 150),
 }
 
@@ -304,8 +308,8 @@ STAMINA_TITLE_KEYWORDS: tuple[str, ...] = (
 
 MAP_EXCLUSIVE_KEYWORDS: tuple[str, ...] = (
     "我的通缉传单",
-    "同伴传单扫荡",
     "远征队期限",
+    "我的传单扫荡",
 )
 
 RECRUIT_DRAWER_KEYWORDS: tuple[str, ...] = (
@@ -321,9 +325,13 @@ RECRUIT_EMPTY_KEYWORDS: tuple[str, ...] = (
 
 ROOM_PAGE_KEYWORDS: tuple[str, ...] = (
     "远征队参与现状",
-    "准备战斗",
     "参与现状",
     "伤害量现状",
+)
+
+PREP_STATIC_IGNORED_PHRASES: tuple[str, ...] = (
+    "辅助英雄无法参与",
+    "无法使用辅助英雄",
 )
 
 ROOM_UNAVAILABLE_KEYWORDS: tuple[str, ...] = (
@@ -712,9 +720,13 @@ def verify_expedition_coordinate_invariants(
         "title_roi",
         "leif_card_roi",
         "leif_border_roi",
+        "leif_border_bottom_roi",
         "leif_icon_roi",
         "skystone_card_roi",
         "skystone_border_roi",
+        "skystone_border_bottom_roi",
+        "cancel_btn_roi",
+        "buy_btn_roi",
     ):
         if not _is_valid_roi(stam_c.get(rkey)):
             errors.append(f"stamina.{rkey} 越界: {stam_c.get(rkey)}")
@@ -1228,7 +1240,7 @@ def find_box_by_keywords(
 # ------------------------------------------------------------------
 
 def count_yellow_border_pixels(frame: Any, roi: tuple[int, int, int, int]) -> int:
-    """统计指定 ROI 内暖金/亮黄选中边框像素数（严拒白/浅灰像素）。"""
+    """统计指定 ROI 内暖奶油黄/暖金选中边框像素数（覆盖实机 RGB=[240,238,209] 及金色光晕，严拒白/灰/蓝灰）。"""
     if frame is None:
         return 0
     crop = fd.crop_roi(frame, roi)
@@ -1238,13 +1250,38 @@ def count_yellow_border_pixels(frame: Any, roi: tuple[int, int, int, int]) -> in
         b = crop[:, :, 0].astype(np.int16)
         g = crop[:, :, 1].astype(np.int16)
         r = crop[:, :, 2].astype(np.int16)
-        mask = (r >= 180) & (g >= 135) & (b <= 110) & ((r - b) >= 75)
+        mask = (r >= 150) & (g >= 120) & ((r - b) >= 22)
         return int(mask.sum())
     cnt = 0
     for row in crop:
         for px in row:
             b_v, g_v, r_v = int(px[0]), int(px[1]), int(px[2])
-            if r_v >= 180 and g_v >= 135 and b_v <= 110 and (r_v - b_v) >= 75:
+            if r_v >= 150 and g_v >= 120 and (r_v - b_v) >= 22:
+                cnt += 1
+    return cnt
+
+
+def count_team_slot_active_pixels(frame: Any, roi: tuple[int, int, int, int]) -> int:
+    """统计准备战斗页槽位选中高亮像素（实机亮蓝 b>140 且 b-r>20，兼容暖金，严拒白/浅灰文字 |b-r|<=20）。"""
+    if frame is None:
+        return 0
+    crop = fd.crop_roi(frame, roi)
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.ndim < 3 or crop.size == 0:
+            return 0
+        b = crop[:, :, 0].astype(np.int16)
+        g = crop[:, :, 1].astype(np.int16)
+        r = crop[:, :, 2].astype(np.int16)
+        bright_blue = (b > 140) & ((b - r) > 20)
+        warm_gold = (r >= 180) & (g >= 135) & (b <= 110) & ((r - b) >= 75)
+        return int((bright_blue | warm_gold).sum())
+    cnt = 0
+    for row in crop:
+        for px in row:
+            b_v, g_v, r_v = int(px[0]), int(px[1]), int(px[2])
+            if (b_v > 140 and (b_v - r_v) > 20) or (
+                r_v >= 180 and g_v >= 135 and b_v <= 110 and (r_v - b_v) >= 75
+            ):
                 cnt += 1
     return cnt
 
@@ -1288,7 +1325,11 @@ def verify_stamina_leif_visual_lock(
             "ok": False,
         }
     left_yellow = count_yellow_border_pixels(frame, tuple(sc["leif_border_roi"]))
+    if sc.get("leif_border_bottom_roi"):
+        left_yellow += count_yellow_border_pixels(frame, tuple(sc["leif_border_bottom_roi"]))
     right_yellow = count_yellow_border_pixels(frame, tuple(sc["skystone_border_roi"]))
+    if sc.get("skystone_border_bottom_roi"):
+        right_yellow += count_yellow_border_pixels(frame, tuple(sc["skystone_border_bottom_roi"]))
     leaf_green = count_green_leaf_pixels(frame, tuple(sc["leif_icon_roi"]))
     border_ok = (
         left_yellow >= STAMINA_LEFT_YELLOW_MIN_PX
@@ -1365,29 +1406,33 @@ def classify_stamina_popup(
     left_has_60_mismatch = bool(re.search(r"(?<!\d)60(?!\d)", left_card_body))
     left_forbidden_hits = [fk for fk in SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS if fk in left_text]
 
+    cancel_roi = tuple(sc.get("cancel_btn_roi", EXP_STAMINA_COORDS["cancel_btn_roi"]))
+    buy_roi = tuple(sc.get("buy_btn_roi", EXP_STAMINA_COORDS["buy_btn_roi"]))
+
     cancel_box = find_box_by_keywords(
         boxes,
         ("取消", "关闭"),
-        min_x=380,
-        max_x=645,
-        min_y=470,
-        max_y=620,
+        min_x=int(cancel_roi[0]),
+        max_x=int(cancel_roi[2]),
+        min_y=int(cancel_roi[1]),
+        max_y=int(cancel_roi[3]),
         exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
     )
 
+    # 严格仅在 buy_btn_roi (660,520,840,585) 内检测购买按钮与禁词，彻底避开 y=486 处「商店」免责声明
     buy_box: dict[str, Any] | None = None
     confirm_forbidden_hits: list[str] = []
     for box in boxes:
         txt = str(box.get("text") or "").strip()
         cx = int(box.get("cx", 0))
         cy = int(box.get("cy", 0))
-        if not txt or cy < 460 or cy > 630:
+        if not txt or not _point_in_roi(cx, cy, buy_roi):
             continue
         hits = [fk for fk in SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS if fk in txt]
         if hits:
             confirm_forbidden_hits.extend(hits)
             continue
-        if cx >= 630 and any(k in txt for k in ("购买", "使用", "确认", "恢复")):
+        if any(k in txt for k in ("购买", "使用", "确认", "恢复")):
             if buy_box is None:
                 buy_box = box
 
@@ -1518,7 +1563,7 @@ def measure_team_slot_highlight_scores(
     frame: Any,
     team_slots: dict[int, tuple[int, int]],
 ) -> dict[int, int]:
-    """测量准备战斗页左侧全部 5 个队伍槽位的暖金选中高亮像素分值。"""
+    """测量准备战斗页左侧全部 5 个队伍槽位的选中高亮像素分值（实机亮蓝 + 兼容暖金，x=5..145, y±24）。"""
     scores: dict[int, int] = {}
     for tid in VALID_TEAM_SLOTS:
         pt = team_slots.get(tid)
@@ -1527,12 +1572,12 @@ def measure_team_slot_highlight_scores(
             continue
         cx, cy = int(pt[0]), int(pt[1])
         roi = (
-            max(0, cx - 55),
-            max(0, cy - 22),
-            min(EXPECTED_RESOLUTION[0], cx + 105),
-            min(EXPECTED_RESOLUTION[1], cy + 22),
+            max(0, cx - 63),
+            max(0, cy - 24),
+            min(EXPECTED_RESOLUTION[0], cx + 77),
+            min(EXPECTED_RESOLUTION[1], cy + 24),
         )
-        scores[tid] = count_yellow_border_pixels(frame, roi)
+        scores[tid] = count_team_slot_active_pixels(frame, roi)
     return scores
 
 
@@ -2005,29 +2050,36 @@ class ExpeditionRunner:
     # 页面识别与动态扫描原语
     # ------------------------------------------------------------------
 
-    def _is_on_map_page(self) -> bool:
-        """严格判定远征主地图：严禁单凭透出的暗态「查看全部结果」误判招募抽屉页为地图页。"""
+    def _is_on_prep_page(self) -> bool:
         txt = join_boxes_text(self._last_boxes)
-        if any(k in txt for k in RECRUIT_DRAWER_KEYWORDS):
+        return "战斗开始" in txt
+
+    def _is_on_room_page(self) -> bool:
+        """严格判定远征房间页：先排除准备战斗页，且「准备战斗」仅允许匹配底部按钮区 cy>560（拒左上角标题）。"""
+        if self._is_on_prep_page():
             return False
-        return any(k in txt for k in MAP_EXCLUSIVE_KEYWORDS)
+        txt = join_boxes_text(self._last_boxes)
+        if any(k in txt for k in ROOM_PAGE_KEYWORDS):
+            return True
+        bottom_prep_btn = find_box_by_keywords(self._last_boxes, ("准备战斗",), min_y=561, max_y=720)
+        return bottom_prep_btn is not None
 
     def _is_on_recruit_page(self) -> bool:
         txt = join_boxes_text(self._last_boxes)
         return any(k in txt for k in RECRUIT_DRAWER_KEYWORDS)
 
-    def _is_on_room_page(self) -> bool:
-        txt = join_boxes_text(self._last_boxes)
-        return any(k in txt for k in ROOM_PAGE_KEYWORDS)
-
-    def _is_on_prep_page(self) -> bool:
-        txt = join_boxes_text(self._last_boxes)
-        if "准备战斗" in txt and "战斗开始" not in txt:
+    def _is_on_map_page(self) -> bool:
+        """严格判定远征主地图：先排除招募抽屉/房间页/准备页，仅凭地图独有锚点判定。"""
+        if self._is_on_recruit_page() or self._is_on_room_page() or self._is_on_prep_page():
             return False
-        return "战斗开始" in txt
+        txt = join_boxes_text(self._last_boxes)
+        return any(k in txt for k in MAP_EXCLUSIVE_KEYWORDS)
 
     def _has_room_unavailable_notice(self) -> bool:
+        """检测房间不可用弹窗（先剔除准备页右侧静态文案「辅助英雄无法参与」，杜绝误触发）。"""
         txt = join_boxes_text(self._last_boxes)
+        for ignored in PREP_STATIC_IGNORED_PHRASES:
+            txt = txt.replace(ignored, "")
         return any(k in txt for k in ROOM_UNAVAILABLE_KEYWORDS)
 
     def _is_stamina_popup_open(self) -> bool:
@@ -3238,6 +3290,7 @@ class ExpeditionRunner:
             "detected_bosses": self.detected_bosses,
             "safety": dict(self.safety),
             "runs": list(self.runs),
+            "tap_log": list(self.tap_log[-60:]),
         }
 
 

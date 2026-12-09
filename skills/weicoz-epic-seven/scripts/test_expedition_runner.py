@@ -499,8 +499,8 @@ class FakeExpeditionSimulator:
                 return [
                     _box("行动力不足", 640, 160),
                     _box("消耗30天空石购买", 640, 360),
-                    _box("取消", 530, 550),
-                    _box("购买", 745, 550),
+                    _box("取消", 533, 550),
+                    _box("购买", 748, 550),
                 ]
             if kind == "forbidden_confirm":
                 return [
@@ -511,8 +511,8 @@ class FakeExpeditionSimulator:
                     _box("30", 785, 340),
                     _box("60", 835, 370),
                     _box(f"持有：{self.skystones}", 785, 415),
-                    _box("取消", 530, 550),
-                    _box("前往商城礼包", 745, 550),
+                    _box("取消", 533, 550),
+                    _box("前往商城礼包", 748, 550),
                 ]
             if kind == "left_card_60_mismatch":
                 return [
@@ -520,8 +520,8 @@ class FakeExpeditionSimulator:
                     _box("30", 495, 340),
                     _box("60", 545, 370),
                     _box(f"持有：{self.leifs}", 495, 415),
-                    _box("取消", 530, 550),
-                    _box("购买", 745, 550),
+                    _box("取消", 533, 550),
+                    _box("购买", 748, 550),
                 ]
             if kind == "missing_left_holding":
                 return [
@@ -531,8 +531,8 @@ class FakeExpeditionSimulator:
                     _box("30", 785, 340),
                     _box("60", 835, 370),
                     _box(f"持有：{self.skystones}", 785, 415),
-                    _box("取消", 530, 550),
-                    _box("购买", 745, 550),
+                    _box("取消", 533, 550),
+                    _box("购买", 748, 550),
                 ]
             leif_count = int(case.get("leif_held", self.leifs))
             return [
@@ -543,8 +543,9 @@ class FakeExpeditionSimulator:
                 _box("30", 785, 340),
                 _box("60", 835, 370),
                 _box(f"持有：{self.skystones}", 785, 415),
-                _box("取消", 530, 550),
-                _box("购买", 745, 550),
+                _box("此商品与商店中出售的商品相同。", 638, 486),
+                _box("取消", 533, 550),
+                _box("购买", 748, 550),
             ]
         if self.state == "loading":
             self.loading_poll_count += 1
@@ -593,13 +594,17 @@ class TestExpeditionPolicyAndParsers(unittest.TestCase):
         self.assertEqual(er.EXP_STAMINA_COORDS["title_roi"], (500, 130, 780, 190))
         self.assertEqual(er.EXP_STAMINA_COORDS["leif_card_tap"], (495, 372))
         self.assertEqual(er.EXP_STAMINA_COORDS["leif_card_roi"], (380, 305, 610, 440))
-        self.assertEqual(er.EXP_STAMINA_COORDS["leif_border_roi"], (420, 303, 570, 315))
+        self.assertEqual(er.EXP_STAMINA_COORDS["leif_border_roi"], (420, 285, 570, 320))
+        self.assertEqual(er.EXP_STAMINA_COORDS["leif_border_bottom_roi"], (420, 430, 570, 460))
         self.assertEqual(er.EXP_STAMINA_COORDS["leif_icon_roi"], (395, 325, 465, 405))
         self.assertEqual(er.EXP_STAMINA_COORDS["skystone_card_tap"], (785, 372))
         self.assertEqual(er.EXP_STAMINA_COORDS["skystone_card_roi"], (665, 305, 895, 440))
-        self.assertEqual(er.EXP_STAMINA_COORDS["skystone_border_roi"], (705, 303, 855, 315))
-        self.assertEqual(er.EXP_STAMINA_COORDS["cancel_btn"], (530, 550))
-        self.assertEqual(er.EXP_STAMINA_COORDS["buy_btn"], (745, 550))
+        self.assertEqual(er.EXP_STAMINA_COORDS["skystone_border_roi"], (705, 285, 855, 320))
+        self.assertEqual(er.EXP_STAMINA_COORDS["skystone_border_bottom_roi"], (705, 430, 855, 460))
+        self.assertEqual(er.EXP_STAMINA_COORDS["cancel_btn"], (533, 550))
+        self.assertEqual(er.EXP_STAMINA_COORDS["cancel_btn_roi"], (445, 520, 625, 585))
+        self.assertEqual(er.EXP_STAMINA_COORDS["buy_btn"], (748, 550))
+        self.assertEqual(er.EXP_STAMINA_COORDS["buy_btn_roi"], (660, 520, 840, 585))
         # 实机招募页与房间页精确坐标核验
         self.assertEqual(er.EXP_MAP_COORDS["claim_all_btn"], (861, 665))
         self.assertEqual(er.EXP_RECRUIT_COORDS["tab_private"], (712, 102))
@@ -782,11 +787,13 @@ class TestExpeditionLiveStaminaTripleLock(unittest.TestCase):
         self.assertEqual(res["runs_completed"], 1)
         self.assertEqual(res["skystones_before"], 21547)
         self.assertEqual(res["skystones_after"], 21547)
-        # 校验显式点击了左卡 (495,372) 与购买 (745,550)，且第 2 次触顶点击了取消 (530,550)
+        # 校验显式点击了左卡 (495,372) 与购买 (748,550)，且第 2 次触顶点击了取消 (533,550)
         tap_dict = {lbl: pt for pt, lbl in sim.taps}
         self.assertEqual(tap_dict["stamina_select_leif_card"], (495, 372))
-        self.assertEqual(tap_dict["stamina_buy_leif_1"], (745, 550))
-        self.assertEqual(tap_dict["stamina_cancel_leif_limit"], (530, 550))
+        self.assertEqual(tap_dict["stamina_buy_leif_1"], (748, 550))
+        self.assertEqual(tap_dict["stamina_cancel_leif_limit"], (533, 550))
+        self.assertIn("tap_log", res)
+        self.assertGreater(len(res["tap_log"]), 0)
 
     def test_right_card_default_selected_when_leif_zero_refuses_buy_and_cancels(self) -> None:
         sim = FakeExpeditionSimulator(
@@ -1430,6 +1437,130 @@ class TestExpeditionFlowRecoveryBattleAndAudit(unittest.TestCase):
         # 仅点击 1 次「离开」即等到画面切离，绝不在原画面空耗 max_steps
         self.assertEqual(len(drv.taps), 1)
         self.assertEqual(drv.taps[0][1], "settle_exit_step_1")
+
+    def test_page_mutual_exclusion_room_vs_map_and_prep_static_notice(self) -> None:
+        sim = FakeExpeditionSimulator()
+        runner = er.ExpeditionRunner(sim, dry_run=False, sleep_fn=lambda _: None)
+
+        # 1) 实机房间页同时有「同伴传单扫荡 20次」与底部「准备战斗」：绝不误判为地图页
+        runner._last_boxes = [
+            _box("同伴传单扫荡 20次", 1100, 584),
+            _box("准备战斗", 1148, 659),
+            _box("扫荡", 1000, 660),
+        ]
+        self.assertTrue(runner._is_on_room_page())
+        self.assertFalse(runner._is_on_map_page())
+        self.assertFalse(runner._is_on_prep_page())
+
+        # 2) 实机准备战斗页左上角标题「准备战斗」(y=34) + 右侧静态提示「辅助英雄无法参与」(804,418) + 「战斗开始」
+        runner._last_boxes = [
+            _box("准备战斗", 110, 34),
+            _box("辅助英雄无法参与", 804, 418),
+            _box("战斗开始", 1110, 668),
+            _box("光远征", 68, 342),
+        ]
+        self.assertTrue(runner._is_on_prep_page())
+        self.assertFalse(runner._is_on_room_page())
+        self.assertFalse(runner._is_on_map_page())
+        self.assertFalse(runner._has_room_unavailable_notice())
+
+        # 3) 真正的房间不可用弹窗仍须精准命中
+        runner._last_boxes.append(_box("已参加该远征队，无法再次参与", 640, 340))
+        self.assertTrue(runner._has_room_unavailable_notice())
+
+    def test_prep_team_slot_live_bright_blue_highlight_1358_vs_0(self) -> None:
+        # 精确还原实机 diag_03_prep.png：slots 1-4 深灰底+白字，slot 5(光远征) 亮蓝高亮且 gold=0
+        frame = _blank_frame(fill=(32, 33, 30))
+        slots = er.EXP_PREP_COORDS["team_slots"]
+        for tid, (cx, cy) in slots.items():
+            # 未选中深灰底 (RGB=[34,35,40] -> BGR=[40,35,34]) + 白字 (225,225,225)
+            _paint_rect(frame, (max(0, cx - 60), cy - 22, cx + 75, cy + 22), (40, 35, 34))
+            _paint_rect(frame, (cx - 18, cy - 6, cx + 52, cy + 6), (225, 225, 225))
+            if tid == 5:
+                # 实机选中态背景 RGB=[47,75,105] + 亮蓝高亮带 RGB=[80,135,195] (BGR=[195,135,80], b>140 & b-r>20)
+                _paint_rect(frame, (max(0, cx - 60), cy - 22, cx + 75, cy + 22), (105, 75, 47))
+                _paint_rect(frame, (max(0, cx - 58), cy - 20, cx + 72, cy - 8), (195, 135, 80))
+                _paint_rect(frame, (max(0, cx - 58), cy + 8, cx + 72, cy + 20), (195, 135, 80))
+                _paint_rect(frame, (cx - 18, cy - 6, cx + 52, cy + 6), (225, 225, 225))
+
+        boxes = [
+            _box("准备战斗", 110, 34),
+            _box("战斗开始", 1110, 668),
+            _box("队伍1", 68, 102),
+            _box("队伍2", 68, 162),
+            _box("队伍3", 68, 222),
+            _box("队伍4", 68, 282),
+            _box("光远征", 68, 342),
+        ]
+        scores = er.measure_team_slot_highlight_scores(frame, slots)
+        self.assertEqual(scores[1], 0)
+        self.assertEqual(scores[2], 0)
+        self.assertEqual(scores[3], 0)
+        self.assertEqual(scores[4], 0)
+        self.assertGreater(scores[5], 1000)
+        self.assertTrue(er.is_team_slot_highlighted(frame, boxes, 5, slots, custom_team_names={5: "光远征"}))
+        for other in (1, 2, 3, 4):
+            self.assertFalse(er.is_team_slot_highlighted(frame, boxes, other, slots, custom_team_names={5: "光远征"}))
+
+    def test_stamina_modal_live_cream_yellow_border_and_shop_disclaimer_isolation(self) -> None:
+        # 还原实机 diag_stamina_after.png：左卡上下边奶油黄 RGB=[240,238,209] (BGR=[209,238,240])，
+        # 右卡未选中深蓝灰 RGB=[57,79,127] (BGR=[127,79,57])，y=486 含「商店」免责声明，购买在 (748,550)
+        cream_bgr = (209, 238, 240)
+        dark_blue_grey_bgr = (127, 79, 57)
+        green_leaf_bgr = (55, 195, 65)
+
+        frame_left = _blank_frame(fill=(28, 30, 38))
+        _paint_rect(frame_left, (420, 305, 570, 310), cream_bgr)  # y=307 上边
+        _paint_rect(frame_left, (420, 435, 570, 440), cream_bgr)  # y=437 下边
+        _paint_rect(frame_left, (705, 305, 855, 312), dark_blue_grey_bgr)
+        _paint_rect(frame_left, (705, 435, 855, 442), dark_blue_grey_bgr)
+        _paint_rect(frame_left, (410, 340, 450, 385), green_leaf_bgr)
+
+        boxes = [
+            _box("行动力不足", 640, 160),
+            _box("1", 495, 340),
+            _box("80", 545, 370),
+            _box("持有：1416", 495, 415),
+            _box("30", 785, 340),
+            _box("60", 835, 370),
+            _box("持有：21547", 785, 415),
+            _box("此商品与商店中出售的商品相同。", 638, 486),
+            _box("取消", 533, 550),
+            _box("购买", 748, 550),
+        ]
+        info_left = er.classify_stamina_popup(boxes, frame=frame_left)
+        self.assertTrue(info_left["visual"]["ok"])
+        self.assertGreaterEqual(info_left["visual"]["left_yellow"], 80)
+        self.assertEqual(info_left["visual"]["right_yellow"], 0)
+        self.assertEqual(info_left["confirm_forbidden_hits"], [])
+        self.assertIsNotNone(info_left["buy_box"])
+        self.assertEqual((info_left["buy_box"]["cx"], info_left["buy_box"]["cy"]), (748, 550))
+
+        # 右卡选中（左卡暗蓝灰，右卡奶油黄边框）-> 必须 100% 拦截！
+        frame_right = _blank_frame(fill=(28, 30, 38))
+        _paint_rect(frame_right, (420, 305, 570, 312), dark_blue_grey_bgr)
+        _paint_rect(frame_right, (420, 435, 570, 442), dark_blue_grey_bgr)
+        _paint_rect(frame_right, (705, 305, 855, 310), cream_bgr)
+        _paint_rect(frame_right, (705, 435, 855, 440), cream_bgr)
+        _paint_rect(frame_right, (410, 340, 450, 385), green_leaf_bgr)
+
+        info_right = er.classify_stamina_popup(boxes, frame=frame_right)
+        self.assertFalse(info_right["visual"]["border_ok"])
+        self.assertFalse(info_right["visual"]["ok"])
+        self.assertEqual(info_right["visual"]["left_yellow"], 0)
+        self.assertGreaterEqual(info_right["visual"]["right_yellow"], 80)
+
+    def test_audit_report_includes_recent_tap_log_capped_at_60(self) -> None:
+        sim = FakeExpeditionSimulator()
+        runner = er.ExpeditionRunner(sim, dry_run=False, sleep_fn=lambda _: None)
+        for idx in range(75):
+            runner.tap_log.append({"type": "tap", "xy": [100, 100], "label": f"step_{idx}"})
+        rep = runner._build_final_report(ok=True, stop_reason="TEST")
+        self.assertEqual(len(rep["tap_log"]), 60)
+        self.assertEqual(rep["tap_log"][0]["label"], "step_15")
+        self.assertEqual(rep["tap_log"][-1]["label"], "step_74")
+        err_rep = runner.build_error_report(er.ExpeditionSafetyError("ERR", "boom"))
+        self.assertEqual(len(err_rep["tap_log"]), 60)
 
     def test_code_quality_hygiene_and_no_dead_constants(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
