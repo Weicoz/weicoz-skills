@@ -1119,6 +1119,7 @@ class E7RecoveryRunner:
         consecutive_code_errors = 0
         restarted_for_network = False
         in_cold_boot_phase = False
+        title_tap_streak = 0
         unknown_streak = 0
         popup_streak = 0
         last_state = "UNKNOWN"
@@ -1193,6 +1194,7 @@ class E7RecoveryRunner:
             # ---- A. 严重网络/版本服错误 ----
             if state == "VERSION_SERVER_ERROR":
                 in_cold_boot_phase = False
+                title_tap_streak = 0
                 unknown_streak = 0
                 popup_streak = 0
                 if cold_restarts_used >= self.max_cold_restarts:
@@ -1244,6 +1246,7 @@ class E7RecoveryRunner:
             # ---- B. code:301 / code:302 网络错误码 ----
             if state == "NETWORK_CODE_ERROR":
                 in_cold_boot_phase = False
+                title_tap_streak = 0
                 unknown_streak = 0
                 popup_streak = 0
                 consecutive_code_errors += 1
@@ -1336,6 +1339,7 @@ class E7RecoveryRunner:
             # ---- C. 普通网络断线重试弹窗 ----
             if state == "NETWORK_RETRY_POPUP":
                 in_cold_boot_phase = False
+                title_tap_streak = 0
                 unknown_streak = 0
                 popup_streak = 0
                 consecutive_code_errors = 0
@@ -1396,21 +1400,31 @@ class E7RecoveryRunner:
                     fault_record=fault,
                 )
 
-            # ---- D. 标题页（轻触进入）----
+            # ---- D. 标题页（轻触进入；点后进入大厅加载黑屏同样享有 boot_unknown_streak 宽容窗口）----
             if state == "TITLE_SCREEN":
-                in_cold_boot_phase = False
                 unknown_streak = 0
                 popup_streak = 0
                 consecutive_code_errors = 0
+                title_tap_streak += 1
                 xy = self.coords["title_tap"]
-                self._safe_tap(norm_boxes, xy, label="title_screen_enter", current_state=state)
+                title_wait_s = max(self.step_wait_s * 2.5, 2.0) if title_tap_streak >= 6 else self.step_wait_s
+                self._safe_tap(norm_boxes, xy, label="title_screen_enter", current_state=state, wait_s=title_wait_s)
+                in_cold_boot_phase = True
                 actions_executed += 1
-                action_log.append({"step": step, "state": state, "action": "tap_title", "detail": f"tap {list(xy)}"})
+                action_log.append(
+                    {
+                        "step": step,
+                        "state": state,
+                        "action": "tap_title",
+                        "detail": f"tap {list(xy)} (streak={title_tap_streak}, wait_s={title_wait_s:.2f})",
+                    }
+                )
                 continue
 
             # ---- E. 登录公告 / 签到 / 推送弹窗（含商店防误买守卫）----
             if state == "LOGIN_POPUP":
                 in_cold_boot_phase = False
+                title_tap_streak = 0
                 unknown_streak = 0
                 consecutive_code_errors = 0
                 popup_streak += 1
@@ -1495,6 +1509,7 @@ class E7RecoveryRunner:
 
             # ---- G. 已进入游戏内可识别界面：重置断线计数并按目标导航 ----
             in_cold_boot_phase = False
+            title_tap_streak = 0
             unknown_streak = 0
             popup_streak = 0
             consecutive_code_errors = 0

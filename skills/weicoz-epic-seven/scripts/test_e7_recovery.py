@@ -806,6 +806,95 @@ class TestE7Recovery(unittest.TestCase):
         self.assertEqual(cls_promo["state"], "LOGIN_POPUP")
         self.assertTrue(cls_promo["forbidden_popup"])
 
+    def test_title_screen_to_lobby_six_unknown_loading_frames_navigates_to_expedition_map(self) -> None:
+        """回归 FLT-3898000669b7：未冷重启时点击标题页后经历 6 帧加载黑屏，仍应顺利进入大厅并导航至远征主地图。"""
+        title_frame = [_box("Smilegate", 640, 120), _box("轻触画面开始游戏", 640, 620)]
+        lobby_frame = [
+            _box("秘密商店", 55, 220),
+            _box("圣域", 380, 120),
+            _box("战斗", 1210, 324),
+        ]
+        battle_frame = [
+            _box("一般", 126, 120),
+            _box("赛季", 308, 120),
+            _box("讨伐", 400, 320),
+        ]
+        season_frame = [
+            _box("暗影商会", 300, 200),
+            _box("远征队", 560, 420),
+            _box("降临", 800, 420),
+        ]
+        exp_map_frame = [
+            _box("我的通缉传单", 240, 660),
+            _box("远征队期限", 1000, 80),
+        ]
+
+        # 1) 不经冷重启：TITLE_SCREEN -> 6 帧 UNKNOWN 加载（> max_unknown_streak=4）-> LOBBY -> EXPEDITION_MAP
+        drv = FakeRecoveryDriver(
+            [
+                title_frame,
+                [],
+                [],
+                [],
+                [],
+                [],
+                [],
+                lobby_frame,
+                battle_frame,
+                season_frame,
+                exp_map_frame,
+            ]
+        )
+        runner = self._make_runner(drv, max_unknown_streak=4, boot_unknown_streak=20, max_steps=20)
+        res = runner.recover(target="expedition_map")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "RECOVERED")
+        self.assertEqual(res["final_state"], "EXPEDITION_MAP")
+        self.assertEqual(res["cold_restarts_used"], 0)
+        self.assertIsNone(res["fault_record"])
+        wait_entries = [e for e in res["action_log"] if e["action"] == "wait_loading"]
+        self.assertEqual(len(wait_entries), 6)
+        self.assertTrue(all("boot_phase=True" in e["detail"] for e in wait_entries))
+        self.assertEqual(drv.force_stops, [])
+        self.assertEqual(drv.launches, [])
+
+        # 2) 进入非 TITLE/非 UNKNOWN 已登录画面后清除 boot_phase，后续若再陷入连续 4 帧未知黑屏仍及时熔断
+        drv_post = FakeRecoveryDriver(
+            [
+                title_frame,
+                [],
+                [],
+                lobby_frame,
+                [],
+                [],
+                [],
+                [],
+            ]
+        )
+        runner_post = self._make_runner(drv_post, max_unknown_streak=4, boot_unknown_streak=20, max_steps=15)
+        res_post = runner_post.recover(target="expedition_map")
+        self.assertFalse(res_post["ok"])
+        self.assertEqual(res_post["error_code"], "UNKNOWN_SCREEN_TIMEOUT")
+        self.assertIn("boot_phase=False", res_post["message"])
+
+        # 3) 连续在 TITLE_SCREEN 点击 >= 6 次无反应时自动拉长点击间隔，避免高频连点
+        class RecordingWaitDriver(FakeRecoveryDriver):
+            def __init__(self, frames: list[list[dict[str, Any]]]) -> None:
+                super().__init__(frames)
+                self.tap_waits: list[float] = []
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                self.tap_waits.append(float(wait_s))
+                super().tap(xy, wait_s=wait_s, label=label)
+
+        drv_slow = RecordingWaitDriver([title_frame] * 7 + [lobby_frame])
+        runner_slow = self._make_runner(drv_slow, step_wait_s=0.8, max_steps=15)
+        res_slow = runner_slow.recover(target="lobby")
+        self.assertTrue(res_slow["ok"])
+        self.assertEqual(len(drv_slow.tap_waits), 7)
+        self.assertTrue(all(w == 0.8 for w in drv_slow.tap_waits[:5]))
+        self.assertTrue(all(w >= 2.0 for w in drv_slow.tap_waits[5:]))
+
 
 if __name__ == "__main__":
     unittest.main()
