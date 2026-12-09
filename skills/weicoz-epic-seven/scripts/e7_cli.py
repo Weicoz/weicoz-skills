@@ -2,8 +2,8 @@
 """weicoz-epic-seven 统一 CLI 总入口。
 
 支持 capture / analyze / eval / mod / audit / regear-report / regear-plan / equip / advent /
-clean-bag / clean-vault / find-bag / select-batch / batch-enhance / reforge / vault-move /
-sync-aes / driver-status。
+delegate / inspect / fact-check / clean-bag / clean-vault / find-bag / select-batch /
+batch-enhance / reforge / vault-move / sync-aes / driver-status。
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from adb_cleaner import (
     run_clean_bag,
     run_clean_vault,
 )
+from advent_runner import register_subparser as register_advent_subparser
 from advent_runner import run_advent_cli
 from bag_finder import run_find_bag
 from batch_enhancer import run_batch_enhance
@@ -34,11 +35,17 @@ from capture_pktmon import (
     DEFAULT_MANUAL_WAIT_S,
     run_capture,
 )
+from delegate_runner import register_subparser as register_delegate_subparser
+from delegate_runner import run_cli as run_delegate_cli
 from equip_runner import run_equip_cli
+from fact_checker import register_subparser as register_fact_check_subparser
+from fact_checker import run_cli as run_fact_check_cli
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
 from reforge_runner import DEFAULT_MIN_ESSENCE_RESERVE, DEFAULT_MIN_REFORGED_ES, DEFAULT_MIN_REFORGED_SPD, run_reforge
 from regear_pipeline import run_regear_plan_cli
 from regear_report import DEFAULT_PURE_BAG_MAX_GS, run_regear_report
+from screen_inspector import register_subparser as register_inspect_subparser
+from screen_inspector import run_cli as run_inspect_cli
 from unified_driver import run_driver_status, run_sync_aes
 from vault_mover import MAX_VAULT_MOVE_BATCH, run_vault_move
 
@@ -268,26 +275,10 @@ def build_parser() -> argparse.ArgumentParser:
     psa.add_argument("--apply", action="store_true")
     psa.add_argument("--json-out", action="store_true")
 
-    padv = sub.add_parser("advent", help="降临本 3队×4选3 编队/导航/宠物托管/战斗监控与撤退（默认 --dry-run）")
-    padv.add_argument("--plan", default="", help="声明式降临策略 JSON 文件路径（含难度与 3队×3人阵容）")
-    padv.add_argument("--diff", choices=["hard", "hell", "epic_hell"], default="", help="目标难度（hard/hell/epic_hell）")
-    padv.add_argument("--team1", default="", help="快捷覆盖 1 队阵容（如 'front:英雄A:ice:knight,back:英雄B'）")
-    padv.add_argument("--team2", default="", help="快捷覆盖 2 队阵容")
-    padv.add_argument("--team3", default="", help="快捷覆盖 3 队阵容")
-    padv.add_argument("--navigate", action="store_true", help="从大厅清弹窗并导航至战斗->赛季->降临")
-    padv.add_argument("--pet", action="store_true", help="配置宠物同行（88,639 -> 482,616）")
-    padv.add_argument("--delegated", action="store_true", help="配置宠物同行后打开托管战斗（224,679）")
-    padv.add_argument("--team-setup", action="store_true", help="执行 3队×4选3 编队与战力 OCR 增量核验")
-    padv.add_argument("--boss-guide", action="store_true", help="读取攻掠首领机制说明")
-    padv.add_argument("--battle", action="store_true", help="启动战斗并监控至 CLEAR/FAILED（严禁自动买体力）")
-    padv.add_argument("--settle", choices=["leave", "next_diff", "none"], default="leave", help="战后结算动作")
-    padv.add_argument("--max-seconds", type=int, default=720, help="单场战斗监控超时秒数（默认 720）")
-    padv.add_argument("--retreat", action="store_true", help="战斗中零损耗安全撤退（暂停->放弃战斗->结束）")
-    for f in ("--adb", "--serial", "--nemu-folder", "--nemu-instance-id", "--out-dir", "--audit-log"):
-        padv.add_argument(f, default="")
-    padv.add_argument("--dry-run", action="store_true")
-    padv.add_argument("--execute", action="store_true")
-    padv.add_argument("--json-out", action="store_true")
+    register_advent_subparser(sub)
+    register_delegate_subparser(sub)
+    register_inspect_subparser(sub)
+    register_fact_check_subparser(sub)
 
     pds = sub.add_parser("driver-status", help="脱敏探测统一驱动就绪状态")
     pds.add_argument("--rules", default="")
@@ -308,6 +299,9 @@ def main() -> int:
         "regear-plan": lambda: run_regear_plan_cli(a),
         "equip": lambda: run_equip_cli(a),
         "advent": lambda: run_advent_cli(a),
+        "delegate": lambda: run_delegate_cli(a),
+        "inspect": lambda: run_inspect_cli(a),
+        "fact-check": lambda: run_fact_check_cli(a),
         "clean-bag": lambda: run_clean_bag(a),
         "clean-vault": lambda: run_clean_vault(a),
         "find-bag": lambda: run_find_bag(a),
