@@ -576,6 +576,58 @@ class TestBlessingExecutionAndSafety(unittest.TestCase):
         self.assertEqual([c["name"] for c in norm_flat["constellations"]], ["Aries", "Gemini"])
         self.assertEqual([c["tab_index"] for c in norm_flat["constellations"]], [0, 2])
 
+    def test_starmap_emblem_navigation_header_guard_and_lv0_readback(self) -> None:
+        # 1) 6 座星盘纹章坐标与 screen_inspector 完全一致
+        self.assertEqual(
+            br.BLESSING_RUNNER_COORDS["constellation_tabs"],
+            ((350, 220), (970, 220), (157, 410), (1168, 410), (422, 560), (884, 560)),
+        )
+        self.assertEqual(br.BLESSING_RUNNER_COORDS["constellation_emblems"]["aries"], (1168, 410))
+        self.assertEqual(br.BLESSING_RUNNER_COORDS["back_top_left"], (39, 30))
+
+        # 2) prefer_zodiac_emblem=True 直接命中真实星盘白羊座纹章 (1168, 410)，执行完返回星盘 (39, 30)
+        plan, hd = self._small_plan()
+        aries_emblem = br.BLESSING_RUNNER_COORDS["constellation_emblems"]["aries"]
+        driver = _FakeBlessingDriver(
+            score_by_tab={aries_emblem: "合计分数 | 1,753 | 激活Lv.2"},
+            hero_row_texts=["智武 Lv60", "伯里安 Lv60"],
+            header_text="白羊座",
+        )
+        res = br.run_blessing_assignment(
+            plan_source=plan,
+            herodata=hd,
+            driver=driver,
+            dry_run=False,
+            prefer_zodiac_emblem=True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertIn(aries_emblem, driver.taps)
+        self.assertIn((39, 30), driver.taps)
+        self.assertEqual(res["readback_by_constellation"][0]["actual_score"], 1753)
+        self.assertEqual(res["readback_by_constellation"][0]["actual_level"], 2)
+        self.assertTrue(res["all_nightmare_tier2_met"])
+
+        # 3) 左上星座名与目标不符时立刻报错熔断（防误塞错座）
+        wrong_hdr_driver = _FakeBlessingDriver(
+            hero_row_texts=["智武 Lv60", "伯里安 Lv60"],
+            header_text="狮子座",
+        )
+        with self.assertRaises(br.BlessingRunnerError) as ctx:
+            br.run_blessing_assignment(
+                plan_source=plan,
+                herodata=hd,
+                driver=wrong_hdr_driver,
+                dry_run=False,
+                prefer_zodiac_emblem=True,
+            )
+        self.assertEqual(ctx.exception.code, "CONSTELLATION_HEADER_MISMATCH")
+
+        # 4) 激活Lv.0 / 合计分数 0 实屏格式解析正确
+        rb0 = br.parse_blessing_score_and_tier("合计分数 | 0 | 激活Lv.0")
+        self.assertEqual(rb0["level"], 0)
+        self.assertEqual(rb0["total_score"], 0)
+        self.assertFalse(rb0["nightmare_tier2_met"])
+
 
 if __name__ == "__main__":
     unittest.main()

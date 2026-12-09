@@ -40,9 +40,14 @@ SAFE_READONLY_ACTIONS: frozenset[str] = frozenset(
     {
         "snap_only",
         "open_buff_popup",
+        "scroll_buff_popup",
         "close_popup",
         "navigate_back",
+        "open_battle",
+        "open_battle_season",
+        "open_constellation_trial",
         "open_blessing",
+        "select_constellation_emblem",
         "select_constellation_tab",
         "scroll_blessing",
         "open_events",
@@ -126,12 +131,27 @@ HAZARD_POPUP_KEYWORDS: tuple[str, ...] = (
 SAFE_EXIT_ACTIONS: frozenset[str] = frozenset({"close_popup", "navigate_back"})
 SAFE_EXIT_TEXT_HINTS: tuple[str, ...] = ("关闭", "点击关闭", "返回", "取消", "close", "back", "cancel")
 
-# 1280x720 国际服简体中文只读导航与裁剪 ROI（仅含只读视图、翻页与安全关闭坐标）
+# 大厅专属左侧导航锚点（同时命中「秘密商店」+「史诗通行券」即确认位于大厅；
+# 大厅左上 (39, 30) 为玩家头像而非返回键，严禁在大厅点击 (39, 30)！）
+LOBBY_ANCHOR_ROI: tuple[int, int, int, int] = (0, 120, 110, 620)
+LOBBY_ANCHOR_KEYWORDS: tuple[str, str] = ("秘密商店", "史诗通行券")
+
+# 当季「精灵圆舞曲」6 座星盘纹章默认巡检顺序
+BLESSING_STARMAP_ORDER: tuple[str, ...] = ("gemini", "leo", "sagittarius", "aries", "libra", "virgo")
+
+# 1280x720 国际服简体中文实屏标定只读导航与裁剪 ROI（仅含只读视图、翻页与安全关闭坐标）
 INSPECT_COORDS: dict[str, Any] = {
-    "lobby_buff_bar_tap": (196, 38),
+    "lobby_buff_bar_tap": (189, 101),
+    "buff_popup_scroll_start": (640, 560),
+    "buff_popup_scroll_end": (640, 220),
     "popup_close_safe": (640, 694),
     "popup_close_top_right": (1186, 78),
-    "back_top_left": (48, 34),
+    "back_top_left": (39, 30),
+    "lobby_avatar_forbidden": (39, 30),
+    "lobby_battle_tap": (1210, 324),
+    "battle_season_tap": (308, 120),
+    "season_constellation_trial_tap": (431, 321),
+    "trial_hub_blessing_tap": (738, 621),
     "lobby_event_banner_tap": (108, 224),
     "event_list_scroll_start": (220, 560),
     "event_list_scroll_end": (220, 220),
@@ -139,37 +159,70 @@ INSPECT_COORDS: dict[str, Any] = {
     "event_detail_scroll_end": (820, 220),
     "blessing_tab_scroll_start": (1050, 360),
     "blessing_tab_scroll_end": (260, 360),
+    # 星座祝福 6 座星盘主页（非横排页签！按 双子/狮子/射手/白羊/天秤/处女 纹章中心排列）
     "blessing_constellation_tabs": (
-        (165, 118),
-        (345, 118),
-        (525, 118),
-        (705, 118),
-        (885, 118),
-        (1065, 118),
+        (350, 220),
+        (970, 220),
+        (157, 410),
+        (1168, 410),
+        (422, 560),
+        (884, 560),
     ),
+    "blessing_constellation_emblems": {
+        "gemini": (350, 220),
+        "leo": (970, 220),
+        "sagittarius": (157, 410),
+        "aries": (1168, 410),
+        "libra": (422, 560),
+        "virgo": (884, 560),
+    },
     "lobby_bag_icon_tap": (1118, 36),
     "bag_vault_tab_tap": (55, 660),
 }
 
-BUFF_ROIS: dict[str, tuple[int, int, int, int]] = {
-    "lobby_top_buff_bar": (115, 8, 420, 62),
-    "buff_popup_panel": (220, 110, 1060, 610),
+LOBBY_TOP_BAR_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "arena_flags": (610, 14, 682, 47),
+    "energy": (681, 14, 793, 50),
+    "skystone": (825, 18, 905, 50),
+    "buff_button": (161, 92, 213, 111),
+    "left_menu": LOBBY_ANCHOR_ROI,
 }
 
+BATTLE_HERO_TOP_BAR_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "gold": (660, 18, 795, 50),
+}
+
+BUFF_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "lobby_top_buff_bar": (150, 86, 225, 118),
+    "buff_popup_panel": (145, 95, 1135, 650),
+    "buff_popup_close": (592, 683, 688, 705),
+}
+
+# 5 个圆形祝福槽位内图标搜索 ROI（相对各 slot_card 左上角，32x32 容差窗适配 20x20 实拍模板）
+# 职业图标在圆槽左上角（中心 23+76i, 172），属性图标在圆槽右上角（中心 74+76i, 172）
 BLESSING_SLOT_ICON_OFFSETS: dict[str, tuple[int, int, int, int]] = {
-    "attribute": (12, 12, 60, 60),
-    "role": (64, 12, 112, 60),
+    "role": (0, 2, 32, 34),
+    "attribute": (48, 2, 80, 34),
 }
 
 BLESSING_ROIS: dict[str, Any] = {
-    "header": (120, 75, 1160, 165),
-    "score_and_tier": (60, 170, 520, 265),
+    "header": (15, 98, 220, 138),
+    "points": (240, 98, 370, 138),
+    "score_and_tier": (100, 260, 300, 385),
+    "total_score": (165, 291, 237, 320),
+    "active_level": (159, 349, 245, 377),
+    "trial_hub_blessing_btn": (687, 605, 789, 637),
+    # 左上 5 个圆形槽位（水平等距 pitch=76px，各 80x84px；Slot 4/5 底部带橙色 X2 徽章）
     "slot_cards": (
-        (60, 270, 290, 645),
-        (298, 270, 528, 645),
-        (536, 270, 766, 645),
-        (774, 270, 1004, 645),
-        (1012, 270, 1242, 645),
+        (8, 154, 88, 238),
+        (84, 154, 164, 238),
+        (160, 154, 240, 238),
+        (236, 154, 316, 238),
+        (312, 154, 392, 238),
+    ),
+    "x2_badges": (
+        (257, 220, 295, 235),
+        (333, 220, 371, 235),
     ),
     "slot_icon_offsets": BLESSING_SLOT_ICON_OFFSETS,
 }
@@ -180,52 +233,61 @@ EVENT_ROIS: dict[str, tuple[int, int, int, int]] = {
     "event_detail_body": (430, 200, 1230, 660),
 }
 
+# 大厅顶栏仅展示旗帜/行动力/天空石，绝不展示金币；金币须在战斗或英雄页 (660,18,795,50) 读取
 RESOURCE_ROIS: dict[str, dict[str, Any]] = {
     "gold": {
         "label_zh": "金币",
         "kind": "int",
-        "roi": (718, 14, 875, 52),
-        "fallback_roi": (700, 10, 885, 56),
+        "page": "battle_or_hero",
+        "roi": (660, 18, 795, 50),
+        "fallback_roi": (650, 12, 805, 54),
     },
     "skystone": {
         "label_zh": "天空石",
         "kind": "int",
-        "roi": (900, 14, 1035, 52),
-        "fallback_roi": (888, 10, 1045, 56),
+        "page": "lobby",
+        "roi": (825, 18, 905, 50),
+        "fallback_roi": (818, 12, 912, 54),
     },
     "leif": {
         "label_zh": "生命之叶",
         "kind": "int",
+        "page": "hero_or_stamina",
         "roi": (445, 14, 540, 52),
         "fallback_roi": (435, 10, 550, 56),
     },
     "energy": {
         "label_zh": "行动力",
         "kind": "energy",
-        "roi": (555, 14, 700, 52),
-        "fallback_roi": (545, 10, 710, 56),
+        "page": "lobby",
+        "roi": (681, 14, 793, 50),
+        "fallback_roi": (675, 10, 800, 54),
     },
     "covenant_bookmarks": {
         "label_zh": "誓约书签",
         "kind": "int",
+        "page": "summon_or_shop",
         "roi": (555, 56, 700, 94),
         "fallback_roi": (540, 52, 715, 98),
     },
     "mystic_medals": {
         "label_zh": "神秘奖牌",
         "kind": "int",
+        "page": "summon_or_shop",
         "roi": (720, 56, 875, 94),
         "fallback_roi": (705, 52, 890, 98),
     },
     "equipment_bag": {
         "label_zh": "装备背包",
         "kind": "capacity",
+        "page": "bag",
         "roi": (1020, 86, 1165, 126),
         "fallback_roi": (990, 80, 1185, 132),
     },
     "equipment_vault": {
         "label_zh": "装备保管箱",
         "kind": "capacity",
+        "page": "vault",
         "roi": (1020, 86, 1165, 126),
         "fallback_roi": (990, 80, 1185, 132),
     },
@@ -250,7 +312,9 @@ BLESSING_ATTR_ICON_KEYS: tuple[str, ...] = ("fire", "ice", "earth", "light", "da
 BLESSING_ROLE_ICON_KEYS: tuple[str, ...] = ("knight", "warrior", "thief", "ranger", "mage", "soul_weaver")
 BLESSING_ICON_DEFAULT_MIN_SCORE: float = 0.78
 BLESSING_ICON_DEFAULT_MIN_MARGIN: float = 0.06
+BLESSING_ICON_NO_ICON_MAX_SCORE: float = 0.55
 BLESSING_ICON_STATUS_MATCHED: str = "MATCHED"
+BLESSING_ICON_STATUS_UNRESTRICTED: str = "UNRESTRICTED"
 BLESSING_ICON_STATUS_LOW_CONFIDENCE: str = "LOW_CONFIDENCE"
 BLESSING_ICON_STATUS_MISSING_TEMPLATE: str = "MISSING_TEMPLATE"
 
@@ -1004,6 +1068,75 @@ def parse_buffs_from_ocr(ocr_entries: Sequence[Any] | str | None) -> dict[str, A
     }
 
 
+def is_lobby_screen(source: Any, *, img: Any = None) -> bool:
+    """判定当前画面是否已在大厅主页（同时命中「秘密商店」+「史诗通行券」）。
+
+    防误点铁律：大厅左上 (39, 30) 是玩家头像而非返回按钮，
+    只要本函数返回 True，所有返回循环严禁点击 (39, 30)。
+    """
+    if source is None:
+        return False
+    if isinstance(source, str):
+        joined = _nospace_lower(source)
+    elif isinstance(source, (list, tuple, set)):
+        entries = _normalize_ocr_entries(list(source))
+        joined = _nospace_lower(" ".join(e["text"] for e in entries))
+    else:
+        entries = _ocr_entries_from_driver_box(source, LOBBY_ANCHOR_ROI, img=img)
+        joined = _nospace_lower(" ".join(e["text"] for e in entries))
+    return all(kw in joined for kw in LOBBY_ANCHOR_KEYWORDS)
+
+
+def safe_navigate_back_to_lobby(
+    driver: Any,
+    guard: ReadOnlyGuard,
+    *,
+    max_steps: int = 6,
+    wait_s: float = 0.25,
+    desc: str = "只读安全返回大厅（命中大厅锚点立即停手，严禁误点左上头像）",
+) -> dict[str, Any]:
+    """受大厅锚点守卫保护的返回循环：一旦检测到「秘密商店」+「史诗通行券」立刻停止，绝不点击 (39, 30)。"""
+    steps = max(1, int(max_steps))
+    taps_done = 0
+    for step_idx in range(steps):
+        if driver is not None and not guard.dry_run:
+            if hasattr(driver, "snap"):
+                driver.snap()
+            if is_lobby_screen(driver):
+                return {
+                    "reached_lobby": True,
+                    "taps_done": taps_done,
+                    "stopped_reason": "lobby_anchor_detected",
+                }
+        guard.safe_tap(
+            driver,
+            "navigate_back",
+            INSPECT_COORDS["back_top_left"],
+            wait_s=wait_s,
+            desc=f"{desc}（第 {step_idx + 1}/{steps} 步）",
+        )
+        taps_done += 1
+        if guard.dry_run:
+            return {
+                "reached_lobby": False,
+                "taps_done": 0,
+                "stopped_reason": "dry_run_planned_single_back",
+            }
+    if driver is not None and hasattr(driver, "snap"):
+        driver.snap()
+        if is_lobby_screen(driver):
+            return {
+                "reached_lobby": True,
+                "taps_done": taps_done,
+                "stopped_reason": "lobby_anchor_detected",
+            }
+    return {
+        "reached_lobby": False,
+        "taps_done": taps_done,
+        "stopped_reason": "max_steps_reached",
+    }
+
+
 def _ocr_entries_from_driver_box(
     driver: Any,
     box: tuple[int, int, int, int],
@@ -1133,13 +1266,20 @@ def inspect_buffs(
             None,
             "open_buff_popup",
             INSPECT_COORDS["lobby_buff_bar_tap"],
-            desc="点击大厅顶栏 Buff 徽章打开只读活动 Buff 弹窗",
+            desc="点击大厅「增益效果」(189,101) 打开只读活动 Buff 弹窗",
+        )
+        active_guard.safe_swipe(
+            None,
+            "scroll_buff_popup",
+            INSPECT_COORDS["buff_popup_scroll_start"],
+            INSPECT_COORDS["buff_popup_scroll_end"],
+            desc="在增益效果弹窗内向下滚动 1 次，读取首屏以下隐藏 Buff（含免费解除装备）",
         )
         active_guard.safe_tap(
             None,
             "close_popup",
             INSPECT_COORDS["popup_close_safe"],
-            desc="读取后立即关闭 Buff 弹窗返回大厅",
+            desc="读取后立即点击底部关闭 (640,694) 返回大厅",
         )
         return {
             "verified": False,
@@ -1187,14 +1327,35 @@ def inspect_buffs(
             "open_buff_popup",
             INSPECT_COORDS["lobby_buff_bar_tap"],
             wait_s=0.35,
-            desc="只读打开大厅活动 Buff 弹窗",
+            desc="只读点击大厅「增益效果」(189,101) 打开 Buff 弹窗",
         )
         popup_opened = True
         if hasattr(driver, "snap"):
             driver.snap()
         popup_entries = _ocr_entries_from_driver_box(driver, BUFF_ROIS["buff_popup_panel"])
-        active_guard.assert_popup_safe([e["text"] for e in popup_entries], context="buff_popup")
+        active_guard.assert_popup_safe([e["text"] for e in popup_entries], context="buff_popup_page_1")
         collected.extend(popup_entries)
+
+        # 弹窗内向下滚动 1 次读取首屏以下剩余 Buff（如免费解除装备）
+        if hasattr(driver, "swipe"):
+            active_guard.safe_swipe(
+                driver,
+                "scroll_buff_popup",
+                INSPECT_COORDS["buff_popup_scroll_start"],
+                INSPECT_COORDS["buff_popup_scroll_end"],
+                duration_ms=320,
+                wait_s=0.30,
+                desc="在增益效果弹窗内向下滚动 1 次读取隐藏 Buff（含免费解除装备）",
+            )
+            if hasattr(driver, "snap"):
+                driver.snap()
+            popup_entries_p2 = _ocr_entries_from_driver_box(driver, BUFF_ROIS["buff_popup_panel"])
+            active_guard.assert_popup_safe([e["text"] for e in popup_entries_p2], context="buff_popup_page_2")
+            seen_texts = {e["text"] for e in popup_entries}
+            for ent in popup_entries_p2:
+                if ent["text"] not in seen_texts:
+                    collected.append(ent)
+                    seen_texts.add(ent["text"])
     finally:
         if popup_opened:
             active_guard.safe_tap(
@@ -1202,7 +1363,7 @@ def inspect_buffs(
                 "close_popup",
                 INSPECT_COORDS["popup_close_safe"],
                 wait_s=0.20,
-                desc="只读关闭 Buff 弹窗返回大厅",
+                desc="只读关闭增益效果弹窗 (640,694) 返回大厅",
             )
 
     parsed = parse_buffs_from_ocr(collected)
@@ -1421,8 +1582,11 @@ def assert_free_unequip(
 _EMPTY_SLOT_HINTS: tuple[str, ...] = ("空槽", "未配置", "点击配置", "请选择英雄", "配置英雄", "empty", "unassigned")
 _MULTIPLIER_2X_RE = re.compile(r"(?:2\s*[x×倍]|[x×]\s*2|双倍|200%)", re.IGNORECASE)
 _MULTIPLIER_1X_RE = re.compile(r"(?:1\s*[x×倍]|[x×]\s*1|100%)", re.IGNORECASE)
-_TIER_RE = re.compile(r"(?:(?:档位|阶段|等级|Lv\.?|Tier)\s*([1-5])|([1-5])\s*(?:级|档|阶段))", re.IGNORECASE)
-_SCORE_LABEL_RE = re.compile(r"(?:总分|分数|装备分数|ES|Score|积分)\s*[:：]?\s*([0-9][0-9,]{0,6})", re.IGNORECASE)
+_TIER_RE = re.compile(r"(?:(?:激活\s*Lv\.?|档位|阶段|等级|Lv\.?|Tier)\s*([0-5])|([0-5])\s*(?:级|档|阶段))", re.IGNORECASE)
+_SCORE_LABEL_RE = re.compile(
+    r"(?:合计分数|总分|分数|装备分数|ES|Score|积分)\s*(?:[:：|]\s*)*([0-9][0-9,]{0,6})",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1737,6 +1901,7 @@ class BlessingIconMatcher:
         *,
         min_score: float = BLESSING_ICON_DEFAULT_MIN_SCORE,
         min_margin: float = BLESSING_ICON_DEFAULT_MIN_MARGIN,
+        no_icon_max_score: float = BLESSING_ICON_NO_ICON_MAX_SCORE,
         slot_cards: Sequence[tuple[int, int, int, int]] | None = None,
         icon_offsets: Mapping[str, tuple[int, int, int, int]] | None = None,
         attr_templates: Mapping[str, Any] | None = None,
@@ -1749,6 +1914,7 @@ class BlessingIconMatcher:
         )
         self.min_score = float(min_score)
         self.min_margin = float(min_margin)
+        self.no_icon_max_score = float(no_icon_max_score)
         self.slot_cards = tuple(slot_cards) if slot_cards is not None else tuple(BLESSING_ROIS["slot_cards"])
         self.icon_offsets = dict(BLESSING_SLOT_ICON_OFFSETS)
         if icon_offsets is not None:
@@ -1823,6 +1989,7 @@ class BlessingIconMatcher:
         templates: Mapping[str, Any],
         canonicalizer: Callable[[Any], str | None],
         *,
+        expected_keys: Sequence[str] | None = None,
         is_bgr: bool = True,
         force_stdlib: bool = False,
     ) -> dict[str, Any]:
@@ -1843,7 +2010,19 @@ class BlessingIconMatcher:
         top_score, top_key = scores[0]
         second_score = scores[1][0] if len(scores) > 1 else 0.0
         margin = top_score - second_score
-        if top_score < self.min_score or margin < self.min_margin:
+        has_missing_templates = bool(expected_keys and any(k not in templates for k in expected_keys))
+        if top_score < self.min_score:
+            # 模板库不完整且低分未命中：可能该槽位图标尚未收录模板，Fail-Closed 标 MISSING_TEMPLATE 绝不误猜
+            st = BLESSING_ICON_STATUS_MISSING_TEMPLATE if has_missing_templates else BLESSING_ICON_STATUS_LOW_CONFIDENCE
+            return {
+                "value": None,
+                "icon_key": None,
+                "status": st,
+                "score": round(top_score, 4),
+                "margin": round(margin, 4),
+                "best_candidate": top_key,
+            }
+        if margin < self.min_margin:
             return {
                 "value": None,
                 "icon_key": None,
@@ -1877,6 +2056,7 @@ class BlessingIconMatcher:
             roi,
             self.attr_templates,
             parse_constraint_attribute,
+            expected_keys=BLESSING_ATTR_ICON_KEYS,
             is_bgr=is_bgr,
             force_stdlib=force_stdlib,
         )
@@ -1887,13 +2067,19 @@ class BlessingIconMatcher:
             roi,
             self.role_templates,
             parse_constraint_role,
+            expected_keys=BLESSING_ROLE_ICON_KEYS,
             is_bgr=is_bgr,
             force_stdlib=force_stdlib,
         )
 
     @staticmethod
     def _combine_status(attr_status: str, role_status: str) -> str:
-        if attr_status == BLESSING_ICON_STATUS_MATCHED and role_status == BLESSING_ICON_STATUS_MATCHED:
+        resolved_ok = {BLESSING_ICON_STATUS_MATCHED, BLESSING_ICON_STATUS_UNRESTRICTED}
+        if (
+            attr_status in resolved_ok
+            and role_status in resolved_ok
+            and (attr_status == BLESSING_ICON_STATUS_MATCHED or role_status == BLESSING_ICON_STATUS_MATCHED)
+        ):
             return BLESSING_ICON_STATUS_MATCHED
         if (
             attr_status == BLESSING_ICON_STATUS_MISSING_TEMPLATE
@@ -1911,9 +2097,42 @@ class BlessingIconMatcher:
         is_bgr: bool = True,
         force_stdlib: bool = False,
     ) -> dict[str, Any]:
-        """对已裁剪的属性/职业图标 ROI 执行双通道 ZNCC 匹配。"""
+        """对已裁剪的属性/职业图标 ROI 执行双通道 ZNCC 匹配。
+
+        当该维度模板完整就绪（0 缺失）、同槽另一维度已高分命中且本侧 ZNCC < no_icon_max_score 时，
+        对应前 3 槽（1x）仅单侧带限制图标的真实布局，严格识别为无限制 "any"（UNRESTRICTED）；
+        模板不完整、双侧皆未命中或处于灰区分数时一律 Fail-Closed 返回 None。
+        """
         attr_res = self.match_attribute(attr_crop, is_bgr=is_bgr, force_stdlib=force_stdlib)
         role_res = self.match_role(role_crop, is_bgr=is_bgr, force_stdlib=force_stdlib)
+
+        if (
+            attr_res["status"] == BLESSING_ICON_STATUS_MATCHED
+            and not self.missing_role_keys
+            and role_res["status"] == BLESSING_ICON_STATUS_LOW_CONFIDENCE
+            and float(role_res.get("score", 1.0)) < self.no_icon_max_score
+        ):
+            role_res = {
+                **role_res,
+                "value": "any",
+                "icon_key": None,
+                "status": BLESSING_ICON_STATUS_UNRESTRICTED,
+                "unrestricted": True,
+            }
+        elif (
+            role_res["status"] == BLESSING_ICON_STATUS_MATCHED
+            and not self.missing_attr_keys
+            and attr_res["status"] == BLESSING_ICON_STATUS_LOW_CONFIDENCE
+            and float(attr_res.get("score", 1.0)) < self.no_icon_max_score
+        ):
+            attr_res = {
+                **attr_res,
+                "value": "any",
+                "icon_key": None,
+                "status": BLESSING_ICON_STATUS_UNRESTRICTED,
+                "unrestricted": True,
+            }
+
         combined = self._combine_status(attr_res["status"], role_res["status"])
         return {
             "slot_no": slot_no,
@@ -1945,6 +2164,187 @@ class BlessingIconMatcher:
         )
         res["rois"] = {k: list(v) for k, v in rois.items()}
         return res
+
+
+def detect_blessing_slot_visual_state(
+    frame: Any,
+    slot_index: int,
+    *,
+    slot_cards: Sequence[tuple[int, int, int, int]] | None = None,
+) -> dict[str, Any]:
+    """从 1280x720 星座祝福详情帧检测单槽像素状态（已放英雄 / 空槽 '+' / 未解锁锁头）与橙色 X2 徽章。
+
+    纯背景/极暗合成帧返回 visual_state='unknown'，不干扰单测与 Fail-Closed 门禁。
+    """
+    cards = tuple(slot_cards) if slot_cards is not None else tuple(BLESSING_ROIS["slot_cards"])
+    if frame is None or slot_index < 0 or slot_index >= len(cards):
+        return {
+            "visual_state": "unknown",
+            "slot_state_hint": None,
+            "is_locked": False,
+            "x2_badge_detected": False,
+            "multiplier_hint": None,
+        }
+    fw, fh = fd.frame_size(frame)
+    if fw < 400 or fh < 245:
+        return {
+            "visual_state": "unknown",
+            "slot_state_hint": None,
+            "is_locked": False,
+            "x2_badge_detected": False,
+            "multiplier_hint": None,
+        }
+    cx1, cy1, cx2, cy2 = cards[slot_index]
+    cx = (cx1 + cx2) // 2
+    cy = cy1 + 41  # 圆槽中心 y≈195
+    inner = fd.crop_roi(frame, (cx - 20, cy - 16, cx + 20, cy + 18))
+    left_arm = fd.crop_roi(frame, (cx - 12, cy - 2, cx - 8, cy + 3))
+    right_arm = fd.crop_roi(frame, (cx + 9, cy - 2, cx + 13, cy + 3))
+    x2_box = fd.crop_roi(frame, (cx - 18, cy1 + 66, cx + 18, min(fh, cy1 + 81)))
+
+    def _mean_gray(crop: Any) -> float:
+        g = _to_gray_2d_float(crop, is_bgr=True)
+        if not g or not g[0]:
+            return 0.0
+        vals = [v for row in g for v in row]
+        return sum(vals) / len(vals)
+
+    def _orange_ratio(crop: Any) -> float:
+        if crop is None:
+            return 0.0
+        if fd.np is not None and isinstance(crop, fd.np.ndarray) and crop.ndim == 3 and crop.size > 0:
+            b = crop[..., 0]
+            g = crop[..., 1]
+            r = crop[..., 2]
+            mask = (r > 180) & (g > 50) & (g < 140) & (b < 60)
+            return float(mask.mean())
+        rows = crop.tolist() if hasattr(crop, "tolist") else crop
+        if not rows or not rows[0]:
+            return 0.0
+        total = 0
+        hits = 0
+        for row in rows:
+            for px in row:
+                if isinstance(px, (list, tuple)) and len(px) >= 3:
+                    total += 1
+                    b_v, g_v, r_v = int(px[0]), int(px[1]), int(px[2])
+                    if r_v > 180 and 50 < g_v < 140 and b_v < 60:
+                        hits += 1
+        return (hits / total) if total else 0.0
+
+    mean_v = _mean_gray(inner)
+    l_v = _mean_gray(left_arm)
+    r_v = _mean_gray(right_arm)
+    o_ratio = _orange_ratio(x2_box)
+    x2_detected = o_ratio >= 0.35
+
+    # 纯暗底合成帧（如单测 24/255 空白帧）不做视觉状态臆断
+    if mean_v < 45.0:
+        return {
+            "visual_state": "unknown",
+            "slot_state_hint": None,
+            "is_locked": False,
+            "x2_badge_detected": x2_detected,
+            "multiplier_hint": 2 if x2_detected else None,
+            "mean_v": round(mean_v, 2),
+            "orange_ratio": round(o_ratio, 4),
+        }
+
+    if mean_v > 105.0:
+        v_state = "filled"
+        s_hint = "filled"
+        is_locked = False
+    elif l_v > 130.0 and r_v > 130.0:
+        v_state = "open_plus"
+        s_hint = "empty"
+        is_locked = False
+    else:
+        v_state = "locked"
+        s_hint = "empty"
+        is_locked = True
+
+    return {
+        "visual_state": v_state,
+        "slot_state_hint": s_hint,
+        "is_locked": is_locked,
+        "x2_badge_detected": x2_detected,
+        "multiplier_hint": 2 if x2_detected else 1,
+        "mean_v": round(mean_v, 2),
+        "left_arm_v": round(l_v, 2),
+        "right_arm_v": round(r_v, 2),
+        "orange_ratio": round(o_ratio, 4),
+    }
+
+
+def parse_blessing_constellation_image(
+    frame: Any,
+    *,
+    ocr_engine: Any = None,
+    icon_matcher: BlessingIconMatcher | None = None,
+    constellation_index: int = 1,
+    slot_index_offset: int = 0,
+    source_path: str = "",
+) -> dict[str, Any]:
+    """纯离线/单帧解析一张 1280x720 星座祝福详情截图（星座名、合计分数、激活等级与 5 槽属性/职业/倍率/状态）。"""
+    matcher = icon_matcher or BlessingIconMatcher()
+    ocr = ocr_engine
+    if ocr is None and hasattr(fd, "get_shared_fast_ocr"):
+        try:
+            ocr = fd.get_shared_fast_ocr()
+        except Exception:
+            ocr = None
+
+    header_lines: list[str] = []
+    if ocr is not None and frame is not None:
+        hdr_txt = str(ocr.ocr_full(frame, BLESSING_ROIS["header"]) or "").strip()
+        sc_txt = str(ocr.ocr_full(frame, BLESSING_ROIS["score_and_tier"]) or "").strip()
+        if hdr_txt:
+            header_lines.extend(p.strip() for p in hdr_txt.split("|") if p.strip())
+        if sc_txt:
+            header_lines.extend(p.strip() for p in sc_txt.split("|") if p.strip())
+        # 若主区未识别出分数或等级，用紧框兜底补读
+        joined_tmp = " | ".join(header_lines)
+        if not _SCORE_LABEL_RE.search(joined_tmp):
+            num_txt = str(ocr.ocr_line(frame, BLESSING_ROIS["total_score"]) or "").strip()
+            num_digits = re.sub(r"[^0-9,]", "", num_txt)
+            if num_digits:
+                header_lines.append(f"合计分数 {num_digits}")
+        if not _TIER_RE.search(joined_tmp):
+            lv_txt = str(ocr.ocr_line(frame, BLESSING_ROIS["active_level"]) or "").strip()
+            if lv_txt:
+                header_lines.append(lv_txt)
+
+    raw_slots: list[dict[str, Any]] = []
+    for s_idx in range(BLESSING_SLOTS_PER_CONSTELLATION):
+        icon_res = matcher.match_slot(frame, s_idx)
+        vis = detect_blessing_slot_visual_state(frame, s_idx)
+        slot_payload: dict[str, Any] = {
+            "icon_match": icon_res,
+            "visual_state": vis["visual_state"],
+            "is_locked": vis["is_locked"],
+            "x2_badge_detected": vis["x2_badge_detected"],
+        }
+        if vis["multiplier_hint"] in (1, 2):
+            slot_payload["multiplier"] = vis["multiplier_hint"]
+        if vis["slot_state_hint"] == "empty":
+            slot_payload["is_empty"] = True
+        elif vis["slot_state_hint"] == "filled":
+            slot_payload["is_filled_portrait"] = True
+        raw_slots.append(slot_payload)
+
+    parsed = parse_blessing_constellation_frame(
+        {
+            "header_ocr": header_lines,
+            "slots": raw_slots,
+            "source_path": source_path,
+        },
+        constellation_index=constellation_index,
+        slot_index_offset=slot_index_offset,
+        icon_matcher=matcher,
+    )
+    if source_path:
+        parsed["source_path"] = source_path
+    return parsed
 
 
 def parse_constraint_attribute(raw: Any, *, allow_single_cn_substring: bool = True) -> str | None:
@@ -2178,7 +2578,10 @@ def _parse_blessing_slot_record(
     icon_attr_val = None
     if isinstance(icon_match, Mapping):
         attr_info = icon_match.get("attribute")
-        if isinstance(attr_info, Mapping) and attr_info.get("status") == BLESSING_ICON_STATUS_MATCHED:
+        if isinstance(attr_info, Mapping) and attr_info.get("status") in (
+            BLESSING_ICON_STATUS_MATCHED,
+            BLESSING_ICON_STATUS_UNRESTRICTED,
+        ):
             icon_attr_val = attr_info.get("value")
         elif icon_match.get("required_attribute"):
             icon_attr_val = icon_match.get("required_attribute")
@@ -2198,7 +2601,10 @@ def _parse_blessing_slot_record(
     icon_role_val = None
     if isinstance(icon_match, Mapping):
         role_info = icon_match.get("role")
-        if isinstance(role_info, Mapping) and role_info.get("status") == BLESSING_ICON_STATUS_MATCHED:
+        if isinstance(role_info, Mapping) and role_info.get("status") in (
+            BLESSING_ICON_STATUS_MATCHED,
+            BLESSING_ICON_STATUS_UNRESTRICTED,
+        ):
             icon_role_val = role_info.get("value")
         elif icon_match.get("required_role"):
             icon_role_val = icon_match.get("required_role")
@@ -2218,6 +2624,7 @@ def _parse_blessing_slot_record(
     raw_hero = raw_slot_map.get("hero", raw_slot_map.get("hero_name", raw_slot_map.get("name")))
     hero_str = str(raw_hero).strip() if raw_hero is not None else ""
     is_explicit_empty = bool(raw_slot_map.get("is_empty")) or any(h in _nospace_lower(joined_ocr) for h in _EMPTY_SLOT_HINTS)
+    is_filled_portrait = bool(raw_slot_map.get("is_filled_portrait"))
     if hero_str and any(h == _nospace_lower(hero_str) for h in _EMPTY_SLOT_HINTS):
         is_explicit_empty = True
         hero_str = ""
@@ -2227,6 +2634,9 @@ def _parse_blessing_slot_record(
     hero: str | None
     if hero_str:
         hero = hero_str
+        slot_state = "filled"
+    elif is_filled_portrait:
+        hero = None
         slot_state = "filled"
     elif is_explicit_empty:
         hero = None
@@ -2246,7 +2656,7 @@ def _parse_blessing_slot_record(
         m_sc = _SCORE_LABEL_RE.search(joined_ocr)
         if m_sc:
             score = _parse_int_clean(m_sc.group(1))
-    if slot_state == "filled" and score is None:
+    if slot_state == "filled" and score is None and not is_filled_portrait:
         unconfirmed.append("score_unrecognized")
     elif slot_state == "empty" and score is None:
         # 空槽无英雄分数，保持 score=None，不计入失败，只记状态为 empty
@@ -2275,6 +2685,12 @@ def _parse_blessing_slot_record(
         "warnings": warnings,
         "raw_ocr": raw_ocr_lines,
     }
+    if "visual_state" in raw_slot_map:
+        slot_out["visual_state"] = raw_slot_map["visual_state"]
+    if "is_locked" in raw_slot_map:
+        slot_out["is_locked"] = bool(raw_slot_map["is_locked"])
+    if "x2_badge_detected" in raw_slot_map:
+        slot_out["x2_badge_detected"] = bool(raw_slot_map["x2_badge_detected"])
     if isinstance(icon_match, Mapping):
         slot_out["icon_match"] = {
             "attribute": icon_match.get("attribute"),
@@ -2367,7 +2783,7 @@ def parse_blessing_constellation_frame(
     raw_tier = frame_data.get("tier", frame_data.get("level", frame_data.get("grade")))
     if raw_tier is not None and not isinstance(raw_tier, bool):
         t_val = _parse_int_clean(raw_tier)
-        if t_val is not None and 1 <= t_val <= 5:
+        if t_val is not None and 0 <= t_val <= 5:
             tier = t_val
         else:
             m_tr = _TIER_RE.search(str(raw_tier))
@@ -2538,14 +2954,84 @@ def inspect_blessing_slots(
     dry_run: bool = True,
     mock_frames_dir: str = "",
     constellation_frames: Sequence[Mapping[str, Any] | None] | None = None,
+    constellation_image_paths: Sequence[str] | None = None,
     skip_universal: bool = False,
     out_blessing_json: str = "",
     guard: ReadOnlyGuard | None = None,
     icon_matcher: BlessingIconMatcher | None = None,
+    ocr_engine: Any = None,
 ) -> dict[str, Any]:
-    """当季「星座的祝福」6 座 30 槽只读采录状态机。"""
+    """当季「星座的祝福」6 座 30 槽只读采录状态机（基于 6 座星盘纹章导航与实拍图标模板匹配）。"""
     active_guard = guard or ReadOnlyGuard(dry_run=dry_run)
     target_constellations = 5 if skip_universal else BLESSING_CONSTELLATION_COUNT
+
+    # 路径 A0：直接传入 1280x720 实拍 PNG 路径列表做离线回放
+    if constellation_image_paths is not None:
+        active_matcher = icon_matcher or BlessingIconMatcher()
+        parsed_constellations: list[dict[str, Any]] = []
+        flat_slots: list[dict[str, Any]] = []
+        for c_idx in range(target_constellations):
+            img_path = constellation_image_paths[c_idx] if c_idx < len(constellation_image_paths) else ""
+            if img_path and os.path.isfile(img_path):
+                frame = fd.load_bgr_from_file(img_path)
+                c_parsed = parse_blessing_constellation_image(
+                    frame,
+                    ocr_engine=ocr_engine,
+                    icon_matcher=active_matcher,
+                    constellation_index=c_idx + 1,
+                    slot_index_offset=len(flat_slots),
+                    source_path=os.path.basename(img_path),
+                )
+            else:
+                c_parsed = parse_blessing_constellation_frame(
+                    None,
+                    constellation_index=c_idx + 1,
+                    slot_index_offset=len(flat_slots),
+                    icon_matcher=active_matcher,
+                )
+            parsed_constellations.append(c_parsed)
+            flat_slots.extend(c_parsed["slots"])
+
+        expected_slots = BLESSING_SKIP_UNIVERSAL_EXPECTED_SLOTS if skip_universal else BLESSING_DEFAULT_EXPECTED_SLOTS
+        scanned_count = sum(1 for c in parsed_constellations if c.get("name"))
+        filled_slots = sum(1 for s in flat_slots if s["slot_state"] == "filled")
+        empty_slots = sum(1 for s in flat_slots if s["slot_state"] == "empty")
+        verified_slots = sum(1 for s in flat_slots if s["verified"])
+        unverified_slots = len(flat_slots) - verified_slots
+        unconfirmed_reasons: list[str] = []
+        if scanned_count < target_constellations:
+            unconfirmed_reasons.append(f"constellations_incomplete:{scanned_count}/{target_constellations}")
+        if unverified_slots > 0:
+            unconfirmed_reasons.append(f"unverified_slots:{unverified_slots}/{expected_slots}")
+        res: dict[str, Any] = {
+            "schema_version": INSPECTOR_SCHEMA_VERSION,
+            "mode": "offline_png_replay",
+            "source": f"{len(constellation_image_paths)} png frames",
+            "expected_slots": expected_slots,
+            "skip_universal": bool(skip_universal),
+            "nightmare_min_es": BLESSING_NIGHTMARE_MIN_ES,
+            "constellation_count": target_constellations,
+            "slots_per_constellation": BLESSING_SLOTS_PER_CONSTELLATION,
+            "scanned_constellations": scanned_count,
+            "total_slots": len(flat_slots),
+            "filled_slots": filled_slots,
+            "empty_slots": empty_slots,
+            "verified_slots": verified_slots,
+            "unverified_slots": unverified_slots,
+            "complete": (scanned_count == target_constellations and unverified_slots == 0),
+            "verified": (scanned_count == target_constellations and unverified_slots == 0),
+            "expected_total_es": None,
+            "observed_weighted_es": sum(int(c["total_score"]) for c in parsed_constellations if c.get("total_score") is not None),
+            "unconfirmed_reasons": unconfirmed_reasons,
+            "constellations": parsed_constellations,
+            "slots": flat_slots,
+            "icon_matcher": active_matcher.summary(),
+            "guard": active_guard.summary(),
+        }
+        if out_blessing_json:
+            export_blessing_slots_json(res, out_blessing_json)
+            res["exported_json"] = out_blessing_json
+        return res
 
     # 路径 A：直接传入结构化帧
     if constellation_frames is not None:
@@ -2561,9 +3047,24 @@ def inspect_blessing_slots(
             res["exported_json"] = out_blessing_json
         return res
 
-    # 路径 B：离线 mock 帧目录
+    # 路径 B：离线 mock 帧目录（支持 JSON 或 6 张 slot_<zodiac>.png 原图回放）
     if mock_frames_dir:
         mock_data, src_path = _load_mock_section(mock_frames_dir, "blessing_slots")
+        if mock_data is None and os.path.isdir(mock_frames_dir):
+            png_paths = [
+                os.path.join(mock_frames_dir, f"slot_{z}.png")
+                for z in BLESSING_STARMAP_ORDER
+                if os.path.isfile(os.path.join(mock_frames_dir, f"slot_{z}.png"))
+            ]
+            if png_paths:
+                return inspect_blessing_slots(
+                    constellation_image_paths=png_paths,
+                    skip_universal=skip_universal,
+                    out_blessing_json=out_blessing_json,
+                    guard=active_guard,
+                    icon_matcher=icon_matcher,
+                    ocr_engine=ocr_engine,
+                )
         frames_list: list[Mapping[str, Any] | None] = []
         if isinstance(mock_data, dict):
             if isinstance(mock_data.get("constellations"), list):
@@ -2588,22 +3089,54 @@ def inspect_blessing_slots(
             res["exported_json"] = out_blessing_json
         return res
 
-    # 路径 C：默认 dry-run（严格 0 点击，输出 6 座只读切页采录计划）
+    # 路径 C：默认 dry-run（严格 0 点击，输出 6 座星盘纹章导航与逐座进出只读采录计划）
     if dry_run:
+        active_guard.safe_tap(
+            None,
+            "open_battle",
+            INSPECT_COORDS["lobby_battle_tap"],
+            desc="大厅 -> 战斗 (1210,324)",
+        )
+        active_guard.safe_tap(
+            None,
+            "open_battle_season",
+            INSPECT_COORDS["battle_season_tap"],
+            desc="战斗 -> 赛季 (308,120)",
+        )
+        active_guard.safe_tap(
+            None,
+            "open_constellation_trial",
+            INSPECT_COORDS["season_constellation_trial_tap"],
+            desc="赛季 -> 星座考验 (431,321)",
+        )
+        active_guard.safe_tap(
+            None,
+            "open_blessing",
+            INSPECT_COORDS["trial_hub_blessing_tap"],
+            desc="星座考验 -> 星座祝福 6 座星盘主页 (738,621)",
+        )
         tabs = INSPECT_COORDS["blessing_constellation_tabs"]
         for idx in range(target_constellations):
             tab_xy = tabs[idx % len(tabs)]
+            z_key = BLESSING_STARMAP_ORDER[idx % len(BLESSING_STARMAP_ORDER)]
+            z_zh = ZODIAC_ZH_LABELS.get(z_key, z_key)
             active_guard.safe_tap(
                 None,
                 "select_constellation_tab",
                 tab_xy,
-                desc=f"只读切换至第 {idx + 1} 座祝福星座并采录 5 槽（前3槽1x/后2槽2x）",
+                desc=f"从星盘点击第 {idx + 1} 座纹章「{z_zh}」{tab_xy}，采录 5 槽（前3槽1x/后2槽X2）",
+            )
+            active_guard.safe_tap(
+                None,
+                "navigate_back",
+                INSPECT_COORDS["back_top_left"],
+                desc=f"采录「{z_zh}」完毕，点击左上返回 (39,30) 回到 6 座星盘主页",
             )
         active_guard.safe_tap(
             None,
             "navigate_back",
             INSPECT_COORDS["back_top_left"],
-            desc="采录完成后只读返回上一级页面",
+            desc="全部星座采录完毕，安全返回上级（命中大厅锚点即停，严禁在大厅点(39,30)）",
         )
         res = build_blessing_slots_payload(
             [],
@@ -2615,13 +3148,15 @@ def inspect_blessing_slots(
         res["planned_rois"] = {
             "header": list(BLESSING_ROIS["header"]),
             "score_and_tier": list(BLESSING_ROIS["score_and_tier"]),
+            "total_score": list(BLESSING_ROIS["total_score"]),
+            "active_level": list(BLESSING_ROIS["active_level"]),
             "slot_cards": [list(b) for b in BLESSING_ROIS["slot_cards"]],
             "slot_icon_offsets": {k: list(v) for k, v in BLESSING_SLOT_ICON_OFFSETS.items()},
         }
         res["guard"] = active_guard.summary()
         return res
 
-    # 路径 D：实时只读状态机（--execute）
+    # 路径 D：实时只读状态机（--execute，假定已位于 6 座星盘主页或逐座进出）
     if driver is None:
         res = build_blessing_slots_payload([], skip_universal=skip_universal, mode="execute", icon_matcher=icon_matcher)
         res["unconfirmed_reasons"].append("driver_unavailable")
@@ -2634,12 +3169,14 @@ def inspect_blessing_slots(
     try:
         for idx in range(target_constellations):
             tab_xy = tabs[idx % len(tabs)]
+            z_key = BLESSING_STARMAP_ORDER[idx % len(BLESSING_STARMAP_ORDER)]
+            z_zh = ZODIAC_ZH_LABELS.get(z_key, z_key)
             active_guard.safe_tap(
                 driver,
                 "select_constellation_tab",
                 tab_xy,
                 wait_s=0.35,
-                desc=f"只读切换第 {idx + 1} 座祝福星座",
+                desc=f"从 6 座星盘只读点入第 {idx + 1} 座「{z_zh}」{tab_xy}",
             )
             cur_frame: Any = None
             if hasattr(driver, "snap"):
@@ -2654,26 +3191,47 @@ def inspect_blessing_slots(
             for s_idx, s_box in enumerate(BLESSING_ROIS["slot_cards"]):
                 s_entries = _ocr_entries_from_driver_box(driver, s_box)
                 icon_match_res = active_matcher.match_slot(cur_frame, s_idx)
-                slot_frames.append(
-                    {
-                        "raw_ocr": [e["text"] for e in s_entries],
-                        "icon_match": icon_match_res,
-                    }
-                )
+                vis = detect_blessing_slot_visual_state(cur_frame, s_idx)
+                sf: dict[str, Any] = {
+                    "raw_ocr": [e["text"] for e in s_entries],
+                    "icon_match": icon_match_res,
+                }
+                if vis["visual_state"] != "unknown":
+                    sf["visual_state"] = vis["visual_state"]
+                    sf["is_locked"] = vis["is_locked"]
+                    sf["x2_badge_detected"] = vis["x2_badge_detected"]
+                    if vis["multiplier_hint"] in (1, 2):
+                        sf["multiplier"] = vis["multiplier_hint"]
+                    if not sf["raw_ocr"]:
+                        if vis["slot_state_hint"] == "empty":
+                            sf["is_empty"] = True
+                        elif vis["slot_state_hint"] == "filled":
+                            sf["is_filled_portrait"] = True
+                slot_frames.append(sf)
             captured_frames.append(
                 {
                     "header_ocr": [e["text"] for e in hdr_entries + score_entries],
                     "slots": slot_frames,
                 }
             )
+            # 退出单座详情回到 6 座星盘（严禁误在大厅点击 (39,30)）
+            if not is_lobby_screen(driver):
+                active_guard.safe_tap(
+                    driver,
+                    "navigate_back",
+                    INSPECT_COORDS["back_top_left"],
+                    wait_s=0.30,
+                    desc=f"退出「{z_zh}」详情返回 6 座星盘主页",
+                )
     finally:
-        active_guard.safe_tap(
-            driver,
-            "navigate_back",
-            INSPECT_COORDS["back_top_left"],
-            wait_s=0.25,
-            desc="星座的祝福采录结束，只读返回",
-        )
+        if not is_lobby_screen(driver):
+            active_guard.safe_tap(
+                driver,
+                "navigate_back",
+                INSPECT_COORDS["back_top_left"],
+                wait_s=0.25,
+                desc="星座的祝福采录结束，只读返回上级",
+            )
 
     res = build_blessing_slots_payload(
         captured_frames,
@@ -3202,7 +3760,7 @@ def inspect_events(
                     desc=f"活动中心只读下滑至第 {page_idx + 2} 页",
                 )
     finally:
-        if opened:
+        if opened and not is_lobby_screen(driver):
             active_guard.safe_tap(
                 driver,
                 "navigate_back",
@@ -3418,6 +3976,54 @@ def parse_resources_snapshot(
 
     for key, spec in RESOURCE_ROIS.items():
         raw_entry = raw_map.get(key)
+        explicit_unconfirmed = (
+            isinstance(raw_entry, Mapping) and str(raw_entry.get("status") or "").upper() == "UNCONFIRMED"
+        )
+        if explicit_unconfirmed:
+            reason_str = str(raw_entry.get("reason") or "UNCONFIRMED:not_on_target_page")
+            kind = spec["kind"]
+            if kind == "int":
+                entry = {
+                    "key": key,
+                    "label_zh": spec["label_zh"],
+                    "value": None,
+                    "raw_text": "",
+                    "confidence": 0.0,
+                    "verified": False,
+                    "status": "UNCONFIRMED",
+                    "reason": reason_str,
+                }
+            elif kind == "energy":
+                entry = {
+                    "key": key,
+                    "label_zh": spec["label_zh"],
+                    "value": None,
+                    "max_value": None,
+                    "raw_text": "",
+                    "confidence": 0.0,
+                    "verified": False,
+                    "status": "UNCONFIRMED",
+                    "reason": reason_str,
+                }
+            else:
+                entry = {
+                    "key": key,
+                    "label_zh": spec["label_zh"],
+                    "value": None,
+                    "used": None,
+                    "max": None,
+                    "free": None,
+                    "usage_ratio": None,
+                    "raw_text": "",
+                    "confidence": 0.0,
+                    "verified": False,
+                    "status": "UNCONFIRMED",
+                    "reason": reason_str,
+                }
+            metrics[key] = entry
+            unconfirmed_keys.append(key)
+            continue
+
         raw_txt, conf = _extract_raw_and_conf(raw_entry)
         kind = spec["kind"]
         if kind == "int":
@@ -3429,6 +4035,7 @@ def parse_resources_snapshot(
                 "raw_text": parsed["raw_text"],
                 "confidence": parsed["confidence"],
                 "verified": parsed["verified"],
+                "status": "CONFIRMED" if parsed["verified"] else "UNCONFIRMED",
                 "reason": parsed["reason"],
             }
         elif kind == "energy":
@@ -3441,6 +4048,7 @@ def parse_resources_snapshot(
                 "raw_text": parsed["raw_text"],
                 "confidence": parsed["confidence"],
                 "verified": parsed["verified"],
+                "status": "CONFIRMED" if parsed["verified"] else "UNCONFIRMED",
                 "reason": parsed["reason"],
             }
         else:
@@ -3456,6 +4064,7 @@ def parse_resources_snapshot(
                 "raw_text": parsed["raw_text"],
                 "confidence": parsed["confidence"],
                 "verified": parsed["verified"],
+                "status": "CONFIRMED" if parsed["verified"] else "UNCONFIRMED",
                 "reason": parsed["reason"],
             }
         metrics[key] = entry
@@ -3484,9 +4093,17 @@ def inspect_resources(
     dry_run: bool = True,
     mock_frames_dir: str = "",
     raw_ocr_map: Mapping[str, Any] | None = None,
+    page_context: str = "auto",
+    include_bag_vault: bool = True,
     guard: ReadOnlyGuard | None = None,
 ) -> dict[str, Any]:
-    """采录大厅核心资产与装备背包/保管箱容量。"""
+    """采录大厅/战斗页核心资产与装备背包/保管箱容量。
+
+    实屏防错读铁律：
+    - 大厅（命中「秘密商店」+「史诗通行券」或 page_context='lobby'）顶栏仅展示行动力 (681,14,793,50) 与天空石 (825,18,905,50)，
+      绝不在大厅读取金币（防止错读其他位置或截断数字），未进入战斗/英雄页的金币严格 Fail-Closed 标 UNCONFIRMED；
+    - 战斗/英雄页（page_context='battle_or_hero'）读取金币 (660,18,795,50) 与可见顶栏资源。
+    """
     active_guard = guard or ReadOnlyGuard(dry_run=dry_run)
 
     if raw_ocr_map is not None:
@@ -3509,24 +4126,25 @@ def inspect_resources(
         return res
 
     if dry_run:
-        active_guard.safe_tap(
-            None,
-            "open_bag_capacity",
-            INSPECT_COORDS["lobby_bag_icon_tap"],
-            desc="只读打开装备背包查看 used/max 容量",
-        )
-        active_guard.safe_tap(
-            None,
-            "open_vault_capacity",
-            INSPECT_COORDS["bag_vault_tab_tap"],
-            desc="只读切换至装备保管箱查看 used/max 容量",
-        )
-        active_guard.safe_tap(
-            None,
-            "navigate_back",
-            INSPECT_COORDS["back_top_left"],
-            desc="容量采数完毕，只读返回大厅",
-        )
+        if include_bag_vault:
+            active_guard.safe_tap(
+                None,
+                "open_bag_capacity",
+                INSPECT_COORDS["lobby_bag_icon_tap"],
+                desc="只读打开装备背包查看 used/max 容量",
+            )
+            active_guard.safe_tap(
+                None,
+                "open_vault_capacity",
+                INSPECT_COORDS["bag_vault_tab_tap"],
+                desc="只读切换至装备保管箱查看 used/max 容量",
+            )
+            active_guard.safe_tap(
+                None,
+                "navigate_back",
+                INSPECT_COORDS["back_top_left"],
+                desc="容量采数完毕，只读返回大厅（命中大厅锚点即停，严禁在大厅点(39,30)）",
+            )
         res = parse_resources_snapshot({}, mode="dry_run")
         res["planned_rois"] = {k: list(v["roi"]) for k, v in RESOURCE_ROIS.items()}
         res["guard"] = active_guard.summary()
@@ -3537,60 +4155,91 @@ def inspect_resources(
         res["guard"] = active_guard.summary()
         return res
 
-    collected: dict[str, str] = {}
+    collected: dict[str, Any] = {}
     if hasattr(driver, "snap"):
         driver.snap()
 
+    ctx_norm = str(page_context or "auto").strip().lower()
+    if ctx_norm == "auto":
+        effective_page = "lobby" if is_lobby_screen(driver) else "all"
+    elif ctx_norm in ("battle", "hero", "battle_or_hero"):
+        effective_page = "battle_or_hero"
+    elif ctx_norm == "lobby":
+        effective_page = "lobby"
+    else:
+        effective_page = "all"
+
+    if effective_page == "lobby":
+        allowed_top_keys = ("energy", "skystone")
+    elif effective_page == "battle_or_hero":
+        allowed_top_keys = ("gold", "energy", "skystone")
+    else:
+        allowed_top_keys = ("gold", "skystone", "leif", "energy", "covenant_bookmarks", "mystic_medals")
+
     for key in ("gold", "skystone", "leif", "energy", "covenant_bookmarks", "mystic_medals"):
         spec = RESOURCE_ROIS[key]
+        if key not in allowed_top_keys:
+            collected[key] = {
+                "status": "UNCONFIRMED",
+                "reason": f"UNCONFIRMED:requires_{spec.get('page', 'target')}_page(current={effective_page})",
+            }
+            continue
         txt = driver.ocr_line(spec["roi"]) if hasattr(driver, "ocr_line") else ""
         if not str(txt or "").strip() and hasattr(driver, "ocr_line"):
             txt = driver.ocr_line(spec["fallback_roi"])
         collected[key] = str(txt or "").strip()
 
     bag_opened = False
-    try:
-        active_guard.safe_tap(
-            driver,
-            "open_bag_capacity",
-            INSPECT_COORDS["lobby_bag_icon_tap"],
-            wait_s=0.35,
-            desc="只读打开装备背包采数",
-        )
-        bag_opened = True
-        if hasattr(driver, "snap"):
-            driver.snap()
-        bag_spec = RESOURCE_ROIS["equipment_bag"]
-        bag_txt = driver.ocr_line(bag_spec["roi"]) if hasattr(driver, "ocr_line") else ""
-        if not str(bag_txt or "").strip() and hasattr(driver, "ocr_line"):
-            bag_txt = driver.ocr_line(bag_spec["fallback_roi"])
-        collected["equipment_bag"] = str(bag_txt or "").strip()
-
-        active_guard.safe_tap(
-            driver,
-            "open_vault_capacity",
-            INSPECT_COORDS["bag_vault_tab_tap"],
-            wait_s=0.35,
-            desc="只读切换装备保管箱采数",
-        )
-        if hasattr(driver, "snap"):
-            driver.snap()
-        vault_spec = RESOURCE_ROIS["equipment_vault"]
-        vault_txt = driver.ocr_line(vault_spec["roi"]) if hasattr(driver, "ocr_line") else ""
-        if not str(vault_txt or "").strip() and hasattr(driver, "ocr_line"):
-            vault_txt = driver.ocr_line(vault_spec["fallback_roi"])
-        collected["equipment_vault"] = str(vault_txt or "").strip()
-    finally:
-        if bag_opened:
+    if include_bag_vault:
+        try:
             active_guard.safe_tap(
                 driver,
-                "navigate_back",
-                INSPECT_COORDS["back_top_left"],
-                wait_s=0.25,
-                desc="背包/保管箱采数完毕，只读返回大厅",
+                "open_bag_capacity",
+                INSPECT_COORDS["lobby_bag_icon_tap"],
+                wait_s=0.35,
+                desc="只读打开装备背包采数",
             )
+            bag_opened = True
+            if hasattr(driver, "snap"):
+                driver.snap()
+            bag_spec = RESOURCE_ROIS["equipment_bag"]
+            bag_txt = driver.ocr_line(bag_spec["roi"]) if hasattr(driver, "ocr_line") else ""
+            if not str(bag_txt or "").strip() and hasattr(driver, "ocr_line"):
+                bag_txt = driver.ocr_line(bag_spec["fallback_roi"])
+            collected["equipment_bag"] = str(bag_txt or "").strip()
+
+            active_guard.safe_tap(
+                driver,
+                "open_vault_capacity",
+                INSPECT_COORDS["bag_vault_tab_tap"],
+                wait_s=0.35,
+                desc="只读切换装备保管箱采数",
+            )
+            if hasattr(driver, "snap"):
+                driver.snap()
+            vault_spec = RESOURCE_ROIS["equipment_vault"]
+            vault_txt = driver.ocr_line(vault_spec["roi"]) if hasattr(driver, "ocr_line") else ""
+            if not str(vault_txt or "").strip() and hasattr(driver, "ocr_line"):
+                vault_txt = driver.ocr_line(vault_spec["fallback_roi"])
+            collected["equipment_vault"] = str(vault_txt or "").strip()
+        finally:
+            if bag_opened and not is_lobby_screen(driver):
+                active_guard.safe_tap(
+                    driver,
+                    "navigate_back",
+                    INSPECT_COORDS["back_top_left"],
+                    wait_s=0.25,
+                    desc="背包/保管箱采数完毕，只读返回大厅",
+                )
+    else:
+        for cap_key in ("equipment_bag", "equipment_vault"):
+            collected[cap_key] = {
+                "status": "UNCONFIRMED",
+                "reason": f"UNCONFIRMED:bag_vault_not_opened(current={effective_page})",
+            }
 
     res = parse_resources_snapshot(collected, mode="execute")
+    res["page_context"] = effective_page
     res["guard"] = active_guard.summary()
     return res
 

@@ -57,11 +57,18 @@ FORBIDDEN_RESET_KEYWORDS: tuple[str, ...] = (
     "7d",
 )
 
-# 1280x720 星座的祝福实机塞槽与属性+职业双筛选坐标（复用 screen_inspector 标定坐标）
+# 1280x720 星座的祝福实机塞槽与属性+职业双筛选坐标（同步对齐 screen_inspector 实屏标定星盘纹章坐标）
 BLESSING_RUNNER_COORDS: dict[str, Any] = {
+    "lobby_battle_tap": si.INSPECT_COORDS["lobby_battle_tap"],
+    "battle_season_tap": si.INSPECT_COORDS["battle_season_tap"],
+    "season_constellation_trial_tap": si.INSPECT_COORDS["season_constellation_trial_tap"],
+    "trial_hub_blessing_tap": si.INSPECT_COORDS["trial_hub_blessing_tap"],
     "constellation_tabs": si.INSPECT_COORDS["blessing_constellation_tabs"],
+    "constellation_emblems": si.INSPECT_COORDS["blessing_constellation_emblems"],
     "header_roi": si.BLESSING_ROIS["header"],
     "score_and_tier_roi": si.BLESSING_ROIS["score_and_tier"],
+    "total_score_roi": si.BLESSING_ROIS["total_score"],
+    "active_level_roi": si.BLESSING_ROIS["active_level"],
     "slot_cards": si.BLESSING_ROIS["slot_cards"],
     # 选人弹窗与双筛选（复刻 1280x720 管理队伍/英雄列表校准几何）
     "filter_toggle_tap": (1070, 92),
@@ -98,7 +105,7 @@ BLESSING_RUNNER_COORDS: dict[str, Any] = {
     "popup_confirm_tap": (755, 520),
     "popup_cancel_tap": (525, 520),
     "slot_apply_confirm_tap": (1135, 665),
-    "back_top_left": (48, 34),
+    "back_top_left": si.INSPECT_COORDS["back_top_left"],
 }
 
 _CANONICAL_ATTRIBUTES: frozenset[str] = frozenset({"fire", "ice", "wind", "light", "dark", "any"})
@@ -792,7 +799,7 @@ def parse_blessing_score_and_tier(ocr_text: str) -> dict[str, Any]:
         }
 
     level: int | None = None
-    m_lv = re.search(r"(?:祝福等级|等级|档位|阶段|lv\.?|tier)\s*[:：]?\s*(\d+)", raw, re.IGNORECASE)
+    m_lv = re.search(r"(?:激活\s*lv\.?|祝福等级|等级|档位|阶段|lv\.?|tier)\s*[:：]?\s*(\d+)", raw, re.IGNORECASE)
     if m_lv:
         level = int(m_lv.group(1))
     else:
@@ -801,7 +808,7 @@ def parse_blessing_score_and_tier(ocr_text: str) -> dict[str, Any]:
             level = int(m_lv2.group(1))
 
     total_score: int | None = None
-    m_sc = re.search(r"(?:总分|积分|装备分数|分数|score)\s*[:：]?\s*([0-9][0-9,，]*)", raw, re.IGNORECASE)
+    m_sc = re.search(r"(?:合计分数|总分|积分|装备分数|分数|score)\s*(?:[:：|]\s*)*([0-9][0-9,，]*)", raw, re.IGNORECASE)
     if m_sc:
         digits = re.sub(r"[,，]", "", m_sc.group(1))
         if digits.isdigit():
@@ -935,6 +942,28 @@ def _select_hero_with_dual_filter(
     }
 
 
+def resolve_constellation_emblem_xy(
+    constellation: Mapping[str, Any],
+    cfg: Mapping[str, Any],
+    *,
+    prefer_zodiac_emblem: bool = False,
+) -> tuple[int, int]:
+    """解析目标星座在 6 座星盘主页的纹章中心坐标（默认保持 tab_index 顺序兼容，显式开启或提供 emblem_xy 时按星盘星座定位）。"""
+    explicit = constellation.get("emblem_xy")
+    if isinstance(explicit, (list, tuple)) and len(explicit) == 2:
+        return (int(explicit[0]), int(explicit[1]))
+    if prefer_zodiac_emblem:
+        z_key = str(constellation.get("zodiac") or "").strip().lower()
+        emblems = cfg.get("constellation_emblems")
+        if isinstance(emblems, Mapping) and z_key in emblems:
+            pt = emblems[z_key]
+            return (int(pt[0]), int(pt[1]))
+    tabs = cfg["constellation_tabs"]
+    c_idx = int(constellation.get("tab_index", constellation.get("index", 0)))
+    pt = tabs[min(max(0, c_idx), len(tabs) - 1)]
+    return (int(pt[0]), int(pt[1]))
+
+
 def run_blessing_assignment(
     *,
     plan_source: str | Mapping[str, Any],
@@ -947,8 +976,10 @@ def run_blessing_assignment(
     checkpoint_path: str = "",
     audit_log_path: str = "",
     progress_callback: Callable[[str], None] | None = None,
+    prefer_zodiac_emblem: bool = False,
+    return_to_starmap: bool = True,
 ) -> dict[str, Any]:
-    """星座的祝福 6 座 30 槽塞槽主控（前置强门禁 -> 默认 dry-run 0 点击 -> execute 实机塞槽与 >=1600 分回读）。"""
+    """星座的祝福 6 座 30 槽塞槽主控（前置强门禁 -> 默认 dry-run 0 点击 -> execute 实机星盘进出、星座名校验与 >=1600 分回读）。"""
     # Step 1: 前置内存强门禁（任何违规直接报错，0 点击）
     validated = validate_blessing_plan(
         plan_source,
@@ -968,12 +999,15 @@ def run_blessing_assignment(
         exp_sc = c["expected_total_score"]
         if exp_sc is not None:
             total_expected_score += exp_sc
+        emblem_xy = resolve_constellation_emblem_xy(c, cfg, prefer_zodiac_emblem=prefer_zodiac_emblem)
         constellation_plans.append(
             {
                 "index": c["index"],
+                "tab_index": c.get("tab_index", c["index"]),
                 "name": c["name"],
                 "zodiac": c["zodiac"],
                 "is_universal": c["is_universal"],
+                "emblem_xy": list(emblem_xy),
                 "slot_count": len(c["slots"]),
                 "changes_needed": c_changes,
                 "expected_total_score": exp_sc,
@@ -1043,14 +1077,21 @@ def run_blessing_assignment(
         for c in validated["constellations"]:
             c_idx = int(c.get("tab_index", c["index"]))
             cname = c["name"]
-            tabs = cfg["constellation_tabs"]
-            tab_xy = tabs[min(c_idx, len(tabs) - 1)]
+            tab_xy = resolve_constellation_emblem_xy(c, cfg, prefer_zodiac_emblem=prefer_zodiac_emblem)
 
-            # 切换星座页签前先检顶栏/弹窗无重置高危词
-            driver.tap(tab_xy, wait_s=0.25)
+            # 从 6 座星盘点入目标星座纹章 -> 校验左上星座名与高危重置词
+            driver.tap(tab_xy, wait_s=0.30)
             driver.snap()
             hdr_txt = str(driver.ocr_full(cfg["header_roi"]) or "") if hasattr(driver, "ocr_full") else ""
             assert_no_reset_hazard(hdr_txt, context=f"constellation_tab:{cname}", driver=driver, coords=cfg)
+            obs_zodiac = si.parse_constraint_zodiac(hdr_txt, allow_short_cn=False)
+            target_zodiac = str(c.get("zodiac") or "any")
+            if obs_zodiac is not None and target_zodiac not in ("", "any") and obs_zodiac != target_zodiac:
+                raise BlessingRunnerError(
+                    f"进入星座星盘纹章 {tab_xy} 后左上星座名不匹配：预期 {target_zodiac} ({cname})，实读 {obs_zodiac} ({hdr_txt!r})",
+                    code="CONSTELLATION_HEADER_MISMATCH",
+                    details={"expected_zodiac": target_zodiac, "observed_zodiac": obs_zodiac, "header_ocr": hdr_txt},
+                )
             popup_txt = str(driver.ocr_full(cfg["popup_panel_roi"]) or "") if hasattr(driver, "ocr_full") else ""
             assert_no_reset_hazard(popup_txt, context=f"constellation_popup:{cname}", driver=driver, coords=cfg)
 
@@ -1132,6 +1173,9 @@ def run_blessing_assignment(
                 f"（写入 {c_slot_changes_done} 槽 | 实读等级={rb['level']} | 总分={rb['total_score']} | "
                 f"噩梦2级>=1600={'达标' if rb['nightmare_tier2_met'] else '未达标'}）"
             )
+            # 退回 6 座星盘主页准备切换下一座纹章（大厅锚点护卫防误点左上头像）
+            if return_to_starmap and not si.is_lobby_screen(driver):
+                driver.tap(cfg["back_top_left"], wait_s=0.30)
     except BlessingSafetyError as exc:
         aborted = True
         abort_code = exc.code

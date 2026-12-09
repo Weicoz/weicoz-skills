@@ -533,38 +533,38 @@ class TestBlessingSlotsAndCheck12Compatibility(unittest.TestCase):
         self.assertTrue(c0_slots[3]["verified"])
 
 
-def _make_distinct_icon_pattern(kind_id: int, size: int = 24) -> list[list[int]]:
-    """生成 11 种互不相关的高对比合成灰度图标模板（24x24），用于离线 ZNCC 确定性测试。"""
+def _make_distinct_icon_pattern(kind_id: int, size: int = 20) -> list[list[int]]:
+    """生成 11 种互不相关的高对比合成灰度图标模板（20x20，对齐实屏标定尺寸），用于离线 ZNCC 确定性测试。"""
     grid = [[30 for _ in range(size)] for _ in range(size)]
     mid = size // 2
     for y in range(2, size - 2):
         for x in range(2, size - 2):
             v = 30
             if kind_id == 0:
-                if abs(x - mid) + abs(y - mid) <= 7:
+                if abs(x - mid) + abs(y - mid) <= 6:
                     v = 235
             elif kind_id == 1:
                 if abs(x - mid) <= 2 or abs(y - mid) <= 2:
                     v = 230
             elif kind_id == 2:
-                if y >= x - 2 and y <= x + 3:
+                if y >= x - 2 and y <= x + 2:
                     v = 240
             elif kind_id == 3:
-                if (x + y) >= size - 3 and (x + y) <= size + 2:
+                if (x + y) >= size - 3 and (x + y) <= size + 1:
                     v = 240
             elif kind_id == 4:
-                if (x - mid) ** 2 + (y - mid) ** 2 <= 64 and (x - mid) ** 2 + (y - mid) ** 2 >= 20:
+                if (x - mid) ** 2 + (y - mid) ** 2 <= 49 and (x - mid) ** 2 + (y - mid) ** 2 >= 14:
                     v = 235
             elif kind_id == 5:
                 if y < mid and abs(x - mid) <= (y - 1):
                     v = 235
-                elif y >= mid and abs(x - mid) <= 3:
+                elif y >= mid and abs(x - mid) <= 2:
                     v = 190
             elif kind_id == 6:
-                if (x // 4 + y // 4) % 2 == 0:
+                if (x // 3 + y // 3) % 2 == 0:
                     v = 225
             elif kind_id == 7:
-                if x in (4, 5, size - 6, size - 5) or y in (4, 5, size - 6, size - 5):
+                if x in (3, 4, size - 5, size - 4) or y in (3, 4, size - 5, size - 4):
                     v = 230
             elif kind_id == 8:
                 if y % 4 in (0, 1):
@@ -649,8 +649,8 @@ class TestBlessingIconMatcherAndExport(unittest.TestCase):
             ]
             for s_idx, (ak, _ac, rk, _rc) in enumerate(expected_pairs):
                 rois = matcher.get_slot_icon_rois(s_idx)
-                _paint_icon_into_bgr_frame(frame, rois["attribute"], attrs[ak], dx=10, dy=9)
-                _paint_icon_into_bgr_frame(frame, rois["role"], roles[rk], dx=7, dy=11)
+                _paint_icon_into_bgr_frame(frame, rois["attribute"], attrs[ak], dx=6, dy=6)
+                _paint_icon_into_bgr_frame(frame, rois["role"], roles[rk], dx=5, dy=6)
 
             for s_idx, (ak, exp_attr, rk, exp_role) in enumerate(expected_pairs):
                 res_fast = matcher.match_slot(frame, s_idx)
@@ -730,18 +730,18 @@ class TestBlessingIconMatcherAndExport(unittest.TestCase):
             ]
             for s_idx, (ak, rk, _h, _s) in enumerate(slot_specs):
                 rois = matcher.get_slot_icon_rois(s_idx)
-                _paint_icon_into_bgr_frame(frame, rois["attribute"], attrs[ak], dx=9, dy=9)
-                _paint_icon_into_bgr_frame(frame, rois["role"], roles[rk], dx=9, dy=9)
+                _paint_icon_into_bgr_frame(frame, rois["attribute"], attrs[ak], dx=6, dy=6)
+                _paint_icon_into_bgr_frame(frame, rois["role"], roles[rk], dx=6, dy=6)
 
-            # 1) export_blessing_icon_crops 纯函数切出全部 10 张 PNG 且可回读匹配
+            # 1) export_blessing_icon_crops 纯函数切出全部 10 张 PNG 且可回读匹配（校准 32x32 ROI）
             exp = si.export_blessing_icon_crops(frame, crops_dir, prefix="c1_")
             self.assertEqual(exp["count"], 10)
             self.assertEqual(exp["frame_size"], [1280, 720])
             for item in exp["crops"]:
                 self.assertTrue(os.path.isfile(item["path"]))
-                self.assertEqual(item["size"], [48, 48])
+                self.assertEqual(item["size"], [32, 32])
                 gray = si._decode_png_gray_stdlib(item["path"])
-                self.assertEqual((len(gray), len(gray[0])), (48, 48))
+                self.assertEqual((len(gray), len(gray[0])), (32, 32))
 
             # 空帧输入抛 ValueError
             with self.assertRaises(ValueError):
@@ -829,6 +829,131 @@ class TestBlessingIconMatcherAndExport(unittest.TestCase):
             self.assertFalse(first_slot["verified"])
             self.assertIn("required_attribute_unrecognized", first_slot["unconfirmed_reasons"])
             self.assertIn("required_role_unrecognized", first_slot["unconfirmed_reasons"])
+
+    def test_bundled_real_11_blessing_icon_templates_and_single_side_unrestricted(self) -> None:
+        # 1) 仓库内置 11 张实拍模板全部就绪（5 属性 + 6 职业，0 缺失、0 加载错）
+        matcher = si.BlessingIconMatcher()
+        summary = matcher.summary()
+        self.assertTrue(summary["ready"])
+        self.assertEqual(summary["loaded_attr_keys"], list(si.BLESSING_ATTR_ICON_KEYS))
+        self.assertEqual(summary["loaded_role_keys"], list(si.BLESSING_ROLE_ICON_KEYS))
+        self.assertEqual(summary["missing_attr_keys"], [])
+        self.assertEqual(summary["missing_role_keys"], [])
+        self.assertEqual(summary["load_errors"], [])
+
+        # 2) 单侧限制槽（前3槽仅含属性或仅含职业图标）：另一侧空白自动识别为 any（UNRESTRICTED）
+        frame = _make_blank_1280x720_bgr()
+        s0_rois = matcher.get_slot_icon_rois(0)
+        earth_tpl = si._decode_png_gray_stdlib(os.path.join(si.DEFAULT_BLESSING_ICONS_DIR, "attr_earth.png"))
+        _paint_icon_into_bgr_frame(frame, s0_rois["attribute"], earth_tpl, dx=6, dy=6)
+        res_single = matcher.match_slot(frame, 0)
+        self.assertEqual(res_single["icon_match_status"], si.BLESSING_ICON_STATUS_MATCHED)
+        self.assertEqual(res_single["required_attribute"], "wind")
+        self.assertEqual(res_single["required_role"], "any")
+        self.assertEqual(res_single["role"]["status"], si.BLESSING_ICON_STATUS_UNRESTRICTED)
+
+        # 3) 若缺失部分模板（例如缺 role_knight.png），未命中侧必须 Fail-Closed 标 MISSING_TEMPLATE，绝不误判为 any
+        partial_roles = {k: v for k, v in matcher.role_templates.items() if k != "knight"}
+        partial_matcher = si.BlessingIconMatcher(
+            attr_templates=matcher.attr_templates,
+            role_templates=partial_roles,
+        )
+        res_partial = partial_matcher.match_slot(frame, 0)
+        self.assertEqual(res_partial["icon_match_status"], si.BLESSING_ICON_STATUS_MISSING_TEMPLATE)
+        self.assertEqual(res_partial["required_attribute"], "wind")
+        self.assertIsNone(res_partial["required_role"])
+
+    def test_live_calibrated_lobby_guard_resources_buffs_scroll_and_lv0_score(self) -> None:
+        # 1) 校准坐标核验
+        self.assertEqual(si.INSPECT_COORDS["lobby_buff_bar_tap"], (189, 101))
+        self.assertEqual(si.INSPECT_COORDS["popup_close_safe"], (640, 694))
+        self.assertEqual(si.INSPECT_COORDS["blessing_constellation_tabs"], (
+            (350, 220), (970, 220), (157, 410), (1168, 410), (422, 560), (884, 560),
+        ))
+        self.assertEqual(si.RESOURCE_ROIS["energy"]["roi"], (681, 14, 793, 50))
+        self.assertEqual(si.RESOURCE_ROIS["skystone"]["roi"], (825, 18, 905, 50))
+        self.assertEqual(si.RESOURCE_ROIS["gold"]["roi"], (660, 18, 795, 50))
+
+        # 2) 大厅锚点守卫：命中「秘密商店」+「史诗通行券」时严禁点击 (39,30) 头像
+        lobby_drv = _FakeDriver(
+            full_map={si.LOBBY_ANCHOR_ROI: "光辉里程碑 | 秘密商店 | 史诗通行券 | 活动"},
+            line_map={
+                si.RESOURCE_ROIS["energy"]["roi"]: "94/360",
+                si.RESOURCE_ROIS["skystone"]["roi"]: "21,097",
+                si.RESOURCE_ROIS["gold"]["roi"]: "999,999",  # 大厅绝不应读取此区
+            },
+        )
+        self.assertTrue(si.is_lobby_screen(lobby_drv))
+        guard = si.ReadOnlyGuard(dry_run=False)
+        nav = si.safe_navigate_back_to_lobby(lobby_drv, guard, max_steps=3)
+        self.assertTrue(nav["reached_lobby"])
+        self.assertEqual(nav["taps_done"], 0)
+        self.assertEqual(lobby_drv.taps, [])
+
+        # 3) 大厅资产采数：仅读行动力与天空石，金币 Fail-Closed 标 UNCONFIRMED 绝不错读
+        res_lobby = si.inspect_resources(driver=lobby_drv, dry_run=False, include_bag_vault=False)
+        self.assertEqual(res_lobby["page_context"], "lobby")
+        self.assertEqual(res_lobby["metrics"]["energy"]["value"], 94)
+        self.assertEqual(res_lobby["metrics"]["energy"]["max_value"], 360)
+        self.assertEqual(res_lobby["metrics"]["skystone"]["value"], 21097)
+        self.assertIsNone(res_lobby["metrics"]["gold"]["value"])
+        self.assertFalse(res_lobby["metrics"]["gold"]["verified"])
+        self.assertEqual(res_lobby["metrics"]["gold"]["status"], "UNCONFIRMED")
+
+        # 战斗/英雄页上下文才从 (660,18,795,50) 读取金币
+        battle_drv = _FakeDriver(
+            line_map={
+                si.RESOURCE_ROIS["gold"]["roi"]: "619,695,945",
+                si.RESOURCE_ROIS["energy"]["roi"]: "94/360",
+                si.RESOURCE_ROIS["skystone"]["roi"]: "21,097",
+            }
+        )
+        res_battle = si.inspect_resources(
+            driver=battle_drv, dry_run=False, page_context="battle_or_hero", include_bag_vault=False
+        )
+        self.assertEqual(res_battle["metrics"]["gold"]["value"], 619695945)
+        self.assertTrue(res_battle["metrics"]["gold"]["verified"])
+
+        # 4) 增益效果弹窗滚动 1 次读取首屏以下「免费解除装备」
+        class _ScrollBuffDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scrolled = False
+
+            def swipe(self, s: tuple[int, int], e: tuple[int, int], duration_ms: int = 300, wait_s: float = 0.25) -> None:
+                super().swipe(s, e, duration_ms=duration_ms, wait_s=wait_s)
+                self.scrolled = True
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                if crop == si.BUFF_ROIS["buff_popup_panel"]:
+                    if not self.scrolled:
+                        return [{"text": "【回归】富豪的祝福", "confidence": 0.96}]
+                    return [
+                        {"text": "免费解除装备", "confidence": 0.95},
+                        {"text": "剩余时间：12小时 30分", "confidence": 0.94},
+                    ]
+                return []
+
+        s_drv = _ScrollBuffDriver()
+        b_res = si.inspect_buffs(driver=s_drv, dry_run=False)
+        self.assertTrue(b_res["free_unequip_active"])
+        self.assertEqual(len(s_drv.swipes), 1)
+        self.assertEqual(s_drv.taps, [(189, 101), (640, 694)])
+
+        # 5) 实拍 OCR 文本解析：合计分数 | 804 / 0 / 1,753 与 激活Lv.0 / Lv.1 / Lv.2
+        for hdr_text, exp_z, exp_score, exp_tier in [
+            (["双子座", "合计分数", "804", "激活Lv.1"], "gemini", 804, 1),
+            (["狮子座", "合计分数", "0", "激活Lv.0"], "leo", 0, 0),
+            (["白羊座", "合计分数", "1,753", "激活Lv.2"], "aries", 1753, 2),
+        ]:
+            parsed_c = si.parse_blessing_constellation_frame(
+                {"header_ocr": hdr_text, "slots": []},
+                constellation_index=1,
+                slot_index_offset=0,
+            )
+            self.assertEqual(parsed_c["zodiac"], exp_z)
+            self.assertEqual(parsed_c["total_score"], exp_score)
+            self.assertEqual(parsed_c["tier"], exp_tier)
 
 
 class TestEventCenterVerification(unittest.TestCase):
