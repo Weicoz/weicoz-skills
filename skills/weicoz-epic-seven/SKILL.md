@@ -1,15 +1,13 @@
 ---
 name: weicoz-epic-seven
-version: 1.11.1
+version: 1.12.0
 description: >-
-  《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、15 项机械硬门禁审核、全自动零金币换装、降临本编队/情报采录/零损耗试阵矩阵、通用原生托管战斗、纯只读实屏巡检、官方主源攻略核验及 AES/Fribbels 统一驱动入口：
-  以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持 pktmon 代理兼容抓包与完整性门禁、
-  全中文账号体检与 AccountProfile 成长自适应、+0/+3/+6/+9/+12 双轨强化止损与 K1–K8 跨界保底、
-  regear-plan 多波次策略编排（Phase B 实用角色实战 4+2 优先、仅显式 pure_mule_heroes 放行散件且严禁静默降级）、regear-report 15 项机械硬门禁审核报告（含 Check #15 实用角色禁无套装散件与定位倒挂守卫）、equip 英雄/管理装备内置筛选全自动换装（三重零风险硬门禁）、advent 降临本导航/宠物同行/3队×4选3双筛选编队/战斗监控/零损耗撤退/首领三阶段情报采录与零损耗试阵矩阵、delegate 通用原生托管战斗（0 叶子 0 天空石硬锁）、inspect 纯只读零消耗实屏巡检（免费换装 Fail-Closed 门禁/6座30槽导出/活动逐档核验/资产容量）、fact-check STOVE 官方主源攻略核验与反二手摘要门禁、sync-aes 安全同步自动整理参数、driver-status 脱敏体检与纯 ADB 安全清仓。
-  用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸、多波次配装编排、透明审核确认、实机全自动换装、原生托管刷本、实屏只读巡检、权威攻略核验与降临本编队试阵监控。
+  《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、15 项机械硬门禁审核、全自动零金币换装、按 ID 上锁解锁、敲铁炼金、变换石打石、日清与商店巡检、星座祝福塞槽、降临本编队/情报采录/试阵矩阵、通用原生托管、纯只读实屏巡检、官方主源攻略核验及 AES/Fribbels 统一驱动入口：
+  以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持动态环境探测、pktmon 代理兼容抓包、全中文账号体检、双轨强化止损与 K1–K8 保底、regear-plan 多波次编排、regear-report 15 项硬门禁、equip 全自动零金币换装、lock 自动上锁解锁（I8 边界保护）、craft 10 连敲铁/炼金塔定向炼制、apply-mod 属性变换石 6 重门禁实机打石、daily-audit 每日 07:00 日清巡检与抓包增量对比、shop-audit 商店只读清点与确认式购买、blessing-assign 6 座 30 槽星座祝福塞槽、advent 降临本编队/情报/试阵、delegate 通用原生托管（0 叶子 0 天空石硬锁）、inspect 纯只读实屏巡检（含 BlessingIconMatcher 纯图标 ZNCC 匹配）、fact-check STOVE 官方核验、sync-aes、driver-status 与纯 ADB 安全清仓。
+  用于处理《第七史诗》日常巡检、刷本前同步、抓包采数、账号诊断、装备上锁/清包/强化/敲铁/炼金/重铸/打石、多波次配装编排与审核、实机换装与星座祝福填槽、商店清点采购、原生托管刷本、实屏只读巡检、权威攻略核验与降临本试阵监控。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.11.1）
+# 《第七史诗》统一操作与配装决策 SOP（v1.12.0）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 
@@ -18,7 +16,7 @@ description: >-
 | 需求类型 | 执行入口 | 说明 |
 | :--- | :--- | :--- |
 | 单一规则真源与跨仓夹具 | `references/gear_rules.json` + `scripts/golden_cases.json` | 规则 `v2.2`：外置全部 ES/GS 权重、套装、11 协同簇、双轨阈值（含 `+9` 非鞋 `>=12` 速、Lv88 单固 `+0` 拦截）、K1–K8（同步享稀缺宽容）、双表上级变换石 `mod_gem`（`reforged`/`unreforged` 1–6 跳）与三档自动整理参数；`gear_eval.load_gear_rules()` 供下游零耦合复用 |
-| 公共高速实机驱动底座 | `scripts/e7_fast_driver.py` | 零硬编码统一驱动底座：`FastScreenCapture`（MuMu 12/15 `nemu_ipc` 11ms 共享内存 BGR 直读，异常平滑降级 `adb_stream`/`adb_pull`）+ `PersistentAdbShell`（持久 `adb shell` 36ms/tap、断线重连、0% 漏点，严禁默认走 MuMu 15 `nemu_ipc` 触控）+ `FastOcrEngine`（`ocr_line`/`ocr_lines`/`find_bright_bands`/`ocr_full` + `wait_until`）+ `has_gold_coin_pixels`；统一赋能 `equip`/`advent`/`delegate`/`inspect`/`reforge`/`batch-enhance`/`clean-bag`/`clean-vault` |
+| 公共高速实机驱动底座 | `scripts/e7_fast_driver.py` | 零硬编码统一驱动底座：`discover_adb_and_nemu` 自适应探测 ADB/MuMu/Serial（支持 `E7_AES_CONFIG_JSON`、PATH、只读注册表与通用目录）、`FastScreenCapture`（MuMu 12/15 `nemu_ipc` 11ms 内存直读，降级 `adb_stream`/`adb_pull`）+ `PersistentAdbShell`（持久 `adb shell` 36ms/tap、断线重连）+ `FastOcrEngine` + `has_gold_coin_pixels`；统一赋能全部实机脚本 |
 | 统一驱动环境体检 | `scripts/e7_cli.py driver-status` | 脱敏探测 `gear_rules.json`、AutoEpicSeven、Fribbels、ADB、MuMu 12 `nemu_ipc` 与 Pillow 就绪状态 |
 | 刷本前同步 AES 安全整理参数 | `scripts/e7_cli.py sync-aes` | 按 `AccountProfile` 阶段生成 `Combat.Combat.RepeatCombat*` JSON；兼容真实两段 `task/data` API 响应并自动透传 `AES_LOCAL_API_TOKEN`；默认 `--dry-run`，`--apply` 经 `E7_AES_CTL` / `E7_AES_API_URL` 推送 |
 | 实时抓包导全量 JSON | `scripts/e7_cli.py capture` | Windows 内置 `pktmon` 抓 TCP `3333/5222` 经 Fribbels 解码，兼容虚拟网卡代理且零 Npcap；默认 `--boot-wait 18` / `--lobby-wait 22` + `force-stop` 后固定等 `3s` 防半开流干扰（支持 CLI 覆盖）；补齐 `set_might`→`FervorSet`、`set_weak`→`WeakeningSet`；内置 `--min-heroes`（默认 1，全量推荐 100）与 `--expect-lv90-ids` 机械完整性门禁 |
@@ -30,8 +28,14 @@ description: >-
 | 高性能实机全自动换装状态机 | `scripts/e7_cli.py equip` + `scripts/equip_runner.py` | 1280×720 简中高性能引擎（全面复用 `e7_fast_driver.py`：`nemu_ipc` 11ms 内存直读 + 持久 `adb shell` 36ms 触控 + `ocr_line` 10ms 单行区 + 左卡 0.2ms 亮带切行批量 `ocr_lines`）：零惯性 Tap-to-Advance 英雄轮盘 + 100% 召回小桶 `(1100,335)` 单步标题栏兜底（含全星级回退与别名容错）+ `enter_s` 防截断/防误触优化（实机 74/74 英雄、357 槽、0 金币、0 失败）→ 状态化六重筛选；三重零风险硬门禁与双格式 checkpoint，默认 `--dry-run` |
 | 降临本编队/情报采录与试阵矩阵 | `scripts/e7_cli.py advent` + `scripts/advent_runner.py` | 复用 `e7_fast_driver.py` 的两层解耦自动化：Layer A 原语（大厅清弹窗、战斗→赛季→降临导航、宠物同行 `(88,639)->(482,616)` 与托管 `(224,679)`、3队×4选3 菱形槽与战力增量守卫、属性+职业双筛选 0 翻页、黄色 `+` 防重选与「传送英雄」`keyevent 4` 自愈、跨队占位先覆盖释放指引、战斗中 `? (1004,40)` 攻掠首领、CLEAR/FAILED/跳过/阶段追踪、零损耗撤退 `(1240,40)->放弃战斗->结束`、结算离开 `(126,660)`/下一个难度 `(1180,593)`）+ Layer B 声明式策略执行 + 新增 `--dump-guide`（自动切换 P1/P2/P3 页签滚动采录首领机制并输出 JSON+MD 档案）与 `--trial-matrix`（零换装硬锁、按候选阵顺序试打记录推进深度/Boss 残血/翻车归因、连败 `--max-failures` 熔断对比表）；默认 `--dry-run`，硬守卫严禁自动消耗叶子或天空石买体力；坐标见 `references/adb-ops-templates.md` §10 |
 | 通用原生托管战斗自动化 | `scripts/e7_cli.py delegate` + `scripts/delegate_runner.py` | 覆盖降临/讨伐/精灵祭坛/支线/裂隙（`--mode advent\|hunt\|altar\|sidestory\|rift`）的原生托管状态机：默认 `--dry-run` 且硬锁 `max_leifs=0`、`allow_skystone=False`（天空石永久硬禁，消费叶子需同时传一致 `--max-leifs` 与 `--confirm-max-leifs`）；前置检查宠物同行（支持 `--auto-pet`）与 1 次首通记录；强制勾选「优先使用持有的行动力 `(571,322)`」并像素/OCR 回读确认、按 `--energy-budget` 换算滑块且不超持有体力、开始/确认弹窗全量 OCR 禁词核验；支持 `--action start\|status\|collect`（`check_delegated_status` 只读查运行态供跨游切换安全核对）；坐标见 `references/adb-ops-templates.md` §11 |
-| 纯只读零消耗实屏巡检器 | `scripts/e7_cli.py inspect` + `scripts/screen_inspector.py` | 严格只读白名单 + 写操作禁词熔断 + Fail-Closed（缺数据返回 `null`/`UNCONFIRMED` 绝不伪装 `0` 或已完成）：`--buffs`（大厅 Buff 与免费换装状态 + `assert_free_unequip()` 换装前置 Fail-Closed 门禁）、`--blessing-slots`（采录当季星座的祝福 6 座 30 槽，支持 `--skip-universal` 与 `--out-blessing-json` 直接兼容 Check #12）、`--events`（活动中心逐页逐档核验与 `--urgent-days` 临期置顶告警）、`--resources`（大厅核心资产与背包/保管箱容量）；默认 `--dry-run`，支持 `--mock-frames-dir` 离线解析与 `--execute` 实时只读采数；坐标与护栏见 `references/adb-ops-templates.md` §12 |
+| 纯只读零消耗实屏巡检器 | `scripts/e7_cli.py inspect` + `scripts/screen_inspector.py` | 严格只读白名单 + 写操作禁词熔断 + Fail-Closed：`--buffs`（`assert_free_unequip()` 换装前置门禁）、`--blessing-slots`（集成 `BlessingIconMatcher` 11 张属性/职业纯图标 ZNCC 匹配与 `export_blessing_icon_crops`，缺模板/低置信 Fail-Closed 绝不脑补，支持 `E7_BLESSING_ICONS_DIR` 与 `--out-blessing-json` 兼容 Check #12）、`--events`（临期置顶告警）、`--resources`（资产与容量）；默认 `--dry-run` |
 | 官方主源攻略核验与反二手门禁 | `scripts/e7_cli.py fact-check` + `scripts/fact_checker.py` | 纯标准库离线可测核验门禁：来源四级分级（`PRIMARY_OFFICIAL` / `ACTIVE_COMMUNITY` / `BLOCKED_STALE` 硬拦 `epic7x.com` / `UNTRUSTED_SUMMARY` 硬拦 AI 与搜索摘要）；STOVE 公告正文拉取与 HTML/JSON/本地文件解析；内置三类确定性核验器（`--mode banner` 卡池是否真限定、`--mode schedule` 活动/降临/维护时间窗与 UTC/UTC+8 换算、`--mode premise` 规则前提断言与自动生成 `live_screen_todo`），输出 JSON+Markdown 证据卡并支持 `--strict-exit`（`FAIL=1` / `NEEDS_LIVE_SCREEN=2`） |
+| 清包前按 ID 自动上锁/解锁 | `scripts/e7_cli.py lock` + `scripts/lock_runner.py` | 支持 `--ids`/`--ids-file`/`--auto-i8`（自动筛 I8 四类必锁未锁边界件）、五元组核验与三态锁像素守卫；解锁须额外传 `--confirm-unlock` 双重确认，默认 `--dry-run` 严格 0 点击 |
+| 钢铁工坊敲铁与炼金塔定向炼制 | `scripts/e7_cli.py craft` + `scripts/craft_runner.py` | `--mode forge`（10 连/单敲，金币与材料双底线保护、绿灯/赌速胚自动上锁回读）与 `--mode conversion`（套装+主属定向炼制、转换石预留底线）；严禁自动删/卖/萃废胚，默认 `--dry-run` |
+| 属性变换石实机打石状态机 | `scripts/e7_cli.py apply-mod` + `scripts/mod_runner.py` | 6 重硬门禁（+15 满级、禁洗速度、非降分 `totGS>=0`、库存 `min_reserve` 底线、实机五元组核验、最终弹窗全量核验 + 0 禁词）与原子断点续跑，配套 1700 次 M1–M3 属性测试，默认 `--dry-run` |
+| 每日 07:00 日清只读与增量对比 | `scripts/e7_cli.py daily-audit` + `scripts/daily_audit.py` | 全程受 `ReadOnlyGuard` 保护：大厅/活动/背包 4 子页签逐格清点 + 前后 Fribbels 导数增量对比（英雄/Lv90/高分新装）+ 临期与溢出告警 + `STATUS.md` 变更草案生成，默认 `--dry-run` |
+| 商店只读清点与确认式购买 | `scripts/e7_cli.py shop-audit` + `scripts/shop_auditor.py` | 支持暗影商会/降临交易所/支线商店多页只读清点与优先级评估；`--execute` 强制校验 `--approved-items` 批准清单（缺件 Fail-Closed 0 启动），天空石默认永久硬禁（须双标解锁），默认 `--dry-run` |
+| 星座的祝福 6 座 30 槽塞槽器 | `scripts/e7_cli.py blessing-assign` + `scripts/blessing_runner.py` | 前置纯内存强门禁校验 `blessing_plan.json`（Check #12 星座/属性/职业/倍率 + Check #15 防散件），永久硬禁重置与天空石消耗，支持断点续跑与 `>=1600` 分回读，默认 `--dry-run` |
 | 背包旧 `+15` 与好胚结构审计 | `scripts/e7_cli.py audit` | 区分已穿戴旧 `+15`（零占格衣架默认保留不拆卖）与背包无主低分 `+15`（优先梯次下放，溢出才可选出售）、Lv90 重铸预估、K8 `+15` 保底、`<=Lv84` 旧装全覆盖、`locked`/`l` 锁保护、UI 碰撞告警、未知新套装兜底与 `herodata.json` 时效提醒 |
 | 背包 / 装备保管箱安全清仓 | `scripts/e7_cli.py clean-bag` / `clean-vault` | 统一复用 `e7_fast_driver.py` 共享内存截屏（自动降级 `adb_stream` → `adb_pull`）与持久 `adb shell` 触控 + `mCurrentFocus`/`mFocusedApp` 前台校验 + `1280x720` 校验 + 蓝光页签/保管箱视觉熔断 + 复选框二次回读 + `--confirm-xy` 范围校验 + `--stage` 动态读真源，默认 `--dry-run`；清包前须先锁紫+0 绿灯/稀缺边缘/未知新套（详见 `references/invariants-proof-report.md` I8） |
 | 背包内置筛选与详细视图找装 | `scripts/e7_cli.py find-bag` + `scripts/bag_finder.py` | 导出 1280×720 实机标定筛选坐标、详细视图 4×4 网格几何与 `references/stat_icons/*.png` 8 大属性 `17×17` 灰度模板（OpenCV/NumPy/纯标准库 ZNCC，不达阈值 Fail-Closed 返回 `UNKNOWN` 回读右侧中文卡），默认 `--dry-run` |
@@ -57,8 +61,8 @@ description: >-
 ## 2. 环境变量约定（全部外置，零硬编码）
 
 模板见仓库根 `.env.example`：
-- **规则与驱动**：`E7_GEAR_RULES_PATH`（覆盖规则 JSON）、`E7_AES_CTL` / `E7_AES_API_URL` / `E7_AES_CONFIG` / `E7_AES_API_TOKEN`、`E7_FRIBBELS_CTL`
-- **抓包、分析与核验**：`E7_FRIBBELS_DIR`、`E7_EXPORT_JSON`、`E7_PKTMON_COMP_ID`、`E7_FRIBBELS_API_URL`、`E7_HTTP_PROXY`（可选，`fact-check` 拉取 STOVE 公告时的代理地址）
+- **规则与驱动**：`E7_GEAR_RULES_PATH`（覆盖规则 JSON）、`E7_AES_DIR` / `E7_AES_CTL` / `E7_AES_API_URL` / `E7_AES_CONFIG` / `E7_AES_CONFIG_JSON`（供 `e7_fast_driver` 自动探测 ADB/MuMu/Serial） / `E7_AES_API_TOKEN`、`E7_FRIBBELS_CTL`
+- **抓包、分析与核验**：`E7_FRIBBELS_DIR`、`E7_EXPORT_JSON`、`E7_PKTMON_COMP_ID`、`E7_FRIBBELS_API_URL`、`E7_HTTP_PROXY`（可选，`fact-check` 代理）、`E7_BLESSING_ICONS_DIR`（可选，覆盖 `references/blessing_icons/` 11 张属性/职业模板目录）
 - **ADB、截屏与日志**：`E7_ADB_PATH`、`E7_ADB_SERIAL`、`E7_NEMU_FOLDER`（MuMu 12 目录）、`E7_NEMU_INSTANCE_ID`（默认 `0`）、`E7_CAPTURE_BACKEND`（`auto|nemu_ipc|adb_stream|adb_pull`）、`E7_PACKAGE_NAME`（默认 `com.stove.epic7.google`）、`E7_LOG_DIR`
 
 ## 3. 常用命令速查
@@ -85,6 +89,13 @@ python "$CLI" delegate --action status --json-out
 python "$CLI" inspect --all --out-json "<inspect.json>" --out-blessing-json "<blessing_slots.json>" --out-md "<inspect.md>" --dry-run
 python "$CLI" fact-check --mode banner --stove-id 10773265 --hero "<HeroName>" --single-official --strict-exit
 python "$CLI" fact-check --mode premise --local-file "<notice.html>" --claims-json "<claims.json>" --strict-exit
+python "$CLI" lock --export "<export.json>" --auto-i8 --dry-run
+python "$CLI" craft --mode forge --hunt wyvern --slot weapon --max-crafts 10 --dry-run
+python "$CLI" craft --mode conversion --set 速度套 --slot 鞋子 --main 速度 --max-count 1 --dry-run
+python "$CLI" apply-mod --plan "<mod_plan.json>" --export "<export.json>" --dry-run
+python "$CLI" daily-audit --prev-export "<prev.json>" --curr-export "<curr.json>" --skip-screen --dry-run
+python "$CLI" shop-audit --shop shadow_merchant --dry-run
+python "$CLI" blessing-assign --plan "<blessing_plan.json>" --dry-run
 python "$CLI" clean-bag --dry-run
 python "$CLI" clean-vault --dry-run
 python "$CLI" find-bag --set 速度套 --main 速度 --sub 暴击率% --view detail --dry-run

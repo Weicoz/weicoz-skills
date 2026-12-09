@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.11.1）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.12.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -24,13 +24,16 @@
 │  - analyze / eval / audit│ │  - 无人值守刷本/日常调度   │ │  - MCP 零冲突穿装/回滚    │
 │  - regear-report 15项审核│ │  - MCP: autoepicseven    │ │  - MCP: fribbels         │
 │  - regear-plan 多波编排  │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
-│  - equip 全自动零金换装  │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
-│  - advent 降临编队/试阵  │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
-│  - delegate 原生托管战斗 │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
-│  - inspect 纯只读巡检    │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
-│  - fact-check 官方核验   │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
-│  - clean-bag/clean-vault │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
-│  - driver-status 体检     │ │  - CLI: E7_AES_CTL       │ │  - CLI: E7_FRIBBELS_CTL  │
+│  - equip 全自动零金换装  │ │  - 配置探测:              │ │  - 导数/译名:             │
+│  - lock / craft / reforge│ │    E7_AES_CONFIG_JSON    │ │    E7_FRIBBELS_DIR       │
+│  - apply-mod 变换石打石  │ │  - 本机 API:             │ │  - 解包端点:              │
+│  - daily-audit 日清巡检  │ │    E7_AES_API_URL        │ │    E7_FRIBBELS_API_URL   │
+│  - shop-audit 商店清点   │ │                          │ │                          │
+│  - blessing-assign 塞槽  │ │                          │ │                          │
+│  - advent / delegate     │ │                          │ │                          │
+│  - inspect / fact-check  │ │                          │ │                          │
+│  - clean-bag/clean-vault │ │                          │ │                          │
+│  - driver-status 体检     │ │                          │ │                          │
 └──────────────────────────┘ └──────────────────────────┘ └──────────────────────────┘
 ```
 
@@ -146,6 +149,11 @@
       - **纯只读零消耗实屏巡检器（`scripts/screen_inspector.py` + `e7_cli.py inspect`）**：内置 `ReadOnlyGuard`（严格只读动作白名单 + 写操作禁词与高危弹窗熔断）与 Fail-Closed 解析语义（未读到返 `null`/`UNCONFIRMED`，绝不伪装 `0` 或已完成）；集成 `--buffs`（大厅 Buff 与免费换装状态 + `assert_free_unequip()` 换装前置硬门禁）、`--blessing-slots`（采录当季星座的祝福 6 座 30 槽，支持 `--skip-universal` 与 `--out-blessing-json` 直接兼容 Check #12）、`--events`（活动中心逐页逐档核验与 `--urgent-days` 临期置顶告警）及 `--resources`（大厅核心资产与装备背包/保管箱容量），支持 `--mock-frames-dir` 离线走通与 `--execute` 实时只读采数；
       - **官方主源攻略核验与反二手摘要门禁（`scripts/fact_checker.py` + `e7_cli.py fact-check`）**：纯标准库实现来源四级分级（`PRIMARY_OFFICIAL` / `ACTIVE_COMMUNITY` / `BLOCKED_STALE` 硬拦 `epic7x.com` / `UNTRUSTED_SUMMARY` 硬拦 AI 与搜索摘要）、STOVE 官方公告正文拉取与 HTML/JSON/本地文本统一解析（支持 `E7_HTTP_PROXY` / `--proxy`）；内置卡池限定核验（`--mode banner`）、活动/维护时间窗提取与时区换算（`--mode schedule`）、规则前提断言与自动生成 `live_screen_todo`（`--mode premise`），输出 JSON+Markdown 证据卡并支持 `--strict-exit`（`FAIL=1`、`NEEDS_LIVE_SCREEN=2`）；
       - **降临首领三阶段情报采录与零损耗试阵矩阵（`scripts/advent_runner.py` + `e7_cli.py advent`）**：在既有降临编队与监控能力之上新增 `--dump-guide`（自动切换攻掠首领 P1/P2/P3 页签滚动采录并按 7 类机制规则提取结构化 JSON+Markdown 档案）与 `--trial-matrix`（硬锁零换装与零买体力，按候选阵容顺序试打记录推进深度/Boss 残血/5 类翻车归因，支持 `--max-failures` 连败熔断与 `--out-report` 输出对比排名表），与既有全部 `advent` 参数 100% 向后兼容。
+    - **全链路实机自动化闭环与动态探测/图标匹配集成（v1.12.0）**：
+      - **动态零硬编码环境探测与星座祝福纯图标 ZNCC 匹配器（`e7_fast_driver.py` + `screen_inspector.py` + `references/blessing_icons/README.md`）**：新增 `discover_adb_and_nemu()` 按「显式入参 > 环境变量（含 `E7_AES_CONFIG_JSON`）> AES 配置文件 > PATH > 只读注册表 > 通用盘符目录」自适应探测 ADB/MuMu/Serial；新增 `BlessingIconMatcher` 与 `export_blessing_icon_crops()`（支持 `E7_BLESSING_ICONS_DIR` 覆盖，11 张属性/职业无损灰度模板，`min_score>=0.78` + `min_margin>=0.06` Fail-Closed 门禁，缺模板或低置信绝不脑补）；
+      - **按 ID 自动上锁解锁与钢铁工坊敲铁/炼金塔定向炼制（`lock_runner.py` / `e7_cli.py lock` + `craft_runner.py` / `e7_cli.py craft`）**：`lock` 支持 `--ids`/`--ids-file`/`--auto-i8`（自动保护 I8 四类边界件）、五元组核验、三态锁像素守卫与 `--unlock --confirm-unlock` 双重确认；`craft` 支持 `--mode forge`（10 连/单敲、金币/材料双底线、绿灯/赌速胚自动上锁回读）与 `--mode conversion`（套装+主属定向炼制、转换石预留底线），全链路严禁自动删/卖/萃废胚；
+      - **属性变换石 6 重门禁实机打石状态机（`mod_runner.py` / `e7_cli.py apply-mod`）**：打通 Check #8 / `e7_cli mod` 到实机打石的最后一公里，强制执行 +15 满级、禁洗速度、非降分 `totGS>=0`、库存 `min_reserve` 底线、实机五元组核验与最终弹窗全量核验（0 禁词），支持原子断点续跑并配套 1700 次 M1–M3 属性测试；
+      - **日清巡检、商店确认式购买与星座祝福 6 座 30 槽塞槽器（`daily_audit.py` / `e7_cli.py daily-audit` + `shop_auditor.py` / `e7_cli.py shop-audit` + `blessing_runner.py` / `e7_cli.py blessing-assign`）**：`daily-audit` 提供全程 `ReadOnlyGuard` 保护的大厅/活动/背包 4 子页签逐格清点 + 前后 Fribbels 导数增量对比与 `STATUS.md` 草案；`shop-audit` 覆盖暗影商会/降临交易所/支线商店只读清点与 `--approved-items` 确认式购买（天空石默认硬禁）；`blessing-assign` 前置纯内存 Check #12/#15 强门禁、永久硬禁重置与天空石消耗，支持断点续跑与 `>=1600` 分回读；全部 6 个新子命令均默认 `--dry-run` 严格 0 点击。
 
 ---
 
@@ -201,6 +209,7 @@
 | `E7_AES_CTL` | AutoEpicSeven `aesctl.py` 路径 | 供 `sync-aes` 与 `driver-status` 调用 |
 | `E7_AES_API_URL` | AutoEpicSeven 本机控制 API 地址（如 `http://127.0.0.1:22670`） | 备选于 `E7_AES_CTL`，配合 `E7_AES_API_TOKEN` |
 | `E7_AES_CONFIG` | AutoEpicSeven 配置实例名 | 可选，未设时使用 AES 默认配置 |
+| `E7_AES_CONFIG_JSON` | AutoEpicSeven 实例配置 JSON 路径 | 可选，供 `e7_fast_driver.discover_adb_and_nemu` 自动解析 Serial/MuMu/ADB |
 | `E7_FRIBBELS_CTL` | Fribbels `fribbelsctl.py` 路径 | 供统一驱动状态探测与原生配装编排 |
 | `E7_FRIBBELS_DIR` | Fribbels 安装目录 | 自动读取 `herodata.json` 与简体中文译名表 |
 | `E7_FRIBBELS_API_URL` | Fribbels 解包接口地址 | 可选，留空使用官方公开端点 |
@@ -212,6 +221,7 @@
 | `E7_PKTMON_COMP_ID` | Windows `pktmon` 网卡组件 ID | 留空先用 `capture --list-nics` 查询 |
 | `E7_LOG_DIR` | 清包截图与预演日志目录 | 默认当前目录 `e7_logs/` |
 | `E7_HTTP_PROXY` | 官方公告核验可选 HTTP/HTTPS 代理 | 可选，供 `fact-check` 拉取 STOVE 公告（`--proxy` 优先覆盖） |
+| `E7_BLESSING_ICONS_DIR` | 星座的祝福 11 张属性/职业 ZNCC 模板目录 | 可选，覆盖默认 `references/blessing_icons/` |
 
 ### 常用命令速查
 
@@ -248,6 +258,13 @@ python "$CLI" delegate --action status --json-out
 python "$CLI" inspect --all --out-json "<inspect.json>" --out-blessing-json "<blessing_slots.json>" --out-md "<inspect.md>" --dry-run
 python "$CLI" fact-check --mode banner --stove-id 10773265 --hero "<HeroName>" --single-official --strict-exit
 python "$CLI" fact-check --mode premise --local-file "<notice.html>" --claims-json "<claims.json>" --strict-exit
+python "$CLI" lock --export "<export.json>" --auto-i8 --dry-run
+python "$CLI" craft --mode forge --hunt wyvern --slot weapon --max-crafts 10 --dry-run
+python "$CLI" craft --mode conversion --set 速度套 --slot 鞋子 --main 速度 --max-count 1 --dry-run
+python "$CLI" apply-mod --plan "<mod_plan.json>" --export "<export.json>" --dry-run
+python "$CLI" daily-audit --prev-export "<prev.json>" --curr-export "<curr.json>" --skip-screen --dry-run
+python "$CLI" shop-audit --shop shadow_merchant --dry-run
+python "$CLI" blessing-assign --plan "<blessing_plan.json>" --dry-run
 
 # 3) 安全清仓与背包内置筛选（默认 --dry-run，必须先列明细表获授权 + 单件垃圾装金丝雀验证后才可执行）
 python "$CLI" clean-bag --dry-run
@@ -293,8 +310,8 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 ## 八、验证、基准与形式化证明（`weicoz-verify`）
 
 ```powershell
-# 1) 字节码编译检查
-python -m py_compile skills/weicoz-epic-seven/scripts/gear_eval.py skills/weicoz-epic-seven/scripts/unified_driver.py skills/weicoz-epic-seven/scripts/e7_cli.py skills/weicoz-epic-seven/scripts/e7_fast_driver.py skills/weicoz-epic-seven/scripts/advent_runner.py skills/weicoz-epic-seven/scripts/delegate_runner.py skills/weicoz-epic-seven/scripts/screen_inspector.py skills/weicoz-epic-seven/scripts/fact_checker.py skills/weicoz-epic-seven/scripts/adb_cleaner.py skills/weicoz-epic-seven/scripts/bag_finder.py skills/weicoz-epic-seven/scripts/batch_enhancer.py skills/weicoz-epic-seven/scripts/batch_selector.py skills/weicoz-epic-seven/scripts/reforge_runner.py skills/weicoz-epic-seven/scripts/vault_mover.py skills/weicoz-epic-seven/scripts/regear_report.py skills/weicoz-epic-seven/scripts/regear_pipeline.py skills/weicoz-epic-seven/scripts/equip_runner.py skills/weicoz-epic-seven/scripts/capture_pktmon.py skills/weicoz-epic-seven/scripts/bench_e7.py skills/weicoz-epic-seven/scripts/test_fast_driver.py skills/weicoz-epic-seven/scripts/test_advent_runner.py skills/weicoz-epic-seven/scripts/test_delegate_runner.py skills/weicoz-epic-seven/scripts/test_screen_inspector.py skills/weicoz-epic-seven/scripts/test_fact_checker.py skills/weicoz-epic-seven/scripts/test_bag_finder.py skills/weicoz-epic-seven/scripts/test_batch_enhancer.py skills/weicoz-epic-seven/scripts/test_batch_selector.py skills/weicoz-epic-seven/scripts/test_reforge_runner.py skills/weicoz-epic-seven/scripts/test_vault_mover.py skills/weicoz-epic-seven/scripts/test_regear_report.py skills/weicoz-epic-seven/scripts/test_regear_pipeline.py skills/weicoz-epic-seven/scripts/test_equip_runner.py skills/weicoz-epic-seven/scripts/test_properties.py skills/weicoz-epic-seven/scripts/verify_invariants.py
+# 1) 字节码编译检查（全量 scripts/*.py）
+python -c "import glob, py_compile; [py_compile.compile(p, doraise=True) for p in sorted(glob.glob('skills/weicoz-epic-seven/scripts/*.py'))]"
 
 # 2) 全量单元测试 + 18 类历史 Bug 属性测试（纯标准库零依赖）
 python -m unittest discover -s skills/weicoz-epic-seven/scripts -p "test_*.py" -v

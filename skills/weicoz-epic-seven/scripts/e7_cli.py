@@ -2,7 +2,8 @@
 """weicoz-epic-seven 统一 CLI 总入口。
 
 支持 capture / analyze / eval / mod / audit / regear-report / regear-plan / equip / advent /
-delegate / inspect / fact-check / clean-bag / clean-vault / find-bag / select-batch /
+delegate / inspect / fact-check / lock / craft / apply-mod / daily-audit / shop-audit /
+blessing-assign / clean-bag / clean-vault / find-bag / select-batch /
 batch-enhance / reforge / vault-move / sync-aes / driver-status。
 """
 from __future__ import annotations
@@ -29,23 +30,29 @@ from advent_runner import run_advent_cli
 from bag_finder import run_find_bag
 from batch_enhancer import run_batch_enhance
 from batch_selector import run_select_batch
+from blessing_runner import register_blessing_runner_subparser, run_blessing_runner_cli
 from capture_pktmon import (
     DEFAULT_BOOT_WAIT_S,
     DEFAULT_LOBBY_WAIT_S,
     DEFAULT_MANUAL_WAIT_S,
     run_capture,
 )
+from craft_runner import register_craft_subparser, run_craft_cli
+from daily_audit import register_daily_audit_subparser, run_daily_audit_cli
 from delegate_runner import register_subparser as register_delegate_subparser
 from delegate_runner import run_cli as run_delegate_cli
 from equip_runner import run_equip_cli
 from fact_checker import register_subparser as register_fact_check_subparser
 from fact_checker import run_cli as run_fact_check_cli
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
+from lock_runner import register_lock_subparser, run_lock_cli
+from mod_runner import register_mod_runner_subparser, run_apply_mod_cli
 from reforge_runner import DEFAULT_MIN_ESSENCE_RESERVE, DEFAULT_MIN_REFORGED_ES, DEFAULT_MIN_REFORGED_SPD, run_reforge
 from regear_pipeline import run_regear_plan_cli
 from regear_report import DEFAULT_PURE_BAG_MAX_GS, run_regear_report
 from screen_inspector import register_subparser as register_inspect_subparser
 from screen_inspector import run_cli as run_inspect_cli
+from shop_auditor import register_shop_auditor_subparser, run_shop_auditor_cli
 from unified_driver import run_driver_status, run_sync_aes
 from vault_mover import MAX_VAULT_MOVE_BATCH, run_vault_move
 
@@ -279,6 +286,12 @@ def build_parser() -> argparse.ArgumentParser:
     register_delegate_subparser(sub)
     register_inspect_subparser(sub)
     register_fact_check_subparser(sub)
+    register_lock_subparser(sub)
+    register_craft_subparser(sub)
+    register_mod_runner_subparser(sub)
+    register_daily_audit_subparser(sub)
+    register_shop_auditor_subparser(sub)
+    register_blessing_runner_subparser(sub)
 
     pds = sub.add_parser("driver-status", help="脱敏探测统一驱动就绪状态")
     pds.add_argument("--rules", default="")
@@ -302,6 +315,12 @@ def main() -> int:
         "delegate": lambda: run_delegate_cli(a),
         "inspect": lambda: run_inspect_cli(a),
         "fact-check": lambda: run_fact_check_cli(a),
+        "lock": lambda: run_lock_cli(a),
+        "craft": lambda: run_craft_cli(a),
+        "apply-mod": lambda: run_apply_mod_cli(a),
+        "daily-audit": lambda: run_daily_audit_cli(a),
+        "shop-audit": lambda: run_shop_auditor_cli(a),
+        "blessing-assign": lambda: run_blessing_runner_cli(a),
         "clean-bag": lambda: run_clean_bag(a),
         "clean-vault": lambda: run_clean_vault(a),
         "find-bag": lambda: run_find_bag(a),

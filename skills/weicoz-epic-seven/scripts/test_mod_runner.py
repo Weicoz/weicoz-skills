@@ -1351,7 +1351,10 @@ class TestModRunner(unittest.TestCase):
             r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|43\.\d{1,3}\.\d{1,3}\.\d{1,3})\b"
         )
         user_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
-        cred_re = re.compile(r"-----BEGIN .*PRIVATE KEY-----|\b(?:sk-|ghp_|github_pat_|AKIA)[A-Za-z0-9_-]{16,}")
+        cred_re = re.compile(
+            "-----BEGIN "
+            r".*PRIVATE KEY-----|\b(?:sk-|ghp_|github_pat_|AKIA)[A-Za-z0-9_-]{16,}"
+        )
 
         for fname in ("mod_runner.py", "test_mod_runner.py"):
             fpath = os.path.join(SCRIPT_DIR, fname)

@@ -1392,7 +1392,7 @@ def register_craft_subparser(sub: argparse._SubParsersAction) -> argparse.Argume
     p.add_argument("--no-auto-lock-good", dest="auto_lock_good", action="store_false", help="关闭优质胚自动上锁")
     # Conversion options
     p.add_argument("--set", dest="set_name", default="", help="炼金目标套装名（中英文均可，如 SpeedSet/速度套）")
-    p.add_argument("--main", dest="main_stat", default="", help="炼金目标主属性（如 Speed/速度/暴击伤害%/生命%）")
+    p.add_argument("--main", dest="main_stat", default="", help="炼金目标主属性（如 Speed/速度/暴击伤害%%/生命%%）")
     p.add_argument("--max-count", dest="max_count", type=int, default=DEFAULT_CONVERSION_MAX_COUNT, help="炼金上限次数（默认 1）")
     p.add_argument("--min-gem-reserve", dest="min_gem_reserve", type=int, default=DEFAULT_MIN_GEM_RESERVE, help="转换根源/转换石预留底线（默认 2）")
     # Shared options
