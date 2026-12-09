@@ -617,6 +617,8 @@ class TestExpeditionPolicyAndParsers(unittest.TestCase):
         self.assertEqual(er.EXP_ROOM_COORDS["sweep_btn"], (1000, 660))
         self.assertEqual(er.EXP_ROOM_COORDS["prep_battle_btn"], (1148, 659))
         self.assertEqual(er.EXP_ROOM_COORDS["friend_sweep_count_roi"], (948, 569, 1260, 599))
+        self.assertEqual(er.EXP_SETTLE_COORDS["list_btn"], (129, 660))
+        self.assertEqual(er.EXP_SETTLE_COORDS["confirm_btn"], (1168, 660))
 
         ov = er.resolve_expedition_coords({"map": {"claim_all_btn": [860, 660]}})
         self.assertEqual(ov["map"]["claim_all_btn"], (860, 660))
@@ -1561,6 +1563,203 @@ class TestExpeditionFlowRecoveryBattleAndAudit(unittest.TestCase):
         self.assertEqual(rep["tap_log"][-1]["label"], "step_74")
         err_rep = runner.build_error_report(er.ExpeditionSafetyError("ERR", "boom"))
         self.assertEqual(len(err_rep["tap_log"]), 60)
+        self.assertTrue(rep["strategy"]["once_per_room"])
+        self.assertTrue(runner.build_dry_run_summary()["strategy"]["once_per_room"])
+
+    def test_battle_hud_damage_and_lv90_never_trigger_settlement_and_s3_empty_frame(self) -> None:
+        # 实机 canary3_battle.png：右上角 (1070,91)「伤害量」与顶部 (780,19)「Lv.90」
+        hud_boxes = [
+            _box("Lv.90", 780, 19),
+            _box("伤害量", 1070, 91),
+            _box("AUTO", 1105, 42),
+        ]
+        self.assertTrue(er.is_in_battle_hud(hud_boxes))
+        st_hud = er.detect_settlement_state(hud_boxes)
+        self.assertFalse(st_hud["settled"])
+        self.assertTrue(st_hud["in_battle_hud"])
+
+        # 大招无字帧 boxes == [] 绝不误判结算
+        self.assertFalse(er.detect_settlement_state([])["settled"])
+
+        # 战斗监控器遇到大招空帧 + HUD「伤害量」继续轮询，直到真正结算页才返回
+        seq = [
+            [],
+            hud_boxes,
+            [
+                _box("狂暴化", 642, 188),
+                _box("伤害量", 638, 333),
+                _box("306.687", 639, 385),
+                _box("我的排名", 526, 462),
+                _box("远征队列表", 129, 660),
+                _box("战斗结果", 1006, 660),
+                _box("确认", 1168, 660),
+            ],
+        ]
+        idx = [0]
+
+        class CutsceneBattleDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                cur = seq[min(idx[0], len(seq) - 1)]
+                idx[0] += 1
+                return list(cur)
+
+        drv = CutsceneBattleDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            battle_poll_interval_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        runner._last_frame = _make_battle_frame(auto_on=True)
+        runner._last_boxes = []
+        settle = runner._monitor_battle_until_settled()
+        self.assertTrue(settle["settled"])
+        self.assertEqual(settle["damage"], 306687)
+        self.assertEqual(settle["action_box"]["text"], "远征队列表")
+        self.assertEqual((settle["action_box"]["cx"], settle["action_box"]["cy"]), (129, 660))
+
+    def test_live_settle_01_parses_dot_damage_and_picks_list_btn_not_battle_result(self) -> None:
+        live_settle = [
+            _box("狂暴化", 642, 188),
+            _box("伤害量", 638, 333),
+            _box("306.687", 639, 385),
+            _box("我的排名", 526, 462),
+            _box("远征队列表", 129, 660),
+            _box("战斗结果", 1006, 660),
+            _box("确认", 1168, 660),
+        ]
+        st = er.detect_settlement_state(live_settle)
+        self.assertTrue(st["settled"])
+        self.assertEqual(st["outcome"], "ENRAGED")
+        self.assertEqual(st["damage"], 306687)
+        self.assertIsNotNone(st["action_box"])
+        self.assertEqual(st["action_box"]["text"], "远征队列表")
+        self.assertEqual((st["action_box"]["cx"], st["action_box"]["cy"]), (129, 660))
+
+    def test_once_per_room_skips_room_with_my_rank_and_prep_with_2_of_3(self) -> None:
+        # 房间页其他玩家在左侧 y<=620 的排名不影响判定；「无排名」允许进战
+        room_not_joined = [
+            _box("远征队参与现状", 640, 120),
+            _box("第1名", 140, 280),
+            _box("2/3", 220, 280),
+            _box("我的排名", 120, 635),
+            _box("无排名", 120, 670),
+            _box("准备战斗", 1148, 659),
+        ]
+        self.assertFalse(er.has_already_participated_on_room(room_not_joined))
+
+        room_joined = [
+            _box("远征队参与现状", 640, 120),
+            _box("我的排名", 120, 635),
+            _box("第2名", 120, 670),
+            _box("准备战斗", 1148, 659),
+        ]
+        self.assertTrue(er.has_already_participated_on_room(room_joined))
+
+        # 准备页右下角剩余次数 3/3 允许，2/3 或 可进行2次战斗 拦停
+        prep_ok = [_box("战斗开始", 1110, 668), _box("可进行3次战斗", 1080, 610), _box("3/3", 1180, 610)]
+        prep_used_text = [_box("战斗开始", 1110, 668), _box("可进行2次战斗", 1080, 610)]
+        prep_used_ratio = [_box("战斗开始", 1110, 668), _box("2/3", 1160, 610)]
+        self.assertFalse(er.has_already_participated_on_prep(prep_ok))
+        self.assertTrue(er.has_already_participated_on_prep(prep_used_text))
+        self.assertTrue(er.has_already_participated_on_prep(prep_used_ratio))
+
+        # 端到端：房间页显示已有名次 -> 立刻退出回招募列表，0 进战
+        class AlreadyRankedRoomDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                boxes = super().ocr_boxes(img, crop)
+                if self.state == "room":
+                    boxes.extend([_box("我的排名", 120, 635), _box("第3名", 120, 670)])
+                return boxes
+
+        drv_room = AlreadyRankedRoomDriver(
+            recruit_script={
+                "moroi": [{"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []}]
+            }
+        )
+        r_room = er.ExpeditionRunner(
+            drv_room,
+            dry_run=False,
+            bosses="moroi",
+            max_runs=2,
+            max_refreshes=0,
+            max_unavailable_retries=2,
+            refresh_wait_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        res_room = r_room.run()
+        self.assertTrue(res_room["ok"])
+        self.assertEqual(res_room["runs_completed"], 0)
+        self.assertFalse(any(lbl.startswith("prep_start_battle") for _, lbl in drv_room.taps))
+
+        # 端到端：准备页显示「可进行2次战斗」-> 立刻退出回招募列表，0 进战
+        class AlreadyUsedPrepDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                boxes = super().ocr_boxes(img, crop)
+                if self.state == "prep":
+                    boxes.append(_box("可进行2次战斗", 1080, 610))
+                return boxes
+
+        drv_prep = AlreadyUsedPrepDriver(
+            recruit_script={
+                "moroi": [{"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []}]
+            }
+        )
+        r_prep = er.ExpeditionRunner(
+            drv_prep,
+            dry_run=False,
+            bosses="moroi",
+            max_runs=2,
+            max_refreshes=0,
+            max_unavailable_retries=2,
+            refresh_wait_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        res_prep = r_prep.run()
+        self.assertTrue(res_prep["ok"])
+        self.assertEqual(res_prep["runs_completed"], 0)
+        self.assertFalse(any(lbl.startswith("prep_start_battle") for _, lbl in drv_prep.taps))
+
+    def test_session_completed_room_keys_dedup_prevents_reentering_same_room(self) -> None:
+        # 同一 (moroi, 3, epic7#mhc6xe) 打完 1 场后自动加入 completed_room_keys，绝不再重复入场
+        class DiscovererListDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                boxes = super().ocr_boxes(img, crop)
+                if self.state == "recruit" and self.current_tab == "private":
+                    boxes = [b for b in boxes if "没有招募中的远征队" not in b["text"]]
+                    boxes.extend([
+                        _box("发现者", 696, 232),
+                        _box("epic7#mhc6xe", 738, 254),
+                        _box("阶段：3", 892, 223),
+                        _box("i (1/8)", 1187, 230),
+                        _box("入场", 1186, 258),
+                    ])
+                return boxes
+
+        drv = DiscovererListDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            bosses="moroi",
+            max_runs=3,
+            max_refreshes=0,
+            refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        # 虽然列表仍持续展示 epic7#mhc6xe 的 3 阶段莫洛伊房间，但去重键严格拦截第 2 次入场！
+        self.assertEqual(res["runs_completed"], 1)
+        self.assertIn(("moroi", 3, "epic7#mhc6xe"), runner.completed_room_keys)
 
     def test_code_quality_hygiene_and_no_dead_constants(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")

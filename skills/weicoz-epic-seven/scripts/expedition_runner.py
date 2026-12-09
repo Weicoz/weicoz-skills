@@ -269,7 +269,8 @@ EXP_BATTLE_COORDS: dict[str, Any] = {
 }
 
 EXP_SETTLE_COORDS: dict[str, Any] = {
-    "confirm_btn": (1150, 665),
+    "list_btn": (129, 660),
+    "confirm_btn": (1168, 660),
     "leave_btn": (126, 665),
     "center_tap": (640, 360),
 }
@@ -394,16 +395,21 @@ NETWORK_ERROR_KEYWORDS: tuple[str, ...] = (
 )
 
 SETTLE_STRONG_KEYWORDS: tuple[str, ...] = (
+    "远征队列表",
     "战斗结果",
-    "伤害量",
-    "伤害贡献",
+    "狂暴化",
+    "讨伐成功",
+    "讨伐失败",
+    "战斗胜利",
+    "战斗失败",
     "远征队结果",
+    "点击画面继续",
+    "伤害贡献",
     "远征点数",
     "获得奖励",
     "挑战结束",
     "战斗结束",
     "再次挑战",
-    "讨伐成功",
     "胜利",
     "失败",
     "累计伤害",
@@ -741,7 +747,7 @@ def verify_expedition_coordinate_invariants(
         errors.append(f"battle.auto_battle_roi 越界: {battle_c.get('auto_battle_roi')}")
 
     settle_c = cfg.get("settle", {})
-    for key in ("confirm_btn", "leave_btn", "center_tap"):
+    for key in ("list_btn", "confirm_btn", "leave_btn", "center_tap"):
         if not _is_valid_point(settle_c.get(key)):
             errors.append(f"settle.{key} 越界: {settle_c.get(key)}")
 
@@ -1153,6 +1159,14 @@ def make_candidate_key(row: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def make_room_dedup_key(boss_id: str, level: Any, discoverer: str) -> tuple[str, int, str] | None:
+    """生成会话内单房间去重键 (boss_id, level, discoverer)；无 discoverer 时返回 None。"""
+    disc = str(discoverer or "").strip()
+    if not boss_id or level is None or not disc:
+        return None
+    return (str(boss_id), int(level), disc)
+
+
 def select_best_recruit_candidate(
     rows: Sequence[dict[str, Any]],
     *,
@@ -1160,10 +1174,13 @@ def select_best_recruit_candidate(
     prefer_high_level: bool = False,
     exclude_keys: set[tuple[Any, ...]] | None = None,
     source_tab: str = "",
+    boss_id: str = "",
+    completed_room_keys: set[tuple[str, int, str]] | None = None,
 ) -> dict[str, Any] | None:
-    """从扫描到的招募列表行中筛选并挑选最优可入场房间。"""
+    """从扫描到的招募列表行中筛选并挑选最优可入场房间（自动排除已打过的会话去重键）。"""
     allowed = set(int(lv) for lv in allowed_levels)
     excluded = exclude_keys or set()
+    completed_rooms = completed_room_keys or set()
     eligible: list[dict[str, Any]] = []
     for idx, row in enumerate(rows):
         lv = row.get("level")
@@ -1179,6 +1196,9 @@ def select_best_recruit_candidate(
         if source_tab and not item.get("source_tab"):
             item["source_tab"] = source_tab
         if make_candidate_key(item) in excluded:
+            continue
+        dedup_key = make_room_dedup_key(boss_id, lv, str(item.get("discoverer", "")))
+        if dedup_key is not None and dedup_key in completed_rooms:
             continue
         item.setdefault("scan_order", idx)
         eligible.append(item)
@@ -1464,13 +1484,97 @@ def classify_stamina_popup(
     }
 
 
+def is_in_battle_hud(boxes: Sequence[dict[str, Any]]) -> bool:
+    """强判定战斗进行中 HUD（右上角 cy<130「伤害量」或顶栏 cy<55「Lv.90」），杜绝战中误判结算。"""
+    for box in boxes:
+        txt = str(box.get("text") or "").strip()
+        if not txt:
+            continue
+        cy = int(box.get("cy", 0))
+        if cy < 130 and "伤害量" in txt:
+            return True
+        if cy < 55 and re.search(r"lv\.?\s*\d+", txt, re.IGNORECASE):
+            return True
+    return False
+
+
+def _parse_grouped_damage_int(raw: str) -> int | None:
+    """解析结算伤害数值（兼容千位逗号与 OCR 误识别的点号，如 '306.687' -> 306687）。"""
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    m = re.fullmatch(r"(\d{1,3}(?:[,.]\d{3})+|\d{4,})", txt)
+    if not m:
+        return None
+    try:
+        return int(m.group(1).replace(",", "").replace(".", ""))
+    except ValueError:
+        return None
+
+
+def has_already_participated_on_room(boxes: Sequence[dict[str, Any]]) -> bool:
+    """检查房间页左下角「我的排名」区域 (x<260, y>620) 是否已有名次（非「无排名」），避开左侧其他玩家排名。"""
+    zone_boxes = [
+        b
+        for b in boxes
+        if int(b.get("cx", 999)) < 260 and int(b.get("cy", 0)) > 620
+    ]
+    if not zone_boxes:
+        return False
+    zone_text = join_boxes_text(zone_boxes)
+    if "无排名" in zone_text:
+        return False
+    for b in zone_boxes:
+        txt = str(b.get("text") or "").strip()
+        if not txt or txt == "我的排名":
+            continue
+        cleaned = txt.replace("我的排名", "").strip()
+        if not cleaned:
+            continue
+        if re.search(r"(?:第?\s*[1-8]\s*[名位]|^[1-8]$)", cleaned):
+            return True
+        if _parse_grouped_damage_int(cleaned) is not None:
+            return True
+    return False
+
+
+def has_already_participated_on_prep(boxes: Sequence[dict[str, Any]]) -> bool:
+    """检查准备战斗页右下角 (x>900, y>550) 可战斗次数是否 <3（如 2/3、1/3、0/3 或 可进行2次）。"""
+    zone_boxes = [
+        b
+        for b in boxes
+        if int(b.get("cx", 0)) > 900 and int(b.get("cy", 0)) > 550
+    ]
+    if not zone_boxes:
+        return False
+    zone_text = join_boxes_text(zone_boxes)
+    if re.search(r"(?<!\d)[012]\s*/\s*3(?!\d)", zone_text):
+        return True
+    if re.search(r"可进行\s*[012]\s*次", zone_text):
+        return True
+    return False
+
+
 def detect_settlement_state(boxes: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """解析战斗结算页信号、伤害量与胜负状态（严禁把网络断线重连弹窗误判为结算）。"""
+    """解析实机战斗结算页信号、伤害量与退出按钮（排除战斗 HUD/断线/大招无字帧，优先点左下「远征队列表」）。"""
+    if not boxes:
+        return {
+            "settled": False,
+            "network_error": False,
+            "in_battle_hud": False,
+            "outcome": "UNKNOWN",
+            "damage": None,
+            "action_box": None,
+            "strong_hits": [],
+            "full_text": "",
+        }
+
     full_text = join_boxes_text(boxes)
     if any(k in full_text for k in NETWORK_ERROR_KEYWORDS):
         return {
             "settled": False,
             "network_error": True,
+            "in_battle_hud": False,
             "outcome": "NETWORK_ERROR",
             "damage": None,
             "action_box": None,
@@ -1478,49 +1582,90 @@ def detect_settlement_state(boxes: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "full_text": full_text,
         }
 
+    if is_in_battle_hud(boxes):
+        return {
+            "settled": False,
+            "network_error": False,
+            "in_battle_hud": True,
+            "outcome": "IN_BATTLE",
+            "damage": None,
+            "action_box": None,
+            "strong_hits": [],
+            "full_text": full_text,
+        }
+
     strong_hits = [k for k in SETTLE_STRONG_KEYWORDS if k in full_text]
-    bottom_leave = find_box_by_keywords(
+    # 优先级 1：左下角「远征队列表」(129,660) 直退招募列表，绝不误点 (1006,660)「战斗结果」
+    list_box = find_box_by_keywords(
+        boxes,
+        ("远征队列表",),
+        min_x=0,
+        max_x=300,
+        min_y=600,
+        max_y=720,
+        exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
+    )
+    bottom_leave_left = find_box_by_keywords(
         boxes,
         ("离开",),
+        min_x=0,
+        max_x=300,
         min_y=520,
         max_y=720,
         exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
     )
-    bottom_action = find_box_by_keywords(
+    bottom_right_action = find_box_by_keywords(
         boxes,
         SETTLE_ACTION_KEYWORDS,
-        min_y=520,
+        min_x=1080,
+        max_x=1280,
+        min_y=600,
         max_y=720,
-        exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
+        exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS + ("战斗结果",),
     )
+    action_box = list_box or bottom_leave_left or bottom_right_action
+
     is_non_settle_page = any(
         k in full_text for k in ("战斗开始", "准备战斗", "非公开招募", "公开招募", "查看全部结果")
     )
-    # 严禁仅凭底部单独「确认」判定结算，必须命中强结算关键词或非备战/非地图页的底部「离开」
-    settled = (not is_non_settle_page) and (bool(strong_hits) or bottom_leave is not None)
+    settled = (not is_non_settle_page) and (
+        bool(strong_hits) or list_box is not None or bottom_leave_left is not None
+    )
 
     outcome = "UNKNOWN"
     if "胜利" in full_text or "讨伐成功" in full_text:
         outcome = "VICTORY"
     elif "失败" in full_text or "全灭" in full_text:
         outcome = "DEFEAT"
+    elif "狂暴化" in full_text:
+        outcome = "ENRAGED"
     elif settled:
         outcome = "SETTLED"
 
+    # 解析结算伤害量：兼容同行「伤害量 1,234,567」与实机居中「伤害量」(638,333) 下方独立数值框「306.687」(639,385)
     damage: int | None = None
-    dmg_m = re.search(r"(?:伤害量|累计伤害|伤害贡献|伤害)[:：\s]*([\d,]+)", full_text)
+    dmg_m = re.search(r"(?:伤害量|累计伤害|伤害贡献|伤害)\s*[：:]?\s*(\d{1,3}(?:[,.]\d{3})+|\d{4,})", full_text)
     if dmg_m:
-        try:
-            damage = int(dmg_m.group(1).replace(",", ""))
-        except ValueError:
-            damage = None
+        damage = _parse_grouped_damage_int(dmg_m.group(1))
+    if damage is None:
+        center_dmg_label = find_box_by_keywords(boxes, ("伤害量",), min_x=400, max_x=880, min_y=200, max_y=450)
+        if center_dmg_label is not None:
+            lx, ly = int(center_dmg_label["cx"]), int(center_dmg_label["cy"])
+            for b in boxes:
+                bx, by = int(b.get("cx", 0)), int(b.get("cy", 0))
+                if abs(bx - lx) <= 160 and -10 <= (by - ly) <= 95:
+                    parsed = _parse_grouped_damage_int(str(b.get("text") or ""))
+                    if parsed is not None:
+                        damage = parsed
+                        break
 
     return {
         "settled": settled,
         "network_error": False,
+        "in_battle_hud": False,
         "outcome": outcome,
         "damage": damage,
-        "action_box": bottom_action,
+        "action_box": action_box,
         "strong_hits": strong_hits,
         "full_text": full_text,
     }
@@ -1862,6 +2007,7 @@ class ExpeditionRunner:
         self.claim_interval = parsed_claim
         self.max_leifs = int(self.safety["max_leifs"])
         self.allow_sweep = bool(allow_sweep)
+        self.once_per_room: bool = True
         self.skip_maxed = bool(skip_maxed)
         self.battle_timeout_s = float(battle_timeout_s)
         self.battle_poll_interval_s = float(battle_poll_interval_s)
@@ -1886,6 +2032,7 @@ class ExpeditionRunner:
         self.skystones_after: int | None = None
         self.claim_all_count: int = 0
         self.runs: list[dict[str, Any]] = []
+        self.completed_room_keys: set[tuple[str, int, str]] = set()
         self.detected_bosses: dict[str, dict[str, Any]] = {}
         self.runs_since_claim: int = 0
         self.env_info: dict[str, Any] = {}
@@ -2366,6 +2513,7 @@ class ExpeditionRunner:
         self,
         tab_name: str,
         *,
+        boss_id: str = "",
         exclude_keys: set[tuple[Any, ...]] | None = None,
     ) -> dict[str, Any] | None:
         """在指定页签（private/public）等待切换就绪后扫描第 1 页与必要时第 2 页。"""
@@ -2394,6 +2542,8 @@ class ExpeditionRunner:
             prefer_high_level=self.prefer_high_level,
             exclude_keys=exclude_keys,
             source_tab=tab_name,
+            boss_id=boss_id,
+            completed_room_keys=self.completed_room_keys if self.once_per_room else None,
         )
         max_wanted_lv = max(self.allowed_levels)
         need_page2 = (
@@ -2421,6 +2571,8 @@ class ExpeditionRunner:
             prefer_high_level=self.prefer_high_level,
             exclude_keys=exclude_keys,
             source_tab=tab_name,
+            boss_id=boss_id,
+            completed_room_keys=self.completed_room_keys if self.once_per_room else None,
         )
         if best_p2 is not None and (
             best_p1 is None
@@ -2469,7 +2621,11 @@ class ExpeditionRunner:
 
         for refresh_idx in range(self.max_refreshes + 1):
             for tab_name in ("private", "public"):
-                cand = self._scan_tab_for_candidate(tab_name, exclude_keys=active_excludes)
+                cand = self._scan_tab_for_candidate(
+                    tab_name,
+                    boss_id=str(boss_info.get("boss_id", "")),
+                    exclude_keys=active_excludes,
+                )
                 if cand is not None:
                     cand["refreshes_used"] = refresh_idx
                     return cand
@@ -2870,13 +3026,15 @@ class ExpeditionRunner:
             else 50
         )
         for poll_idx in range(max_polls):
-            settle = detect_settlement_state(self._last_boxes)
-            if settle["settled"]:
-                return settle
-            if not settle.get("network_error") and not checked_auto:
-                checked_auto = True
-                if not is_auto_battle_enabled(self._last_frame, self._last_boxes, auto_roi):
-                    self._safe_tap(auto_btn, "battle_enable_auto")
+            # 大招动画无字帧（boxes == []）视为仍在战斗中，继续轮询且不误点自动战斗
+            if self._last_boxes:
+                settle = detect_settlement_state(self._last_boxes)
+                if settle["settled"]:
+                    return settle
+                if not settle.get("network_error") and not checked_auto:
+                    checked_auto = True
+                    if not is_auto_battle_enabled(self._last_frame, self._last_boxes, auto_roi):
+                        self._safe_tap(auto_btn, "battle_enable_auto")
             if self.battle_poll_interval_s > 0:
                 if self._clock_fn() >= deadline:
                     break
@@ -3059,6 +3217,7 @@ class ExpeditionRunner:
                 "refresh_wait_s": self.refresh_wait_s,
                 "claim_interval": self.claim_interval,
                 "allow_sweep": self.allow_sweep,
+                "once_per_room": self.once_per_room,
                 "skip_maxed": self.skip_maxed,
                 "max_lag_retries": self.max_lag_retries,
                 "max_unavailable_retries": self.max_unavailable_retries,
@@ -3159,6 +3318,20 @@ class ExpeditionRunner:
                         force_refresh_next = True
                     continue
 
+                room_dedup_key = make_room_dedup_key(
+                    boss_info["boss_id"], candidate.get("level"), str(candidate.get("discoverer", ""))
+                )
+                if self.once_per_room and has_already_participated_on_room(self._last_boxes):
+                    self._emit(
+                        f"[expedition] {boss_info['boss_zh']} 房间已有「我的排名」(ALREADY_PARTICIPATED)，跳过不打第 2 次"
+                    )
+                    unavailable_streak += 1
+                    excluded_candidates.add(make_candidate_key(candidate))
+                    if room_dedup_key is not None:
+                        self.completed_room_keys.add(room_dedup_key)
+                    self._ensure_on_recruit_page_for_boss(boss_info)
+                    continue
+
                 run_index = len(self.runs) + 1
                 sweep_rec = self._try_sweep_in_room(boss_info, candidate, run_index)
                 if sweep_rec is not None:
@@ -3168,6 +3341,8 @@ class ExpeditionRunner:
                         break
                     unavailable_streak = 0
                     excluded_candidates.clear()
+                    if room_dedup_key is not None:
+                        self.completed_room_keys.add(room_dedup_key)
                     found_any_for_boss = True
                     consecutive_empty_bosses = 0
                     self.runs.append(sweep_rec)
@@ -3187,6 +3362,17 @@ class ExpeditionRunner:
                         unavailable_streak += 1
                         excluded_candidates.add(make_candidate_key(candidate))
                         force_refresh_next = True
+                        self._ensure_on_recruit_page_for_boss(boss_info)
+                        continue
+
+                    if self.once_per_room and has_already_participated_on_prep(self._last_boxes):
+                        self._emit(
+                            f"[expedition] {boss_info['boss_zh']} 准备页剩余次数 <3 (ALREADY_PARTICIPATED)，立即退出绝不重复战斗"
+                        )
+                        unavailable_streak += 1
+                        excluded_candidates.add(make_candidate_key(candidate))
+                        if room_dedup_key is not None:
+                            self.completed_room_keys.add(room_dedup_key)
                         self._ensure_on_recruit_page_for_boss(boss_info)
                         continue
 
@@ -3213,6 +3399,7 @@ class ExpeditionRunner:
                         "boss_id": boss_info["boss_id"],
                         "boss_zh": boss_info["boss_zh"],
                         "level": int(candidate["level"]),
+                        "discoverer": str(candidate.get("discoverer", "")),
                         "source_tab": str(candidate.get("source_tab", "public")),
                         "team_id": int(boss_info["team_id"]),
                         "sweep_used": False,
@@ -3224,6 +3411,8 @@ class ExpeditionRunner:
                     }
                     unavailable_streak = 0
                     excluded_candidates.clear()
+                    if room_dedup_key is not None:
+                        self.completed_room_keys.add(room_dedup_key)
                     found_any_for_boss = True
                     consecutive_empty_bosses = 0
                     self.runs.append(rec)
@@ -3289,6 +3478,7 @@ class ExpeditionRunner:
             "team_map": dict(self.team_map),
             "detected_bosses": self.detected_bosses,
             "safety": dict(self.safety),
+            "strategy": {"once_per_room": self.once_per_room},
             "runs": list(self.runs),
             "tap_log": list(self.tap_log[-60:]),
         }
