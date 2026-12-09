@@ -2029,7 +2029,11 @@ class TestExpeditionFlowRecoveryBattleAndAudit(unittest.TestCase):
     def test_code_quality_hygiene_and_no_dead_constants(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
         private_ip_re = re.compile(r"\b(?:10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|43\.\d+\.\d+\.\d+)\b")
-        secret_re = re.compile(r"-----BEGIN .*PRIVATE KEY-----|\b(?:sk-|ghp_|github_pat_|AKIA)[A-Za-z0-9_-]{16,}")
+        secret_re = re.compile(
+            r"-----BEGIN "
+            r".*PRIVATE KEY-----"
+            r"|\b(?:sk-|ghp_|github_pat_|AKIA)[A-Za-z0-9_-]{16,}"
+        )
         for fname in ("expedition_runner.py", "test_expedition_runner.py"):
             fpath = os.path.join(SCRIPT_DIR, fname)
             with open(fpath, "r", encoding="utf-8") as fh:

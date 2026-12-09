@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.12.1）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.13.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -30,8 +30,9 @@
 │  - daily-audit 日清巡检  │ │    E7_AES_API_URL        │ │    E7_FRIBBELS_API_URL   │
 │  - shop-audit 商店清点   │ │                          │ │                          │
 │  - blessing-assign 塞槽  │ │                          │ │                          │
-│  - advent / delegate     │ │                          │ │                          │
-│  - inspect / fact-check  │ │                          │ │                          │
+│  - advent / expedition   │ │                          │ │                          │
+│  - delegate / inspect    │ │                          │ │                          │
+│  - fact-check            │ │                          │ │                          │
 │  - clean-bag/clean-vault │ │                          │ │                          │
 │  - driver-status 体检     │ │                          │ │                          │
 └──────────────────────────┘ └──────────────────────────┘ └──────────────────────────┘
@@ -39,7 +40,7 @@
 
 - **零耦合集成**：本 Skill 不硬编码任何下游仓库路径、私有 IP、凭据或账号 ID；所有外部工具均通过环境变量（`E7_AES_CTL`、`E7_AES_API_URL`、`E7_FRIBBELS_CTL`、`E7_FRIBBELS_DIR` 等）或 MCP 服务约定解耦协作。
 - **跨仓 0 漂移校验**：`references/gear_rules.json` 对外暴露标准 JSON Schema 与 `gear_eval.load_gear_rules()` 接口；`scripts/golden_cases.json` 供 `weicoz-skills` 与 `Fribbels-Epic-7-Optimizer` 共同执行回归校验。
-- **公共高速实机驱动底座（`scripts/e7_fast_driver.py`）**：将实机验证 100% 稳定的高速能力抽象为统一底座，统一赋能 `equip_runner.py`、`advent_runner.py`、`delegate_runner.py`、`screen_inspector.py`、`reforge_runner.py`、`batch_enhancer.py` 与 `adb_cleaner.py`：
+- **公共高速实机驱动底座（`scripts/e7_fast_driver.py`）**：将实机验证 100% 稳定的高速能力抽象为统一底座，统一赋能 `equip_runner.py`、`advent_runner.py`、`expedition_runner.py`、`delegate_runner.py`、`screen_inspector.py`、`reforge_runner.py`、`batch_enhancer.py` 与 `adb_cleaner.py`：
   - `FastScreenCapture`：优先 MuMu 12/15 `nemu_ipc` 共享内存直读（~11ms，OpenGL bottom-up 自动 `cv2.flip(0)` + `RGBA2BGR`，`snap()` 零落盘返回内存 BGR ndarray），异常或缺失 DLL 时平滑降级 `adb_stream` → `adb_pull`；
   - `PersistentAdbShell`：持久 `adb shell` 管道（~36ms/tap、断线自动重连、0% 漏点，支持 `tap()`/`swipe()`/`exec()`，严禁默认走 MuMu 15 `nemu_ipc` 触控）；
   - `FastOcrEngine` + `wait_until` + `has_gold_coin_pixels`：懒加载 `pponnxcr` / `OCR_MODEL.zhs`（强制 `CPUExecutionProvider`），提供 `ocr_line()`（~10ms 单行区）、`ocr_lines()`（批量识别）、`find_bright_bands()`（0.2ms NumPy 亮带切行）、`ocr_full()`（低置信/歧义兜底）、`wait_until()` 轻量内存轮询与非 OCR 视觉金币像素守卫。
@@ -158,6 +159,12 @@
       - **副词条 1–4 实测筛选代价模型（`equip_runner.py:best_minimal_subs`）**：基于实机遥测参数（选 1 项副词条 `SUBSTAT_FILTER_STEP_COST_S=1.4s`、扫 1 格 `TILE_SCAN_COST_S=2.0s`、每超出 1 页 `GRID_PAGE_TILES=12` 附加 `EXTRA_PAGE_PENALTY_S=2.5s`）自动求解最优最小 1–4 项副属性子集，在同桶装备密集时自动增加过滤项直达前排格位、大幅降低翻页与扫格耗时；
       - **三大卡顿热点状态确认防连环错位**：新增热点 A（点击「更换装备」确认后轮询闭窗 + 按钮恢复灰态回读，超时重校验并安全重试防漏生效）、热点 B（退出管理装备页后轮询确认返回英雄页并兼作无未保存变更二次验证）、热点 C（进入管理装备页轮询确认右侧装备网格非加载空白/暗屏态，正常首帧即过零额外 sleep），配合格位点击视觉差分重试彻底消除低帧/卡顿引发的链式误点；
       - **套装多选弹窗绝对状态锚点（`is_set_popup_open()`）**：先 0ms 黑底像素预筛（`set_popup_black_patch` / `is_set_popup_dark_backdrop`）再经攻击/速度套装双 ROI OCR 确认弹窗真实开闭状态并适当放宽选项点击间隔，经 10 名角色实机 A/B 验证通过，`test_equip_runner.py` 新增 7 项（共 18 项）离线回归单测全绿。
+    - **远征队全自动刷本与安全生命之叶补体模块集成（v1.13.0）**：
+      - **新增模块 `scripts/expedition_runner.py` + `scripts/test_expedition_runner.py` + `e7_cli.py expedition`**（完全复用 `e7_fast_driver.py` 共享内存截屏、持久 `adb shell` 与本地 OCR，默认 `--dry-run` 严格 0 点击，经独立红队审查 `VERDICT: PASS` 与多波实机闭环验证）：
+        - **主地图动态识图与招募轮转**：动态识别远征主地图 3 张首领通缉卡（不写死固定位置）及默认首领→远征队槽位映射（支持 `--team-map` / `--team-names` 覆写）；优先非公开招募（邀请通缉）、兜底公开招募并支持下滚扫第 2 页与自动刷新防死循环，覆盖阶段 `1/2/3`（可选 `--prefer-high-level`）；
+        - **单房间严格只打 1 次四重硬锁（`once_per_room`）**：招募列表状态与已完成房间键去重、房间页已参加拦截、准备战斗页已参加拦截、战后记录闭环，杜绝同一房间重复耗体；灰态扫荡自动回退进战（`--allow-sweep` 默认关闭）；准备页以 5 队亮蓝高亮像素相对比对切队并防卡顿重复点击 `战斗开始`；
+        - **天空石永久硬禁 + 生命之叶 3 重像素硬锁与双确认上限**：`ALLOW_SKYSTONE_HARD_LOCK=False` 拦截所有天空石绕过与按钮禁词；默认 `--max-leifs 0`（体力不足优雅取消停机 `OUT_OF_STAMINA`）；仅当 `--max-leifs N` 与 `--confirm-max-leifs N` 相等，且左卡 `(495,372)` 奶油黄选中边框 + 绿叶图标 + `80`/持有 `>0` 3 重像素硬锁全通过时才允许点击购买 `(748,550)`，购后核验弹窗关闭且顶栏天空石 ROI `(875,16,962,52)` 未下降（下降即 `SKYSTONE_DECREASED_ABORT` 熔断）；
+        - **双帧旋转 AUTO、被抢杀自愈与一键领奖**：战斗右上 `🔄A (1126,36)` 采用 0.35s 双帧旋转差分 + 连续 2 轮静止门禁防误关 AUTO 并隔离战中 HUD 伤害量误判；被抢杀/远征结束弹窗自动点击 `点击关闭 (642,479)` 跳过继续；按 `--claim-interval` 与收尾自动回主地图点击 `查看全部结果 (861,665)` 领奖并落盘 JSON + Markdown 审计与断点续跑 checkpoint；完整 1280×720 坐标标定见 `references/adb-ops-templates.md` §13。
 
 ---
 
@@ -257,6 +264,10 @@ python "$CLI" advent --diff hard --team1 "front:英雄A:ice:knight,back:英雄B:
 python "$CLI" advent --diff hell --dump-guide --out-report "<boss_guide>" --dry-run
 python "$CLI" advent --trial-matrix "<trial_matrix.json>" --max-failures 2 --out-report "<trial_report>" --dry-run
 python "$CLI" advent --diff hell --retreat --dry-run
+# 2.1) 远征队全自动刷本与安全生命之叶补体（默认 --dry-run 且 --max-leifs 0，天空石永久硬禁）
+python "$CLI" expedition --bosses all --levels 1,2,3 --max-runs 30 --dry-run
+python "$CLI" expedition --bosses moroi,symaqus,gigantes --levels 2,3 --prefer-high-level --team-map "moroi=5,symaqus=3,gigantes=4" --dry-run
+python "$CLI" expedition --bosses all --max-runs 15 --max-leifs 2 --confirm-max-leifs 2 --out-dir "<logs>" --dry-run
 python "$CLI" delegate --mode advent --action start --energy-budget 400 --current-energy 480 --dry-run
 python "$CLI" delegate --action status --json-out
 python "$CLI" inspect --all --out-json "<inspect.json>" --out-blessing-json "<blessing_slots.json>" --out-md "<inspect.md>" --dry-run
@@ -308,6 +319,9 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 8. **实用角色实战套装优先与禁散件衣架硬红线**
    - 任何未显式列入 `pure_mule_heroes`（或 `mode: "mule"` / `allow_offset_scrap: true`）的角色均视为实用角色，Phase B 祝福填槽必须凑完整 `4+2` 实战套装（仅 `allow_222: true` 放行 `2+2+2`）并满足定位约束，凑不出时**严禁静默降级为散件**，必须显式记入 `usable_blessing_unfilled` 与告警；
    - `regear-report` Check #15 对 Phase A/B 全部 6 件实用角色强制拦截无 4 件套散件（P0）与定位倒挂（P1）。
+9. **远征队自动化单房只打 1 次、天空石永久硬禁与生命之叶 3 重像素硬锁红线**
+   - `e7_cli.py expedition` 默认 `--dry-run` 严格 0 点击，显式 `--execute` 才操作实机；单房间强制 `once_per_room=True` 四重硬锁，绝不重复耗体复打同一房间；
+   - **天空石永久硬禁（`ALLOW_SKYSTONE_HARD_LOCK=False`）**：拒绝一切天空石配置键或按钮禁词；默认 `--max-leifs 0` 遇行动力不足直接点取消 `(530,550)` 优雅停机；仅当 `--max-leifs N` 与 `--confirm-max-leifs N` 为相等正整数，且左卡 `(495,372)` 奶油黄选中边框 + 绿叶图标 + `80`/持有 `>0` 3 重像素硬锁全通过时才允许购买生命之叶，买后必复核顶栏天空石未下降（下降即 `SKYSTONE_DECREASED_ABORT` 熔断）。
 
 ---
 
