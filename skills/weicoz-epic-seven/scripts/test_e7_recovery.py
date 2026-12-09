@@ -895,6 +895,70 @@ class TestE7Recovery(unittest.TestCase):
         self.assertTrue(all(w == 0.8 for w in drv_slow.tap_waits[:5]))
         self.assertTrue(all(w >= 2.0 for w in drv_slow.tap_waits[5:]))
 
+    def test_flt_967e78e2ddf8_season_lobby_with_activity_tab_navigates_to_expedition_map(self) -> None:
+        """回归 FLT-967e78e2ddf8：实机赛季大厅含「活动品」「暗影商会」须判 SEASON_LOBBY 并直达远征主地图。"""
+        real_season_lobby = [
+            _box("战斗", 95, 36),
+            _box("-般", 126, 120),
+            _box("赛季", 308, 120),
+            _box("活动品", 480, 120),
+            _box("暗影情报商人委托", 260, 260),
+            _box("星座考验", 420, 320),
+            _box("远征队", 560, 420),
+            _box("降临", 800, 420),
+            _box("Rank.17", 180, 560),
+            _box("持有的暗影硬币", 980, 36),
+            _box("暗影商会", 1120, 620),
+        ]
+        exp_map_frame = [
+            _box("我的通缉传单", 240, 660),
+            _box("远征队期限", 1000, 80),
+        ]
+
+        cls = rec.classify_recovery_screen(real_season_lobby)
+        self.assertEqual(cls["state"], "SEASON_LOBBY")
+        self.assertFalse(cls["forbidden_popup"])
+
+        drv = FakeRecoveryDriver([real_season_lobby, exp_map_frame])
+        res = self._make_runner(drv).recover(target="expedition_map")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "RECOVERED")
+        self.assertEqual(res["final_state"], "EXPEDITION_MAP")
+        self.assertEqual(drv.backs, [])
+        self.assertEqual(drv.taps, [((560, 420), "season_to_expedition")])
+
+    def test_flt_967e78e2ddf8_season_lobby_with_translucent_promo_popup_still_blocked(self) -> None:
+        """回归 FLT-967e78e2ddf8：赛季大厅叠加半透明「成长礼包 ￥68」仍须拦截为 LOGIN_POPUP + forbidden_popup=True。"""
+        real_season_lobby = [
+            _box("战斗", 95, 36),
+            _box("-般", 126, 120),
+            _box("赛季", 308, 120),
+            _box("活动品", 480, 120),
+            _box("暗影情报商人委托", 260, 260),
+            _box("远征队", 560, 420),
+            _box("降临", 800, 420),
+            _box("暗影商会", 1120, 620),
+        ]
+        promo_overlay = real_season_lobby + [
+            _box("成长礼包", 640, 280),
+            _box("￥68", 640, 460),
+        ]
+        cls = rec.classify_recovery_screen(promo_overlay)
+        self.assertEqual(cls["state"], "LOGIN_POPUP")
+        self.assertTrue(cls["forbidden_popup"])
+
+        # 状态机遇促销覆盖必须安全 keyevent_back（绝不点击礼包/￥68），退出弹窗后再点击远征队抵达主地图
+        exp_map_frame = [
+            _box("我的通缉传单", 240, 660),
+            _box("远征队期限", 1000, 80),
+        ]
+        drv = FakeRecoveryDriver([promo_overlay, real_season_lobby, exp_map_frame])
+        res = self._make_runner(drv).recover(target="expedition_map")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["final_state"], "EXPEDITION_MAP")
+        self.assertEqual(drv.backs, ["popup_keyevent_back"])
+        self.assertEqual(drv.taps, [((560, 420), "season_to_expedition")])
+
 
 if __name__ == "__main__":
     unittest.main()

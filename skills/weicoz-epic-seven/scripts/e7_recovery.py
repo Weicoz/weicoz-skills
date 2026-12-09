@@ -616,25 +616,58 @@ def classify_recovery_screen(
         )
         return base
 
-    # 预先评估大厅/骑士团大厅锚点与弹窗/消费信号（强促销与强弹窗判定严格高于 TITLE_SCREEN）
+    # 预先评估大厅/骑士团大厅及各真实主导航页锚点与弹窗/消费信号（强促销与强弹窗判定严格高于 TITLE_SCREEN）
     lobby_hits = [kw for kw in LOBBY_KEYWORDS if kw in joined]
     is_lobby_anchored = len(lobby_hits) >= 2 or any(kw in joined for kw in ("圣域", "光辉里程碑"))
     guild_lobby_hits = [kw for kw in GUILD_LOBBY_KEYWORDS if kw in joined]
     is_guild_anchored = bool(guild_lobby_hits)
 
+    recruit_hits = [kw for kw in EXPEDITION_RECRUIT_KEYWORDS if kw in joined]
+    settle_hits = [kw for kw in EXPEDITION_SETTLE_KEYWORDS if kw in joined]
+    exp_map_hits = [kw for kw in EXPEDITION_MAP_KEYWORDS if kw in joined]
+    season_hits = [kw for kw in SEASON_LOBBY_KEYWORDS if kw in joined]
+    is_season_anchored = (
+        (
+            any(kw in joined for kw in ("暗影商会", "暗影情报商人委托"))
+            and any(kw in joined for kw in ("远征队", "降临"))
+        )
+        or ("远征队" in joined and "降临" in joined)
+        or len(season_hits) >= 2
+    )
+    gw_hits = [kw for kw in GUILD_WAR_KEYWORDS if kw in joined]
+    battle_hits = [kw for kw in BATTLE_MENU_KEYWORDS if kw in joined]
+    is_battle_anchored = (
+        ("赛季" in joined and any(kw in joined for kw in ("一般", "讨伐", "深渊")))
+        or len(battle_hits) >= 2
+        or any(kw in joined for kw in ("讨伐", "深渊"))
+    )
+    is_subpage_nav_anchored = bool(
+        recruit_hits or settle_hits or exp_map_hits or is_season_anchored or gw_hits or is_battle_anchored
+    )
+    is_any_nav_anchored = is_lobby_anchored or is_guild_anchored or is_subpage_nav_anchored
+
     strong_popup_hits = [kw for kw in STRONG_POPUP_KEYWORDS if kw in joined]
     soft_popup_hits = [kw for kw in SOFT_POPUP_KEYWORDS if kw in joined]
+    subpage_non_activity_soft_hits = [kw for kw in soft_popup_hits if kw != "活动"]
     strong_commerce_hits = find_strong_commerce_keywords(joined)
     commerce_hits = find_forbidden_keywords(joined, allow_lobby_secret_shop_anchor=True)
 
     # 4. LOGIN_POPUP（优先于 TITLE_SCREEN）：
-    # - 强促销/购买词（含价格正则）与强弹窗词无条件压过大厅与骑士团大厅锚点触发 LOGIN_POPUP；
-    # - 常驻导航词（如大厅「商店」「召唤」、骑士团「成员商店」）在已锚定大厅/骑士团大厅时不触发弹窗。
+    # - 强促销/购买词（含价格正则）与强弹窗词（不再显示/今日不再/通知/更新公告等）无条件压过所有页面锚点；
+    # - 命中真实主导航子页（赛季大厅/战斗菜单/远征/团战）时，不得因页签字样「活动」「活动品」或常驻导航词误判弹窗，
+    #   但若出现「公告」「签到」等非活动软弹窗词仍按弹窗拦截；
+    # - 大厅/骑士团大厅锚定时，常驻导航图标（活动/公告/商店/召唤/成员商店）不触发弹窗。
     is_popup = (
         bool(strong_commerce_hits)
         or bool(strong_popup_hits)
-        or (bool(soft_popup_hits) and not is_lobby_anchored and not is_guild_anchored)
-        or (bool(commerce_hits) and not is_lobby_anchored and not is_guild_anchored)
+        or (bool(soft_popup_hits) and not is_any_nav_anchored)
+        or (
+            bool(subpage_non_activity_soft_hits)
+            and is_subpage_nav_anchored
+            and not is_lobby_anchored
+            and not is_guild_anchored
+        )
+        or (bool(commerce_hits) and not is_any_nav_anchored)
     )
     if is_popup:
         forbidden_popup = bool(strong_commerce_hits or commerce_hits)
@@ -656,9 +689,9 @@ def classify_recovery_screen(
         )
         return base
 
-    # 5. TITLE_SCREEN（标题页 / 轻触进入：严禁含消费词的画面落入标题盲点）
+    # 5. TITLE_SCREEN（标题页 / 轻触进入：严禁含消费词或已锚定导航页的画面落入标题盲点）
     title_hits = [kw for kw in TITLE_SCREEN_KEYWORDS if kw.lower() in joined_lower]
-    if title_hits and not is_lobby_anchored and not commerce_hits:
+    if title_hits and not is_any_nav_anchored and not commerce_hits:
         base.update(
             {
                 "state": "TITLE_SCREEN",
@@ -670,7 +703,6 @@ def classify_recovery_screen(
         return base
 
     # 6. EXPEDITION_RECRUIT（远征招募页）
-    recruit_hits = [kw for kw in EXPEDITION_RECRUIT_KEYWORDS if kw in joined]
     if recruit_hits:
         base.update(
             {
@@ -683,7 +715,6 @@ def classify_recovery_screen(
         return base
 
     # 7. EXPEDITION_SETTLE（远征结算页）
-    settle_hits = [kw for kw in EXPEDITION_SETTLE_KEYWORDS if kw in joined]
     if settle_hits:
         base.update(
             {
@@ -696,7 +727,6 @@ def classify_recovery_screen(
         return base
 
     # 8. EXPEDITION_MAP（远征队主地图）
-    exp_map_hits = [kw for kw in EXPEDITION_MAP_KEYWORDS if kw in joined]
     if exp_map_hits:
         base.update(
             {
@@ -709,7 +739,6 @@ def classify_recovery_screen(
         return base
 
     # 9. SEASON_LOBBY（赛季大厅）
-    season_hits = [kw for kw in SEASON_LOBBY_KEYWORDS if kw in joined]
     if (
         any(kw in joined for kw in ("暗影商会", "暗影情报商人委托"))
         or ("远征队" in joined and "降临" in joined)
@@ -726,7 +755,6 @@ def classify_recovery_screen(
         return base
 
     # 10. GUILD_WAR（骑士团团战战场/备战页）
-    gw_hits = [kw for kw in GUILD_WAR_KEYWORDS if kw in joined]
     if gw_hits:
         base.update(
             {
@@ -739,7 +767,6 @@ def classify_recovery_screen(
         return base
 
     # 11. GUILD_LOBBY（骑士团大厅）
-    guild_lobby_hits = [kw for kw in GUILD_LOBBY_KEYWORDS if kw in joined]
     if guild_lobby_hits and not is_lobby_anchored:
         base.update(
             {
@@ -752,8 +779,7 @@ def classify_recovery_screen(
         return base
 
     # 12. BATTLE_MENU（战斗菜单）
-    battle_hits = [kw for kw in BATTLE_MENU_KEYWORDS if kw in joined]
-    if len(battle_hits) >= 2 or any(kw in joined for kw in ("讨伐", "深渊")):
+    if is_battle_anchored:
         base.update(
             {
                 "state": "BATTLE_MENU",
