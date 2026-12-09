@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.12.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.12.1）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -154,6 +154,10 @@
       - **按 ID 自动上锁解锁与钢铁工坊敲铁/炼金塔定向炼制（`lock_runner.py` / `e7_cli.py lock` + `craft_runner.py` / `e7_cli.py craft`）**：`lock` 支持 `--ids`/`--ids-file`/`--auto-i8`（自动保护 I8 四类边界件）、五元组核验、三态锁像素守卫与 `--unlock --confirm-unlock` 双重确认；`craft` 支持 `--mode forge`（10 连/单敲、金币/材料双底线、绿灯/赌速胚自动上锁回读）与 `--mode conversion`（套装+主属定向炼制、转换石预留底线），全链路严禁自动删/卖/萃废胚；
       - **属性变换石 6 重门禁实机打石状态机（`mod_runner.py` / `e7_cli.py apply-mod`）**：打通 Check #8 / `e7_cli mod` 到实机打石的最后一公里，强制执行 +15 满级、禁洗速度、非降分 `totGS>=0`、库存 `min_reserve` 底线、实机五元组核验与最终弹窗全量核验（0 禁词），支持原子断点续跑并配套 1700 次 M1–M3 属性测试；
       - **日清巡检、商店确认式购买与星座祝福 6 座 30 槽塞槽器（`daily_audit.py` / `e7_cli.py daily-audit` + `shop_auditor.py` / `e7_cli.py shop-audit` + `blessing_runner.py` / `e7_cli.py blessing-assign`）**：`daily-audit` 提供全程 `ReadOnlyGuard` 保护的大厅/活动/背包 4 子页签逐格清点 + 前后 Fribbels 导数增量对比与 `STATUS.md` 草案；`shop-audit` 覆盖暗影商会/降临交易所/支线商店只读清点与 `--approved-items` 确认式购买（天空石默认硬禁）；`blessing-assign` 前置纯内存 Check #12/#15 强门禁、永久硬禁重置与天空石消耗，支持断点续跑与 `>=1600` 分回读；全部 6 个新子命令均默认 `--dry-run` 严格 0 点击。
+    - **换装引擎副词条 1–4 实测代价模型、三大卡顿热点强校验与套装弹窗绝对锚点（v1.12.1）**：
+      - **副词条 1–4 实测筛选代价模型（`equip_runner.py:best_minimal_subs`）**：基于实机遥测参数（选 1 项副词条 `SUBSTAT_FILTER_STEP_COST_S=1.4s`、扫 1 格 `TILE_SCAN_COST_S=2.0s`、每超出 1 页 `GRID_PAGE_TILES=12` 附加 `EXTRA_PAGE_PENALTY_S=2.5s`）自动求解最优最小 1–4 项副属性子集，在同桶装备密集时自动增加过滤项直达前排格位、大幅降低翻页与扫格耗时；
+      - **三大卡顿热点状态确认防连环错位**：新增热点 A（点击「更换装备」确认后轮询闭窗 + 按钮恢复灰态回读，超时重校验并安全重试防漏生效）、热点 B（退出管理装备页后轮询确认返回英雄页并兼作无未保存变更二次验证）、热点 C（进入管理装备页轮询确认右侧装备网格非加载空白/暗屏态，正常首帧即过零额外 sleep），配合格位点击视觉差分重试彻底消除低帧/卡顿引发的链式误点；
+      - **套装多选弹窗绝对状态锚点（`is_set_popup_open()`）**：先 0ms 黑底像素预筛（`set_popup_black_patch` / `is_set_popup_dark_backdrop`）再经攻击/速度套装双 ROI OCR 确认弹窗真实开闭状态并适当放宽选项点击间隔，经 10 名角色实机 A/B 验证通过，`test_equip_runner.py` 新增 7 项（共 18 项）离线回归单测全绿。
 
 ---
 

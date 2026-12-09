@@ -1,13 +1,13 @@
 ---
 name: weicoz-epic-seven
-version: 1.12.0
+version: 1.12.1
 description: >-
   《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、15 项机械硬门禁审核、全自动零金币换装、按 ID 上锁解锁、敲铁炼金、变换石打石、日清与商店巡检、星座祝福塞槽、降临本编队/情报采录/试阵矩阵、通用原生托管、纯只读实屏巡检、官方主源攻略核验及 AES/Fribbels 统一驱动入口：
   以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持动态环境探测、pktmon 代理兼容抓包、全中文账号体检、双轨强化止损与 K1–K8 保底、regear-plan 多波次编排、regear-report 15 项硬门禁、equip 全自动零金币换装、lock 自动上锁解锁（I8 边界保护）、craft 10 连敲铁/炼金塔定向炼制、apply-mod 属性变换石 6 重门禁实机打石、daily-audit 每日 07:00 日清巡检与抓包增量对比、shop-audit 商店只读清点与确认式购买、blessing-assign 6 座 30 槽星座祝福塞槽、advent 降临本编队/情报/试阵、delegate 通用原生托管（0 叶子 0 天空石硬锁）、inspect 纯只读实屏巡检（含 BlessingIconMatcher 纯图标 ZNCC 匹配）、fact-check STOVE 官方核验、sync-aes、driver-status 与纯 ADB 安全清仓。
   用于处理《第七史诗》日常巡检、刷本前同步、抓包采数、账号诊断、装备上锁/清包/强化/敲铁/炼金/重铸/打石、多波次配装编排与审核、实机换装与星座祝福填槽、商店清点采购、原生托管刷本、实屏只读巡检、权威攻略核验与降临本试阵监控。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.12.0）
+# 《第七史诗》统一操作与配装决策 SOP（v1.12.1）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 
@@ -25,7 +25,7 @@ description: >-
 | 属性变换石潜能与 Top 改词条清单 | `scripts/e7_cli.py mod` | 区分 Lv90 重铸档与 Lv88/Lv85 未重铸档（均值 0.50、1–6 跳），严守禁洗速度、套装核心定位、扣源词条净收益门槛、已改装重洗门槛与 **库存预留底线 `min_reserve`**（默认留 2、速度留 3，严禁清零），联动 `fribbels_optimize(use_substat_mods=True)` |
 | 声明式多波次配装编排器 | `scripts/e7_cli.py regear-plan` + `scripts/regear_pipeline.py` | 声明式策略 JSON（模板 `references/regear-policy-template.json`）驱动：只读导出禁覆写 `autosave.json` → 波次顺序求解（`prefer_original_if_untouched`/`keep_if_worse`/`exclude_sets`/`pure_bag_only`/`max_item_gs`/0 保管箱/锁定 PvE 零改动断言）→ Phase B 严格后置 6 座 30 槽星座祝福（实用角色 `mode=combat` 默认强制从二档池凑完整 `4+2` 实战套装且满足定位约束后最大化 ES，仅显式 `allow_222=true` 接受 `2+2+2`，凑不出严禁静默塞散件并记入 `usable_blessing_unfilled`；仅显式 `pure_mule_heroes`/`allow_offset_scrap=true` 白名单允许纯高 ES 散件）→ Step 6 严格 `totGS>=0` 定位契合变换石筛出 → 自动跑 15 项机械硬门禁，默认 `--dry-run` |
 | 配装 15 项机械硬门禁与透明审核报告 | `scripts/e7_cli.py regear-report` + `scripts/regear_report.py` | 0 Token 秒级执行 15 项机械硬门禁（Check #1–#14 保持兼容 + Check #15「实用角色禁无套装散件与定位自洽检查」：覆盖 Phase A/B 全部 6 件非 `pure_mule_heroes` 角色，0 套装/零散 2 件套一律 P0 `USABLE_HERO_BROKEN_SET`，HP 坦克/斗士/精灵师右三攻%主属或攻%畸高血%过低倒挂报 P1 `ROLE_STAT_INVERSION`，支持 `--pure-mule-heroes`/`--allow-222`/`--require-4-plus-2`），输出 `verdict=PASS\|NEEDS_FIX`、`--strict-exit` 与 Orca/浏览器双兼容交互式 HTML 审核报告；SOP 见 `references/regear-review-checklist.md` |
-| 高性能实机全自动换装状态机 | `scripts/e7_cli.py equip` + `scripts/equip_runner.py` | 1280×720 简中高性能引擎（全面复用 `e7_fast_driver.py`：`nemu_ipc` 11ms 内存直读 + 持久 `adb shell` 36ms 触控 + `ocr_line` 10ms 单行区 + 左卡 0.2ms 亮带切行批量 `ocr_lines`）：零惯性 Tap-to-Advance 英雄轮盘 + 100% 召回小桶 `(1100,335)` 单步标题栏兜底（含全星级回退与别名容错）+ `enter_s` 防截断/防误触优化（实机 74/74 英雄、357 槽、0 金币、0 失败）→ 状态化六重筛选；三重零风险硬门禁与双格式 checkpoint，默认 `--dry-run` |
+| 高性能实机全自动换装状态机 | `scripts/e7_cli.py equip` + `scripts/equip_runner.py` | 1280×720 简中高性能引擎（全面复用 `e7_fast_driver.py`：`nemu_ipc` 11ms 内存直读 + 持久 `adb shell` 36ms 触控 + `ocr_line` 10ms 单行区 + 左卡 0.2ms 亮带切行批量 `ocr_lines`）：零惯性 Tap-to-Advance 英雄轮盘 + 100% 召回小桶 `(1100,335)` 单步标题栏兜底（含全星级回退与别名容错）+ `enter_s` 防截断/防误触优化（实机 74/74 英雄、357 槽、0 金币、0 失败）→ 实测副词条 1–4 筛选代价模型 + 三大卡顿热点状态确认 + 套装弹窗像素预筛+双 ROI 绝对锚点 `is_set_popup_open()`；三重零风险硬门禁与双格式 checkpoint，默认 `--dry-run` |
 | 降临本编队/情报采录与试阵矩阵 | `scripts/e7_cli.py advent` + `scripts/advent_runner.py` | 复用 `e7_fast_driver.py` 的两层解耦自动化：Layer A 原语（大厅清弹窗、战斗→赛季→降临导航、宠物同行 `(88,639)->(482,616)` 与托管 `(224,679)`、3队×4选3 菱形槽与战力增量守卫、属性+职业双筛选 0 翻页、黄色 `+` 防重选与「传送英雄」`keyevent 4` 自愈、跨队占位先覆盖释放指引、战斗中 `? (1004,40)` 攻掠首领、CLEAR/FAILED/跳过/阶段追踪、零损耗撤退 `(1240,40)->放弃战斗->结束`、结算离开 `(126,660)`/下一个难度 `(1180,593)`）+ Layer B 声明式策略执行 + 新增 `--dump-guide`（自动切换 P1/P2/P3 页签滚动采录首领机制并输出 JSON+MD 档案）与 `--trial-matrix`（零换装硬锁、按候选阵顺序试打记录推进深度/Boss 残血/翻车归因、连败 `--max-failures` 熔断对比表）；默认 `--dry-run`，硬守卫严禁自动消耗叶子或天空石买体力；坐标见 `references/adb-ops-templates.md` §10 |
 | 通用原生托管战斗自动化 | `scripts/e7_cli.py delegate` + `scripts/delegate_runner.py` | 覆盖降临/讨伐/精灵祭坛/支线/裂隙（`--mode advent\|hunt\|altar\|sidestory\|rift`）的原生托管状态机：默认 `--dry-run` 且硬锁 `max_leifs=0`、`allow_skystone=False`（天空石永久硬禁，消费叶子需同时传一致 `--max-leifs` 与 `--confirm-max-leifs`）；前置检查宠物同行（支持 `--auto-pet`）与 1 次首通记录；强制勾选「优先使用持有的行动力 `(571,322)`」并像素/OCR 回读确认、按 `--energy-budget` 换算滑块且不超持有体力、开始/确认弹窗全量 OCR 禁词核验；支持 `--action start\|status\|collect`（`check_delegated_status` 只读查运行态供跨游切换安全核对）；坐标见 `references/adb-ops-templates.md` §11 |
 | 纯只读零消耗实屏巡检器 | `scripts/e7_cli.py inspect` + `scripts/screen_inspector.py` | 严格只读白名单 + 写操作禁词熔断 + Fail-Closed：`--buffs`（`assert_free_unequip()` 换装前置门禁）、`--blessing-slots`（集成 `BlessingIconMatcher` 11 张属性/职业纯图标 ZNCC 匹配与 `export_blessing_icon_crops`，缺模板/低置信 Fail-Closed 绝不脑补，支持 `E7_BLESSING_ICONS_DIR` 与 `--out-blessing-json` 兼容 Check #12）、`--events`（临期置顶告警）、`--resources`（资产与容量）；默认 `--dry-run` |
@@ -121,3 +121,7 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 12. **星座的祝福必须先实屏核对当季 6 座 30 槽限制再填槽**：据 STOVE 官方公告 10773265（2025-06-05）与实证，祝福面板仅有 **6 个祝福星座**（5 属性 Boss 各 1 座 + 1 通用星座，每座 5 槽共 **30 槽**；通用星座可选跳过即 25 槽），每槽带「星座 + 属性 + 职业」硬限制与 `1×/2×` 倍率，噩梦仅需 2 级祝福 `1600` 分，支持天空石重置（冷却 7 天）；规划与填槽前**必须先实屏核对当季 6 座 30 槽属性/职业图标**并填入槽位约束，严禁按已证伪的 12 星座 60 槽仅按星座盲填。
 13. **降临本自动化严禁自动买体力与防重选自愈铁律**：`e7_cli.py advent` 默认 `--dry-run`（显式 `--execute` 才实机点击），**硬性禁止自动消耗生命之叶（叶子）或天空石购买/恢复行动力**（配置校验、开战前、战斗轮询与结算全链路拦截并安全取消中止）；管理队伍严禁对已出黄色 `+` 的选中卡片二次点击，误入「传送英雄」详情页自动 `keyevent 4` 自愈，跨队迁移英雄须先覆盖释放原队占位。
 14. **实用角色实战套装优先铁律（禁止把有用角色当纯 ES 散件衣架）**：Phase B 祝福填槽默认将所有未显式列入 `pure_mule_heroes`（且未设 `mode: "mule"` / `allow_offset_scrap: true`）的角色视为实用角色，强制在剩余二档 `+15` 池中寻找合法 `4+2` 实战套装（仅显式 `allow_222: true` 接受 `2+2+2`）并满足定位属性约束（生命坦克/斗士/精灵师禁右三攻击%主属与攻%畸高血%过低倒挂、高速启动手优先速度鞋），凑不出时**严禁静默降级为散件**，必须记入 `usable_blessing_unfilled` 与告警；同时 Check #15 对 Phase A/B 全部 6 件实用角色机械拦截无 4 件套散件（P0）与定位倒挂（P1）。
+
+## 5. 变更记录
+
+- **v1.12.1**：校准 `equip_runner.py` 副词条 1–4 实测筛选代价模型（`1.4s/项`、`2.0s/格`、`+2.5s/页`），加固三大卡顿热点状态确认（A 确认换装闭窗与按钮灰态回读、B 退出管理页回读英雄页、C 入页网格就绪检测），并新增套装多选弹窗黑底像素预筛 + 攻击/速度双 ROI 绝对锚点 `is_set_popup_open()` 与选项间隔放宽（10 名角色实机 A/B 验证通过，`test_equip_runner.py` 新增 7 项共 18 项离线回归单测全绿；完整历史见 [`README.md`](./README.md)）。
