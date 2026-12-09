@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""《第七史诗》统一异常反馈单系统离线单元测试（零真机/零网络/零宿主机路径硬编码）。"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import fault_tracker as ft  # noqa: E402
+
+
+class TestFaultTracker(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.fault_dir = os.path.join(self._tmp.name, "faults")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_resolve_fault_dir_priority(self) -> None:
+        env_dir = os.path.join(self._tmp.name, "from_env")
+        explicit_dir = os.path.join(self._tmp.name, "from_arg")
+        with mock.patch.dict(os.environ, {ft.ENV_FAULT_DIR: env_dir}, clear=False):
+            self.assertEqual(ft.resolve_fault_dir(explicit_dir), os.path.abspath(explicit_dir))
+            self.assertEqual(ft.resolve_fault_dir(None), os.path.abspath(env_dir))
+        with mock.patch.dict(os.environ, {ft.ENV_FAULT_DIR: ""}, clear=False):
+            default_dir = ft.resolve_fault_dir(None)
+            self.assertTrue(default_dir.endswith(os.path.join(".weicoz-e7", "faults")))
+
+    def test_record_fault_schema_and_files_created(self) -> None:
+        rec = ft.record_fault(
+            script="e7_recovery",
+            error_code="NETWORK_UNREACHABLE_AFTER_RESTART",
+            message="冷重启后仍无法连接至版本服务器",
+            page_state="VERSION_SERVER_ERROR",
+            ocr_snippet="无法连接至版本服务器 | 网络连接失败",
+            tap_log=[{"step": 1, "action": "tap", "xy": [640, 455]}],
+            repro_cmd="python e7_recovery.py --target expedition_map --execute",
+            snapshot_path="snapshots/err_01.png",
+            severity="P0",
+            fault_dir=self.fault_dir,
+        )
+        self.assertEqual(rec["schema_version"], "1.0.0")
+        self.assertEqual(rec["status"], "OPEN")
+        self.assertEqual(rec["count"], 1)
+        self.assertEqual(rec["severity"], "P0")
+        self.assertEqual(rec["fault_id"], f"FLT-{rec['fingerprint']}")
+        self.assertEqual(len(rec["fingerprint"]), 12)
+        self.assertEqual(rec["first_seen"], rec["last_seen"])
+        self.assertEqual(rec["resolution_note"], "")
+        self.assertEqual(rec["resolved_commit"], "")
+
+        rec_file = os.path.join(self.fault_dir, f"{rec['fingerprint']}.json")
+        index_file = os.path.join(self.fault_dir, "index.json")
+        md_file = os.path.join(self.fault_dir, "OPEN_FAULTS.md")
+        self.assertTrue(os.path.isfile(rec_file))
+        self.assertTrue(os.path.isfile(index_file))
+        self.assertTrue(os.path.isfile(md_file))
+
+        with open(index_file, "r", encoding="utf-8") as fh:
+            idx = json.load(fh)
+        self.assertEqual(idx["counts"]["open"], 1)
+        self.assertEqual(idx["counts"]["total"], 1)
+
+    def test_dedup_merges_same_fingerprint_and_increments_count(self) -> None:
+        first = ft.record_fault(
+            script="expedition_runner",
+            error_code="OCR_TIMEOUT",
+            message="2026-12-09T10:00:01Z 等待入口超时 12.3s at (640, 360)",
+            page_state="EXPEDITION_MAP",
+            severity="P2",
+            tap_log=[{"step": 1, "xy": [640, 360]}],
+            fault_dir=self.fault_dir,
+        )
+        second = ft.record_fault(
+            script="expedition_runner",
+            error_code="OCR_TIMEOUT",
+            message="2026-12-09T11:30:55Z 等待入口超时 18.7s at (645, 362)",
+            page_state="EXPEDITION_MAP",
+            severity="P0",
+            tap_log=[{"step": 2, "xy": [645, 362]}],
+            fault_dir=self.fault_dir,
+        )
+        self.assertEqual(first["fingerprint"], second["fingerprint"])
+        self.assertEqual(second["count"], 2)
+        self.assertEqual(second["first_seen"], first["first_seen"])
+        self.assertEqual(second["severity"], "P0")
+        self.assertEqual(len(second["tap_log_tail"]), 2)
+        self.assertEqual(len(ft.list_faults(status="ALL", fault_dir=self.fault_dir)), 1)
+
+    def test_distinct_error_codes_do_not_collide(self) -> None:
+        r301 = ft.record_fault(
+            script="e7_recovery",
+            error_code="NETWORK_CODE_ERROR",
+            message="服务器返回 code : 301",
+            page_state="NETWORK_CODE_ERROR",
+            fault_dir=self.fault_dir,
+        )
+        r302 = ft.record_fault(
+            script="e7_recovery",
+            error_code="NETWORK_CODE_ERROR",
+            message="服务器返回 code : 302",
+            page_state="NETWORK_CODE_ERROR",
+            fault_dir=self.fault_dir,
+        )
+        self.assertNotEqual(r301["fingerprint"], r302["fingerprint"])
+        self.assertEqual(len(ft.list_faults(status="OPEN", fault_dir=self.fault_dir)), 2)
+
+    def test_tap_log_tail_capped_at_20_and_sanitized(self) -> None:
+        fake_key = "sk-" + "z" * 24
+        entries = [{"step": i, "token": fake_key, "msg": f"step-{i}"} for i in range(35)]
+        rec = ft.record_fault(
+            script="e7_recovery",
+            error_code="MAX_STEPS_EXCEEDED",
+            message="超步数熔断",
+            tap_log=entries,
+            fault_dir=self.fault_dir,
+        )
+        self.assertEqual(len(rec["tap_log_tail"]), 20)
+        self.assertEqual(rec["tap_log_tail"][0]["step"], 15)
+        self.assertEqual(rec["tap_log_tail"][-1]["step"], 34)
+        self.assertEqual(rec["tap_log_tail"][0]["token"], "[REDACTED]")
+        self.assertNotIn(fake_key, json.dumps(rec))
+
+    def test_atomic_write_leaves_no_tmp_and_preserves_old_on_failure(self) -> None:
+        target = os.path.join(self.fault_dir, "atomic_check.json")
+        ft._atomic_write_json(target, {"v": 1})
+        self.assertTrue(os.path.isfile(target))
+        leftovers = [f for f in os.listdir(self.fault_dir) if f.startswith(".tmp_fault_")]
+        self.assertEqual(leftovers, [])
+
+        with mock.patch("fault_tracker.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                ft._atomic_write_json(target, {"v": 2})
+
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), {"v": 1})
+        leftovers_after = [f for f in os.listdir(self.fault_dir) if f.startswith(".tmp_fault_")]
+        self.assertEqual(leftovers_after, [])
+
+    def test_resolve_fault_lifecycle_open_fixed_ignored_and_reopen(self) -> None:
+        rec = ft.record_fault(
+            script="e7_recovery",
+            error_code="UNKNOWN_SCREEN_TIMEOUT",
+            message="黑屏超时",
+            page_state="UNKNOWN",
+            fault_dir=self.fault_dir,
+        )
+        fixed = ft.resolve_fault(
+            rec["fault_id"],
+            note="已增加加载等待退避",
+            commit="abc1234",
+            status="FIXED",
+            fault_dir=self.fault_dir,
+        )
+        self.assertEqual(fixed["status"], "FIXED")
+        self.assertEqual(fixed["resolution_note"], "已增加加载等待退避")
+        self.assertEqual(fixed["resolved_commit"], "abc1234")
+        self.assertEqual(len(ft.list_faults(status="OPEN", fault_dir=self.fault_dir)), 0)
+        self.assertEqual(len(ft.list_faults(status="FIXED", fault_dir=self.fault_dir)), 1)
+
+        # FIXED 后若再次复发 -> 自动重开为 OPEN，count 递增
+        reopened = ft.record_fault(
+            script="e7_recovery",
+            error_code="UNKNOWN_SCREEN_TIMEOUT",
+            message="黑屏超时",
+            page_state="UNKNOWN",
+            fault_dir=self.fault_dir,
+        )
+        self.assertEqual(reopened["status"], "OPEN")
+        self.assertEqual(reopened["count"], 2)
+        self.assertEqual(reopened["resolved_commit"], "")
+
+        # IGNORED 后再次命中 -> 保持 IGNORED，仅累计 count
+        ignored = ft.resolve_fault(rec["fingerprint"], note="已知活动页忽略", status="IGNORED", fault_dir=self.fault_dir)
+        self.assertEqual(ignored["status"], "IGNORED")
+        again = ft.record_fault(
+            script="e7_recovery",
+            error_code="UNKNOWN_SCREEN_TIMEOUT",
+            message="黑屏超时",
+            page_state="UNKNOWN",
+            fault_dir=self.fault_dir,
+        )
+        self.assertEqual(again["status"], "IGNORED")
+        self.assertEqual(again["count"], 3)
+
+    def test_list_faults_filtering_and_sorting(self) -> None:
+        ft.record_fault("script_a", "ERR_LOW", "msg low", severity="P2", fault_dir=self.fault_dir)
+        ft.record_fault("script_a", "ERR_HIGH", "msg high", severity="P0", fault_dir=self.fault_dir)
+        for _ in range(3):
+            ft.record_fault("script_b", "ERR_MED", "msg med", severity="P1", fault_dir=self.fault_dir)
+
+        open_all = ft.list_faults(status="OPEN", fault_dir=self.fault_dir)
+        self.assertEqual([r["severity"] for r in open_all], ["P0", "P1", "P2"])
+
+        only_b = ft.list_faults(status="OPEN", script="script_b", fault_dir=self.fault_dir)
+        self.assertEqual(len(only_b), 1)
+        self.assertEqual(only_b[0]["count"], 3)
+
+    def test_sanitize_text_redacts_tokens_keys_ips_and_user_paths(self) -> None:
+        priv_ip = ".".join(["192", "168", "88", "12"])
+        pub_ip = ".".join(["43", "156", "22", "9"])
+        fake_sk = "sk-" + "AbCdEf1234567890abcd"
+        fake_gh = "ghp_" + "9876543210abcdef1234"
+        mac_path = "/" + "Users" + "/" + "developer" + "/secrets/key.json"
+        linux_path = "/" + "home" + "/" + "devuser" + "/e7.log"
+        win_path = "C:" + "\\" + "Users" + "\\" + "devwin" + "\\AppData\\e7.json"
+
+        raw = (
+            f"Authorization: Bearer tok_supersecret_999 "
+            f"--api-key {fake_sk} token={fake_gh} "
+            f"host={priv_ip}:16384 remote={pub_ip} local=127.0.0.1 any=0.0.0.0 "
+            f"mac={mac_path} linux={linux_path} win={win_path}"
+        )
+        cleaned = ft.sanitize_text(raw)
+        self.assertNotIn("tok_supersecret_999", cleaned)
+        self.assertNotIn(fake_sk, cleaned)
+        self.assertNotIn(fake_gh, cleaned)
+        self.assertNotIn(priv_ip, cleaned)
+        self.assertNotIn(pub_ip, cleaned)
+        self.assertNotIn("developer", cleaned)
+        self.assertNotIn("devuser", cleaned)
+        self.assertNotIn("devwin", cleaned)
+        self.assertIn("127.0.0.1", cleaned)
+        self.assertIn("0.0.0.0", cleaned)
+        self.assertIn("[REDACTED_IP]", cleaned)
+        self.assertIn("[REDACTED_USER]", cleaned)
+        self.assertIn("Bearer [REDACTED]", cleaned)
+
+    def test_sanitize_payload_recursive_nested_structures(self) -> None:
+        priv_ip = ".".join(["10", "0", "4", "25"])
+        payload = {
+            "api_key": "my_secret_val",
+            "nested": {
+                "authorization": "Bearer abcdefgh123456",
+                "items": [f"connect to {priv_ip}", ("ok", 42, None)],
+            },
+            "safe_num": 1280,
+        }
+        cleaned = ft.sanitize_payload(payload)
+        self.assertEqual(cleaned["api_key"], "[REDACTED]")
+        self.assertEqual(cleaned["nested"]["authorization"], "[REDACTED]")
+        self.assertIn("[REDACTED_IP]", cleaned["nested"]["items"][0])
+        self.assertEqual(cleaned["nested"]["items"][1], ["ok", 42, None])
+        self.assertEqual(cleaned["safe_num"], 1280)
+
+    def test_record_fault_sanitizes_repro_cmd_ocr_and_snapshot(self) -> None:
+        priv_ip = ".".join(["172", "16", "10", "8"])
+        fake_tok = "sk-" + "1234567890abcdef1234"
+        win_snap = "D:" + "\\" + "Users" + "\\" + "tester" + "\\snap.png"
+        rec = ft.record_fault(
+            script="e7_cli",
+            error_code="ADB_ERROR",
+            message=f"failed connecting to {priv_ip}",
+            ocr_snippet=f"token={fake_tok}",
+            repro_cmd=f"python e7_cli.py --serial {priv_ip}:5555 --token {fake_tok}",
+            snapshot_path=win_snap,
+            fault_dir=self.fault_dir,
+        )
+        dumped = json.dumps(rec, ensure_ascii=False)
+        self.assertNotIn(priv_ip, dumped)
+        self.assertNotIn(fake_tok, dumped)
+        self.assertNotIn("tester", dumped)
+        self.assertIn("[REDACTED_IP]", rec["repro_cmd"])
+        self.assertIn("[REDACTED_USER]", rec["snapshot_path"])
+
+    def test_summarize_faults_counts_top_recurring_and_markdown(self) -> None:
+        r1 = ft.record_fault("e7_recovery", "ERR_A", "故障A", severity="P1", fault_dir=self.fault_dir)
+        ft.record_fault("e7_recovery", "ERR_A", "故障A", severity="P1", fault_dir=self.fault_dir)
+        ft.record_fault("e7_recovery", "ERR_A", "故障A", severity="P1", fault_dir=self.fault_dir)
+        r2 = ft.record_fault("expedition_runner", "ERR_B", "故障B", severity="P0", fault_dir=self.fault_dir)
+        r3 = ft.record_fault("delegate_runner", "ERR_C", "故障C", severity="P2", fault_dir=self.fault_dir)
+        ft.resolve_fault(r3["fault_id"], note="已解决", commit="deadbee", status="FIXED", fault_dir=self.fault_dir)
+
+        summary = ft.summarize_faults(fault_dir=self.fault_dir)
+        self.assertEqual(summary["open_count"], 2)
+        self.assertEqual(summary["fixed_count"], 1)
+        self.assertEqual(summary["ignored_count"], 0)
+        self.assertEqual(summary["top_recurring"][0]["fault_id"], r1["fault_id"])
+        self.assertEqual(summary["top_recurring"][0]["count"], 3)
+        self.assertTrue(os.path.isfile(summary["md_path"]))
+
+        with open(summary["md_path"], "r", encoding="utf-8") as fh:
+            md_text = fh.read()
+        self.assertIn(r1["fault_id"], md_text)
+        self.assertIn(r2["fault_id"], md_text)
+        self.assertNotIn(r3["fault_id"], md_text)
+
+    def test_validation_errors_on_invalid_inputs(self) -> None:
+        with self.assertRaises(ValueError):
+            ft.record_fault("", "ERR", "msg", fault_dir=self.fault_dir)
+        with self.assertRaises(ValueError):
+            ft.record_fault("script", "", "msg", fault_dir=self.fault_dir)
+        with self.assertRaises(ValueError):
+            ft.record_fault("script", "ERR", "msg", severity="P9", fault_dir=self.fault_dir)
+        with self.assertRaises(FileNotFoundError):
+            ft.resolve_fault("FLT-000000000000", fault_dir=self.fault_dir)
+
+    def test_cli_register_subparser_list_show_resolve_export(self) -> None:
+        rec = ft.record_fault(
+            script="e7_recovery",
+            error_code="VERSION_ERR",
+            message="无法连接至版本服务器",
+            page_state="VERSION_SERVER_ERROR",
+            severity="P0",
+            fault_dir=self.fault_dir,
+        )
+        parent = argparse.ArgumentParser()
+        sub = parent.add_subparsers(dest="cmd", required=True)
+        ft.register_subparser(sub)
+
+        # 1) list --json-out
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = ft.run_cli(parent.parse_args(["faults", "list", "--fault-dir", self.fault_dir, "--json-out"]))
+        self.assertEqual(rc, 0)
+        listed = json.loads(buf.getvalue())
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["count"], 1)
+
+        # 2) show --json-out
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = ft.run_cli(parent.parse_args(["faults", "show", rec["fault_id"], "--fault-dir", self.fault_dir, "--json-out"]))
+        self.assertEqual(rc, 0)
+        shown = json.loads(buf.getvalue())
+        self.assertEqual(shown["fault"]["fingerprint"], rec["fingerprint"])
+
+        # 3) resolve --json-out
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = ft.run_cli(
+                parent.parse_args(
+                    [
+                        "faults",
+                        "resolve",
+                        rec["fault_id"],
+                        "--note",
+                        "已切换节点",
+                        "--commit",
+                        "112233a",
+                        "--fault-dir",
+                        self.fault_dir,
+                        "--json-out",
+                    ]
+                )
+            )
+        self.assertEqual(rc, 0)
+        resolved = json.loads(buf.getvalue())
+        self.assertEqual(resolved["fault"]["status"], "FIXED")
+
+        # 4) export --out --json-out
+        out_json = os.path.join(self._tmp.name, "exported_faults.json")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = ft.run_cli(
+                parent.parse_args(["faults", "export", "--out", out_json, "--fault-dir", self.fault_dir, "--json-out"])
+            )
+        self.assertEqual(rc, 0)
+        exported = json.loads(buf.getvalue())
+        self.assertEqual(exported["summary"]["fixed_count"], 1)
+        self.assertTrue(os.path.isfile(out_json))
+
+    def test_cli_main_standalone_and_missing_show_returns_nonzero(self) -> None:
+        ft.record_fault("e7_recovery", "NET_301", "code : 301", fault_dir=self.fault_dir)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = ft.main(["--json-out", "--fault-dir", self.fault_dir, "list"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["count"], 1)
+
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            rc_missing = ft.main(["show", "FLT-nonexistent00", "--fault-dir", self.fault_dir])
+        self.assertEqual(rc_missing, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
