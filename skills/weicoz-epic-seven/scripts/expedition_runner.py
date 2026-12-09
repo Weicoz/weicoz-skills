@@ -1595,7 +1595,11 @@ def classify_screen_pixels(
 
     if hp_green >= PIXEL_BATTLE_HP_GREEN_MIN_PX:
         state_hint = "BATTLE"
-    elif leaf_green >= PIXEL_LEAF_GREEN_HINT_MIN_PX and map_green < PIXEL_MAP_GREEN_MIN_PX:
+    elif (
+        leaf_green >= PIXEL_LEAF_GREEN_HINT_MIN_PX
+        and map_green < PIXEL_MAP_GREEN_MIN_PX
+        and slot_blue < PIXEL_PREP_SLOT_BLUE_MIN_PX
+    ):
         state_hint = "STAMINA_POPUP"
     elif map_green >= PIXEL_MAP_GREEN_MIN_PX:
         state_hint = "MAP"
@@ -2498,11 +2502,12 @@ class ExpeditionRunner:
         self.driver.keyevent_back(wait_s=eff_wait, label=label)
 
     def _refresh_frame_only(self) -> tuple[Any, dict[str, Any]]:
-        """零全屏 OCR 极速抓帧并计算 0.57ms 像素特征。"""
+        """零全屏 OCR 极速抓帧并计算 0.57ms 像素特征（同步清空陈旧 _last_boxes 防跨页/冷却串读）。"""
         assert self.driver is not None
         frame = self.driver.snap()
         px = classify_screen_pixels(frame, self.coords)
         self._last_frame = frame
+        self._last_boxes = []
         self._last_pixel_info = px
         return frame, px
 
@@ -2616,32 +2621,34 @@ class ExpeditionRunner:
     # ------------------------------------------------------------------
 
     def _is_on_map_page_fast(self) -> bool:
-        """优先凭 0.57ms 像素特征判定远征主地图，像素特征未命中时回退 OCR 判定。"""
-        if self._last_frame is not None:
-            px = classify_screen_pixels(self._last_frame, self.coords)
-            self._last_pixel_info = px
-            if (
-                px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
-                and px["active_tab"] is None
-                and px["leaf_green"] < PIXEL_LEAF_GREEN_HINT_MIN_PX
-                and px["slot_blue"] < PIXEL_PREP_SLOT_BLUE_MIN_PX
-                and px["hp_green"] < PIXEL_BATTLE_HP_GREEN_MIN_PX
-            ):
-                return True
-        return self._is_on_map_page()
-
-    def _is_on_recruit_page_fast(self) -> bool:
-        """优先凭 0.57ms 顶栏页签暖金像素判定招募列表页，像素未命中时回退 OCR 判定。"""
+        """优先凭 0.57ms 像素特征判定远征主地图（命中他页排他像素直接返回 False，绝不回退陈旧 OCR）。"""
         if self._last_frame is not None:
             px = classify_screen_pixels(self._last_frame, self.coords)
             self._last_pixel_info = px
             if (
                 px["active_tab"] is not None
-                and px["map_green"] < PIXEL_MAP_GREEN_MIN_PX
-                and px["leaf_green"] < PIXEL_LEAF_GREEN_HINT_MIN_PX
-                and px["slot_blue"] < PIXEL_PREP_SLOT_BLUE_MIN_PX
-                and px["hp_green"] < PIXEL_BATTLE_HP_GREEN_MIN_PX
+                or px["slot_blue"] >= PIXEL_PREP_SLOT_BLUE_MIN_PX
+                or px["hp_green"] >= PIXEL_BATTLE_HP_GREEN_MIN_PX
+                or px["leaf_green"] >= PIXEL_LEAF_GREEN_HINT_MIN_PX
             ):
+                return False
+            if px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX:
+                return True
+        return self._is_on_map_page()
+
+    def _is_on_recruit_page_fast(self) -> bool:
+        """优先凭 0.57ms 顶栏页签暖金像素判定招募列表页（命中他页排他像素直接返回 False）。"""
+        if self._last_frame is not None:
+            px = classify_screen_pixels(self._last_frame, self.coords)
+            self._last_pixel_info = px
+            if (
+                px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
+                or px["slot_blue"] >= PIXEL_PREP_SLOT_BLUE_MIN_PX
+                or px["hp_green"] >= PIXEL_BATTLE_HP_GREEN_MIN_PX
+                or px["leaf_green"] >= PIXEL_LEAF_GREEN_HINT_MIN_PX
+            ):
+                return False
+            if px["active_tab"] is not None:
                 return True
         return self._is_on_recruit_page()
 
@@ -3177,9 +3184,9 @@ class ExpeditionRunner:
         """点击重新整理 (1177,156) 前读取冷却区；极速轮转遇冷却 0 等待跳过，返回 False。"""
         assert self.driver is not None
         rc = self.coords["recruit"]
-        cd_raw = self.driver.ocr_line(tuple(rc["refresh_cooldown_roi"]), img=self._last_frame)
+        cd_raw = str(self.driver.ocr_line(tuple(rc["refresh_cooldown_roi"]), img=self._last_frame) or "").strip()
         cd_sec = parse_refresh_cooldown_seconds(cd_raw)
-        if cd_sec is None:
+        if cd_sec is None and ("重新整理" not in cd_raw):
             cd_sec = parse_refresh_cooldown_seconds(join_boxes_text(self._last_boxes))
         if cd_sec is not None and cd_sec > 0:
             if skip_on_cooldown:
@@ -3780,6 +3787,7 @@ class ExpeditionRunner:
             "last_hud_damage": None,
         }
         pixel_battle_seen = False
+        low_hp_streak = 0
         if self._last_frame is None and not self._last_boxes and self.driver is not None:
             self._refresh_frame_only()
 
@@ -3800,13 +3808,40 @@ class ExpeditionRunner:
 
             if px["available"] and px["hp_green"] >= PIXEL_BATTLE_HP_GREEN_MIN_PX:
                 pixel_battle_seen = True
+                low_hp_streak = 0
                 use_pixel_only_refresh = True
                 self._ensure_auto_battle_enabled_pixels(auto_state)
             elif pixel_battle_seen and px["available"] and px["hp_green"] < PIXEL_BATTLE_HP_GREEN_LOW_PX:
                 use_pixel_only_refresh = True
+                low_hp_streak += 1
                 fast_settle = self._detect_settlement_fast_micro_ocr()
-                if fast_settle is not None and fast_settle.get("settled"):
-                    return fast_settle
+                if fast_settle is not None:
+                    if fast_settle.get("settled"):
+                        return fast_settle
+                    if fast_settle.get("network_error"):
+                        self._emit(
+                            f"[expedition] 战斗监控微裁检测到网络断线/重连弹窗，已中止: {fast_settle['full_text']}"
+                        )
+                        raise ExpeditionSafetyError(
+                            "NETWORK_ERROR_POPUP",
+                            f"战斗监控检测到网络断线/重连弹窗，已 Fail-Closed 中止: {fast_settle['full_text']}",
+                            {"last_ocr": fast_settle["full_text"]},
+                        )
+                elif low_hp_streak >= 3:
+                    self._refresh_screen()
+                    fallback_settle = detect_settlement_state(self._last_boxes)
+                    if fallback_settle["settled"]:
+                        return fallback_settle
+                    if fallback_settle.get("network_error"):
+                        self._emit(
+                            f"[expedition] 战斗监控全屏兜底检测到网络断线/重连弹窗，已中止: {fallback_settle['full_text']}"
+                        )
+                        raise ExpeditionSafetyError(
+                            "NETWORK_ERROR_POPUP",
+                            f"战斗监控检测到网络断线/重连弹窗，已 Fail-Closed 中止: {fallback_settle['full_text']}",
+                            {"last_ocr": fallback_settle["full_text"]},
+                        )
+                    low_hp_streak = 0
             elif pixel_battle_seen and px["available"]:
                 use_pixel_only_refresh = True
             elif self._last_boxes:

@@ -2559,6 +2559,163 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
         out_cyc = json.loads(buf_cyc.getvalue())
         self.assertEqual(out_cyc["strategy"]["max_empty_cycles"], 4)
 
+    def test_pixel_fast_rotate_clears_stale_boxes_and_switches_bosses_with_zero_extra_ocr_boxes(self) -> None:
+        # 构造真实像素帧：主地图 map_green > 7000，招募抽屉 active_tab 暖金且 map_green == 0
+        # 初始扫图 1 次 ocr_boxes() 后，3 首领空列表轮转全流程 0 次额外 ocr_boxes()，
+        # 且每次切换首领真实执行 recruit_back_to_map，绝不被陈旧 _last_boxes 污染
+        frame_map = self._make_pixel_frame(map_green=True)
+        frame_priv = self._make_pixel_frame(active_tab="private", dark_rows=True)
+        frame_pub = self._make_pixel_frame(active_tab="public", dark_rows=True)
+
+        class PurePixelRotateDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__(
+                    recruit_script={
+                        "moroi": [{"private_p1": [], "public_p1": []}],
+                        "symaqus": [{"private_p1": [], "public_p1": []}],
+                        "gigantes": [{"private_p1": [], "public_p1": []}],
+                    }
+                )
+                self.ocr_box_calls = 0
+
+            def snap(self) -> Any:
+                if self.state == "map":
+                    return frame_map
+                if self.state == "recruit":
+                    return frame_priv if self.current_tab == "private" else frame_pub
+                return super().snap()
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                self.ocr_box_calls += 1
+                return super().ocr_boxes(img, crop)
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                if roi == tuple(er.EXP_PIXEL_ROIS["recruit_empty_roi"]):
+                    return "没有招募中的远征队"
+                if roi == tuple(er.EXP_RECRUIT_COORDS["refresh_cooldown_roi"]):
+                    return "重新整理"
+                return super().ocr_line(roi, img=img)
+
+        drv = PurePixelRotateDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            bosses="all",
+            fast_rotate=True,
+            max_runs=3,
+            max_refreshes=1,
+            max_empty_cycles=1,
+            refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["stop_reason"], "NO_CANDIDATES_ACROSS_ALL_BOSSES")
+        self.assertEqual(drv.ocr_box_calls, 1)
+
+        nav_labels = [
+            lbl
+            for _, lbl in drv.taps
+            if lbl.startswith("map_open_") or lbl == "recruit_back_to_map"
+        ]
+        self.assertEqual(
+            nav_labels,
+            [
+                "map_open_moroi",
+                "recruit_back_to_map",
+                "map_open_symaqus",
+                "recruit_back_to_map",
+                "map_open_gigantes",
+                "recruit_back_to_map",
+            ],
+        )
+
+        # 验证像素排他与 _refresh_frame_only() 清空陈旧 _last_boxes + 显式「重新整理」不被陈旧冷却误拦
+        runner._last_frame = frame_priv
+        runner._last_boxes = [_box("我的通缉传单", 1115, 665), _box("剩余时间：9秒", 1177, 156)]
+        self.assertFalse(runner._is_on_map_page_fast())
+        self.assertTrue(runner._is_on_recruit_page_fast())
+        self.assertTrue(
+            runner._tap_recruit_refresh_respecting_cooldown("test_explicit_ready_refresh", skip_on_cooldown=True)
+        )
+        runner._last_frame = frame_map
+        runner._last_boxes = [_box("非公开招募", 712, 102)]
+        self.assertTrue(runner._is_on_map_page_fast())
+        self.assertFalse(runner._is_on_recruit_page_fast())
+        runner._refresh_frame_only()
+        self.assertEqual(runner._last_boxes, [])
+
+    def test_battle_pixel_monitor_low_hp_streak_3_triggers_fullscreen_ocr_fallback(self) -> None:
+        # 子例 A：战斗中 hp_green 连续 3 轮归零且微裁 ROI 未命中 -> 第 3 轮自动触发全屏 ocr_boxes() 兜底识别非标结算
+        f_battle = self._make_pixel_frame(hp_green=True)
+        _paint_rect(f_battle, (1108, 22, 1144, 50), (235, 235, 235))
+        f_battle_spin = self._make_pixel_frame(hp_green=True)
+        _paint_rect(f_battle_spin, (1108, 22, 1144, 50), (140, 140, 140))
+        f_low = self._make_pixel_frame(bg=(25, 25, 30), hp_green=False)
+
+        class NonStandardSettleFallbackDriver(FakeExpeditionSimulator):
+            def __init__(self, fallback_boxes: list[dict[str, Any]]) -> None:
+                super().__init__()
+                self.frames = [f_battle, f_battle_spin, f_low, f_low, f_low, f_low]
+                self.snap_idx = 0
+                self.ocr_box_calls = 0
+                self.fallback_boxes = fallback_boxes
+
+            def snap(self) -> Any:
+                idx = min(self.snap_idx, len(self.frames) - 1)
+                self.snap_idx += 1
+                return self.frames[idx]
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                self.ocr_box_calls += 1
+                return list(self.fallback_boxes)
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = (roi, img)
+                return ""
+
+        drv_settle = NonStandardSettleFallbackDriver(
+            [_box("战斗结束", 640, 260), _box("点击画面继续", 640, 520)]
+        )
+        runner_settle = er.ExpeditionRunner(
+            drv_settle,
+            dry_run=False,
+            battle_poll_interval_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        settle = runner_settle._monitor_battle_until_settled()
+        self.assertTrue(settle["settled"])
+        self.assertEqual(drv_settle.ocr_box_calls, 1)
+
+        # 子例 B：hp_green 连续 3 轮归零且微裁未命中，全屏兜底检出断线弹窗 -> 立即 Fail-Closed 抛出 NETWORK_ERROR_POPUP
+        drv_net = NonStandardSettleFallbackDriver(
+            [_box("网络连接不稳定", 640, 320), _box("重新连接", 640, 460)]
+        )
+        runner_net = er.ExpeditionRunner(
+            drv_net,
+            dry_run=False,
+            battle_poll_interval_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+            runner_net._monitor_battle_until_settled()
+        self.assertEqual(ctx.exception.code, "NETWORK_ERROR_POPUP")
+        self.assertEqual(drv_net.ocr_box_calls, 1)
+
+    def test_classify_screen_pixels_prep_earth_hero_green_not_misclassified_as_stamina(self) -> None:
+        # 准备页有亮蓝队槽且木属性英雄绿衣重叠 (395,325,465,405) -> 仍须判定为 PREP 而非 STAMINA_POPUP
+        f_prep_earth = self._make_pixel_frame(slot_blue_id=3, leaf_green=True)
+        px = er.classify_screen_pixels(f_prep_earth)
+        self.assertGreater(px["slot_blue"], 1000)
+        self.assertGreater(px["leaf_green"], 800)
+        self.assertEqual(px["state_hint"], "PREP")
+
 
 if __name__ == "__main__":
     unittest.main()
