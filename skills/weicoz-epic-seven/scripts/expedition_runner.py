@@ -194,6 +194,7 @@ EXP_MAP_COORDS: dict[str, Any] = {
     "boss_guide_btn": (1115, 595),
     "back_btn": (48, 34),
     "claim_confirm_btn": (640, 560),
+    "claim_close_btn": (640, 690),
     "claim_modal_btn_roi": (360, 470, 920, 625),
 }
 
@@ -676,7 +677,7 @@ def verify_expedition_coordinate_invariants(
             errors.append(f"map.slots.{slot_name}.name_roi 越界: {slot.get('name_roi')}")
         if not _is_valid_roi(slot.get("count_roi")):
             errors.append(f"map.slots.{slot_name}.count_roi 越界: {slot.get('count_roi')}")
-    for key in ("claim_all_btn", "my_posters_btn", "boss_guide_btn", "back_btn", "claim_confirm_btn"):
+    for key in ("claim_all_btn", "my_posters_btn", "boss_guide_btn", "back_btn", "claim_confirm_btn", "claim_close_btn"):
         if not _is_valid_point(map_c.get(key)):
             errors.append(f"map.{key} 越界: {map_c.get(key)}")
     if not _is_valid_roi(map_c.get("claim_modal_btn_roi")):
@@ -2948,17 +2949,26 @@ class ExpeditionRunner:
             max_y=sc_roi[3],
             exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
         )
-        if confirm_box is not None:
+        if confirm_box is None:
+            # 灰态扫荡点击无效且未进结算页：严禁假报 SWEEP_DONE，返回 None 无缝回退正常准备战斗
+            if not detect_settlement_state(self._last_boxes)["settled"]:
+                self._emit(
+                    f"[expedition] {boss_info['boss_zh']} 扫荡未弹出确认框（疑似灰态/未达门槛），回退正常进战"
+                )
+                return None
+        else:
             self._safe_tap((int(confirm_box["cx"]), int(confirm_box["cy"])), "room_sweep_confirm")
-            self._wait_until(
+            arrived = self._wait_until(
                 lambda: (
                     detect_settlement_state(self._last_boxes)["settled"]
-                    or self._is_on_recruit_page()
-                    or self._is_on_map_page()
+                    or not self._is_on_room_page()
                 ),
                 timeout_s=max(5.0, self.transition_timeout_s),
                 max_polls=16,
             )
+            if not arrived and self._is_on_room_page():
+                self._emit(f"[expedition] {boss_info['boss_zh']} 扫荡确认后仍停留在房间页，回退正常进战")
+                return None
 
         settle_info = detect_settlement_state(self._last_boxes)
         if settle_info["settled"] or self._is_on_room_page():
@@ -3232,7 +3242,7 @@ class ExpeditionRunner:
         )
 
     def claim_all_results_on_map(self) -> bool:
-        """在远征主地图点击「查看全部结果 (865, 665)」领奖（限定弹窗按钮 ROI，不被半透明底层地图提前打断）。"""
+        """在远征主地图点击「查看全部结果 (861, 665)」领奖（支持「×点击关闭」提示与半透明底层地图隔离）。"""
         if not self._is_on_map_page():
             self._refresh_screen()
         if not self._is_on_map_page():
@@ -3243,6 +3253,13 @@ class ExpeditionRunner:
         self.runs_since_claim = 0
 
         btn_roi = tuple(self.coords["map"]["claim_modal_btn_roi"])
+        close_fallback_xy = tuple(self.coords["map"]["claim_close_btn"])
+
+        def _is_claim_modal_closed() -> bool:
+            has_close_hint = find_box_by_keywords(self._last_boxes, ("点击关闭",), min_y=620, max_y=720) is not None
+            has_top_title = find_box_by_keywords(self._last_boxes, ("查看全部结果",), min_y=0, max_y=220) is not None
+            return (not has_close_hint) and (not has_top_title) and self._is_on_map_page()
+
         for step in range(4):
             _, boxes = self._refresh_screen()
             modal_btn = find_box_by_keywords(
@@ -3254,10 +3271,34 @@ class ExpeditionRunner:
                 max_y=btn_roi[3],
                 exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
             )
+            close_hint_box = find_box_by_keywords(
+                boxes,
+                ("点击关闭",),
+                min_y=620,
+                max_y=720,
+                exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
+            )
+            top_title_box = find_box_by_keywords(boxes, ("查看全部结果",), min_y=0, max_y=220)
             full_text = join_boxes_text(boxes)
-            modal_visible = modal_btn is not None or any(k in full_text for k in CLAIM_MODAL_KEYWORDS)
+            modal_visible = (
+                modal_btn is not None
+                or close_hint_box is not None
+                or top_title_box is not None
+                or any(k in full_text for k in CLAIM_MODAL_KEYWORDS)
+            )
             if modal_btn is not None:
                 self._safe_tap((int(modal_btn["cx"]), int(modal_btn["cy"])), f"claim_all_step_{step + 1}")
+            elif close_hint_box is not None:
+                self._safe_tap(
+                    (int(close_hint_box["cx"]), int(close_hint_box["cy"])),
+                    f"claim_all_click_close_{step + 1}",
+                )
+                if self._wait_until(_is_claim_modal_closed, max_polls=4):
+                    break
+            elif top_title_box is not None:
+                self._safe_tap(close_fallback_xy, f"claim_all_close_fallback_{step + 1}")
+                if self._wait_until(_is_claim_modal_closed, max_polls=4):
+                    break
             elif modal_visible or not self._is_on_map_page():
                 self._safe_tap(tuple(self.coords["map"]["claim_confirm_btn"]), f"claim_all_fallback_{step + 1}")
             else:

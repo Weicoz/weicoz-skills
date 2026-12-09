@@ -1877,6 +1877,76 @@ class TestExpeditionFlowRecoveryBattleAndAudit(unittest.TestCase):
         r_grow._monitor_battle_until_settled()
         self.assertEqual([t for t in drv_grow.taps if t[1] == "battle_enable_auto"], [])
 
+    def test_grey_sweep_button_no_confirm_falls_back_to_real_battle(self) -> None:
+        # 灰态扫荡点击无确认弹窗仍停房间页：严禁假报 SWEEP_DONE，主流程自动回退走准备战斗进战
+        class GreySweepDriver(FakeExpeditionSimulator):
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                if self.state == "room" and _near(xy, er.EXP_ROOM_COORDS["sweep_btn"]):
+                    self.taps.append(((int(xy[0]), int(xy[1])), label))
+                    return  # 灰态按钮点击无效，仍停留在 room
+                super().tap(xy, wait_s=wait_s, label=label)
+
+        sim = GreySweepDriver(
+            recruit_script={
+                "gigantes": [{"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []}]
+            },
+            room_sweep_ready=True,
+        )
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            bosses="gigantes",
+            max_runs=1,
+            allow_sweep=True,
+            refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["runs_completed"], 1)
+        self.assertFalse(res["runs"][0]["sweep_used"])
+        self.assertEqual(res["runs"][0]["outcome"], "VICTORY")
+        labels = [lbl for _, lbl in sim.taps]
+        self.assertIn("room_sweep_gigantes", labels)
+        self.assertIn("room_prep_battle_gigantes", labels)
+        self.assertIn("prep_start_battle_gigantes", labels)
+
+    def test_claim_all_modal_click_to_close_hint_and_top_title(self) -> None:
+        # 实机 Wave 1 汇总弹窗仅底部显示 (603,694): ×点击关闭 + 顶标题 查看全部结果，无全部领取/确认按钮
+        class ClickCloseClaimDriver(FakeExpeditionSimulator):
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                if self.state == "claim_modal" and _near(xy, (603, 694), tol=50):
+                    self.taps.append(((int(xy[0]), int(xy[1])), label))
+                    self.state = "map"
+                    return
+                super().tap(xy, wait_s=wait_s, label=label)
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                if self.state == "claim_modal":
+                    return [
+                        _box("查看全部结果", 640, 145),
+                        _box("×点击关闭", 603, 694),
+                        _box("我的通缉传单", 1115, 665),
+                    ]
+                return super().ocr_boxes(img, crop)
+
+        drv = ClickCloseClaimDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        ok = runner.claim_all_results_on_map()
+        self.assertTrue(ok)
+        self.assertEqual(drv.state, "map")
+        close_taps = [pt for pt, lbl in drv.taps if lbl.startswith("claim_all_click_close")]
+        self.assertEqual(close_taps, [(603, 694)])
+
     def test_code_quality_hygiene_and_no_dead_constants(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
         private_ip_re = re.compile(r"\b(?:10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|43\.\d+\.\d+\.\d+)\b")
