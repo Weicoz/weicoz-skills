@@ -734,6 +734,78 @@ class TestE7Recovery(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertTrue(os.path.isfile(explicit_audit))
 
+    def test_p1_real_lobby_with_shop_and_summon_nav_classified_as_lobby(self) -> None:
+        real_lobby = [
+            _box("秘密商店", 55, 220),
+            _box("圣域", 380, 120),
+            _box("商店", 1120, 640),
+            _box("召唤", 1210, 640),
+            _box("战斗", 1210, 324),
+        ]
+        # 1) 真实大厅含常驻「商店」「召唤」必须准确识别为 LOBBY，不得误判为 LOGIN_POPUP
+        cls = rec.classify_recovery_screen(real_lobby)
+        self.assertEqual(cls["state"], "LOBBY")
+
+        # 2) check_tap_safety 对「商店」「召唤」坐标仍保持永久硬禁点击
+        ok_shop, hits_shop = rec.check_tap_safety(real_lobby, (1120, 640), label="nav", current_state="LOBBY")
+        self.assertFalse(ok_shop)
+        self.assertIn("商店", hits_shop)
+        ok_summon, hits_summon = rec.check_tap_safety(real_lobby, (1210, 640), label="nav", current_state="LOBBY")
+        self.assertFalse(ok_summon)
+        self.assertIn("召唤", hits_summon)
+
+        # 3) 状态机在真实大厅导航到 battle 时直接点击「战斗」，0 次返回键
+        drv = FakeRecoveryDriver(
+            [
+                real_lobby,
+                [_box("一般", 126, 120), _box("赛季", 308, 120), _box("讨伐", 400, 320)],
+            ]
+        )
+        res = self._make_runner(drv).recover(target="battle")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["final_state"], "BATTLE_MENU")
+        self.assertEqual(drv.backs, [])
+        self.assertEqual(drv.taps, [((1210, 324), "lobby_to_battle")])
+
+        # 4) 半透明大厅叠加「成长礼包」或「￥68」仍必须强制判为 LOGIN_POPUP + forbidden_popup=True
+        for promo_text in ("成长礼包", "￥68"):
+            cls_promo = rec.classify_recovery_screen(real_lobby + [_box(promo_text, 640, 420)])
+            self.assertEqual(cls_promo["state"], "LOGIN_POPUP", f"promo={promo_text}")
+            self.assertTrue(cls_promo["forbidden_popup"], f"promo={promo_text}")
+
+    def test_p1_guild_lobby_with_member_shop_classified_as_guild_lobby(self) -> None:
+        guild_lobby = [
+            _box("骑士团", 160, 40),
+            _box("成员商店", 960, 560),
+            _box("骑士团团战", 910, 350),
+        ]
+        # 1) 骑士团大厅含常驻「成员商店」必须准确识别为 GUILD_LOBBY
+        cls = rec.classify_recovery_screen(guild_lobby)
+        self.assertEqual(cls["state"], "GUILD_LOBBY")
+
+        # 2) check_tap_safety 对「成员商店」仍保持永久硬禁点击
+        ok_member_shop, hits = rec.check_tap_safety(guild_lobby, (960, 560), label="btn", current_state="GUILD_LOBBY")
+        self.assertFalse(ok_member_shop)
+        self.assertIn("商店", hits)
+
+        # 3) 状态机目标 guild_war 直接点击「骑士团团战」，0 次返回键
+        drv = FakeRecoveryDriver(
+            [
+                guild_lobby,
+                [_box("敌方骑士团", 640, 80), _box("要塞", 400, 320), _box("战争准备", 1100, 640)],
+            ]
+        )
+        res = self._make_runner(drv).recover(target="guild_war")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["final_state"], "GUILD_WAR")
+        self.assertEqual(drv.backs, [])
+        self.assertEqual(drv.taps, [((910, 350), "guild_to_war")])
+
+        # 4) 骑士团大厅叠加「成长礼包」/「￥68」仍判 LOGIN_POPUP + forbidden_popup=True
+        cls_promo = rec.classify_recovery_screen(guild_lobby + [_box("成长礼包", 640, 360), _box("￥68", 640, 460)])
+        self.assertEqual(cls_promo["state"], "LOGIN_POPUP")
+        self.assertTrue(cls_promo["forbidden_popup"])
+
 
 if __name__ == "__main__":
     unittest.main()

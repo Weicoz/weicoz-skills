@@ -48,19 +48,13 @@ _CURRENCY_PRICE_RE = re.compile(
     r"\d+(?:[.,]\d+)?\s*(?:元|cny|usd|krw)\b)"
 )
 
-# 永久硬禁消费/商店/抽卡/购买关键词（绝不允许任何恢复动作误点消费入口）
-SKYSTONE_FORBIDDEN_KEYWORDS: tuple[str, ...] = (
-    "商店",
-    "商城",
+# 强促销/购买弹窗关键词（无条件压过大厅与骑士团大厅锚点，强制拦截为消费弹窗）
+STRONG_COMMERCE_POPUP_KEYWORDS: tuple[str, ...] = (
     "礼包",
     "组合包",
-    "天空石",
-    "召唤",
-    "充值",
     "购买",
     "立即购买",
-    "立即前往",
-    "前往商店",
+    "充值",
     "特惠",
     "限时特惠",
     "限时礼包",
@@ -71,16 +65,32 @@ SKYSTONE_FORBIDDEN_KEYWORDS: tuple[str, ...] = (
     "花费",
     "消耗天空石",
     "使用天空石",
-    "shop",
-    "store",
+    "立即前往",
+    "前往商店",
     "pack",
     "package",
-    "skystone",
-    "summon",
-    "purchase",
     "buy",
+    "purchase",
     "topup",
     "recharge",
+)
+
+# 大厅/骑士团等界面常驻导航消费入口词（不单独在大厅/骑士团大厅触发弹窗，但 check_tap_safety 仍永久硬禁点击）
+NAV_COMMERCE_KEYWORDS: tuple[str, ...] = (
+    "商店",
+    "商城",
+    "天空石",
+    "召唤",
+    "shop",
+    "store",
+    "skystone",
+    "summon",
+)
+
+# 永久硬禁消费/商店/抽卡/购买关键词全集（绝不允许任何恢复动作误点消费入口）
+SKYSTONE_FORBIDDEN_KEYWORDS: tuple[str, ...] = (
+    *STRONG_COMMERCE_POPUP_KEYWORDS,
+    *NAV_COMMERCE_KEYWORDS,
 )
 
 # 允许在登录公告/签到/礼包弹窗上点击的安全关闭按钮词（移除「不再显示」复选框防反复勾选，必须通过禁词校验）
@@ -424,8 +434,22 @@ def _normalize_boxes(boxes: Sequence[Any] | None) -> list[dict[str, Any]]:
     return norm
 
 
+def find_strong_commerce_keywords(text: str) -> list[str]:
+    """检测文本是否命中强促销/购买弹窗词或货币价签（无条件压过大厅与骑士团大厅锚点）。"""
+    raw = str(text or "")
+    compact = re.sub(r"\s+", "", raw).lower()
+    hits: list[str] = []
+    for kw in STRONG_COMMERCE_POPUP_KEYWORDS:
+        kw_low = kw.lower()
+        if kw_low in compact and kw not in hits:
+            hits.append(kw)
+    if _CURRENCY_PRICE_RE.search(raw) and "CURRENCY_PRICE" not in hits:
+        hits.append("CURRENCY_PRICE")
+    return hits
+
+
 def find_forbidden_keywords(text: str, *, allow_lobby_secret_shop_anchor: bool = False) -> list[str]:
-    """检测文本是否命中永久硬禁消费关键词（商店/礼包/组合包/天空石/召唤/充值/购买/货币价签）。"""
+    """检测文本是否命中永久硬禁消费关键词（含强促销词、常驻导航商店/召唤词及货币价签）。"""
     raw = str(text or "")
     if allow_lobby_secret_shop_anchor:
         raw = raw.replace("秘密商店", "")
@@ -592,29 +616,34 @@ def classify_recovery_screen(
         )
         return base
 
-    # 预先评估大厅锚点与弹窗/消费信号（消费与强弹窗判定严格高于 TITLE_SCREEN，防止含 tap 的促销页绕过禁买）
+    # 预先评估大厅/骑士团大厅锚点与弹窗/消费信号（强促销与强弹窗判定严格高于 TITLE_SCREEN）
     lobby_hits = [kw for kw in LOBBY_KEYWORDS if kw in joined]
     is_lobby_anchored = len(lobby_hits) >= 2 or any(kw in joined for kw in ("圣域", "光辉里程碑"))
+    guild_lobby_hits = [kw for kw in GUILD_LOBBY_KEYWORDS if kw in joined]
+    is_guild_anchored = bool(guild_lobby_hits)
 
     strong_popup_hits = [kw for kw in STRONG_POPUP_KEYWORDS if kw in joined]
     soft_popup_hits = [kw for kw in SOFT_POPUP_KEYWORDS if kw in joined]
+    strong_commerce_hits = find_strong_commerce_keywords(joined)
     commerce_hits = find_forbidden_keywords(joined, allow_lobby_secret_shop_anchor=True)
 
-    # 4. LOGIN_POPUP（优先于 TITLE_SCREEN：强弹窗/消费礼包弹窗/半透明覆盖大厅的促销弹窗均先拦截）
-    # 既然 allow_lobby_secret_shop_anchor=True 已剥离大厅「秘密商店」，任何 commerce_hits 必须直接触发弹窗拦截
+    # 4. LOGIN_POPUP（优先于 TITLE_SCREEN）：
+    # - 强促销/购买词（含价格正则）与强弹窗词无条件压过大厅与骑士团大厅锚点触发 LOGIN_POPUP；
+    # - 常驻导航词（如大厅「商店」「召唤」、骑士团「成员商店」）在已锚定大厅/骑士团大厅时不触发弹窗。
     is_popup = (
-        bool(commerce_hits)
+        bool(strong_commerce_hits)
         or bool(strong_popup_hits)
-        or (bool(soft_popup_hits) and not is_lobby_anchored)
+        or (bool(soft_popup_hits) and not is_lobby_anchored and not is_guild_anchored)
+        or (bool(commerce_hits) and not is_lobby_anchored and not is_guild_anchored)
     )
     if is_popup:
-        forbidden_popup = bool(commerce_hits)
+        forbidden_popup = bool(strong_commerce_hits or commerce_hits)
         close_box = _find_safe_box(norm, SAFE_POPUP_CLOSE_KEYWORDS, reject_forbidden=True)
         # 仅当非消费/非礼包弹窗时才允许点「确认/领取」；消费弹窗严禁点确认/购买，只能点明确关闭或 keyevent_back
         if close_box is None and not forbidden_popup:
             close_box = _find_safe_box(norm, SAFE_NON_COMMERCE_ACK_KEYWORDS, reject_forbidden=True)
         close_xy = _box_xy(close_box) if close_box else None
-        matched = list(dict.fromkeys(strong_popup_hits + soft_popup_hits + commerce_hits))
+        matched = list(dict.fromkeys(strong_popup_hits + soft_popup_hits + strong_commerce_hits + commerce_hits))
         base.update(
             {
                 "state": "LOGIN_POPUP",
