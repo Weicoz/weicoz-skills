@@ -51,6 +51,22 @@ MAX_BUCKET_WALK_STEPS: int = 24
 HERO_WHEEL_STEP_NEXT_XY: tuple[int, int] = (1100, 335)
 MAX_GRID_PAGES: int = 3
 MAX_GRID_CELLS: int = 30
+# 副属性筛选耗时代价校准模型（实机遥测：扫 1 格 ~2.0s，选 1 项副属性 ~1.4s，翻页 +2.5s/页）
+SUBSTAT_FILTER_STEP_COST_S: float = 1.4
+TILE_SCAN_COST_S: float = 2.0
+GRID_PAGE_TILES: int = 12
+EXTRA_PAGE_PENALTY_S: float = 2.5
+# 防游戏卡顿轮询与视觉变化确认阈值
+PAGE_POLL_INTERVAL_S: float = 0.20
+TILE_TAP_MAX_RETRIES: int = 2
+CARD_DIFF_PIXEL_DELTA: int = 18
+CARD_DIFF_MIN_PIXELS: int = 35
+SET_POPUP_DIFF_MIN_MAD: float = 8.0
+GRID_READY_MIN_MEAN: float = 22.0
+GRID_READY_MIN_STD: float = 12.0
+CHANGE_GEAR_ACTIVE_MIN_PIXELS: int = 350
+SET_POPUP_DARK_MAX_BLUE: float = 35.0
+SET_POPUP_DARK_MAX_LUMA: float = 35.0
 RIGHT_SIDE_SLOTS: frozenset[str] = frozenset({"Necklace", "Ring", "Boots"})
 HERO_LIST_SLOT_YS: tuple[int, ...] = (145, 204, 263, 325, 387, 447, 507, 567)
 HERO_LIST_PROBE_YS: tuple[int, ...] = (263, 325, 387, 447, 507, 567, 145, 204)
@@ -181,6 +197,11 @@ EQUIP_COORDS: dict[str, Any] = {
     "set_popup_close_safe": (450, 100),
     "filter_popup_close_safe": (450, 100),
     "stat_popup_check_roi": (620, 248, 1160, 290),
+    "set_popup_roi": (140, 150, 580, 360),
+    "set_popup_black_patch": (360, 200, 460, 400),
+    "set_popup_atk_roi": (175, 196, 330, 238),
+    "set_popup_spd_roi": (470, 250, 625, 294),
+    "grid_ready_roi": (735, 260, 1235, 625),
     "grid_xs": (780, 882, 984, 1086, 1188),
     "grid_ys": (310, 445, 580),
     "grid_swipe_down": (984, 570, 984, 290, 300),
@@ -188,6 +209,7 @@ EQUIP_COORDS: dict[str, Any] = {
     "substat_rescan_roi": (220, 295, 360, 445),
     "reset_btn": (415, 670),
     "change_gear_btn": (1136, 670),
+    "change_gear_btn_roi": (1070, 654, 1202, 686),
     "confirm_btn_roi": (670, 500, 870, 560),
     "cancel_btn": (532, 528),
     "confirm_btn": (769, 529),
@@ -614,15 +636,20 @@ def best_minimal_subs(
     | Iterable[dict[str, Any]]
     | None = None,
 ) -> list[str]:
-    """按全账非保管箱装备反算最小副属性过滤子集（1..4 项，约 89% 槽位仅需 1 项 sub1 即落第 1 行）。"""
+    """按全账非保管箱装备与实测耗时代价模型反算最优最小副属性过滤子集（1..4 项）。"""
     valid_subs = [
         s for s in (item.get("substats") or ())
         if isinstance(s, dict) and str(s.get("type") or "").strip()
     ]
-    types = [str(s["type"]).strip() for s in valid_subs]
+    types: list[str] = []
+    val_map: dict[str, float] = {}
+    for s in valid_subs:
+        st = str(s["type"]).strip()
+        if st not in val_map:
+            types.append(st)
+            val_map[st] = _safe_num(s.get("value"))
     if not types:
         return []
-    val_map = {str(s["type"]).strip(): _safe_num(s.get("value")) for s in valid_subs}
     my_id = str(item.get("ingameId") or item.get("id") or "")
     gear = str(item.get("gear") or item.get("slot") or "").strip()
     set_name = str(item.get("set") or "").strip()
@@ -648,9 +675,16 @@ def best_minimal_subs(
                         continue
                     if req.issubset(osubs.keys()) and osubs.get(s1, float("-inf")) >= v1:
                         better_or_tie += 1
-                pen = 0.0 if better_or_tie <= 4 else (better_or_tie * 2.0)
-                cost = 1.6 * k + 0.35 * (better_or_tie + 1) + pen
-                ordered = [s1] + [x for x in comb if x != s1]
+                extra_pages = better_or_tie // GRID_PAGE_TILES
+                page_pen = extra_pages * EXTRA_PAGE_PENALTY_S
+                cost = round(
+                    SUBSTAT_FILTER_STEP_COST_S * k
+                    + TILE_SCAN_COST_S * (better_or_tie + 1)
+                    + page_pen,
+                    6,
+                )
+                sorted_rest = sorted(x for x in comb if x != s1)
+                ordered = [s1] + sorted_rest
                 cand = (cost, better_or_tie, k, ordered)
                 if best is None or cand < best:
                     best = cand
@@ -1187,6 +1221,201 @@ def verify_gear_card(
 has_gold_coin_pixels = fd.has_gold_coin_pixels
 
 
+def is_equip_grid_populated(
+    crop: Any,
+    *,
+    min_mean: float = GRID_READY_MIN_MEAN,
+    min_std: float = GRID_READY_MIN_STD,
+) -> bool:
+    """检测管理装备右侧网格区是否已退出加载暗屏/纯色空白态（兼容 ndarray 与纯 Python 列表）。"""
+    if crop is None:
+        return False
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.size == 0:
+            return False
+        sample = crop[::4, ::4]
+        if sample.size == 0:
+            return False
+        if sample.ndim == 3:
+            luma = sample.mean(axis=2, dtype=np.float32)
+        else:
+            luma = sample.astype(np.float32)
+        return bool(float(luma.mean()) >= min_mean and float(luma.std()) >= min_std)
+    vals: list[float] = []
+    for r_idx in range(0, len(crop), 4):
+        row = crop[r_idx]
+        for c_idx in range(0, len(row), 4):
+            px = row[c_idx]
+            if isinstance(px, (tuple, list)):
+                vals.append(sum(float(ch) for ch in px[:3]) / max(1, len(px[:3])))
+            else:
+                vals.append(float(px))
+    if not vals:
+        return False
+    mean_v = sum(vals) / len(vals)
+    var_v = sum((v - mean_v) ** 2 for v in vals) / len(vals)
+    return mean_v >= min_mean and (var_v ** 0.5) >= min_std
+
+
+def is_set_popup_dark_backdrop(
+    crop: Any,
+    *,
+    max_blue: float = SET_POPUP_DARK_MAX_BLUE,
+    max_luma: float = SET_POPUP_DARK_MAX_LUMA,
+) -> bool:
+    """0ms 纯像素预筛套装弹窗黑底（闭态深海蓝 B≈74 直接返回 False，免除 OCR 开销）。"""
+    if crop is None:
+        return True
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.size == 0:
+            return True
+        sample = crop[::4, ::4]
+        if sample.size == 0:
+            return True
+        if sample.ndim == 3 and sample.shape[2] >= 3:
+            b_mean = float(sample[:, :, 0].mean(dtype=np.float32))
+            luma_mean = float(sample[:, :, :3].mean(dtype=np.float32))
+            return b_mean < max_blue and luma_mean < max_luma
+        luma_mean = float(sample.mean(dtype=np.float32))
+        return luma_mean < max_luma
+    blues: list[float] = []
+    lumas: list[float] = []
+    for r_idx in range(0, len(crop), 4):
+        row = crop[r_idx]
+        for c_idx in range(0, len(row), 4):
+            px = row[c_idx]
+            if isinstance(px, (tuple, list)) and len(px) >= 3:
+                blues.append(float(px[0]))
+                lumas.append((float(px[0]) + float(px[1]) + float(px[2])) / 3.0)
+            else:
+                lumas.append(float(px))
+    if not lumas:
+        return True
+    luma_mean = sum(lumas) / len(lumas)
+    if blues:
+        blue_mean = sum(blues) / len(blues)
+        return blue_mean < max_blue and luma_mean < max_luma
+    return luma_mean < max_luma
+
+
+def has_active_button_pixels(
+    crop: Any,
+    *,
+    min_pixels: int = CHANGE_GEAR_ACTIVE_MIN_PIXELS,
+) -> bool:
+    """检测「更换装备」按钮区是否仍为高亮彩色激活态（灰态/不可用时饱和像素近零）。"""
+    if crop is None:
+        return False
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.ndim < 3 or crop.size == 0:
+            return False
+        max_ch = crop[:, :, :3].max(axis=2)
+        min_ch = crop[:, :, :3].min(axis=2)
+        active_px = int(((max_ch - min_ch > 40) & (max_ch > 100)).sum())
+        return active_px >= min_pixels
+    active_px = 0
+    for row in crop:
+        for px in row:
+            if not isinstance(px, (tuple, list)) or len(px) < 3:
+                continue
+            hi = max(px[0], px[1], px[2])
+            lo = min(px[0], px[1], px[2])
+            if (hi - lo) > 40 and hi > 100:
+                active_px += 1
+                if active_px >= min_pixels:
+                    return True
+    return False
+
+
+def extract_roi_signature(
+    img: Any,
+    roi: tuple[int, int, int, int],
+    *,
+    stride: int = 2,
+) -> Any:
+    """提取指定 ROI 的轻量降采样副本，用于点击前后像素变化对比（防卡顿吞点击）。"""
+    if img is None:
+        return None
+    x1, y1, x2, y2 = roi
+    step = max(1, int(stride))
+    if np is not None and isinstance(img, np.ndarray):
+        if img.size == 0:
+            return None
+        h, w = int(img.shape[0]), int(img.shape[1])
+        cy1, cy2 = max(0, min(h, y1)), max(0, min(h, y2))
+        cx1, cx2 = max(0, min(w, x1)), max(0, min(w, x2))
+        if cy2 <= cy1 or cx2 <= cx1:
+            return None
+        return img[cy1:cy2:step, cx1:cx2:step].copy()
+    h = len(img)
+    w = len(img[0]) if h else 0
+    cy1, cy2 = max(0, min(h, y1)), max(0, min(h, y2))
+    cx1, cx2 = max(0, min(w, x1)), max(0, min(w, x2))
+    if cy2 <= cy1 or cx2 <= cx1:
+        return None
+    return [list(img[y][cx1:cx2:step]) for y in range(cy1, cy2, step)]
+
+
+def compute_roi_diff(
+    sig_a: Any,
+    sig_b: Any,
+    *,
+    pixel_delta: int = CARD_DIFF_PIXEL_DELTA,
+) -> tuple[float, int]:
+    """计算两帧 ROI 降采样副本的 (平均绝对差 MAD, 超阈值变化像素数)。"""
+    if sig_a is None or sig_b is None:
+        return 255.0, 10**9
+    if np is not None and isinstance(sig_a, np.ndarray) and isinstance(sig_b, np.ndarray):
+        if sig_a.shape != sig_b.shape or sig_a.size == 0:
+            return 255.0, 10**9
+        diff = np.abs(sig_a.astype(np.int16) - sig_b.astype(np.int16))
+        px_max = diff.max(axis=2) if diff.ndim == 3 else diff
+        return float(diff.mean()), int((px_max > pixel_delta).sum())
+    if not isinstance(sig_a, list) or not isinstance(sig_b, list) or len(sig_a) != len(sig_b):
+        return 255.0, 10**9
+    total_abs = 0.0
+    total_vals = 0
+    changed_px = 0
+    for row_a, row_b in zip(sig_a, sig_b):
+        if len(row_a) != len(row_b):
+            return 255.0, 10**9
+        for px_a, px_b in zip(row_a, row_b):
+            if isinstance(px_a, (tuple, list)) and isinstance(px_b, (tuple, list)):
+                diffs = [abs(float(a) - float(b)) for a, b in zip(px_a[:3], px_b[:3])]
+                if not diffs:
+                    continue
+                total_abs += sum(diffs)
+                total_vals += len(diffs)
+                if max(diffs) > pixel_delta:
+                    changed_px += 1
+            else:
+                d = abs(float(px_a) - float(px_b))
+                total_abs += d
+                total_vals += 1
+                if d > pixel_delta:
+                    changed_px += 1
+    if total_vals == 0:
+        return 255.0, 10**9
+    return total_abs / total_vals, changed_px
+
+
+def is_roi_visually_changed(
+    sig_a: Any,
+    sig_b: Any,
+    *,
+    min_pixels: int = CARD_DIFF_MIN_PIXELS,
+    pixel_delta: int = CARD_DIFF_PIXEL_DELTA,
+    min_mad: float = 0.0,
+) -> bool:
+    """判定两帧 ROI 是否发生真实视觉刷新（任一签名为空时保守视为已变化以免误阻断）。"""
+    if sig_a is None or sig_b is None:
+        return True
+    mad, changed_px = compute_roi_diff(sig_a, sig_b, pixel_delta=pixel_delta)
+    if min_mad > 0.0:
+        return mad >= min_mad
+    return changed_px >= min_pixels
+
+
 def verify_confirm_equip_button(
     btn_text: str,
     *,
@@ -1443,6 +1672,52 @@ class AdbEquipDriver:
     def read_stat_popup_check_text(self) -> str:
         return self._ocr_single_roi(EQUIP_COORDS["stat_popup_check_roi"])
 
+    def is_stat_popup_open(self) -> bool:
+        txt = self.read_stat_popup_check_text()
+        return ("全部" in txt) or ("生命值" in txt)
+
+    def is_set_popup_open(self) -> bool:
+        """套装多选弹窗绝对状态判定：先 0ms 黑底像素预筛，命中黑底再用攻击/速度套装双 ROI OCR 确认。"""
+        self._ensure_frame()
+        if self._bgr_cache is not None:
+            x1, y1, x2, y2 = EQUIP_COORDS["set_popup_black_patch"]
+            if not is_set_popup_dark_backdrop(_crop_rect(self._bgr_cache, y1, y2, x1, x2)):
+                return False
+        elif self._gray_cache is not None:
+            if not is_set_popup_dark_backdrop(
+                be._crop_2d(self._gray_cache, EQUIP_COORDS["set_popup_black_patch"])
+            ):
+                return False
+        atk_txt = self._ocr_single_roi(EQUIP_COORDS["set_popup_atk_roi"])
+        if ("攻击" in atk_txt) or ("套装" in atk_txt):
+            return True
+        spd_txt = self._ocr_single_roi(EQUIP_COORDS["set_popup_spd_roi"])
+        return ("速度" in spd_txt) or ("套装" in spd_txt)
+
+    def is_equip_grid_ready(self) -> bool:
+        self._ensure_frame()
+        if self._bgr_cache is not None:
+            x1, y1, x2, y2 = EQUIP_COORDS["grid_ready_roi"]
+            return is_equip_grid_populated(_crop_rect(self._bgr_cache, y1, y2, x1, x2))
+        if self._gray_cache is not None:
+            return is_equip_grid_populated(be._crop_2d(self._gray_cache, EQUIP_COORDS["grid_ready_roi"]))
+        return True
+
+    def is_change_gear_btn_active(self) -> bool | None:
+        self._ensure_frame()
+        if self._bgr_cache is None:
+            return None
+        x1, y1, x2, y2 = EQUIP_COORDS["change_gear_btn_roi"]
+        return has_active_button_pixels(_crop_rect(self._bgr_cache, y1, y2, x1, x2))
+
+    def capture_roi_signature(self, roi: tuple[int, int, int, int]) -> Any:
+        self._ensure_frame()
+        if self._bgr_cache is not None:
+            return extract_roi_signature(self._bgr_cache, roi, stride=2)
+        if self._gray_cache is not None:
+            return extract_roi_signature(self._gray_cache, roi, stride=2)
+        return None
+
     def read_hero_list_entries(self) -> list[dict[str, Any]]:
         """批量一次 ocr_lines 读取固定 8 行英雄卡（~85ms）并附带行亮度供 Tap-to-Advance 与短名探针使用。"""
         self._ensure_frame()
@@ -1601,18 +1876,120 @@ class EquipStateMachine:
         self.tap_log.append({"swipe": [list(start_xy), list(end_xy)], "label": label, "duration_ms": duration_ms})
         self.driver.swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s, label=label)
 
-    def _wait_until(self, pred: Callable[[], bool], *, timeout_s: float = 2.5, max_polls: int = 90) -> bool:
+    def _wait_until(
+        self,
+        pred: Callable[[], bool],
+        *,
+        timeout_s: float = 2.5,
+        interval_s: float | None = None,
+        max_polls: int = 90,
+    ) -> bool:
         assert self.driver is not None
+        eff_interval = 0.0 if self.poll_interval_s <= 0 else (
+            self.poll_interval_s if interval_s is None else float(interval_s)
+        )
         eff_polls = max_polls
-        if self.poll_interval_s > 0:
-            eff_polls = max(max_polls, int(timeout_s / max(self.poll_interval_s, 0.02)) + 10)
+        if eff_interval > 0:
+            eff_polls = max(max_polls, int(timeout_s / max(eff_interval, 0.02)) + 10)
         return fd.wait_until(
             pred,
             timeout=timeout_s,
-            interval=self.poll_interval_s,
+            interval=eff_interval,
             on_poll=self.driver.refresh_frame,
             max_polls=eff_polls,
         )
+
+    def _capture_roi_sig(self, roi: tuple[int, int, int, int]) -> Any:
+        assert self.driver is not None
+        fn = getattr(self.driver, "capture_roi_signature", None)
+        return fn(roi) if callable(fn) else None
+
+    def _tap_and_wait_arrival(
+        self,
+        xy: tuple[int, int],
+        label: str,
+        pred: Callable[[], bool],
+        *,
+        tap_wait_s: float | None = None,
+        timeout_s: float = 3.5,
+        interval_s: float | None = PAGE_POLL_INTERVAL_S,
+        max_retries: int = 1,
+        max_polls: int = 24,
+        allow_retry: bool = True,
+        on_retry_before_tap: Callable[[int], bool | None] | None = None,
+        fail_code: str = "",
+        fail_message: str = "",
+        lag_counter: dict[str, int] | None = None,
+    ) -> tuple[bool, int]:
+        """统一页面/弹窗到达轮询器：正常零额外固定等待，卡顿吞点安全重试，彻底超时 Fail-Closed。"""
+        attempts = 1 + (max(0, int(max_retries)) if allow_retry else 0)
+        retries_used = 0
+        for attempt in range(attempts):
+            if attempt > 0:
+                if on_retry_before_tap is not None and bool(on_retry_before_tap(attempt)):
+                    return True, retries_used
+                retries_used += 1
+                if lag_counter is not None:
+                    lag_counter["lag_retries"] = int(lag_counter.get("lag_retries", 0)) + 1
+            tap_label = label if attempt == 0 else f"{label}_retry{attempt}"
+            self._safe_tap(xy, tap_label, wait_s=tap_wait_s)
+            if self._wait_until(
+                pred,
+                timeout_s=timeout_s,
+                interval_s=interval_s,
+                max_polls=max_polls,
+            ):
+                return True, retries_used
+        if fail_code:
+            raise EquipSafetyError(
+                fail_code,
+                fail_message or f"页面/状态到达确认超时（已重试 {retries_used} 次）: {label}",
+                {"label": label, "xy": list(xy), "retries": retries_used},
+            )
+        return False, retries_used
+
+    def _is_back_on_hero_page(self, name_zh: str = "") -> bool:
+        """严格确认已退出「管理装备」并真实回到英雄详情页（黑屏加载或未保存拦截弹窗均返回 False）。"""
+        assert self.driver is not None
+        title = self._read_page_title()
+        if "管理装备" in title:
+            return False
+        btn_fn = getattr(self.driver, "read_manage_btn_text", None)
+        if callable(btn_fn) and "管理装备" in str(btn_fn() or ""):
+            return True
+        if name_zh and verify_hero_title(title, name_zh)[0]:
+            return True
+        return False
+
+    def _exit_manage_to_hero(
+        self,
+        name_zh: str,
+        label: str,
+        *,
+        lag_counter: dict[str, int] | None = None,
+        fail_on_timeout: bool = True,
+    ) -> bool:
+        """退出管理装备页并轮询确认真实回到英雄页（热点 B 防卡顿连环错位）。"""
+        assert self.driver is not None
+        has_live_ui = callable(getattr(self.driver, "read_manage_btn_text", None))
+        w_exit = 0.12 if self.tap_wait_s > 0 else 0.0
+        if not has_live_ui:
+            self._safe_tap(EQUIP_COORDS["exit_manage_btn"], label, wait_s=w_exit)
+            return True
+        ok, _ = self._tap_and_wait_arrival(
+            EQUIP_COORDS["exit_manage_btn"],
+            label,
+            lambda: self._is_back_on_hero_page(name_zh),
+            tap_wait_s=w_exit,
+            timeout_s=4.5,
+            interval_s=PAGE_POLL_INTERVAL_S,
+            max_retries=2,
+            max_polls=28,
+            fail_code="EXIT_MANAGE_TIMEOUT" if fail_on_timeout else "",
+            fail_message=f"退出管理装备返回英雄页超时（英雄「{name_zh}」）",
+            lag_counter=lag_counter,
+        )
+        return ok
 
     def _is_hero_completed(self, task: dict[str, Any]) -> bool:
         completed_dict = self.checkpoint.get("completed") or {}
@@ -1643,8 +2020,13 @@ class EquipStateMachine:
             self.driver.refresh_frame()
             title = self._read_page_title()
             if "管理装备" in title:
-                self._safe_tap(EQUIP_COORDS["exit_manage_btn"], "exit_stuck_manage", wait_s=0.15)
-                self._wait_until(lambda: "管理装备" not in self._read_page_title(), timeout_s=3.5)
+                self._safe_tap(EQUIP_COORDS["exit_manage_btn"], "exit_stuck_manage", wait_s=0.12 if self.tap_wait_s > 0 else 0.0)
+                self._wait_until(
+                    lambda: self._is_back_on_hero_page(),
+                    timeout_s=4.0,
+                    interval_s=PAGE_POLL_INTERVAL_S,
+                    max_polls=24,
+                )
                 continue
             if "管理装备" in str(btn_fn() or ""):
                 return True
@@ -1679,7 +2061,12 @@ class EquipStateMachine:
             self._safe_tap(EQUIP_COORDS["sort_by_score"], "sort_by_score", wait_s=0.24)
             self._safe_tap(EQUIP_COORDS["filter_popup_close_safe"], "sort_popup_close", wait_s=0.24)
 
-    def _enter_equip_manager(self) -> bool:
+    def _enter_equip_manager(
+        self,
+        *,
+        lag_counter: dict[str, int] | None = None,
+        fail_on_timeout: bool = True,
+    ) -> bool:
         assert self.driver is not None
         btn_fn = getattr(self.driver, "read_manage_btn_text", None)
         if not callable(btn_fn):
@@ -1689,28 +2076,57 @@ class EquipStateMachine:
             self._ensure_sort_by_score()
             return True
 
-        # 切人后轮盘居中动画约 0.25s 期间会吞掉「管理装备」首次点击，短等稳定再点避免 7.5s 重试
+        # 切人后轮盘居中动画短等稳定，避免首击被吞
         if self.tap_wait_s > 0:
-            time.sleep(0.25)
-        w_tap = 0.15 if self.tap_wait_s > 0 else 0.0
-        for attempt_idx in range(2):
-            self._safe_tap(HERO_FILTER_COORDS["manage_equip_btn"], "hero_manage_equip", wait_s=w_tap)
-            # 加载 1,500+ 装备管理页需 ~1.5-3.1s，严禁在加载中途补点（管理装备页同坐标为「推荐装备」按钮）
-            ok = self._wait_until(
-                lambda: "管理装备" in self._read_page_title(),
-                timeout_s=3.8,
-                max_polls=100,
-            )
-            if ok:
-                # 标题刚出现时管理装备页仍处于 ~0.35s 淡入输入锁期，短等解锁后再查排序与点筛选栏
-                if self.tap_wait_s > 0:
-                    time.sleep(0.35)
-                    self.driver.refresh_frame()
-                self._ensure_sort_by_score()
+            time.sleep(0.20)
+        w_tap = 0.12 if self.tap_wait_s > 0 else 0.0
+        w_tab = 0.20 if self.tap_wait_s > 0 else 0.0
+
+        def _before_enter_retry(_attempt: int) -> bool:
+            # 严禁在已切入「管理装备」后补点 (575, 665)（同坐标为「推荐装备」）
+            if "管理装备" in self._read_page_title():
                 return True
-            if attempt_idx == 0:
-                self._safe_tap(HERO_FILTER_COORDS["equipment_tab"], "hero_equipment_tab_retry", wait_s=0.25)
-        return False
+            if "管理装备" not in str(btn_fn() or ""):
+                self._safe_tap(HERO_FILTER_COORDS["equipment_tab"], "hero_equipment_tab_retry", wait_s=w_tab)
+            return False
+
+        # 阶段 1：轮询确认「管理装备」标题到达（吞点击时安全重试最多 2 次）
+        entered, _ = self._tap_and_wait_arrival(
+            HERO_FILTER_COORDS["manage_equip_btn"],
+            "hero_manage_equip",
+            lambda: "管理装备" in self._read_page_title(),
+            tap_wait_s=w_tap,
+            timeout_s=3.8,
+            interval_s=PAGE_POLL_INTERVAL_S,
+            max_retries=2,
+            max_polls=24,
+            on_retry_before_tap=_before_enter_retry,
+            fail_code="ENTER_MANAGE_EQUIP_TIMEOUT" if fail_on_timeout else "",
+            fail_message="进入「管理装备」页超时（点击疑似被卡顿吞掉且重试失败）",
+            lag_counter=lag_counter,
+        )
+        if not entered:
+            return False
+
+        # 阶段 2（热点 C）：轮询确认右侧装备网格非加载空白/暗屏态（正常首帧即过零额外 sleep）
+        grid_ready_fn = getattr(self.driver, "is_equip_grid_ready", None)
+        if callable(grid_ready_fn) and not bool(grid_ready_fn()):
+            ready = self._wait_until(
+                lambda: bool(grid_ready_fn()),
+                timeout_s=4.0,
+                interval_s=PAGE_POLL_INTERVAL_S,
+                max_polls=24,
+            )
+            if not ready:
+                if fail_on_timeout:
+                    raise EquipSafetyError(
+                        "MANAGE_GRID_NOT_READY",
+                        "进入「管理装备」页后右侧装备网格持续处于加载空白态，已安全中止",
+                    )
+                return False
+
+        self._ensure_sort_by_score()
+        return True
 
     def _apply_hero_filter_drawer(self, attr: str | None, role: str | None, grade: str | None) -> None:
         self._safe_tap(HERO_FILTER_COORDS["drawer_btn"], "hero_filter_open", wait_s=min(0.20, self.tap_wait_s + 0.12))
@@ -1767,7 +2183,12 @@ class EquipStateMachine:
                 prev_title = ttl
         return False, {"bucket_walk_exhausted": True, "visited_count": len(seen_titles)}
 
-    def _select_hero_with_filter(self, task: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    def _select_hero_with_filter(
+        self,
+        task: dict[str, Any],
+        *,
+        lag_counter: dict[str, int] | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
         """零惯性 100% 召回选人：当前已选 -> 内置筛选+8行批量OCR -> 小桶逐行标题栏单步兜底 -> 全星级安全网。"""
         assert self.driver is not None
         attr = task.get("attribute")
@@ -1828,7 +2249,7 @@ class EquipStateMachine:
             scored.sort(key=lambda pair: pair[0], reverse=True)
             for score, ent in scored:
                 xy = tuple(ent["xy"])
-                self._safe_tap((int(xy[0]), int(xy[1])), f"hero_list_select:{name_zh}", wait_s=min(0.25, self.tap_wait_s + 0.17))
+                tap_xy = (int(xy[0]), int(xy[1]))
                 ok_title = False
                 title_text = ""
                 title_score = 0.0
@@ -1839,8 +2260,19 @@ class EquipStateMachine:
                         ok_t, title_score = verify_hero_title(title_text, name_zh)
                         return ok_t
 
-                    ok_title = self._wait_until(_check_title, timeout_s=1.2, max_polls=20)
+                    ok_title, _ = self._tap_and_wait_arrival(
+                        tap_xy,
+                        f"hero_list_select:{name_zh}",
+                        _check_title,
+                        tap_wait_s=min(0.20, self.tap_wait_s + 0.12) if self.tap_wait_s > 0 else 0.0,
+                        timeout_s=1.4,
+                        interval_s=PAGE_POLL_INTERVAL_S,
+                        max_retries=1,
+                        max_polls=12,
+                        lag_counter=lag_counter,
+                    )
                 else:
+                    self._safe_tap(tap_xy, f"hero_list_select:{name_zh}", wait_s=min(0.25, self.tap_wait_s + 0.17))
                     self.driver.refresh_frame()
                     title_text = self.driver.read_hero_title_text()
                     ok_title, title_score = verify_hero_title(title_text, name_zh)
@@ -1916,19 +2348,114 @@ class EquipStateMachine:
 
         return False, {"reason": f"未在筛选列表找到并确认英雄「{name_zh}」"}
 
-    def _wait_stat_popup_closed(self, label: str) -> None:
-        """视觉等待主/副属性单选弹窗自动关闭（消除大桶重排竞态；超时才安全补点 (450, 100)）。"""
+    def _is_stat_popup_closed_now(self) -> bool:
         assert self.driver is not None
+        open_fn = getattr(self.driver, "is_stat_popup_open", None)
+        if callable(open_fn):
+            return not bool(open_fn())
         chk_fn = getattr(self.driver, "read_stat_popup_check_text", None)
         if not callable(chk_fn):
-            return
-        closed = self._wait_until(
-            lambda: ("全部" not in str(chk_fn() or "")) and ("生命值" not in str(chk_fn() or "")),
-            timeout_s=0.75,
+            return True
+        txt = str(chk_fn() or "")
+        return ("全部" not in txt) and ("生命值" not in txt)
+
+    def _wait_stat_popup_closed(
+        self,
+        label: str,
+        *,
+        retry_opt_xy: tuple[int, int] | None = None,
+        retry_opt_label: str = "",
+        lag_counter: dict[str, int] | None = None,
+        fail_on_stuck: bool = False,
+    ) -> bool:
+        """视觉等待主/副属性单选弹窗自动关闭；吞点未关时先安全重试选项，再兜底点 (450, 100)。"""
+        assert self.driver is not None
+        open_fn = getattr(self.driver, "is_stat_popup_open", None)
+        chk_fn = getattr(self.driver, "read_stat_popup_check_text", None)
+        if not callable(open_fn) and not callable(chk_fn):
+            return True
+        if self._wait_until(
+            self._is_stat_popup_closed_now,
+            timeout_s=1.0,
+            interval_s=PAGE_POLL_INTERVAL_S,
+            max_polls=16,
+        ):
+            return True
+        if retry_opt_xy is not None:
+            if lag_counter is not None:
+                lag_counter["lag_retries"] = int(lag_counter.get("lag_retries", 0)) + 1
+            self._safe_tap(
+                retry_opt_xy,
+                f"{retry_opt_label or label}_retry1",
+                wait_s=0.12 if self.tap_wait_s > 0 else 0.0,
+            )
+            if self._wait_until(
+                self._is_stat_popup_closed_now,
+                timeout_s=1.2,
+                interval_s=PAGE_POLL_INTERVAL_S,
+                max_polls=16,
+            ):
+                return True
+        if lag_counter is not None:
+            lag_counter["lag_retries"] = int(lag_counter.get("lag_retries", 0)) + 1
+        self._safe_tap(
+            EQUIP_COORDS["filter_popup_close_safe"],
+            f"{label}_fallback_close",
+            wait_s=0.18 if self.tap_wait_s > 0 else 0.0,
+        )
+        closed_fb = self._wait_until(
+            self._is_stat_popup_closed_now,
+            timeout_s=1.2,
+            interval_s=PAGE_POLL_INTERVAL_S,
             max_polls=16,
         )
-        if not closed:
-            self._safe_tap(EQUIP_COORDS["filter_popup_close_safe"], f"{label}_fallback_close", wait_s=0.22)
+        if not closed_fb and fail_on_stuck:
+            raise EquipSafetyError(
+                "STAT_POPUP_CLOSE_TIMEOUT",
+                f"筛选弹窗关闭确认超时，已安全中止防盲点: {label}",
+                {"label": label},
+            )
+        return closed_fb
+
+    def _select_stat_filter_option(
+        self,
+        btn_xy: tuple[int, int],
+        open_label: str,
+        opt_xy: tuple[int, int],
+        opt_label: str,
+        close_label: str,
+        *,
+        w_btn: float,
+        w_opt: float,
+        lag_counter: dict[str, int] | None = None,
+    ) -> None:
+        """带弹窗打开/关闭到达确认的单选属性筛选（吞点击自动重试，卡死 Fail-Closed）。"""
+        assert self.driver is not None
+        open_fn = getattr(self.driver, "is_stat_popup_open", None)
+        if callable(open_fn):
+            self._tap_and_wait_arrival(
+                btn_xy,
+                open_label,
+                lambda: bool(open_fn()),
+                tap_wait_s=w_btn,
+                timeout_s=1.6,
+                interval_s=PAGE_POLL_INTERVAL_S,
+                max_retries=2,
+                max_polls=16,
+                fail_code="STAT_POPUP_OPEN_TIMEOUT",
+                fail_message=f"属性筛选弹窗打开确认超时: {open_label}",
+                lag_counter=lag_counter,
+            )
+        else:
+            self._safe_tap(btn_xy, open_label, wait_s=w_btn)
+        self._safe_tap(opt_xy, opt_label, wait_s=w_opt)
+        self._wait_stat_popup_closed(
+            close_label,
+            retry_opt_xy=opt_xy if callable(open_fn) else None,
+            retry_opt_label=opt_label,
+            lag_counter=lag_counter,
+            fail_on_stuck=callable(open_fn),
+        )
 
     def _apply_slot_filters(
         self,
@@ -1936,11 +2463,13 @@ class EquipStateMachine:
         filter_state: dict[str, Any],
         *,
         force_tab_reset: bool = False,
+        lag_counter: dict[str, int] | None = None,
     ) -> None:
-        """状态化、无左移冲突六重筛选：套装不变跳过、主/副属性自动关闭+视觉确认、逆序清槽防左移。"""
+        """状态化、无左移冲突六重筛选：套装不变跳过、主/副属性弹窗开闭确认、逆序清槽防左移。"""
         slot = str(item["slot"])
-        w_btn = 0.28 if self.tap_wait_s > 0 else 0.0
-        w_opt = 0.22 if self.tap_wait_s > 0 else 0.0
+        w_btn = 0.14 if self.tap_wait_s > 0 else 0.0
+        w_opt = 0.14 if self.tap_wait_s > 0 else 0.0
+        w_set_opt = 0.16 if self.tap_wait_s > 0 else 0.0
 
         if force_tab_reset:
             if slot != "Weapon":
@@ -1950,32 +2479,135 @@ class EquipStateMachine:
         # 切换部位页签会自动重置主能力值
         filter_state["main"] = None
 
-        # 1) 套装（多选不自动关闭：All -> 目标套装 -> (450, 100)；同英雄连续槽位套装不变直接跳过）
+        # 1) 套装（多选不自动关闭：All -> 目标套装 -> (450, 100)；优先绝对锚点 is_set_popup_open）
         target_set = str(item.get("set") or "").strip()
         if filter_state.get("set") != target_set:
-            self._safe_tap(EQUIP_COORDS["filter_btns"]["set"], "filter_set_open", wait_s=w_btn)
-            self._safe_tap(EQUIP_SET_FILTER_COORDS["All"], "filter_set_all", wait_s=w_opt)
-            if target_set in EQUIP_SET_FILTER_COORDS:
-                self._safe_tap(EQUIP_SET_FILTER_COORDS[target_set], f"filter_set:{target_set}", wait_s=w_opt)
-            self._safe_tap(EQUIP_COORDS["set_popup_close_safe"], "filter_set_close", wait_s=w_btn)
+            set_open_fn = getattr(self.driver, "is_set_popup_open", None)
+            if callable(set_open_fn):
+                self._tap_and_wait_arrival(
+                    EQUIP_COORDS["filter_btns"]["set"],
+                    "filter_set_open",
+                    lambda: bool(set_open_fn()),
+                    tap_wait_s=w_btn,
+                    timeout_s=1.8,
+                    interval_s=PAGE_POLL_INTERVAL_S,
+                    max_retries=2,
+                    max_polls=16,
+                    on_retry_before_tap=lambda _: bool(set_open_fn()),
+                    fail_code="SET_POPUP_OPEN_TIMEOUT",
+                    fail_message="套装筛选弹窗打开确认超时",
+                    lag_counter=lag_counter,
+                )
+                self._safe_tap(EQUIP_SET_FILTER_COORDS["All"], "filter_set_all", wait_s=w_set_opt)
+                if target_set in EQUIP_SET_FILTER_COORDS:
+                    self._safe_tap(
+                        EQUIP_SET_FILTER_COORDS[target_set],
+                        f"filter_set:{target_set}",
+                        wait_s=w_set_opt,
+                    )
+                self.driver.refresh_frame()
+                if bool(set_open_fn()):
+                    self._tap_and_wait_arrival(
+                        EQUIP_COORDS["set_popup_close_safe"],
+                        "filter_set_close",
+                        lambda: not bool(set_open_fn()),
+                        tap_wait_s=w_btn,
+                        timeout_s=1.8,
+                        interval_s=PAGE_POLL_INTERVAL_S,
+                        max_retries=2,
+                        max_polls=16,
+                        on_retry_before_tap=lambda _: not bool(set_open_fn()),
+                        fail_code="SET_POPUP_CLOSE_TIMEOUT",
+                        fail_message="套装筛选弹窗关闭确认超时",
+                        lag_counter=lag_counter,
+                    )
+            else:
+                set_roi = EQUIP_COORDS["set_popup_roi"]
+                has_sig = callable(getattr(self.driver, "capture_roi_signature", None))
+                if has_sig:
+                    self.driver.refresh_frame()
+                set_before_sig = self._capture_roi_sig(set_roi)
+                if set_before_sig is not None:
+                    self._tap_and_wait_arrival(
+                        EQUIP_COORDS["filter_btns"]["set"],
+                        "filter_set_open",
+                        lambda: is_roi_visually_changed(
+                            set_before_sig,
+                            self._capture_roi_sig(set_roi),
+                            min_mad=SET_POPUP_DIFF_MIN_MAD,
+                        ),
+                        tap_wait_s=w_btn,
+                        timeout_s=1.8,
+                        interval_s=PAGE_POLL_INTERVAL_S,
+                        max_retries=2,
+                        max_polls=16,
+                        fail_code="SET_POPUP_OPEN_TIMEOUT",
+                        fail_message="套装筛选弹窗打开确认超时",
+                        lag_counter=lag_counter,
+                    )
+                else:
+                    self._safe_tap(EQUIP_COORDS["filter_btns"]["set"], "filter_set_open", wait_s=w_btn)
+
+                self._safe_tap(EQUIP_SET_FILTER_COORDS["All"], "filter_set_all", wait_s=w_set_opt)
+                if target_set in EQUIP_SET_FILTER_COORDS:
+                    self._safe_tap(
+                        EQUIP_SET_FILTER_COORDS[target_set],
+                        f"filter_set:{target_set}",
+                        wait_s=w_set_opt,
+                    )
+
+                if has_sig:
+                    self.driver.refresh_frame()
+                set_open_sig = self._capture_roi_sig(set_roi)
+                if set_open_sig is not None:
+                    self._tap_and_wait_arrival(
+                        EQUIP_COORDS["set_popup_close_safe"],
+                        "filter_set_close",
+                        lambda: is_roi_visually_changed(
+                            set_open_sig,
+                            self._capture_roi_sig(set_roi),
+                            min_mad=SET_POPUP_DIFF_MIN_MAD,
+                        ),
+                        tap_wait_s=w_btn,
+                        timeout_s=1.8,
+                        interval_s=PAGE_POLL_INTERVAL_S,
+                        max_retries=2,
+                        max_polls=16,
+                        fail_code="SET_POPUP_CLOSE_TIMEOUT",
+                        fail_message="套装筛选弹窗关闭确认超时",
+                        lag_counter=lag_counter,
+                    )
+                else:
+                    self._safe_tap(EQUIP_COORDS["set_popup_close_safe"], "filter_set_close", wait_s=w_btn)
             filter_state["set"] = target_set
 
-        # 2) 主能力值（仅右三部位需要；单选点中自动关闭，无需 450,100）
+        # 2) 主能力值（仅右三部位需要；单选点中自动关闭，带开闭确认）
         if slot in RIGHT_SIDE_SLOTS:
             main_type = str((item.get("main") or {}).get("type") or "").strip()
             if main_type and filter_state.get("main") != main_type:
-                self._safe_tap(EQUIP_COORDS["filter_btns"]["main"], "filter_main_open", wait_s=w_btn)
                 main_xy = EQUIP_STAT_FILTER_COORDS.get(main_type, EQUIP_STAT_FILTER_COORDS["All"])
-                self._safe_tap(main_xy, f"filter_main:{main_type}", wait_s=w_opt)
-                self._wait_stat_popup_closed("filter_main")
+                self._select_stat_filter_option(
+                    EQUIP_COORDS["filter_btns"]["main"],
+                    "filter_main_open",
+                    main_xy,
+                    f"filter_main:{main_type}",
+                    "filter_main",
+                    w_btn=w_btn,
+                    w_opt=w_opt,
+                    lag_counter=lag_counter,
+                )
                 filter_state["main"] = main_type
 
-        # 3) 最优最小副属性集 + 最长公共前缀 k + 3->k 逆序清 All + k->3 正序设置（彻底消除左移错位）
+        # 3) 最优最小副属性集（1..4 栏全支持）+ LCP k + 3->k 逆序清 All + k->3 正序设置
         cur_subs: list[str | None] = filter_state.setdefault("subs", [None, None, None, None])
         min_subs = item.get("minimal_subs")
         if not isinstance(min_subs, list) or not min_subs:
             min_subs = best_minimal_subs(item, self.non_vault_buckets)
-        new_subs: list[str | None] = [str(x) for x in min_subs[:4] if str(x) in EQUIP_STAT_FILTER_COORDS]
+        new_subs: list[str | None] = [
+            str(x)
+            for x in min_subs[:4]
+            if str(x) in EQUIP_STAT_FILTER_COORDS and str(x) != "All"
+        ]
         while len(new_subs) < 4:
             new_subs.append(None)
 
@@ -1986,22 +2618,36 @@ class EquipStateMachine:
         # 3a: 严格 3 -> k 逆序清空，杜绝左移污染
         for i in range(3, k - 1, -1):
             if cur_subs[i] is not None:
-                self._safe_tap(EQUIP_COORDS["filter_btns"][f"sub{i + 1}"], f"filter_sub{i + 1}_clear_open", wait_s=w_btn)
-                self._safe_tap(EQUIP_STAT_FILTER_COORDS["All"], f"filter_sub{i + 1}_clear_all", wait_s=w_opt)
-                self._wait_stat_popup_closed(f"filter_sub{i + 1}_clear")
+                self._select_stat_filter_option(
+                    EQUIP_COORDS["filter_btns"][f"sub{i + 1}"],
+                    f"filter_sub{i + 1}_clear_open",
+                    EQUIP_STAT_FILTER_COORDS["All"],
+                    f"filter_sub{i + 1}_clear_all",
+                    f"filter_sub{i + 1}_clear",
+                    w_btn=w_btn,
+                    w_opt=w_opt,
+                    lag_counter=lag_counter,
+                )
                 cur_subs[i] = None
 
-        # 3b: k -> 3 正序设值（单选自动关闭 + 视觉关闭等待）
+        # 3b: k -> 3 正序设值（单选自动关闭 + 开闭视觉确认）
         for i in range(k, 4):
             st = new_subs[i]
             if st is not None:
-                self._safe_tap(EQUIP_COORDS["filter_btns"][f"sub{i + 1}"], f"filter_sub{i + 1}_open", wait_s=w_btn)
-                self._safe_tap(EQUIP_STAT_FILTER_COORDS[st], f"filter_sub{i + 1}:{st}", wait_s=w_opt)
-                self._wait_stat_popup_closed(f"filter_sub{i + 1}")
+                self._select_stat_filter_option(
+                    EQUIP_COORDS["filter_btns"][f"sub{i + 1}"],
+                    f"filter_sub{i + 1}_open",
+                    EQUIP_STAT_FILTER_COORDS[st],
+                    f"filter_sub{i + 1}:{st}",
+                    f"filter_sub{i + 1}",
+                    w_btn=w_btn,
+                    w_opt=w_opt,
+                    lag_counter=lag_counter,
+                )
                 cur_subs[i] = st
 
         if self.tap_wait_s > 0:
-            time.sleep(0.14)
+            time.sleep(0.08)
 
     def _verify_current_card(self, item: dict[str, Any]) -> tuple[bool, bool, int, Any]:
         """校验当前已点击格子的左卡，返回 (matched, is_no_item_card, rescans_added, detail)。"""
@@ -2032,18 +2678,28 @@ class EquipStateMachine:
         filter_state: dict[str, Any],
         *,
         force_tab_reset: bool,
+        lag_counter: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         assert self.driver is not None
-        self._apply_slot_filters(item, filter_state, force_tab_reset=force_tab_reset)
+        self._apply_slot_filters(
+            item,
+            filter_state,
+            force_tab_reset=force_tab_reset,
+            lag_counter=lag_counter,
+        )
         prev_sig = ""
         same_count = 0
         last_detail: Any = {}
         rescans_used = 0
+        slot_lag_retries = 0
         scanned = 0
         swipe_sx, swipe_sy, swipe_ex, swipe_ey, swipe_ms = EQUIP_COORDS["grid_swipe_down"]
         grid_xs = EQUIP_COORDS["grid_xs"]
         grid_ys = EQUIP_COORDS["grid_ys"]
-        w_tile = 0.22 if self.tap_wait_s > 0 else 0.0
+        card_roi = EQUIP_COORDS["gear_card_roi"]
+        has_sig = callable(getattr(self.driver, "capture_roi_signature", None))
+        w_tile = 0.16 if self.tap_wait_s > 0 else 0.0
+        w_retry_lag = 0.25 if self.tap_wait_s > 0 else 0.0
 
         for page_idx in range(MAX_GRID_PAGES):
             if scanned >= MAX_GRID_CELLS:
@@ -2058,21 +2714,57 @@ class EquipStateMachine:
                 x = grid_xs[col_idx]
                 y = grid_ys[row_idx]
                 scanned += 1
+                if has_sig and gi == 0:
+                    self.driver.refresh_frame()
+                prev_card_sig = self._capture_roi_sig(card_roi)
                 self._safe_tap((x, y), f"grid_cell:{item['slot']}:p{page_idx}#{gi}", wait_s=w_tile)
                 self.driver.refresh_frame()
-                matched, no_card, r_add, detail = self._verify_current_card(item)
-                rescans_used += r_add
-                # g0 瞬态防抖：若首格恰好遇到筛选弹层刚关完未弹左卡，安全补等 1 次重击 g0，绝不误判空网格
-                if no_card and page_idx == 0 and gi == 0:
-                    chk_fn = getattr(self.driver, "read_stat_popup_check_text", None)
-                    if callable(chk_fn) and ("全部" in str(chk_fn() or "")):
-                        self._safe_tap(EQUIP_COORDS["filter_popup_close_safe"], "g0_popup_dismiss", wait_s=0.22)
-                    elif self.tap_wait_s > 0:
-                        time.sleep(0.25)
-                    self._safe_tap((x, y), f"grid_cell_retry:{item['slot']}:p0#0", wait_s=w_tile)
-                    self.driver.refresh_frame()
-                    matched, no_card, r_add2, detail = self._verify_current_card(item)
-                    rescans_used += r_add2
+                cur_card_sig = self._capture_roi_sig(card_roi)
+                card_unchanged = (
+                    prev_card_sig is not None
+                    and cur_card_sig is not None
+                    and not is_roi_visually_changed(prev_card_sig, cur_card_sig)
+                )
+                if card_unchanged:
+                    matched, no_card, detail = False, False, {"miss": ["card_unchanged"]}
+                else:
+                    matched, no_card, r_add, detail = self._verify_current_card(item)
+                    rescans_used += r_add
+                # 点选装备 tile 防卡顿/防吞点击：遇到 no_item_card 或左卡像素未刷新，短等加载并重按最多 2 次
+                if (not matched) and (no_card or card_unchanged):
+                    for _retry_i in range(TILE_TAP_MAX_RETRIES):
+                        slot_lag_retries += 1
+                        if lag_counter is not None:
+                            lag_counter["lag_retries"] = int(lag_counter.get("lag_retries", 0)) + 1
+                        if no_card and page_idx == 0 and gi == 0:
+                            chk_fn = getattr(self.driver, "read_stat_popup_check_text", None)
+                            if callable(chk_fn) and ("全部" in str(chk_fn() or "")):
+                                self._safe_tap(
+                                    EQUIP_COORDS["filter_popup_close_safe"],
+                                    "g0_popup_dismiss",
+                                    wait_s=0.18 if self.tap_wait_s > 0 else 0.0,
+                                )
+                        if w_retry_lag > 0:
+                            time.sleep(w_retry_lag)
+                        self._safe_tap(
+                            (x, y),
+                            f"grid_cell_retry:{item['slot']}:p{page_idx}#{gi}",
+                            wait_s=w_tile,
+                        )
+                        self.driver.refresh_frame()
+                        cur_card_sig = self._capture_roi_sig(card_roi)
+                        card_unchanged = (
+                            prev_card_sig is not None
+                            and cur_card_sig is not None
+                            and not is_roi_visually_changed(prev_card_sig, cur_card_sig)
+                        )
+                        if card_unchanged:
+                            matched, no_card, detail = False, False, {"miss": ["card_unchanged"]}
+                        else:
+                            matched, no_card, r_add2, detail = self._verify_current_card(item)
+                            rescans_used += r_add2
+                        if matched or ((not no_card) and (not card_unchanged)):
+                            break
                 last_detail = detail
                 if matched:
                     return {
@@ -2086,9 +2778,10 @@ class EquipStateMachine:
                         "col": col_idx,
                         "scanned": scanned,
                         "rescans": rescans_used,
+                        "lag_retries": slot_lag_retries,
                         "detail": detail,
                     }
-                if no_card:
+                if no_card or card_unchanged:
                     hit_empty = True
                     break
                 cur_sig = json.dumps(detail, ensure_ascii=False, sort_keys=True) if isinstance(detail, dict) else str(detail)
@@ -2117,6 +2810,7 @@ class EquipStateMachine:
             "item_id": item.get("id", ""),
             "scanned": scanned,
             "rescans": rescans_used,
+            "lag_retries": slot_lag_retries,
             "detail": last_detail,
         }
 
@@ -2162,6 +2856,7 @@ class EquipStateMachine:
         completed: list[dict[str, Any]] = []
         skipped_resume: list[str] = []
         skipped_incomplete: list[dict[str, Any]] = []
+        total_lag_retries = 0
         has_live_ui = callable(getattr(self.driver, "read_manage_btn_text", None))
 
         for task in self.hero_tasks:
@@ -2169,10 +2864,12 @@ class EquipStateMachine:
                 skipped_resume.append(task["hero_name"])
                 continue
 
+            lag_counter: dict[str, int] = {"lag_retries": 0}
             t0 = time.time()
-            found, hero_meta = self._select_hero_with_filter(task)
+            found, hero_meta = self._select_hero_with_filter(task, lag_counter=lag_counter)
             t_sel = time.time()
             if not found:
+                total_lag_retries += int(lag_counter["lag_retries"])
                 rec = {
                     "hero": task["hero_name"],
                     "hero_id": task["hero_id"],
@@ -2181,6 +2878,8 @@ class EquipStateMachine:
                     "name_zh": task["name_zh"],
                     "wave": task["wave"],
                     "status": "skipped_hero_not_found",
+                    "apply_verified": False,
+                    "lag_retries": int(lag_counter["lag_retries"]),
                     "elapsed_s": round(time.time() - t0, 2),
                     "details": hero_meta,
                 }
@@ -2190,22 +2889,20 @@ class EquipStateMachine:
                 self._persist_checkpoint()
                 continue
 
-            if not self._enter_equip_manager():
-                rec = {
+            try:
+                self._enter_equip_manager(lag_counter=lag_counter, fail_on_timeout=True)
+            except EquipSafetyError as exc:
+                fail_rec = {
                     "hero": task["hero_name"],
-                    "hero_id": task["hero_id"],
-                    "hero_name": task["hero_name"],
                     "zh": task["name_zh"],
-                    "name_zh": task["name_zh"],
-                    "wave": task["wave"],
-                    "status": "eqm_enter_failed",
-                    "elapsed_s": round(time.time() - t0, 2),
+                    "status": "page_transition_timeout",
+                    "code": exc.code,
+                    "apply_verified": False,
+                    "lag_retries": int(lag_counter["lag_retries"]),
                 }
-                skipped_incomplete.append(rec)
-                self.checkpoint["skipped_heroes"].append(rec)
-                self.checkpoint["failed"][task["hero_name"]] = rec
+                self.checkpoint["failed"][task["hero_name"]] = fail_rec
                 self._persist_checkpoint()
-                continue
+                raise
             t_enter = time.time()
 
             self.driver.refresh_frame()
@@ -2225,15 +2922,31 @@ class EquipStateMachine:
                 orig_apply = self._apply_slot_filters
                 apply_elapsed = 0.0
 
-                def _timed_apply(it_arg: dict[str, Any], st_arg: dict[str, Any], *, force_tab_reset: bool = False) -> None:
+                def _timed_apply(
+                    it_arg: dict[str, Any],
+                    st_arg: dict[str, Any],
+                    *,
+                    force_tab_reset: bool = False,
+                    lag_counter: dict[str, int] | None = None,
+                ) -> None:
                     nonlocal apply_elapsed
                     t_a0 = time.time()
-                    orig_apply(it_arg, st_arg, force_tab_reset=force_tab_reset)
+                    orig_apply(
+                        it_arg,
+                        st_arg,
+                        force_tab_reset=force_tab_reset,
+                        lag_counter=lag_counter,
+                    )
                     apply_elapsed = time.time() - t_a0
 
                 self._apply_slot_filters = _timed_apply  # type: ignore[method-assign]
                 try:
-                    sres = self._find_and_select_slot_item(item, filter_state, force_tab_reset=(idx == 0))
+                    sres = self._find_and_select_slot_item(
+                        item,
+                        filter_state,
+                        force_tab_reset=(idx == 0),
+                        lag_counter=lag_counter,
+                    )
                 finally:
                     self._apply_slot_filters = orig_apply  # type: ignore[method-assign]
                 total_slot_s = time.time() - tf0
@@ -2246,18 +2959,32 @@ class EquipStateMachine:
                     break
                 matched_map[item["slot"]] = str(sres.get("tile_tag") or f"p{sres.get('page', 0)}#0")
 
-            # 门禁 1：按英雄原子应用——任一部位未 100% 匹配立即点重置 (415,670) 并退出管理装备 (28,35)
-            w_reset = 0.20 if self.tap_wait_s > 0 else 0.0
-            w_exit = 0.15 if self.tap_wait_s > 0 else 0.0
+            # 门禁 1：按英雄原子应用——任一部位未 100% 匹配立即点重置 (415,670) 并确认退出返回英雄页
+            w_reset = 0.18 if self.tap_wait_s > 0 else 0.0
+            w_exit = 0.12 if self.tap_wait_s > 0 else 0.0
+            btn_active_fn = getattr(self.driver, "is_change_gear_btn_active", None)
             if failed_slot is not None:
-                self._safe_tap(EQUIP_COORDS["reset_btn"], f"hero_atomic_reset:{task['name_zh']}", wait_s=w_reset)
-                self._safe_tap(
-                    EQUIP_COORDS["exit_manage_btn"],
+                if has_live_ui and callable(btn_active_fn):
+                    self._tap_and_wait_arrival(
+                        EQUIP_COORDS["reset_btn"],
+                        f"hero_atomic_reset:{task['name_zh']}",
+                        lambda: btn_active_fn() is not True,
+                        tap_wait_s=w_reset,
+                        timeout_s=2.0,
+                        interval_s=PAGE_POLL_INTERVAL_S,
+                        max_retries=1,
+                        max_polls=12,
+                        lag_counter=lag_counter,
+                    )
+                else:
+                    self._safe_tap(EQUIP_COORDS["reset_btn"], f"hero_atomic_reset:{task['name_zh']}", wait_s=w_reset)
+                self._exit_manage_to_hero(
+                    task["name_zh"],
                     f"exit_manage_after_reset:{task['name_zh']}",
-                    wait_s=w_exit,
+                    lag_counter=lag_counter,
+                    fail_on_timeout=True,
                 )
-                if has_live_ui:
-                    self._wait_until(lambda: "管理装备" not in self._read_page_title(), timeout_s=3.5)
+                total_lag_retries += int(lag_counter["lag_retries"])
                 rec = {
                     "hero": task["hero_name"],
                     "hero_id": task["hero_id"],
@@ -2266,6 +2993,8 @@ class EquipStateMachine:
                     "name_zh": task["name_zh"],
                     "wave": task["wave"],
                     "status": "skipped_incomplete",
+                    "apply_verified": False,
+                    "lag_retries": int(lag_counter["lag_retries"]),
                     "rolled_back": True,
                     "failed_slot": failed_slot["slot"],
                     "matched": matched_map,
@@ -2278,7 +3007,7 @@ class EquipStateMachine:
                 self._persist_checkpoint()
                 continue
 
-            # 门禁 2：免费换装 0 金币双保险硬锁（OCR + 金币图标像素双校验）
+            # 门禁 2：免费换装 0 金币双保险硬锁（弹窗到达确认 + OCR + 金币图标像素双校验）
             ta0 = time.time()
             w_close = 0.12 if self.tap_wait_s > 0 else 0.0
             self._safe_tap(
@@ -2286,7 +3015,6 @@ class EquipStateMachine:
                 f"close_card_before_apply:{task['name_zh']}",
                 wait_s=w_close,
             )
-            self._safe_tap(EQUIP_COORDS["change_gear_btn"], f"change_gear:{task['name_zh']}", wait_s=w_reset)
 
             btn_text = ""
             if has_live_ui:
@@ -2295,9 +3023,48 @@ class EquipStateMachine:
                     btn_text = self.driver.read_confirm_button_text()
                     return CONFIRM_BUTTON_REQUIRED_KEYWORD in rf._compact_text(btn_text)
 
-                self._wait_until(_wait_confirm_pop, timeout_s=2.5, max_polls=30)
-                btn_text = self.driver.read_confirm_button_text()
+                pop_opened, _ = self._tap_and_wait_arrival(
+                    EQUIP_COORDS["change_gear_btn"],
+                    f"change_gear:{task['name_zh']}",
+                    _wait_confirm_pop,
+                    tap_wait_s=w_reset,
+                    timeout_s=2.8,
+                    interval_s=PAGE_POLL_INTERVAL_S,
+                    max_retries=2,
+                    max_polls=18,
+                    lag_counter=lag_counter,
+                )
+                if not pop_opened:
+                    self._safe_tap(
+                        EQUIP_COORDS["reset_btn"],
+                        f"reset_after_confirm_open_timeout:{task['name_zh']}",
+                        wait_s=w_reset,
+                    )
+                    self._exit_manage_to_hero(
+                        task["name_zh"],
+                        f"exit_after_confirm_open_timeout:{task['name_zh']}",
+                        lag_counter=lag_counter,
+                        fail_on_timeout=False,
+                    )
+                    fail_rec = {
+                        "hero": task["hero_name"],
+                        "zh": task["name_zh"],
+                        "status": "apply_verify_failed",
+                        "code": "CONFIRM_POPUP_OPEN_TIMEOUT",
+                        "apply_verified": False,
+                        "lag_retries": int(lag_counter["lag_retries"]),
+                    }
+                    self.checkpoint["failed"][task["hero_name"]] = fail_rec
+                    self._persist_checkpoint()
+                    raise EquipSafetyError(
+                        "CONFIRM_POPUP_OPEN_TIMEOUT",
+                        f"英雄「{task['name_zh']}」点击更换装备后确认弹窗未出现，已中止防盲点",
+                        fail_rec,
+                    )
+                if not btn_text:
+                    btn_text = self.driver.read_confirm_button_text()
             else:
+                self._safe_tap(EQUIP_COORDS["change_gear_btn"], f"change_gear:{task['name_zh']}", wait_s=w_reset)
                 self.driver.refresh_frame()
                 btn_text = self.driver.read_confirm_button_text()
 
@@ -2309,63 +3076,175 @@ class EquipStateMachine:
                 coin_alert=coin_alert,
             )
             if not btn_check["ok"]:
-                w_cancel = 0.25 if self.tap_wait_s > 0 else 0.0
+                w_cancel = 0.20 if self.tap_wait_s > 0 else 0.0
                 self._safe_tap(EQUIP_COORDS["cancel_btn"], f"cancel_blocked_equip:{task['name_zh']}", wait_s=w_cancel)
                 self._safe_tap(
                     EQUIP_COORDS["reset_btn"],
                     f"reset_after_blocked_equip:{task['name_zh']}",
                     wait_s=w_reset,
                 )
-                self._safe_tap(
-                    EQUIP_COORDS["exit_manage_btn"],
+                self._exit_manage_to_hero(
+                    task["name_zh"],
                     f"exit_after_blocked_equip:{task['name_zh']}",
-                    wait_s=w_exit,
+                    lag_counter=lag_counter,
+                    fail_on_timeout=False,
                 )
-                if has_live_ui:
-                    self._wait_until(lambda: "管理装备" not in self._read_page_title(), timeout_s=3.5)
                 raise EquipSafetyError(
                     btn_check["code"],
                     f"英雄「{task['name_zh']}」换装确认熔断: {btn_check['reason']}",
                     {
                         "hero": task["hero_name"],
                         "name_zh": task["name_zh"],
+                        "apply_verified": False,
+                        "lag_retries": int(lag_counter["lag_retries"]),
                         "confirm_check": btn_check,
                         "total_taps": len(self.tap_log),
                     },
                 )
 
-            self._safe_tap(EQUIP_COORDS["confirm_btn"], f"confirm_equip:{task['name_zh']}", wait_s=0.35 if self.tap_wait_s > 0 else 0.0)
+            # 热点 A：点击确认后强校验弹窗关闭 + 服务端同步生效（「更换装备」按钮恢复灰态）
+            w_confirm = 0.20 if self.tap_wait_s > 0 else 0.0
+            self._safe_tap(EQUIP_COORDS["confirm_btn"], f"confirm_equip:{task['name_zh']}", wait_s=w_confirm)
             if has_live_ui:
-                self._wait_until(
-                    lambda: CONFIRM_BUTTON_REQUIRED_KEYWORD not in rf._compact_text(self.driver.read_confirm_button_text()),
-                    timeout_s=2.5,
-                    max_polls=30,
+                def _confirm_popup_closed() -> bool:
+                    return CONFIRM_BUTTON_REQUIRED_KEYWORD not in rf._compact_text(
+                        self.driver.read_confirm_button_text()
+                    )
+
+                confirm_closed = self._wait_until(
+                    _confirm_popup_closed,
+                    timeout_s=4.5,
+                    interval_s=PAGE_POLL_INTERVAL_S,
+                    max_polls=26,
                 )
-                if self.tap_wait_s > 0:
-                    time.sleep(0.15)
+                if not confirm_closed:
+                    # 确认点击疑被卡顿吞掉：重试前再次执行 0 金币双锁复检
+                    re_txt = self.driver.read_confirm_button_text()
+                    re_coin = bool(coin_fn()) if callable(coin_fn) else False
+                    re_chk = verify_confirm_equip_button(
+                        re_txt,
+                        allow_paid_gold=self.allow_paid_gold,
+                        coin_alert=re_coin,
+                    )
+                    if not re_chk["ok"]:
+                        self._safe_tap(
+                            EQUIP_COORDS["cancel_btn"],
+                            f"cancel_blocked_equip_retry:{task['name_zh']}",
+                            wait_s=0.20 if self.tap_wait_s > 0 else 0.0,
+                        )
+                        raise EquipSafetyError(
+                            re_chk["code"],
+                            f"英雄「{task['name_zh']}」确认重试前触发金币安全熔断: {re_chk['reason']}",
+                            {"hero": task["hero_name"], "apply_verified": False, "confirm_check": re_chk},
+                        )
+                    lag_counter["lag_retries"] = int(lag_counter.get("lag_retries", 0)) + 1
+                    self._safe_tap(
+                        EQUIP_COORDS["confirm_btn"],
+                        f"confirm_equip:{task['name_zh']}_retry1",
+                        wait_s=w_confirm,
+                    )
+                    confirm_closed = self._wait_until(
+                        _confirm_popup_closed,
+                        timeout_s=4.5,
+                        interval_s=PAGE_POLL_INTERVAL_S,
+                        max_polls=26,
+                    )
+                if not confirm_closed:
+                    fail_rec = {
+                        "hero": task["hero_name"],
+                        "zh": task["name_zh"],
+                        "status": "apply_verify_failed",
+                        "code": "APPLY_CONFIRM_STUCK",
+                        "apply_verified": False,
+                        "lag_retries": int(lag_counter["lag_retries"]),
+                    }
+                    self.checkpoint["failed"][task["hero_name"]] = fail_rec
+                    self._persist_checkpoint()
+                    raise EquipSafetyError(
+                        "APPLY_CONFIRM_STUCK",
+                        f"英雄「{task['name_zh']}」确认弹窗滞留未关闭，严禁写入 completed checkpoint",
+                        fail_rec,
+                    )
+
+                if callable(btn_active_fn):
+                    apply_settled = self._wait_until(
+                        lambda: (btn_active_fn() is not True) and _confirm_popup_closed(),
+                        timeout_s=5.0,
+                        interval_s=PAGE_POLL_INTERVAL_S,
+                        max_polls=28,
+                    )
+                    if not apply_settled:
+                        fail_rec = {
+                            "hero": task["hero_name"],
+                            "zh": task["name_zh"],
+                            "status": "apply_verify_failed",
+                            "code": "APPLY_VERIFY_FAILED",
+                            "apply_verified": False,
+                            "lag_retries": int(lag_counter["lag_retries"]),
+                        }
+                        self.checkpoint["failed"][task["hero_name"]] = fail_rec
+                        self._persist_checkpoint()
+                        raise EquipSafetyError(
+                            "APPLY_VERIFY_FAILED",
+                            f"英雄「{task['name_zh']}」确认后「更换装备」按钮未恢复灰态，配装未验证生效",
+                            fail_rec,
+                        )
+
             self.driver.refresh_frame()
             gold_after = rf.parse_gold_amount(self.driver.read_gold_text())
             gold_spent = (gold_before - gold_after) if (gold_before is not None and gold_after is not None) else None
 
-            self._safe_tap(EQUIP_COORDS["exit_manage_btn"], f"exit_manage:{task['name_zh']}", wait_s=0.15 if self.tap_wait_s > 0 else 0.0)
-            if has_live_ui:
-                self._wait_until(lambda: "管理装备" not in self._read_page_title(), timeout_s=3.5)
-            apply_s = time.time() - ta0
-
             if (not self.allow_paid_gold) and (gold_spent is not None) and gold_spent != 0:
+                self._exit_manage_to_hero(
+                    task["name_zh"],
+                    f"exit_manage_after_gold_alert:{task['name_zh']}",
+                    lag_counter=lag_counter,
+                    fail_on_timeout=False,
+                )
+                fail_rec = {
+                    "hero": task["hero_name"],
+                    "name_zh": task["name_zh"],
+                    "apply_verified": False,
+                    "lag_retries": int(lag_counter["lag_retries"]),
+                    "gold_before": gold_before,
+                    "gold_after": gold_after,
+                    "gold_spent": gold_spent,
+                }
+                self.checkpoint["failed"][task["hero_name"]] = fail_rec
+                self._persist_checkpoint()
                 raise EquipSafetyError(
                     "GOLD_SPENT_DETECTED",
                     f"英雄「{task['name_zh']}」确认换装后检测到金币变化: {gold_before} -> {gold_after} (差额 {gold_spent})",
-                    {
-                        "hero": task["hero_name"],
-                        "name_zh": task["name_zh"],
-                        "gold_before": gold_before,
-                        "gold_after": gold_after,
-                        "gold_spent": gold_spent,
-                    },
+                    fail_rec,
                 )
 
-            # 门禁 3：每完成 1 名英雄持久化双兼容 checkpoint 并记录分阶段耗时
+            # 热点 B：退出管理装备页并确认真实返回英雄页（兼作无未保存变更拦截的二次生效验证）
+            exited_ok = self._exit_manage_to_hero(
+                task["name_zh"],
+                f"exit_manage:{task['name_zh']}",
+                lag_counter=lag_counter,
+                fail_on_timeout=False,
+            )
+            apply_s = time.time() - ta0
+            if not exited_ok:
+                fail_rec = {
+                    "hero": task["hero_name"],
+                    "zh": task["name_zh"],
+                    "status": "apply_verify_failed",
+                    "code": "EXIT_MANAGE_TIMEOUT",
+                    "apply_verified": False,
+                    "lag_retries": int(lag_counter["lag_retries"]),
+                }
+                self.checkpoint["failed"][task["hero_name"]] = fail_rec
+                self._persist_checkpoint()
+                raise EquipSafetyError(
+                    "EXIT_MANAGE_TIMEOUT",
+                    f"英雄「{task['name_zh']}」退出管理装备返回英雄页超时（疑似卡死或存在未保存变更拦截）",
+                    fail_rec,
+                )
+
+            # 门禁 3：全部强校验通过后才持久化双兼容 checkpoint 并记录分阶段耗时
+            total_lag_retries += int(lag_counter["lag_retries"])
             now_iso = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
             timing = {
                 "select_s": round(t_sel - t0, 2),
@@ -2374,6 +3253,7 @@ class EquipStateMachine:
                 "scan_s": round(scan_s, 2),
                 "apply_s": round(apply_s, 2),
                 "tiles_checked": tiles_checked,
+                "lag_retries": int(lag_counter["lag_retries"]),
             }
             hero_rec = {
                 "hero": task["hero_name"],
@@ -2383,6 +3263,8 @@ class EquipStateMachine:
                 "name_zh": task["name_zh"],
                 "wave": task["wave"],
                 "status": "applied",
+                "apply_verified": True,
+                "lag_retries": int(lag_counter["lag_retries"]),
                 "slots_swapped": len(task["changes"]),
                 "matched": matched_map,
                 "gold_before": gold_before,
@@ -2413,6 +3295,7 @@ class EquipStateMachine:
             "skipped_from_checkpoint": len(skipped_resume),
             "skipped_incomplete_count": len(skipped_incomplete),
             "total_taps": len(self.tap_log),
+            "total_lag_retries": total_lag_retries,
             "completed": completed,
             "skipped_resume": skipped_resume,
             "skipped_incomplete": skipped_incomplete,

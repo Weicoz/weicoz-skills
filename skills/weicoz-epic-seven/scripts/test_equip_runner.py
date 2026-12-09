@@ -679,6 +679,649 @@ class TestEquipRunner(unittest.TestCase):
         self.assertIn("sort_dropdown_open", labels2)
         self.assertIn("sort_by_score", labels2)
 
+    def test_best_minimal_subs_calibrated_cost_model_and_lcp_stability(self) -> None:
+        self.assertAlmostEqual(er.SUBSTAT_FILTER_STEP_COST_S, 1.4)
+        self.assertAlmostEqual(er.TILE_SCAN_COST_S, 2.0)
+        self.assertEqual(er.GRID_PAGE_TILES, 12)
+        self.assertAlmostEqual(er.EXTRA_PAGE_PENALTY_S, 2.5)
+
+        target = _make_item(
+            "tgt-cal",
+            "Weapon",
+            "SpeedSet",
+            "Attack",
+            525,
+            [
+                ("Speed", 10),
+                ("AttackPercent", 15),
+                ("CriticalHitChancePercent", 10),
+                ("CriticalHitDamagePercent", 15),
+            ],
+        )
+
+        # 1) k=1 已唯一（better_or_tie == 0）时绝不多点 sub2/sub3/sub4
+        only_lower = [
+            _make_item("low-1", "Weapon", "SpeedSet", "Attack", 500, [("Speed", 6), ("AttackPercent", 10)]),
+        ]
+        subs_unique = er.best_minimal_subs(target, [target] + only_lower)
+        self.assertEqual(len(subs_unique), 1)
+
+        # 2) 大桶干扰场景：k=1 剩 3 干扰，k=2 剩 1 干扰，k=3 降到 0 干扰 -> 自动升至 k=3 直达第 1 格
+        # 同时验证 k=4 也为 0 干扰时绝不选冗余第 4 词条（严格选更小 k=3）
+        # 构造：仅 Speed+Atk%+CC% 三项同时存在可清零；任选 1 项 >=3 干扰，任选 2 项 >=1 干扰
+        big_bucket = [
+            _make_item("d1", "Weapon", "SpeedSet", "Attack", 525, [("Speed", 14), ("AttackPercent", 20), ("HealthPercent", 10)]),
+            _make_item(
+                "d2",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("Speed", 13), ("CriticalHitChancePercent", 14), ("HealthPercent", 10)],
+            ),
+            _make_item(
+                "d3",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("Speed", 12), ("CriticalHitDamagePercent", 20), ("HealthPercent", 10)],
+            ),
+            _make_item(
+                "d4",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("AttackPercent", 22), ("CriticalHitChancePercent", 14), ("DefensePercent", 10)],
+            ),
+            _make_item(
+                "d5",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("AttackPercent", 21), ("CriticalHitDamagePercent", 21), ("DefensePercent", 10)],
+            ),
+            _make_item(
+                "d6",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("CriticalHitChancePercent", 15), ("CriticalHitDamagePercent", 22), ("DefensePercent", 10)],
+            ),
+        ]
+        subs_k3 = er.best_minimal_subs(target, [target] + big_bucket)
+        self.assertEqual(len(subs_k3), 3)
+        # 验证 ordered = [s1] + sorted_rest 确定稳定且与输入 substats 顺序无关（便于 LCP 复用）
+        self.assertEqual(subs_k3[1:], sorted(subs_k3[1:]))
+        target_reordered = _make_item(
+            "tgt-cal",
+            "Weapon",
+            "SpeedSet",
+            "Attack",
+            525,
+            list(reversed(
+                [
+                    ("Speed", 10),
+                    ("AttackPercent", 15),
+                    ("CriticalHitChancePercent", 10),
+                    ("CriticalHitDamagePercent", 15),
+                ]
+            )),
+        )
+        self.assertEqual(er.best_minimal_subs(target_reordered, [target_reordered] + big_bucket), subs_k3)
+
+        # 3) 若连任选 3 项都仍有 1 件干扰，而 4 项清零（7.6s < 8.2s）-> 自动升至 k=4
+        all_triples = big_bucket + [
+            _make_item(
+                "t1",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("Speed", 15), ("AttackPercent", 22), ("CriticalHitChancePercent", 16)],
+            ),
+            _make_item(
+                "t2",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("Speed", 15), ("AttackPercent", 22), ("CriticalHitDamagePercent", 24)],
+            ),
+            _make_item(
+                "t3",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("Speed", 15), ("CriticalHitChancePercent", 16), ("CriticalHitDamagePercent", 24)],
+            ),
+            _make_item(
+                "t4",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("AttackPercent", 22), ("CriticalHitChancePercent", 16), ("CriticalHitDamagePercent", 24)],
+            ),
+        ]
+        subs_k4 = er.best_minimal_subs(target, [target] + all_triples)
+        self.assertEqual(len(subs_k4), 4)
+        self.assertEqual(subs_k4[1:], sorted(subs_k4[1:]))
+
+        # 4) 超出首屏（better_or_tie >= 12 触发翻页惩罚）强制扩展多副属性压缩至首格
+        page_overflow = [
+            _make_item(f"po-{i}", "Weapon", "SpeedSet", "Attack", 525, [("Speed", 11 + (i % 5)), ("HealthPercent", 12)])
+            for i in range(14)
+        ] + [
+            _make_item(
+                f"po2-{i}",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("AttackPercent", 20), ("CriticalHitChancePercent", 14), ("CriticalHitDamagePercent", 22)],
+            )
+            for i in range(14)
+        ]
+        subs_overflow = er.best_minimal_subs(target, [target] + page_overflow)
+        self.assertEqual(len(subs_overflow), 2)
+        self.assertIn("Speed", subs_overflow)
+
+    def test_stateful_filter_full_4_slots_and_reverse_clear_from_sub4(self) -> None:
+        w_it = er._normalize_target_item(
+            "Weapon",
+            _make_item(
+                "w4",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("Speed", 16), ("AttackPercent", 18), ("CriticalHitChancePercent", 12), ("CriticalHitDamagePercent", 15)],
+            ),
+        )
+        w_it["minimal_subs"] = ["Speed", "AttackPercent", "CriticalHitChancePercent", "CriticalHitDamagePercent"]
+        h_it = er._normalize_target_item(
+            "Helmet",
+            _make_item(
+                "h2",
+                "Helmet",
+                "SpeedSet",
+                "Health",
+                2835,
+                [("Speed", 16), ("AttackPercent", 18), ("HealthPercent", 10), ("DefensePercent", 8)],
+            ),
+        )
+        h_it["minimal_subs"] = ["Speed", "AttackPercent"]
+
+        driver = FakeEquipDriver()
+        sm = er.EquipStateMachine(driver, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        state: dict[str, Any] = {"set": None, "main": None, "subs": [None, None, None, None]}
+
+        sm._apply_slot_filters(w_it, state, force_tab_reset=True)
+        self.assertEqual(
+            state["subs"],
+            ["Speed", "AttackPercent", "CriticalHitChancePercent", "CriticalHitDamagePercent"],
+        )
+        labels_s1 = [lb for _, lb in driver.taps]
+        self.assertIn("filter_sub4:CriticalHitDamagePercent", labels_s1)
+
+        taps_before_s2 = len(driver.taps)
+        sm._apply_slot_filters(h_it, state, force_tab_reset=False)
+        labels_s2 = [lb for _, lb in driver.taps[taps_before_s2:]]
+        i_c4 = labels_s2.index("filter_sub4_clear_all")
+        i_c3 = labels_s2.index("filter_sub3_clear_all")
+        self.assertLess(i_c4, i_c3)
+        self.assertNotIn("filter_sub1_clear_open", labels_s2)
+        self.assertNotIn("filter_sub2_clear_open", labels_s2)
+        self.assertEqual(state["subs"], ["Speed", "AttackPercent", None, None])
+
+    def test_visual_helpers_and_page_lag_retry_hotspot_c(self) -> None:
+        dark_grid = [[(12, 12, 12) for _ in range(40)] for _ in range(40)]
+        self.assertFalse(er.is_equip_grid_populated(dark_grid))
+        rich_grid = [
+            [(20, 20, 20) if ((r // 4) + (c // 4)) % 2 == 0 else (180, 140, 90) for c in range(40)]
+            for r in range(40)
+        ]
+        self.assertTrue(er.is_equip_grid_populated(rich_grid))
+
+        active_btn = [[(40, 190, 60) for _ in range(25)] for _ in range(20)]
+        gray_btn = [[(75, 75, 78) for _ in range(25)] for _ in range(20)]
+        self.assertTrue(er.has_active_button_pixels(active_btn, min_pixels=100))
+        self.assertFalse(er.has_active_button_pixels(gray_btn, min_pixels=100))
+
+        # 热点 C：首击「管理装备」被卡顿吞掉（前 3 轮仍停在英雄标题），重试到达后网格先暗屏再就绪
+        class LagEnterDriver(FakeEquipDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self._titles = ["莎伦", "莎伦", "莎伦", "莎伦", "管理装备"]
+                self._grid_states = [False, False, True]
+
+            def read_manage_btn_text(self) -> str:
+                return "管理装备"
+
+            def read_page_title_text(self) -> str:
+                return self._titles.pop(0) if len(self._titles) > 1 else self._titles[0]
+
+            def is_equip_grid_ready(self) -> bool:
+                return self._grid_states.pop(0) if len(self._grid_states) > 1 else self._grid_states[0]
+
+            def read_sort_text(self) -> str:
+                return "装备分数"
+
+        drv = LagEnterDriver()
+        sm = er.EquipStateMachine(drv, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        lag_counter = {"lag_retries": 0}
+        self.assertTrue(sm._enter_equip_manager(lag_counter=lag_counter))
+        labels = [lb for _, lb in drv.taps]
+        self.assertIn("hero_manage_equip", labels)
+        self.assertIn("hero_manage_equip_retry1", labels)
+        self.assertGreaterEqual(lag_counter["lag_retries"], 1)
+
+    def test_tile_tap_swallowed_pixel_unchanged_and_sharun_no_item_card_retries(self) -> None:
+        item_w = er._normalize_target_item(
+            "Weapon",
+            _make_item(
+                "sharun-w",
+                "Weapon",
+                "SpeedSet",
+                "Attack",
+                525,
+                [("Speed", 4), ("AttackPercent", 18), ("CriticalHitChancePercent", 12), ("CriticalHitDamagePercent", 7)],
+            ),
+        )
+        weapon_ok = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
+        g0_other = "速度套装\n攻击力 515\n生命值 33%\n效果抗性 16%\n速度 5\n效果命中 16%"
+        hero_panel = "战斗力 79141\n夹攻率 3.0%"
+
+        # 1) 莎伦现场复现：g0 前 2 次因页面加载卡顿返回 no_item_card，第 2 次重试后弹出目标卡并命中
+        drv_sharun = FakeEquipDriver(gear_cards=[hero_panel, hero_panel, weapon_ok])
+        sm_sharun = er.EquipStateMachine(drv_sharun, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        lag_c1 = {"lag_retries": 0}
+        res_s = sm_sharun._find_and_select_slot_item(
+            item_w,
+            {"set": "SpeedSet", "main": None, "subs": list(item_w["minimal_subs"]) + [None] * (4 - len(item_w["minimal_subs"]))},
+            force_tab_reset=True,
+            lag_counter=lag_c1,
+        )
+        self.assertTrue(res_s["matched"])
+        self.assertEqual(res_s["tile_tag"], "p0#0")
+        self.assertEqual(res_s["lag_retries"], 2)
+        self.assertEqual(lag_c1["lag_retries"], 2)
+
+        # 2) 点选 g1 时点击被卡顿吞掉，左卡 ROI 像素无变化（仍残留 g0）-> 自动重按 g1 刷新后命中
+        sig_idle = [[(10, 10, 10) for _ in range(10)] for _ in range(10)]
+        sig_g0 = [[(90, 90, 90) for _ in range(10)] for _ in range(10)]
+        sig_g1 = [[(210, 180, 120) for _ in range(10)] for _ in range(10)]
+
+        class PixelLagDriver(FakeEquipDriver):
+            def __init__(self) -> None:
+                super().__init__(gear_cards=[g0_other, weapon_ok])
+                # 序列：g0前(idle) -> g0后(g0) -> g1前(g0) -> g1首击吞点(g0未变) -> g1重试(g1刷新)
+                self._sigs = [sig_idle, sig_g0, sig_g0, sig_g0, sig_g1]
+
+            def capture_roi_signature(self, roi: tuple[int, int, int, int]) -> Any:
+                if roi == er.EQUIP_COORDS["gear_card_roi"]:
+                    return self._sigs.pop(0) if len(self._sigs) > 1 else self._sigs[0]
+                return None
+
+        drv_px = PixelLagDriver()
+        sm_px = er.EquipStateMachine(drv_px, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        lag_c2 = {"lag_retries": 0}
+        res_px = sm_px._find_and_select_slot_item(
+            item_w,
+            {"set": "SpeedSet", "main": None, "subs": list(item_w["minimal_subs"]) + [None] * (4 - len(item_w["minimal_subs"]))},
+            force_tab_reset=True,
+            lag_counter=lag_c2,
+        )
+        self.assertTrue(res_px["matched"])
+        self.assertEqual(res_px["tile_tag"], "p0#1")
+        self.assertEqual(res_px["lag_retries"], 1)
+        self.assertIn("grid_cell_retry:Weapon:p0#1", [lb for _, lb in drv_px.taps])
+
+    def test_apply_strong_verify_hotspots_a_b_and_no_false_checkpoint(self) -> None:
+        base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
+        tasks = er.build_equip_plan(base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="2")
+        weapon_ok = "速度套装\n攻击力 525\n速度 4\n攻击力 18%\n暴击率 12%\n暴击伤害 7%"
+
+        class FullLiveSimDriver(FakeEquipDriver):
+            def __init__(
+                self,
+                *,
+                confirm_seq: list[str],
+                active_seq: list[bool],
+                exit_titles: list[str],
+                exit_btns: list[str],
+            ) -> None:
+                super().__init__(
+                    hero_entries_by_seq=[[{"text": "智武", "y": 145, "xy": (1100, 155)}]],
+                    hero_titles=["智武"],
+                    gear_cards=[weapon_ok],
+                    gold_texts=["619,695,945", "619,695,945"],
+                )
+                self._phase = "hero"
+                self._confirm_seq = list(confirm_seq)
+                self._active_seq = list(active_seq)
+                self._exit_titles = list(exit_titles)
+                self._exit_btns = list(exit_btns)
+                self._stat_open = False
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                if label.startswith("hero_manage_equip"):
+                    self._phase = "manage"
+                elif label.startswith("exit_manage"):
+                    self._phase = "exiting"
+                elif label.endswith("_open") and ("sub" in label or "main" in label):
+                    self._stat_open = True
+                elif "filter_sub" in label or "filter_main" in label or "fallback_close" in label:
+                    self._stat_open = False
+
+            def read_manage_btn_text(self) -> str:
+                if self._phase == "hero":
+                    return "管理装备"
+                if self._phase == "exiting":
+                    return self._exit_btns.pop(0) if len(self._exit_btns) > 1 else self._exit_btns[0]
+                return "推荐装备"
+
+            def read_page_title_text(self) -> str:
+                if self._phase == "hero":
+                    return "智武"
+                if self._phase == "manage":
+                    return "管理装备"
+                return self._exit_titles.pop(0) if len(self._exit_titles) > 1 else self._exit_titles[0]
+
+            def is_equip_grid_ready(self) -> bool:
+                return True
+
+            def is_stat_popup_open(self) -> bool:
+                return self._stat_open
+
+            def read_sort_text(self) -> str:
+                return "装备分数"
+
+            def read_confirm_button_text(self) -> str:
+                return self._confirm_seq.pop(0) if len(self._confirm_seq) > 1 else self._confirm_seq[0]
+
+            def is_change_gear_btn_active(self) -> bool:
+                return self._active_seq.pop(0) if len(self._active_seq) > 1 else self._active_seq[0]
+
+        # 1) 热点 A + B 滞留重试后成功：确认弹窗先滞留 3 次触发重试后关闭，按钮先亮后灰，退出先黑屏再回英雄页
+        with tempfile.TemporaryDirectory() as td:
+            ck_ok = os.path.join(td, "ok_ckpt.json")
+            drv_ok = FullLiveSimDriver(
+                confirm_seq=["更换装备", "更换装备", "更换装备", "更换装备", "更换装备", "", ""],
+                active_seq=[True, False],
+                exit_titles=["", "管理装备", "管理装备", "智武"],
+                exit_btns=["", "推荐装备", "推荐装备", "管理装备"],
+            )
+            sm_ok = er.EquipStateMachine(
+                drv_ok, tasks, dry_run=False, checkpoint_path=ck_ok, tap_wait_s=0.0, poll_interval_s=0.0
+            )
+            res_ok = sm_ok.run()
+            self.assertEqual(res_ok["completed_count"], 1)
+            rec_ok = res_ok["completed"][0]
+            self.assertTrue(rec_ok["apply_verified"])
+            self.assertGreaterEqual(rec_ok["lag_retries"], 2)
+            self.assertIn("lag_retries", rec_ok["timing"])
+            self.assertIn("confirm_equip:智武_retry1", [lb for _, lb in drv_ok.taps])
+            self.assertIn("exit_manage:智武_retry1", [lb for _, lb in drv_ok.taps])
+            saved_ok = er.load_checkpoint(ck_ok)
+            self.assertIn("Zio", saved_ok["completed"])
+
+        # 2) 热点 A 失败（确认弹窗滞留不关）：Fail-Closed，绝不误写 completed checkpoint
+        with tempfile.TemporaryDirectory() as td:
+            ck_stuck = os.path.join(td, "stuck_ckpt.json")
+            drv_stuck = FullLiveSimDriver(
+                confirm_seq=["更换装备"],
+                active_seq=[True],
+                exit_titles=["智武"],
+                exit_btns=["管理装备"],
+            )
+            sm_stuck = er.EquipStateMachine(
+                drv_stuck, tasks, dry_run=False, checkpoint_path=ck_stuck, tap_wait_s=0.0, poll_interval_s=0.0
+            )
+            with self.assertRaises(er.EquipSafetyError) as ctx_stuck:
+                sm_stuck.run()
+            self.assertEqual(ctx_stuck.exception.code, "APPLY_CONFIRM_STUCK")
+            saved_stuck = er.load_checkpoint(ck_stuck)
+            self.assertNotIn("Zio", saved_stuck["completed"])
+            self.assertFalse(saved_stuck["failed"]["Zio"]["apply_verified"])
+
+        # 3) 热点 A 失败（按钮持续保持激活亮态未生效）：Fail-Closed，绝不误写 completed checkpoint
+        with tempfile.TemporaryDirectory() as td:
+            ck_btn = os.path.join(td, "btn_ckpt.json")
+            drv_btn = FullLiveSimDriver(
+                confirm_seq=["更换装备", ""],
+                active_seq=[True],
+                exit_titles=["智武"],
+                exit_btns=["管理装备"],
+            )
+            sm_btn = er.EquipStateMachine(
+                drv_btn, tasks, dry_run=False, checkpoint_path=ck_btn, tap_wait_s=0.0, poll_interval_s=0.0
+            )
+            with self.assertRaises(er.EquipSafetyError) as ctx_btn:
+                sm_btn.run()
+            self.assertEqual(ctx_btn.exception.code, "APPLY_VERIFY_FAILED")
+            saved_btn = er.load_checkpoint(ck_btn)
+            self.assertNotIn("Zio", saved_btn["completed"])
+            self.assertFalse(saved_btn["failed"]["Zio"]["apply_verified"])
+
+        # 4) 热点 B 失败（退出管理装备卡死/被未保存变更弹窗拦截）：Fail-Closed，绝不误写 completed checkpoint
+        with tempfile.TemporaryDirectory() as td:
+            ck_exit = os.path.join(td, "exit_ckpt.json")
+            drv_exit = FullLiveSimDriver(
+                confirm_seq=["更换装备", ""],
+                active_seq=[False],
+                exit_titles=["管理装备"],
+                exit_btns=["推荐装备"],
+            )
+            sm_exit = er.EquipStateMachine(
+                drv_exit, tasks, dry_run=False, checkpoint_path=ck_exit, tap_wait_s=0.0, poll_interval_s=0.0
+            )
+            with self.assertRaises(er.EquipSafetyError) as ctx_exit:
+                sm_exit.run()
+            self.assertEqual(ctx_exit.exception.code, "EXIT_MANAGE_TIMEOUT")
+            saved_exit = er.load_checkpoint(ck_exit)
+            self.assertNotIn("Zio", saved_exit["completed"])
+            self.assertFalse(saved_exit["failed"]["Zio"]["apply_verified"])
+
+    def test_page_frozen_timeout_fail_closed_no_blind_taps(self) -> None:
+        base_data, plan_data, herodata, locale_zh = _make_savior_adin_fixture()
+        tasks = er.build_equip_plan(base_data, plan_data, herodata=herodata, locale_zh=locale_zh, waves="2")
+
+        class FrozenPageDriver(FakeEquipDriver):
+            def read_manage_btn_text(self) -> str:
+                return "管理装备"
+
+            def read_page_title_text(self) -> str:
+                return "智武"
+
+        with tempfile.TemporaryDirectory() as td:
+            ck_path = os.path.join(td, "frozen_ckpt.json")
+            drv = FrozenPageDriver(hero_titles=["智武"])
+            sm = er.EquipStateMachine(
+                drv, tasks, dry_run=False, checkpoint_path=ck_path, tap_wait_s=0.0, poll_interval_s=0.0
+            )
+            with self.assertRaises(er.EquipSafetyError) as ctx:
+                sm.run()
+            self.assertEqual(ctx.exception.code, "ENTER_MANAGE_EQUIP_TIMEOUT")
+            labels = [lb for _, lb in drv.taps]
+            self.assertIn("hero_manage_equip", labels)
+            self.assertIn("hero_manage_equip_retry2", labels)
+            # 严禁在页面未到达时继续盲点筛选/格子/确认按钮
+            for forbidden in ("filter_set_open", "filter_sub1_open", "grid_cell:Weapon:p0#0", "change_gear:智武"):
+                self.assertNotIn(forbidden, labels)
+            saved = er.load_checkpoint(ck_path)
+            self.assertNotIn("Zio", saved["completed"])
+            self.assertFalse(saved["failed"]["Zio"]["apply_verified"])
+
+        # 筛选弹窗彻底打不开时也必须 Fail-Closed，绝不把属性选项坐标盲点到背后装备网格
+        class FrozenPopupDriver(FakeEquipDriver):
+            def is_stat_popup_open(self) -> bool:
+                return False
+
+        w_it = er._normalize_target_item(
+            "Weapon",
+            _make_item("fp-w", "Weapon", "SpeedSet", "Attack", 525, [("Speed", 12)]),
+        )
+        drv_pop = FrozenPopupDriver()
+        sm_pop = er.EquipStateMachine(drv_pop, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        with self.assertRaises(er.EquipSafetyError) as ctx_pop:
+            sm_pop._apply_slot_filters(w_it, {"set": "SpeedSet", "main": None, "subs": [None, None, None, None]}, force_tab_reset=True)
+        self.assertEqual(ctx_pop.exception.code, "STAT_POPUP_OPEN_TIMEOUT")
+        pop_labels = [lb for _, lb in drv_pop.taps]
+        self.assertNotIn("filter_sub1:Speed", pop_labels)
+
+    def test_set_popup_absolute_anchor_pixel_prefilter_and_fade_in_retry(self) -> None:
+        self.assertEqual(er.EQUIP_COORDS["set_popup_black_patch"], (360, 200, 460, 400))
+        self.assertEqual(er.EQUIP_COORDS["set_popup_atk_roi"], (175, 196, 330, 238))
+        self.assertEqual(er.EQUIP_COORDS["set_popup_spd_roi"], (470, 250, 625, 294))
+
+        # 1) 纯像素预筛单元测试：闭态深海蓝 (B=74, G=47, R=26) -> False；开态纯黑底 (B=9, G=13, R=11) -> True
+        blue_bg = [[(74, 47, 26) for _ in range(32)] for _ in range(32)]
+        black_bg = [[(9, 13, 11) for _ in range(32)] for _ in range(32)]
+        self.assertFalse(er.is_set_popup_dark_backdrop(blue_bg))
+        self.assertTrue(er.is_set_popup_dark_backdrop(black_bg))
+
+        # 2) AdbEquipDriver.is_set_popup_open 闭态 0 OCR 短路 + 开态黑底 OCR 绝对确认 + 暗屏淡入不误判
+        ocr_calls: list[tuple[int, int, int, int]] = []
+        ocr_map: dict[tuple[int, int, int, int], str] = {}
+
+        def fake_ocr(_frame: str, roi: tuple[int, int, int, int]) -> str:
+            ocr_calls.append(roi)
+            return ocr_map.get(roi, "")
+
+        drv = er.AdbEquipDriver(
+            adb="adb",
+            serial="offline-mock",
+            ocr_fn=fake_ocr,
+            ocr_adapter=object(),  # type: ignore[arg-type]
+            capturer=object(),  # type: ignore[arg-type]
+        )
+        drv._frame_path = "mock.png"
+
+        def _make_frame(bgr: tuple[int, int, int]) -> Any:
+            if er.np is not None:
+                arr = er.np.zeros((420, 640, 3), dtype=er.np.uint8)
+                arr[:, :] = bgr
+                return arr
+            return [[bgr for _ in range(640)] for _ in range(420)]
+
+        # 2a) 闭态深海蓝底：0ms 像素预筛直接 False，0 次 OCR 调用
+        drv._bgr_cache = _make_frame((74, 47, 26))
+        ocr_calls.clear()
+        self.assertFalse(drv.is_set_popup_open())
+        self.assertEqual(len(ocr_calls), 0)
+
+        # 2b) 开态纯黑底 + 攻击套装 ROI 命中 -> True（仅 1 次 OCR）
+        drv._bgr_cache = _make_frame((9, 13, 11))
+        ocr_map = {er.EQUIP_COORDS["set_popup_atk_roi"]: "）攻击套装"}
+        ocr_calls.clear()
+        self.assertTrue(drv.is_set_popup_open())
+        self.assertEqual(ocr_calls, [er.EQUIP_COORDS["set_popup_atk_roi"]])
+
+        # 2c) 开态纯黑底 + 攻击区偶发漏读，速度套装 ROI 兜底命中 -> True
+        ocr_map = {
+            er.EQUIP_COORDS["set_popup_atk_roi"]: "",
+            er.EQUIP_COORDS["set_popup_spd_roi"]: "速度套装",
+        }
+        ocr_calls.clear()
+        self.assertTrue(drv.is_set_popup_open())
+        self.assertEqual(
+            ocr_calls,
+            [er.EQUIP_COORDS["set_popup_atk_roi"], er.EQUIP_COORDS["set_popup_spd_roi"]],
+        )
+
+        # 2d) 暗屏淡入态（黑底但双 ROI 无文字）-> False，绝不误判为弹窗已打开
+        ocr_map = {}
+        ocr_calls.clear()
+        self.assertFalse(drv.is_set_popup_open())
+        self.assertEqual(len(ocr_calls), 2)
+
+        # 3) _apply_slot_filters：淡入期首击被吞不误放行 -> 自动重试打开；且若选项后已关闭则直接通过不报 SET_POPUP_CLOSE_TIMEOUT
+        w_it = er._normalize_target_item(
+            "Weapon",
+            _make_item("sp-w", "Weapon", "SpeedSet", "Attack", 525, [("Speed", 14)]),
+        )
+        w_it["minimal_subs"] = ["Speed"]
+
+        class FadeInSetPopupDriver(FakeEquipDriver):
+            def __init__(self, *, already_closed_before_close: bool = False) -> None:
+                super().__init__()
+                self.tap_waits: list[tuple[str, float]] = []
+                self._open_taps = 0
+                self._is_open = False
+                self._already_closed_before_close = already_closed_before_close
+                self._fade_counter = 0
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                self.tap_waits.append((label, wait_s))
+                if label.startswith("filter_set_open"):
+                    self._open_taps += 1
+                    # 第 1 次点击在淡入期被吞（is_set_popup_open 保持 False），第 2 次重试真正打开
+                    if self._open_taps >= 2:
+                        self._is_open = True
+                elif label.startswith("filter_set:") and self._already_closed_before_close:
+                    self._is_open = False
+                elif label.startswith("filter_set_close"):
+                    self._is_open = False
+
+            def is_set_popup_open(self) -> bool:
+                return self._is_open
+
+            def capture_roi_signature(self, roi: tuple[int, int, int, int]) -> Any:
+                # 模拟淡入期每帧像素持续变化：旧相对差分会误判已打开，新绝对判定必须忽略它
+                self._fade_counter += 1
+                v = (self._fade_counter * 30) % 255
+                return [[(v, v, v) for _ in range(4)] for _ in range(4)]
+
+        drv_fade = FadeInSetPopupDriver(already_closed_before_close=False)
+        sm_fade = er.EquipStateMachine(drv_fade, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        lag_c = {"lag_retries": 0}
+        state_fade: dict[str, Any] = {"set": None, "main": None, "subs": [None, None, None, None]}
+        sm_fade._apply_slot_filters(w_it, state_fade, force_tab_reset=True, lag_counter=lag_c)
+        fade_labels = [lb for _, lb in drv_fade.taps]
+        self.assertIn("filter_set_open", fade_labels)
+        self.assertIn("filter_set_open_retry1", fade_labels)
+        self.assertIn("filter_set_close", fade_labels)
+        self.assertLess(fade_labels.index("filter_set_open_retry1"), fade_labels.index("filter_set_all"))
+        self.assertEqual(lag_c["lag_retries"], 1)
+        self.assertEqual(state_fade["set"], "SpeedSet")
+
+        # 若到达关闭步前弹窗已处于关闭态，直接放行不报错也不多点 (450, 100)
+        drv_closed = FadeInSetPopupDriver(already_closed_before_close=True)
+        sm_closed = er.EquipStateMachine(drv_closed, [], dry_run=False, tap_wait_s=0.0, poll_interval_s=0.0)
+        sm_closed._apply_slot_filters(
+            w_it,
+            {"set": None, "main": None, "subs": [None, None, None, None]},
+            force_tab_reset=True,
+        )
+        closed_labels = [lb for _, lb in drv_closed.taps]
+        self.assertNotIn("filter_set_close", closed_labels)
+
+        # 验证实机模式 (tap_wait_s > 0) 下 All / 目标套装间隔放宽至 0.16s 防吞点击
+        drv_live_w = FadeInSetPopupDriver(already_closed_before_close=False)
+        drv_live_w._open_taps = 1  # 首击直接打开
+        sm_live_w = er.EquipStateMachine(drv_live_w, [], dry_run=False, tap_wait_s=0.08, poll_interval_s=0.0)
+        orig_sleep = er.time.sleep
+        er.time.sleep = lambda _s: None  # type: ignore[assignment]
+        try:
+            sm_live_w._apply_slot_filters(
+                w_it,
+                {"set": None, "main": None, "subs": [None, None, None, None]},
+                force_tab_reset=True,
+            )
+        finally:
+            er.time.sleep = orig_sleep  # type: ignore[assignment]
+        wait_by_label = dict(drv_live_w.tap_waits)
+        self.assertAlmostEqual(wait_by_label["filter_set_all"], 0.16)
+        self.assertAlmostEqual(wait_by_label["filter_set:SpeedSet"], 0.16)
+
     def test_code_quality_and_hygiene(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
         for fname in ("equip_runner.py", "e7_cli.py", "test_equip_runner.py"):
