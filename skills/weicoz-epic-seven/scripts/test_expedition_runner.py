@@ -2591,6 +2591,10 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
                 return super().ocr_boxes(img, crop)
 
             def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                if roi == tuple(er.EXP_PIXEL_ROIS["recruit_header_roi"]) and (
+                    img is frame_priv or img is frame_pub
+                ):
+                    return "非公开招募 公开招募"
                 if roi == tuple(er.EXP_PIXEL_ROIS["recruit_empty_roi"]):
                     return "没有招募中的远征队"
                 if roi == tuple(er.EXP_RECRUIT_COORDS["refresh_cooldown_roi"]):
@@ -2751,6 +2755,8 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
                 _ = img
                 if self.in_settle and roi == tuple(er.EXP_PIXEL_ROIS["settle_list_roi"]):
                     return "远征队列表"
+                if (not self.in_settle) and roi == tuple(er.EXP_PIXEL_ROIS["recruit_header_roi"]):
+                    return "非公开招募 公开招募"
                 return ""
 
         drv = DarkSettleExitDriver()
@@ -2866,6 +2872,192 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
         self.assertEqual([pt for pt, _ in drv.taps], [(129, 660)])
         self.assertTrue(runner._is_on_map_page_fast())
         self.assertFalse(runner._is_on_recruit_page_fast())
+
+    def test_moroi_recruit_with_green_glow_and_header_micro_ocr(self) -> None:
+        # 还原莫洛伊真实招募列表页：map_green=0, slot_blue=0, 左半侧立绘绿光 leaf_green=775,
+        # active_tab="ongoing", 有亮起行 + 顶栏 (630,80,1020,124) 微裁读出「非公开招募(2)公开招募」
+        f_moroi_recruit = self._make_pixel_frame(
+            active_tab="ongoing",
+            dark_rows=True,
+            lit_rows=(0,),
+        )
+        _paint_rect(f_moroi_recruit, (405, 335, 430, 366), (45, 195, 55))
+        px = er.classify_screen_pixels(f_moroi_recruit)
+        self.assertEqual(px["map_green"], 0)
+        self.assertEqual(px["slot_blue"], 0)
+        self.assertEqual(px["leaf_green"], 775)
+        self.assertEqual(px["active_tab"], "ongoing")
+        self.assertEqual(px["state_hint"], "RECRUIT_HAS_ROWS")
+
+        class MoroiHeaderDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.header_text = "非公开招募(2)公开招募"
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = img
+                if roi == tuple(er.EXP_PIXEL_ROIS["recruit_header_roi"]):
+                    return self.header_text
+                return ""
+
+        drv = MoroiHeaderDriver()
+        runner = er.ExpeditionRunner(drv, dry_run=False, sleep_fn=lambda _: None)
+        runner._last_frame = f_moroi_recruit
+        runner._last_boxes = []
+        self.assertTrue(runner._is_on_recruit_page_fast())
+
+        # 顶栏微裁为结算禁词或空串时，严禁放行（即使有陈旧 _last_boxes 也不得回退误判）
+        runner._last_boxes = [_box("非公开招募", 712, 102)]
+        for bad_header in ("", "Result", "最佳记录", "狂暴化", "战斗结果"):
+            drv.header_text = bad_header
+            self.assertFalse(runner._is_on_recruit_page_fast())
+
+    def test_settle_fadein_golden_vfx_rejected_by_recruit_header_and_exits_via_list_btn(self) -> None:
+        # 结算淡入帧：map_green=0 + 金色特效命中 active_tab="private" + recruit_header_roi=""
+        # 严禁 _is_on_recruit_page_fast() 误判提前返回；须点中屏等出「远征队列表」再点 (129,660) 回到真实招募页
+        f_fadein = self._make_pixel_frame(bg=(45, 45, 48), active_tab="private", dark_rows=True)
+        f_settle_ready = self._make_pixel_frame(bg=(47, 48, 50), map_green=True)
+        f_real_recruit = self._make_pixel_frame(active_tab="private", dark_rows=True)
+
+        class FadeinSettleDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.stage = "fadein"
+                self.ocr_box_calls = 0
+
+            def snap(self) -> Any:
+                if self.stage == "fadein":
+                    return f_fadein
+                if self.stage == "settle_ready":
+                    return f_settle_ready
+                return f_real_recruit
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                _ = wait_s
+                self.taps.append((xy, label))
+                if self.stage == "fadein" and abs(xy[0] - 640) <= 50 and abs(xy[1] - 360) <= 50:
+                    self.stage = "settle_ready"
+                elif self.stage == "settle_ready" and abs(xy[0] - 129) <= 20 and abs(xy[1] - 660) <= 20:
+                    self.stage = "recruit"
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                self.ocr_box_calls += 1
+                return []
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = img
+                if self.stage == "fadein":
+                    return ""
+                if self.stage == "settle_ready":
+                    if roi == tuple(er.EXP_PIXEL_ROIS["settle_list_roi"]):
+                        return "远征队列表"
+                    if roi == tuple(er.EXP_PIXEL_ROIS["map_btn_roi"]):
+                        return "确认"
+                    return ""
+                if roi == tuple(er.EXP_PIXEL_ROIS["recruit_header_roi"]):
+                    return "非公开招募(2)公开招募"
+                return ""
+
+        drv = FadeinSettleDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        runner._last_frame = f_fadein
+        runner._last_pixel_info = er.classify_screen_pixels(f_fadein)
+        runner._last_boxes = [_box("狂暴化", 640, 188)]
+
+        self.assertEqual(runner._last_pixel_info["active_tab"], "private")
+        self.assertFalse(runner._is_on_recruit_page_fast())
+
+        runner._exit_settlement()
+        self.assertEqual(drv.ocr_box_calls, 0)
+        self.assertEqual([pt for pt, _ in drv.taps], [(640, 360), (129, 660)])
+        self.assertTrue(runner._is_on_recruit_page_fast())
+
+    def test_enraged_first_frame_no_list_no_damage_waits_then_captures_597572_and_list_btn(self) -> None:
+        # 狂暴化首帧：仅 settle_title_roi 读出「狂暴化」，无「远征队列表」且无伤害 -> 不提前返回 damage=None；
+        # 第 2 帧完整结算：settle_title_roi="Result" + settle_damage_roi="597.572" + settle_list_roi="远征队列表"
+        # -> 准确捕获 damage=597572 与 action_box=(129,660)，随后 _exit_settlement() 直点 (129,660) 到真实招募页
+        f_battle = self._make_pixel_frame(hp_green=True)
+        _paint_rect(f_battle, (1108, 22, 1144, 50), (235, 235, 235))
+        f_battle_spin = self._make_pixel_frame(hp_green=True)
+        _paint_rect(f_battle_spin, (1108, 22, 1144, 50), (140, 140, 140))
+        f_enraged_flash = self._make_pixel_frame(bg=(45, 46, 48), hp_green=False)
+        f_settle_full = self._make_pixel_frame(bg=(47, 48, 50), map_green=True)
+        f_real_recruit = self._make_pixel_frame(active_tab="private", dark_rows=True)
+
+        class EnragedTwoFrameDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.seq = [f_battle, f_battle_spin, f_enraged_flash, f_settle_full]
+                self.snap_idx = 0
+                self.exited_to_recruit = False
+                self.ocr_box_calls = 0
+
+            def snap(self) -> Any:
+                if self.exited_to_recruit:
+                    return f_real_recruit
+                idx = min(self.snap_idx, len(self.seq) - 1)
+                self.snap_idx += 1
+                return self.seq[idx]
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                _ = wait_s
+                self.taps.append((xy, label))
+                if abs(xy[0] - 129) <= 20 and abs(xy[1] - 660) <= 20:
+                    self.exited_to_recruit = True
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                self.ocr_box_calls += 1
+                return []
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                if img is f_enraged_flash:
+                    if roi == tuple(er.EXP_PIXEL_ROIS["settle_title_roi"]):
+                        return "狂暴化"
+                    return ""
+                if img is f_settle_full:
+                    if roi == tuple(er.EXP_PIXEL_ROIS["settle_title_roi"]):
+                        return "Result"
+                    if roi == tuple(er.EXP_PIXEL_ROIS["settle_damage_roi"]):
+                        return "597.572"
+                    if roi == tuple(er.EXP_PIXEL_ROIS["settle_list_roi"]):
+                        return "远征队列表"
+                    if roi == tuple(er.EXP_PIXEL_ROIS["map_btn_roi"]):
+                        return "确认"
+                    return ""
+                if img is f_real_recruit:
+                    if roi == tuple(er.EXP_PIXEL_ROIS["recruit_header_roi"]):
+                        return "非公开招募(2)公开招募"
+                return ""
+
+        drv = EnragedTwoFrameDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        settle = runner._monitor_battle_until_settled()
+        self.assertEqual(drv.ocr_box_calls, 0)
+        self.assertTrue(settle["settled"])
+        self.assertEqual(settle["damage"], 597572)
+        self.assertIsNotNone(settle["action_box"])
+        self.assertEqual((settle["action_box"]["cx"], settle["action_box"]["cy"]), (129, 660))
+        self.assertEqual(tuple(er.EXP_PIXEL_ROIS["settle_title_roi"]), (535, 160, 745, 220))
+
+        runner._exit_settlement()
+        self.assertEqual(drv.ocr_box_calls, 0)
+        self.assertEqual([pt for pt, _ in drv.taps], [(129, 660)])
+        self.assertTrue(runner._is_on_recruit_page_fast())
 
 
 if __name__ == "__main__":
