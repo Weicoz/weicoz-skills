@@ -229,6 +229,73 @@ class TestBuffsAndFreeUnequipGate(unittest.TestCase):
         self.assertEqual(gate2["code"], "BUFF_INSPECT_ERROR")
         self.assertEqual(drv2.taps, [si.INSPECT_COORDS["lobby_buff_bar_tap"], si.INSPECT_COORDS["popup_close_safe"]])
 
+    def test_p0_4_free_unequip_fail_closed_no_fake_conf_no_buff_steal_no_missing_timer(self) -> None:
+        # (a1) 实机纯 str 文本缺少真实置信度 -> 严禁伪造 0.90，必须 Fail-Closed
+        drv_str_only = _FakeDriver(
+            full_map={
+                si.BUFF_ROIS["lobby_top_buff_bar"]: "BUFF",
+                si.BUFF_ROIS["buff_popup_panel"]: "免费解除装备 剩余 1天 2小时",
+            }
+        )
+        gate_str = si.assert_free_unequip(drv_str_only, allow_paid=False)
+        self.assertFalse(gate_str["allowed"])
+        self.assertIsNone(gate_str["inspection"]["confidence"])
+        self.assertIn("free_unequip_confidence_unverified", gate_str["inspection"]["unconfirmed_reasons"])
+
+        # (a2) 驱动提供真实 ocr_boxes 置信度：低分拦截，高分放行
+        class _BoxDriver(_FakeDriver):
+            def __init__(self, boxes_by_roi: dict[tuple[int, int, int, int], list[dict[str, Any]]]) -> None:
+                super().__init__()
+                self.boxes_by_roi = boxes_by_roi
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = img
+                return list(self.boxes_by_roi.get(crop, [])) if crop is not None else []
+
+        drv_low = _BoxDriver(
+            {
+                si.BUFF_ROIS["lobby_top_buff_bar"]: [{"text": "BUFF", "score": 0.95}],
+                si.BUFF_ROIS["buff_popup_panel"]: [{"text": "免费解除装备 剩余 3小时", "score": 0.52}],
+            }
+        )
+        gate_low = si.assert_free_unequip(drv_low, allow_paid=False, min_confidence=0.70)
+        self.assertFalse(gate_low["allowed"])
+        self.assertEqual(gate_low["code"], "LOW_CONFIDENCE")
+
+        drv_high = _BoxDriver(
+            {
+                si.BUFF_ROIS["lobby_top_buff_bar"]: [{"text": "BUFF", "score": 0.95}],
+                si.BUFF_ROIS["buff_popup_panel"]: [{"text": "免费解除装备 剩余 3小时", "score": 0.93}],
+            }
+        )
+        gate_high = si.assert_free_unequip(drv_high, allow_paid=False, min_confidence=0.70)
+        self.assertTrue(gate_high["allowed"])
+        self.assertEqual(gate_high["code"], "FREE_UNEQUIP_ACTIVE")
+        self.assertAlmostEqual(gate_high["confidence"], 0.93, places=2)
+
+        # (b) 下一行是其他 Buff 行（金币加成 + 倒计时）-> 严禁窃取其他 Buff 倒计时
+        gate_steal = si.assert_free_unequip(
+            None,
+            allow_paid=False,
+            ocr_lines=[
+                {"text": "免费解除装备", "confidence": 0.96},
+                {"text": "金币获得量增加 30% 剩余 12小时", "confidence": 0.95},
+            ],
+        )
+        self.assertFalse(gate_steal["allowed"])
+        self.assertIsNone(gate_steal["remaining_seconds"])
+        self.assertIn("free_unequip_remaining_time_missing", gate_steal["inspection"]["unconfirmed_reasons"])
+
+        # (c) 仅见「免费解除装备」且缺少倒计时 -> 严格 Fail-Closed
+        gate_no_timer = si.assert_free_unequip(
+            None,
+            allow_paid=False,
+            ocr_lines=[{"text": "免费解除装备活动进行中", "confidence": 0.98}],
+        )
+        self.assertFalse(gate_no_timer["allowed"])
+        self.assertFalse(gate_no_timer["free_unequip_active"])
+        self.assertIn("free_unequip_remaining_time_missing", gate_no_timer["inspection"]["unconfirmed_reasons"])
+
 
 class TestBlessingSlotsAndCheck12Compatibility(unittest.TestCase):
     """模块 2：当季星座的祝福 6×5=30 槽解析、null 保护及 Check #12 兼容性测试。"""
@@ -378,6 +445,92 @@ class TestBlessingSlotsAndCheck12Compatibility(unittest.TestCase):
         self.assertEqual(audit["stats"]["blessing_audit"]["slot_count"], 30)
         self.assertEqual(audit["stats"]["blessing_audit"]["unverified_constraint_count"], 1)
 
+    def test_p0_3_exported_2x_blessing_slots_zero_es_drift_in_check12(self) -> None:
+        # 联调验证：screen_inspector 导出含 1x 与 2x 槽的 JSON -> 送入 regear_report Check #12 零漂移 PASS
+        import gear_eval as ge
+
+        eq_slots = ("Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots")
+        sample_items = [
+            {
+                "id": f"sample_{s_i}",
+                "gear": part,
+                "set": "SpeedSet" if s_i < 4 else "HealthSet",
+                "rank": "Epic",
+                "level": 85,
+                "enhance": 15,
+                "main": {"type": "Speed" if part == "Boots" else "HealthPercent", "value": 40},
+                "substats": [
+                    {"type": "HealthPercent", "value": 20},
+                    {"type": "DefensePercent", "value": 15},
+                    {"type": "Speed", "value": 10},
+                    {"type": "EffectResistancePercent", "value": 12},
+                ],
+            }
+            for s_i, part in enumerate(eq_slots)
+        ]
+        exact_raw_es = int(round(sum(ge.est_ingame_es(it) for it in sample_items)))
+
+        frames = _build_full_6x5_constellations()
+        for c in frames:
+            for s in c["slots"]:
+                s["score"] = exact_raw_es
+                s["raw_ocr"] = [s["hero"], f"分数 {exact_raw_es}", f"{s['multiplier']}x"]
+
+        exported = si.inspect_blessing_slots(constellation_frames=frames)
+        # 校验 1x/2x 槽位同时导出 raw_es 与乘倍率后的 expected_es
+        slot_1x = exported["slots"][0]
+        slot_2x = exported["slots"][3]
+        self.assertEqual(slot_1x["multiplier"], 1)
+        self.assertEqual(slot_1x["raw_es"], exact_raw_es)
+        self.assertEqual(slot_1x["expected_es"], exact_raw_es)
+        self.assertEqual(slot_2x["multiplier"], 2)
+        self.assertEqual(slot_2x["raw_es"], exact_raw_es)
+        self.assertEqual(slot_2x["expected_es"], exact_raw_es * 2)
+
+        heroes = []
+        items = []
+        for idx, slot in enumerate(exported["slots"]):
+            hid = f"h_{idx + 1}"
+            hname = slot["hero"]
+            eq_map = {}
+            for s_i, tpl in enumerate(sample_items):
+                iid = f"item_{idx}_{s_i}"
+                eq_map[tpl["gear"]] = iid
+                item = dict(tpl)
+                item["id"] = iid
+                item["equippedById"] = hid
+                item["equippedByName"] = hname
+                item["ingameEquippedId"] = hid
+                items.append(item)
+            heroes.append({"id": hid, "name": hname, "equipment": eq_map})
+
+        data = {"heroes": heroes, "items": items}
+        audit = rr.audit_regear_plan(data, data, blessing_data=exported)
+        drift_findings = [f for f in audit["p1"] if f["code"] == "BLESSING_ES_DRIFT"]
+        self.assertEqual(drift_findings, [], f"2x 祝福槽不应误报 BLESSING_ES_DRIFT: {drift_findings}")
+
+    def test_p1_6_live_execute_blessing_extracts_hero_from_raw_ocr(self) -> None:
+        slot_boxes = si.BLESSING_ROIS["slot_cards"]
+        full_map = {
+            si.BLESSING_ROIS["header"]: "白羊座",
+            si.BLESSING_ROIS["score_and_tier"]: "档位 3 总分 2200",
+            slot_boxes[0]: "火属性 | 战士 | 暗影罗季 | 分数 450 | 1x",
+            slot_boxes[1]: "寒气 | 骑士 | 雅洛薇 | 分数 430 | 1x",
+            slot_boxes[2]: "自然 | 射手 | 岚 | 分数 410 | 1x",
+            slot_boxes[3]: "光属性 | 魔导士 | 狮心王洁若米亚 | 分数 460 | 2x",
+            slot_boxes[4]: "暗属性 | 精灵师 | 戴丝蒂娜 | 分数 440 | 2x",
+        }
+        drv = _FakeDriver(full_map=full_map)
+        res = si.inspect_blessing_slots(driver=drv, dry_run=False, skip_universal=True)
+        c0_slots = res["constellations"][0]["slots"]
+        self.assertEqual(c0_slots[0]["hero"], "暗影罗季")
+        self.assertEqual(c0_slots[0]["expected_es"], 450)
+        self.assertEqual(c0_slots[3]["hero"], "狮心王洁若米亚")
+        self.assertEqual(c0_slots[3]["multiplier"], 2)
+        self.assertEqual(c0_slots[3]["raw_es"], 460)
+        self.assertEqual(c0_slots[3]["expected_es"], 920)
+        self.assertTrue(c0_slots[3]["verified"])
+
 
 class TestEventCenterVerification(unittest.TestCase):
     """模块 3：活动中心逐页逐档核验防误判已完成测试。"""
@@ -476,6 +629,56 @@ class TestEventCenterVerification(unittest.TestCase):
         self.assertEqual(by_title["D_已过期活动"]["status"], si.EVENT_STATUS_EXPIRED)
         self.assertEqual(by_title["E_无法识别活动"]["status"], si.EVENT_STATUS_UNKNOWN)
 
+    def test_p2_15_all_claimed_phrase_not_marked_claimable_and_p1_6_live_event_clicks(self) -> None:
+        # P2-15: "已全部领取" 绝不能误标为 claimable
+        st, reason = si.classify_event_tier("已全部领取")
+        self.assertEqual(st, si.EVENT_STATUS_CLAIMED, f"reason={reason}")
+        st2, _ = si.classify_event_tier("奖励已全部领取完毕")
+        self.assertEqual(st2, si.EVENT_STATUS_CLAIMED)
+
+        # P1-6: 实机 inspect_events 逐项点击左侧 event_list_panel 条目并翻读右侧详情
+        class _EventClickDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.selected: str = ""
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08) -> None:
+                super().tap(xy, wait_s=wait_s)
+                if 40 <= xy[0] <= 410 and 100 <= xy[1] <= 300:
+                    self.selected = "ev1"
+                elif 40 <= xy[0] <= 410 and 300 < xy[1] <= 660:
+                    self.selected = "ev2"
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = img
+                if crop == si.EVENT_ROIS["event_list_panel"]:
+                    return [
+                        {"text": "春季签到活动", "score": 0.96, "cx": 210, "cy": 180},
+                        {"text": "讨伐加成活动", "score": 0.95, "cx": 210, "cy": 360},
+                    ]
+                if crop == si.EVENT_ROIS["event_detail_header"]:
+                    if self.selected == "ev1":
+                        return [{"text": "春季签到活动 剩余 2天", "score": 0.96}]
+                    if self.selected == "ev2":
+                        return [{"text": "讨伐加成活动 剩余 5天", "score": 0.96}]
+                if crop == si.EVENT_ROIS["event_detail_body"]:
+                    if self.selected == "ev1":
+                        return [{"text": "第1天 领取奖励", "score": 0.94}]
+                    if self.selected == "ev2":
+                        return [{"text": "已全部领取", "score": 0.95}]
+                return []
+
+        drv = _EventClickDriver()
+        res = si.inspect_events(driver=drv, dry_run=False, max_pages=1)
+        self.assertIn((210, 180), drv.taps)
+        self.assertIn((210, 360), drv.taps)
+        titles = {e["title"] for e in res["events"]}
+        self.assertIn("春季签到活动 剩余 2天", titles)
+        self.assertIn("讨伐加成活动 剩余 5天", titles)
+        by_t = {e["title"]: e for e in res["events"]}
+        self.assertEqual(by_t["春季签到活动 剩余 2天"]["status"], si.EVENT_STATUS_CLAIMABLE)
+        self.assertEqual(by_t["讨伐加成活动 剩余 5天"]["status"], si.EVENT_STATUS_CLAIMED)
+
 
 class TestResourcesAndCapacityFailClosed(unittest.TestCase):
     """模块 4：大厅核心资产与背包容量采数（失败返回 null 而非 0）测试。"""
@@ -531,6 +734,42 @@ class TestResourcesAndCapacityFailClosed(unittest.TestCase):
         bad_ratio = si.parse_capacity_pair("9999/300")
         self.assertIsNone(bad_ratio["value"])
         self.assertFalse(bad_ratio["verified"])
+
+    def test_p2_15_live_bag_and_vault_use_fallback_roi(self) -> None:
+        # 主 ROI 为空时，equipment_bag 与 equipment_vault 必须回退读取 fallback_roi
+        class _TabCapDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(
+                    line_map={
+                        si.RESOURCE_ROIS["gold"]["roi"]: "10,000,000",
+                        si.RESOURCE_ROIS["skystone"]["roi"]: "5,000",
+                        si.RESOURCE_ROIS["leif"]["roi"]: "80",
+                        si.RESOURCE_ROIS["energy"]["roi"]: "120/154",
+                        si.RESOURCE_ROIS["covenant_bookmarks"]["roi"]: "300",
+                        si.RESOURCE_ROIS["mystic_medals"]["roi"]: "1,200",
+                    }
+                )
+                self.in_vault = False
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08) -> None:
+                super().tap(xy, wait_s=wait_s)
+                if xy == si.INSPECT_COORDS["bag_vault_tab_tap"]:
+                    self.in_vault = True
+
+            def ocr_line(self, box: tuple[int, int, int, int] | None = None, img: Any = None) -> str:
+                if box == si.RESOURCE_ROIS["equipment_bag"]["roi"]:
+                    return ""
+                if box == si.RESOURCE_ROIS["equipment_bag"]["fallback_roi"]:
+                    return "520/700" if self.in_vault else "410/500"
+                return super().ocr_line(box, img=img)
+
+        drv = _TabCapDriver()
+        res = si.inspect_resources(driver=drv, dry_run=False)
+        self.assertTrue(res["all_verified"])
+        self.assertEqual(res["metrics"]["equipment_bag"]["used"], 410)
+        self.assertEqual(res["metrics"]["equipment_bag"]["max"], 500)
+        self.assertEqual(res["metrics"]["equipment_vault"]["used"], 520)
+        self.assertEqual(res["metrics"]["equipment_vault"]["max"], 700)
 
 
 class TestReadOnlyGuardAndOfflineMockCli(unittest.TestCase):

@@ -1,6 +1,6 @@
 ---
 name: weicoz-epic-seven
-version: 1.11.0
+version: 1.11.1
 description: >-
   《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、15 项机械硬门禁审核、全自动零金币换装、降临本编队/情报采录/零损耗试阵矩阵、通用原生托管战斗、纯只读实屏巡检、官方主源攻略核验及 AES/Fribbels 统一驱动入口：
   以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持 pktmon 代理兼容抓包与完整性门禁、
@@ -9,7 +9,7 @@ description: >-
   用于处理《第七史诗》刷本前参数同步、抓包采数、账号诊断、装备强化决策、清包清仓、敲铁重铸、多波次配装编排、透明审核确认、实机全自动换装、原生托管刷本、实屏只读巡检、权威攻略核验与降临本编队试阵监控。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.11.0）
+# 《第七史诗》统一操作与配装决策 SOP（v1.11.1）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 

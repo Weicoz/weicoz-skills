@@ -1449,14 +1449,27 @@ def assert_zero_gear_swap(config: dict[str, Any]) -> None:
             )
 
 
-def parse_boss_hp_pct(boxes: Sequence[dict[str, Any]], texts: str = "") -> float | None:
-    """从战斗帧 OCR 提取 Boss 血量百分比（支持 '25000/100000' 分数或 '38.5%' 百分比）。"""
-    best_pct: float | None = None
-    candidates: list[str] = [str(b.get("text") or "") for b in boxes or ()]
-    if texts:
-        candidates.append(str(texts))
+_NON_HP_PCT_RE = re.compile(
+    r"(?:速攻值|行动条|拉条|暴击|攻击|防御|命中|抗性|伤害|增伤|减伤|回复|治疗|护盾|穿透|概率|几率|效果|CR|ATK|DEF|SPD|CRIT)",
+    re.IGNORECASE,
+)
+_EXPLICIT_HP_PCT_RE = re.compile(
+    r"(?:HP|血量|生命(?:值)?|首领|BOSS)\s*[:：]?\s*(\d{1,3}(?:\.\d+)?)\s*%",
+    re.IGNORECASE,
+)
 
-    for raw in candidates:
+
+def parse_boss_hp_pct(boxes: Sequence[dict[str, Any]], texts: str = "") -> float | None:
+    """从战斗帧 OCR 提取 Boss 血量百分比（支持 '25000/100000' 分数或带血量上下文的百分比，排除拉条/Buff 百分比）。"""
+    best_pct: float | None = None
+    items: list[tuple[str, int | None]] = [
+        (str(b.get("text") or ""), int(b["cy"]) if isinstance(b, dict) and b.get("cy") is not None else None)
+        for b in (boxes or ())
+    ]
+    if texts:
+        items.append((str(texts), None))
+
+    for raw, cy in items:
         for m_ratio in re.finditer(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)", raw):
             cur = int(m_ratio.group(1).replace(",", ""))
             tot = int(m_ratio.group(2).replace(",", ""))
@@ -1464,12 +1477,20 @@ def parse_boss_hp_pct(boxes: Sequence[dict[str, Any]], texts: str = "") -> float
                 pct = round(cur * 100.0 / tot, 2)
                 if best_pct is None or pct < best_pct:
                     best_pct = pct
-        for m_pct in re.finditer(r"(?:HP|血量|首领)?\s*(\d{1,3}(?:\.\d+)?)\s*%", raw, re.IGNORECASE):
+        for m_pct in _EXPLICIT_HP_PCT_RE.finditer(raw):
             val = float(m_pct.group(1))
             if 0.0 <= val <= 100.0:
                 pct = round(val, 2)
                 if best_pct is None or pct < best_pct:
                     best_pct = pct
+        # 仅在 Boss 顶栏血条区域 (0 < cy <= 140) 且不含拉条/Buff 词时，允许裸百分比兜底
+        if cy is not None and 0 < cy <= 140 and not _NON_HP_PCT_RE.search(raw):
+            for m_bare in re.finditer(r"(?<!\d)(\d{1,3}(?:\.\d+)?)\s*%", raw):
+                val = float(m_bare.group(1))
+                if 0.0 <= val <= 100.0:
+                    pct = round(val, 2)
+                    if best_pct is None or pct < best_pct:
+                        best_pct = pct
     return best_pct
 
 
@@ -2506,6 +2527,41 @@ class AdventRunner:
                 )
                 break
 
+            # 每轮开始先扫描当前页：若上一轮结算/撤退后停在难度选择页，先重选难度进备战页再开管理队伍
+            _, pre_boxes, pre_texts = self._scan_screen()
+            pre_clean = re.sub(r"\s+", "", pre_texts)
+            at_diff_select = (
+                DIFF_SELECT_KEYWORD in pre_clean
+                or (
+                    find_box(pre_boxes, ("困难", "地狱", "极狱")) is not None
+                    and find_box(pre_boxes, "战斗开始") is None
+                )
+            )
+            if at_diff_select:
+                sel_res = self.select_difficulty(validated["diff"])
+                if sel_res.get("status") == "STAMINA_EXHAUSTED_ABORT":
+                    stamina_aborted = True
+                    skipped_candidates = [c["id"] for c in validated["candidates"][idx_c:]]
+                    break
+                if not sel_res.get("ok"):
+                    consecutive_failures += 1
+                    trials.append({
+                        "candidate_id": cand["id"],
+                        "name": cand["name"],
+                        "diff": validated["diff"],
+                        "target_phase": target_phase,
+                        "reached_phase": "",
+                        "phase_depth": 0,
+                        "min_boss_hp_pct": None,
+                        "survival_s": 0,
+                        "cleared": False,
+                        "outcome": "ENTER_PREP_FAILED",
+                        "wipe_reason": "unknown",
+                        "retreated_zero_loss": True,
+                        "team_cps": {},
+                    })
+                    continue
+
             cand_plan = cand["plan"]
             self.open_team_manage()
             placed_ok = True
@@ -2608,6 +2664,8 @@ class AdventRunner:
                 "team_cps": team_cps,
             })
 
+        if consecutive_failures >= max_fail_limit:
+            circuit_breaker_triggered = True
         ranked = rank_trial_results(trials)
         any_cleared = any(t.get("cleared") for t in trials)
         report = {
@@ -2844,40 +2902,7 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
 
 def run_advent_cli(args: Any) -> int:
     """e7_cli.py advent 子命令入口（默认 --dry-run，显式 --execute 才实机操作）。"""
-    plan_path = str(getattr(args, "plan", "") or "").strip()
-    trial_matrix_path = str(getattr(args, "trial_matrix", "") or "").strip()
-    dump_guide_flag = bool(getattr(args, "dump_guide", False))
-    max_failures_raw = getattr(args, "max_failures", None)
-    max_failures = int(max_failures_raw) if max_failures_raw is not None else None
-    out_report = str(getattr(args, "out_report", "") or "").strip()
-
-    plan_cfg: dict[str, Any] = _load_plan_file(plan_path) if plan_path else {}
-
-    diff_arg = str(getattr(args, "diff", "") or "").strip()
-    if diff_arg:
-        plan_cfg["diff"] = diff_arg
-    elif "diff" not in plan_cfg:
-        plan_cfg["diff"] = "hard"
-
-    cli_slots: list[dict[str, Any]] = []
-    for tid in ADVENT_TEAM_IDS:
-        raw_t = str(getattr(args, f"team{tid}", "") or "").strip()
-        if raw_t:
-            cli_slots.extend(parse_cli_team_arg(tid, raw_t))
-    if cli_slots:
-        plan_cfg["teams"] = cli_slots
-
     is_execute = bool(getattr(args, "execute", False)) and not bool(getattr(args, "dry_run", False))
-    navigate = bool(getattr(args, "navigate", False))
-    pet = bool(getattr(args, "pet", False))
-    delegated = bool(getattr(args, "delegated", False))
-    team_setup = bool(getattr(args, "team_setup", False))
-    boss_guide = bool(getattr(args, "boss_guide", False))
-    battle = bool(getattr(args, "battle", False))
-    retreat = bool(getattr(args, "retreat", False))
-    settle = str(getattr(args, "settle", "leave") or "leave").strip()
-    max_seconds = int(getattr(args, "max_seconds", 720) or 720)
-
     out_dir = str(getattr(args, "out_dir", "") or "").strip()
     audit_log = str(getattr(args, "audit_log", "") or "").strip()
     if not audit_log and out_dir:
@@ -2885,22 +2910,55 @@ def run_advent_cli(args: Any) -> int:
         audit_log = os.path.join(out_dir, f"advent_audit_{ts_tag}.json")
 
     driver: LiveAdventDriver | None = None
-    if is_execute:
-        inst_raw = getattr(args, "nemu_instance_id", "")
-        driver = LiveAdventDriver(
-            adb=str(getattr(args, "adb", "") or "").strip(),
-            serial=str(getattr(args, "serial", "") or "").strip(),
-            nemu_folder=str(getattr(args, "nemu_folder", "") or "").strip(),
-            nemu_instance_id=int(inst_raw) if str(inst_raw).strip() != "" else None,
-            out_dir=out_dir,
-        )
-
-    runner = AdventRunner(
-        driver,
-        dry_run=not is_execute,
-        progress_cb=lambda msg: print(msg, flush=True),
-    )
     try:
+        plan_path = str(getattr(args, "plan", "") or "").strip()
+        trial_matrix_path = str(getattr(args, "trial_matrix", "") or "").strip()
+        dump_guide_flag = bool(getattr(args, "dump_guide", False))
+        max_failures_raw = getattr(args, "max_failures", None)
+        max_failures = int(max_failures_raw) if max_failures_raw is not None else None
+        out_report = str(getattr(args, "out_report", "") or "").strip()
+
+        plan_cfg: dict[str, Any] = _load_plan_file(plan_path) if plan_path else {}
+
+        diff_arg = str(getattr(args, "diff", "") or "").strip()
+        if diff_arg:
+            plan_cfg["diff"] = diff_arg
+        elif "diff" not in plan_cfg:
+            plan_cfg["diff"] = "hard"
+
+        cli_slots: list[dict[str, Any]] = []
+        for tid in ADVENT_TEAM_IDS:
+            raw_t = str(getattr(args, f"team{tid}", "") or "").strip()
+            if raw_t:
+                cli_slots.extend(parse_cli_team_arg(tid, raw_t))
+        if cli_slots:
+            plan_cfg["teams"] = cli_slots
+
+        navigate = bool(getattr(args, "navigate", False))
+        pet = bool(getattr(args, "pet", False))
+        delegated = bool(getattr(args, "delegated", False))
+        team_setup = bool(getattr(args, "team_setup", False))
+        boss_guide = bool(getattr(args, "boss_guide", False))
+        battle = bool(getattr(args, "battle", False))
+        retreat = bool(getattr(args, "retreat", False))
+        settle = str(getattr(args, "settle", "leave") or "leave").strip()
+        max_seconds = int(getattr(args, "max_seconds", 720) or 720)
+
+        if is_execute:
+            inst_raw = getattr(args, "nemu_instance_id", "")
+            driver = LiveAdventDriver(
+                adb=str(getattr(args, "adb", "") or "").strip(),
+                serial=str(getattr(args, "serial", "") or "").strip(),
+                nemu_folder=str(getattr(args, "nemu_folder", "") or "").strip(),
+                nemu_instance_id=int(inst_raw) if str(inst_raw).strip() != "" else None,
+                out_dir=out_dir,
+            )
+
+        runner = AdventRunner(
+            driver,
+            dry_run=not is_execute,
+            progress_cb=lambda msg: print(msg, flush=True),
+        )
         if trial_matrix_path:
             matrix_cfg = _load_plan_file(trial_matrix_path)
             if diff_arg:
@@ -2965,7 +3023,7 @@ def run_advent_cli(args: Any) -> int:
             for hint in pl.get("cross_team_release_hints") or ():
                 print(f"  ! [跨队占位提示] {hint['hint']}")
         return 0 if res.get("ok") else 1
-    except (AdventSafetyError, ValueError) as exc:
+    except (AdventSafetyError, ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
         err = {
             "schema_version": ADVENT_SCHEMA_VERSION,
             "mode": "execute" if is_execute else "dry_run",

@@ -156,6 +156,17 @@ def _extract_host_and_path(raw_url: str) -> tuple[str, str, str]:
     return host, path, candidate
 
 
+def _path_matches_prefix(path: str, prefix: str) -> bool:
+    """路径前缀边界匹配：防止 /r/epicseven 误匹配 /r/epicseven_fake。"""
+    if not prefix:
+        return True
+    p = (path or "").lower()
+    pref = prefix.lower().rstrip("/")
+    if not pref:
+        return True
+    return p == pref or p.startswith(pref + "/")
+
+
 def _parse_extra_rules(entries: Iterable[str] | None) -> list[tuple[str, str]]:
     rules: list[tuple[str, str]] = []
     if not entries:
@@ -230,7 +241,7 @@ def classify_source(
     # 3. 一级官方主源
     official_rules = list(DEFAULT_OFFICIAL_SOURCE_RULES) + _parse_extra_rules(extra_official)
     for dom, path_prefix in official_rules:
-        if _domain_matches(host, dom) and (not path_prefix or path.startswith(path_prefix.lower())):
+        if _domain_matches(host, dom) and _path_matches_prefix(path, path_prefix):
             return SourceClassification(
                 url=normalized_url,
                 domain=host,
@@ -244,7 +255,7 @@ def classify_source(
     # 4. 二级活跃权威社区
     community_rules = list(DEFAULT_ACTIVE_COMMUNITY_RULES) + _parse_extra_rules(extra_community)
     for dom, path_prefix in community_rules:
-        if _domain_matches(host, dom) and (not path_prefix or path.startswith(path_prefix.lower())):
+        if _domain_matches(host, dom) and _path_matches_prefix(path, path_prefix):
             return SourceClassification(
                 url=normalized_url,
                 domain=host,
@@ -1136,17 +1147,92 @@ _COVENANT_BODY_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+_BANNER_HERO_ALIASES: dict[str, tuple[str, ...]] = {
+    "afternoon soak flan": ("午后浸泡芙兰", "水芙兰"),
+    "fenris": ("芬里斯",),
+    "sea phantom politis": ("海幽灵波利蒂丝", "暗波利蒂丝"),
+    "amid": ("雅蜜德", "阿米德"),
+}
+
+
+def _expand_hero_name_candidates(hero_name: str, extra_aliases: Sequence[str] = ()) -> list[str]:
+    """展开英雄名及中英文别名集合，用于校验公告是否确实提及该英雄。"""
+    raw_terms: list[str] = []
+    for piece in re.split(r"[/|、,，]+", str(hero_name or "")):
+        p = piece.strip()
+        if p:
+            raw_terms.append(p)
+    for a in extra_aliases or ():
+        s = str(a or "").strip()
+        if s:
+            raw_terms.append(s)
+    if not raw_terms:
+        return []
+
+    alias_pairs: list[tuple[str, str]] = []
+    for en_name, zh_list in _BANNER_HERO_ALIASES.items():
+        for zh in zh_list:
+            alias_pairs.append((en_name, zh))
+    try:
+        import regear_report as _rr  # type: ignore
+
+        builtin_map = getattr(_rr, "_BUILTIN_HERO_ZH", None)
+        if isinstance(builtin_map, dict):
+            for en_name, zh in builtin_map.items():
+                if en_name and zh:
+                    alias_pairs.append((str(en_name), str(zh)))
+    except Exception:
+        pass
+
+    norm_terms = {re.sub(r"\s+", " ", t).strip().lower() for t in raw_terms}
+    expanded: list[str] = list(raw_terms)
+    seen_norm = set(norm_terms)
+
+    for en_name, zh in alias_pairs:
+        en_norm = re.sub(r"\s+", " ", en_name).strip().lower()
+        zh_norm = re.sub(r"\s+", " ", zh).strip().lower()
+        if en_norm in seen_norm and zh_norm not in seen_norm:
+            expanded.append(zh)
+            seen_norm.add(zh_norm)
+        elif zh_norm in seen_norm and en_norm not in seen_norm:
+            expanded.append(en_name)
+            seen_norm.add(en_norm)
+    return expanded
+
+
+def _match_hero_in_doc(doc: NoticeDocument, candidates: Sequence[str]) -> list[str]:
+    """返回文档标题或正文中命中的英雄名/别名列表。"""
+    if not candidates:
+        return []
+    haystack = re.sub(r"\s+", " ", " ".join([doc.title or "", *doc.paragraphs])).lower()
+    haystack_nospace = re.sub(r"\s+", "", haystack)
+    matched: list[str] = []
+    for term in candidates:
+        t_clean = re.sub(r"\s+", " ", term).strip().lower()
+        if not t_clean:
+            continue
+        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in t_clean)
+        if has_cjk:
+            if re.sub(r"\s+", "", t_clean) in haystack_nospace:
+                matched.append(term)
+        else:
+            if re.search(rf"(?<![a-z0-9]){re.escape(t_clean)}(?![a-z0-9])", haystack):
+                matched.append(term)
+    return matched
+
+
 def verify_banner_limited(
     documents: NoticeDocument | Sequence[NoticeDocument],
     *,
     hero_name: str = "",
+    hero_aliases: Sequence[str] = (),
 ) -> dict[str, Any]:
     """严格核验卡池是否真限定：仅依据一级官方主源原文证据判定。
 
     返回值 verdict 仅可能为：
       - "LIMITED"
       - "COVENANT_NON_LIMITED"
-      - "UNCONFIRMED"（缺官方主源、仅二手摘要、正反证据矛盾或无明确原文条款）
+      - "UNCONFIRMED"（缺官方主源、仅二手摘要、英雄未在公告提及、正反证据矛盾或无明确原文条款）
     """
     docs = [documents] if isinstance(documents, NoticeDocument) else list(documents)
 
@@ -1168,6 +1254,8 @@ def verify_banner_limited(
         return {
             "verdict": "UNCONFIRMED",
             "hero_name": hero_name,
+            "hero_matched": False if hero_name.strip() else None,
+            "hero_matched_terms": [],
             "title_has_limited": False,
             "limited_quotes": [],
             "covenant_quotes": [],
@@ -1178,11 +1266,44 @@ def verify_banner_limited(
             "rejected_sources": rejected_sources,
         }
 
+    hero_candidates = _expand_hero_name_candidates(hero_name, hero_aliases)
+    hero_matched: bool | None = None
+    hero_matched_terms: list[str] = []
+    docs_to_check = official_docs
+    if hero_candidates:
+        matched_docs: list[NoticeDocument] = []
+        seen_terms: set[str] = set()
+        for doc in official_docs:
+            hits = _match_hero_in_doc(doc, hero_candidates)
+            if hits:
+                matched_docs.append(doc)
+                for h in hits:
+                    if h not in seen_terms:
+                        seen_terms.add(h)
+                        hero_matched_terms.append(h)
+        hero_matched = len(matched_docs) > 0
+        if not hero_matched:
+            return {
+                "verdict": "UNCONFIRMED",
+                "hero_name": hero_name,
+                "hero_matched": False,
+                "hero_matched_terms": [],
+                "title_has_limited": False,
+                "limited_quotes": [],
+                "covenant_quotes": [],
+                "conflict": False,
+                "reason": "hero_name_not_mentioned_in_official_notice",
+                "official_sources_checked": [d.url or d.source_id for d in official_docs],
+                "ignored_non_official_sources": ignored_non_official,
+                "rejected_sources": rejected_sources,
+            }
+        docs_to_check = matched_docs
+
     title_has_limited = False
     limited_quotes: list[dict[str, Any]] = []
     covenant_quotes: list[dict[str, Any]] = []
 
-    for doc in official_docs:
+    for doc in docs_to_check:
         if doc.title and any(pat.search(doc.title) for pat in _LIMITED_TITLE_PATTERNS):
             title_has_limited = True
             limited_quotes.append(
@@ -1243,12 +1364,14 @@ def verify_banner_limited(
     return {
         "verdict": verdict,
         "hero_name": hero_name,
+        "hero_matched": hero_matched,
+        "hero_matched_terms": hero_matched_terms,
         "title_has_limited": title_has_limited,
         "limited_quotes": limited_quotes,
         "covenant_quotes": covenant_quotes,
         "conflict": conflict,
         "reason": reason,
-        "official_sources_checked": [d.url or d.source_id for d in official_docs],
+        "official_sources_checked": [d.url or d.source_id for d in docs_to_check],
         "ignored_non_official_sources": ignored_non_official,
         "rejected_sources": rejected_sources,
     }
@@ -1394,10 +1517,10 @@ def extract_schedule_windows(
     docs = [documents] if isinstance(documents, NoticeDocument) else list(documents)
     ref_utc = _parse_reference_time(reference_time)
     windows: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str, str]] = set()
+    seen_keys: set[tuple[str, str, str, str]] = set()
 
     for doc in docs:
-        if doc.classification.tier == SourceTier.BLOCKED_STALE or doc.error:
+        if doc.classification.tier in (SourceTier.BLOCKED_STALE, SourceTier.UNTRUSTED_SUMMARY) or doc.error:
             continue
         base_year = _infer_base_year(doc, ref_utc)
         paras = doc.paragraphs
@@ -1440,13 +1563,18 @@ def extract_schedule_windows(
                     except ValueError:
                         continue
 
+                    crossed_midnight = False
+                    if same_day and end_local <= start_local:
+                        end_local = end_local + dt.timedelta(days=1)
+                        crossed_midnight = True
                     if end_local <= start_local:
                         continue
 
                     matched_spans.append((m.start(), m.end()))
                     start_utc = start_local.astimezone(UTC_TZ)
                     end_utc = end_local.astimezone(UTC_TZ)
-                    dedup_key = (start_utc.isoformat(), end_utc.isoformat(), doc.url or doc.source_id)
+                    label = _extract_label_for_match(para, prev_para, m.start())
+                    dedup_key = (start_utc.isoformat(), end_utc.isoformat(), doc.url or doc.source_id, label)
                     if dedup_key in seen_keys:
                         continue
                     seen_keys.add(dedup_key)
@@ -1456,7 +1584,7 @@ def extract_schedule_windows(
                     )
                     windows.append(
                         {
-                            "label": _extract_label_for_match(para, prev_para, m.start()),
+                            "label": label,
                             "raw_match": m.group(0).strip(),
                             "source_url": doc.url,
                             "source_tier": doc.classification.tier.value,
@@ -1465,6 +1593,7 @@ def extract_schedule_windows(
                             "end_utc": end_utc.isoformat(),
                             "start_shanghai": start_utc.astimezone(SHANGHAI_TZ).isoformat(),
                             "end_shanghai": end_utc.astimezone(SHANGHAI_TZ).isoformat(),
+                            "crossed_midnight": crossed_midnight,
                             "status": status,
                             "remaining_hours": rem_h,
                             "starts_in_hours": starts_in_h,
@@ -1573,10 +1702,12 @@ def _evaluate_doc_against_claim(
         observed_vals: list[tuple[float, str]] = []
         for s in sentences:
             for m in num_pat.finditer(s):
-                grp = m.group(1) if m.lastindex else m.group(0)
+                grp = next((g for g in m.groups() if g is not None), m.group(0)) if m.lastindex else m.group(0)
+                if grp is None:
+                    continue
                 try:
                     val = float(grp)
-                except ValueError:
+                except (TypeError, ValueError):
                     continue
                 observed_vals.append((val, s))
         if observed_vals:
@@ -1861,6 +1992,9 @@ def build_evidence_card(
         if not schedule_windows:
             hard_fail = True
             gate_reasons.append("no_schedule_windows_extracted")
+        elif not any(w.get("source_tier") == SourceTier.PRIMARY_OFFICIAL.value for w in schedule_windows):
+            hard_fail = True
+            gate_reasons.append("no_primary_official_schedule_window")
 
     if claims_conflict > 0:
         hard_fail = True

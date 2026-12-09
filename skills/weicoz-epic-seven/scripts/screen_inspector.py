@@ -627,40 +627,58 @@ class ReadOnlyGuard:
 
 
 def _normalize_ocr_entries(entries: Sequence[Any] | str | None) -> list[dict[str, Any]]:
-    """标准化 OCR 行列表为 [{'text': str, 'confidence': float}]。"""
+    """标准化 OCR 行列表为 [{'text': str, 'confidence': float | None, 'confidence_source': str}]。
+
+    严禁对缺少真实置信度来源的纯文本伪造 0.90 高置信度。
+    """
     if entries is None:
         return []
     if isinstance(entries, str):
         raw_parts = [p.strip() for p in re.split(r"[\r\n|]+", entries) if p.strip()]
-        return [{"text": p, "confidence": 0.90} for p in raw_parts]
+        return [{"text": p, "confidence": None, "confidence_source": "missing"} for p in raw_parts]
     out: list[dict[str, Any]] = []
     for item in entries:
         if isinstance(item, str):
             txt = item.strip()
             if txt:
-                out.append({"text": txt, "confidence": 0.90})
+                out.append({"text": txt, "confidence": None, "confidence_source": "missing"})
         elif isinstance(item, Mapping):
             txt = str(item.get("text") or item.get("ocr_text") or "").strip()
             if not txt:
                 continue
-            conf_raw = item.get("confidence", item.get("score", 0.90))
-            try:
-                conf = float(conf_raw)
-            except (TypeError, ValueError):
-                conf = 0.0
-            conf = max(0.0, min(1.0, conf))
-            out.append({"text": txt, "confidence": conf})
+            has_conf = ("confidence" in item and item.get("confidence") is not None) or (
+                "score" in item and item.get("score") is not None
+            )
+            conf: float | None = None
+            conf_src = str(item.get("confidence_source") or ("ocr" if has_conf else "missing"))
+            if has_conf:
+                conf_raw = item.get("confidence") if item.get("confidence") is not None else item.get("score")
+                try:
+                    conf = max(0.0, min(1.0, float(conf_raw)))
+                except (TypeError, ValueError):
+                    conf = 0.0
+            entry: dict[str, Any] = {
+                "text": txt,
+                "confidence": conf,
+                "confidence_source": conf_src,
+            }
+            for coord_key in ("cx", "cy", "box"):
+                if coord_key in item and item.get(coord_key) is not None:
+                    entry[coord_key] = item[coord_key]
+            out.append(entry)
         elif isinstance(item, (tuple, list)) and item:
             txt = str(item[0] or "").strip()
             if not txt:
                 continue
-            conf = 0.90
-            if len(item) >= 2:
+            conf_val: float | None = None
+            conf_src = "missing"
+            if len(item) >= 2 and item[1] is not None:
+                conf_src = "ocr"
                 try:
-                    conf = max(0.0, min(1.0, float(item[1])))
+                    conf_val = max(0.0, min(1.0, float(item[1])))
                 except (TypeError, ValueError):
-                    conf = 0.0
-            out.append({"text": txt, "confidence": conf})
+                    conf_val = 0.0
+            out.append({"text": txt, "confidence": conf_val, "confidence_source": conf_src})
     return out
 
 
@@ -864,7 +882,7 @@ def parse_buffs_from_ocr(ocr_entries: Sequence[Any] | str | None) -> dict[str, A
                             "active": True,
                             "remaining_text": rem_txt,
                             "remaining_seconds": rem_sec,
-                            "confidence": round(conf, 4),
+                            "confidence": round(conf, 4) if conf is not None else None,
                             "evidence_line": txt,
                         }
                     )
@@ -873,56 +891,77 @@ def parse_buffs_from_ocr(ocr_entries: Sequence[Any] | str | None) -> dict[str, A
     free_rem_text: str | None = None
     free_rem_seconds: int | None = None
     free_confs: list[float] = []
+    free_missing_conf = False
     unconfirmed_reasons: list[str] = []
 
     for idx in free_hit_indices:
         line_txt = entries[idx]["text"]
         free_evidence_lines.append(line_txt)
-        free_confs.append(entries[idx]["confidence"])
+        entry_conf = entries[idx].get("confidence")
+        if entry_conf is not None:
+            free_confs.append(float(entry_conf))
+        else:
+            free_missing_conf = True
         r_txt, r_sec = parse_countdown_text(line_txt)
         if r_txt is None and idx + 1 < len(entries):
             nxt = entries[idx + 1]["text"]
             if _line_has_inactive_hint(nxt):
                 free_inactive_evidence.append(nxt)
                 continue
-            r_txt, r_sec = parse_countdown_text(nxt)
-            if r_txt is not None:
-                free_evidence_lines.append(nxt)
+            # 严格排除包含其他 Buff 名称/关键词的行，防止窃取金币/经验等其他 Buff 倒计时
+            is_other_buff = any(
+                b_key != "free_unequip" and pat.search(nxt) for b_key, _, pat in _GLOBAL_BUFF_PATTERNS
+            )
+            if not is_other_buff:
+                r_txt, r_sec = parse_countdown_text(nxt)
+                if r_txt is not None:
+                    free_evidence_lines.append(nxt)
         if r_txt is not None and free_rem_text is None:
             free_rem_text = r_txt
             free_rem_seconds = r_sec
 
-    if free_rem_seconds == 0:
+    if free_rem_seconds is not None and free_rem_seconds <= 0:
         unconfirmed_reasons.append("free_unequip_countdown_zero")
         free_active = False
     elif free_hit_indices and not free_inactive_evidence:
-        free_active = True
+        if free_rem_text is None or free_rem_seconds is None:
+            unconfirmed_reasons.append("free_unequip_remaining_time_missing")
+            free_active = False
+        else:
+            free_active = True
     else:
         free_active = False
         if free_inactive_evidence:
             unconfirmed_reasons.append("free_unequip_marked_inactive_or_ended")
 
-    if free_active and free_rem_text is None:
-        unconfirmed_reasons.append("free_unequip_remaining_time_missing")
+    if free_hit_indices and not free_inactive_evidence and free_missing_conf and not free_confs:
+        unconfirmed_reasons.append("free_unequip_confidence_unverified")
 
-    # 计算置信度：激活时取命中行最高置信度；未激活时取全部有效行平均置信度
+    # 计算置信度：激活或命中时取命中行最高真实置信度（缺真实置信度严禁伪造，保持 None）
     if free_active:
-        confidence = round(max(free_confs) if free_confs else 0.0, 4)
-        status = "active"
+        confidence: float | None = round(max(free_confs), 4) if free_confs else None
+        status = "active" if not unconfirmed_reasons else "unconfirmed"
+        verified = len(unconfirmed_reasons) == 0
+    elif free_hit_indices and not free_inactive_evidence and "free_unequip_remaining_time_missing" in unconfirmed_reasons:
+        confidence = round(max(free_confs), 4) if free_confs else None
+        status = "unconfirmed"
+        verified = False
     else:
-        avg_conf = sum(e["confidence"] for e in entries) / len(entries)
-        confidence = round(avg_conf, 4)
+        valid_confs = [float(e["confidence"]) for e in entries if e.get("confidence") is not None]
+        confidence = round(sum(valid_confs) / len(valid_confs), 4) if valid_confs else None
         status = "inactive"
+        verified = True
         if free_inactive_evidence:
             free_evidence_lines.extend(free_inactive_evidence)
 
     return {
-        "verified": True,
+        "verified": verified,
         "status": status,
         "free_unequip_active": free_active,
         "remaining_text": free_rem_text,
         "remaining_seconds": free_rem_seconds,
         "confidence": confidence,
+        "confidence_verified": confidence is not None,
         "evidence_lines": free_evidence_lines,
         "active_buffs": active_buffs,
         "raw_ocr_lines": raw_lines,
@@ -930,8 +969,62 @@ def parse_buffs_from_ocr(ocr_entries: Sequence[Any] | str | None) -> dict[str, A
     }
 
 
-def _ocr_entries_from_driver_box(driver: Any, box: tuple[int, int, int, int]) -> list[dict[str, Any]]:
-    """安全调用 driver.ocr_full / ocr_line 并返回标准化 OCR 行列表。"""
+def _ocr_entries_from_driver_box(
+    driver: Any,
+    box: tuple[int, int, int, int],
+    *,
+    img: Any = None,
+) -> list[dict[str, Any]]:
+    """优先读取 e7_fast_driver / OCR 引擎真实 box 置信度；纯 str 回退绝不伪造置信度。"""
+    ox, oy = int(box[0]), int(box[1])
+
+    # 1. 驱动直接暴露 ocr_boxes（含真实 score 与坐标）
+    if hasattr(driver, "ocr_boxes"):
+        try:
+            raw_boxes = driver.ocr_boxes(img=img, crop=box)
+        except TypeError:
+            raw_boxes = driver.ocr_boxes(box)
+        if raw_boxes:
+            return _normalize_ocr_entries(raw_boxes)
+
+    # 2. 直接经 e7_fast_driver.ocr._get_ts().detect_and_ocr 读取真实置信度与坐标
+    ocr_engine = getattr(driver, "ocr", None)
+    frame = img if img is not None else getattr(driver, "last_frame", None)
+    if ocr_engine is not None and frame is not None and hasattr(ocr_engine, "_get_ts"):
+        try:
+            ts = ocr_engine._get_ts()
+            crop = fd.crop_roi(frame, box)
+            raw_res = ts.detect_and_ocr(crop) or []
+            parsed_boxes: list[dict[str, Any]] = []
+            for item in raw_res:
+                txt = ocr_engine._unwrap_text(item) if hasattr(ocr_engine, "_unwrap_text") else str(item or "").strip()
+                if not txt:
+                    continue
+                score_val = getattr(item, "score", None)
+                if score_val is None and isinstance(item, Mapping):
+                    score_val = item.get("score", item.get("confidence"))
+                pts = getattr(item, "box", None)
+                if pts is None and isinstance(item, Mapping):
+                    pts = item.get("box")
+                entry: dict[str, Any] = {
+                    "text": txt,
+                    "confidence": round(float(score_val), 4) if score_val is not None else None,
+                    "confidence_source": "ocr_detect" if score_val is not None else "missing",
+                }
+                if pts is not None and len(pts) >= 2:
+                    xs = [float(p[0]) for p in pts]
+                    ys = [float(p[1]) for p in pts]
+                    entry["box"] = [int(min(xs) + ox), int(min(ys) + oy), int(max(xs) + ox), int(max(ys) + oy)]
+                    entry["cx"] = int(round((min(xs) + max(xs)) / 2 + ox))
+                    entry["cy"] = int(round((min(ys) + max(ys)) / 2 + oy))
+                parsed_boxes.append(entry)
+            if parsed_boxes:
+                parsed_boxes.sort(key=lambda d: (int(d.get("cy", oy)) // 20, int(d.get("cx", ox))))
+                return parsed_boxes
+        except Exception:
+            pass
+
+    # 3. 回退到纯文本 ocr_full / ocr_line：保持 confidence=None，绝不伪造 0.90
     if hasattr(driver, "ocr_full"):
         txt = driver.ocr_full(box)
         if txt:
@@ -1175,9 +1268,11 @@ def assert_free_unequip(
             "error": None,
         }
 
-    is_active = bool(inspection.get("free_unequip_active"))
-    conf = float(inspection.get("confidence") or 0.0)
+    is_active = inspection.get("free_unequip_active") is True
+    raw_conf = inspection.get("confidence")
+    conf = float(raw_conf) if raw_conf is not None else None
     rem_sec = inspection.get("remaining_seconds")
+    unconfirmed_reasons = list(inspection.get("unconfirmed_reasons") or [])
 
     if not is_active:
         return {
@@ -1188,7 +1283,37 @@ def assert_free_unequip(
             "free_unequip_active": False,
             "remaining_text": inspection.get("remaining_text"),
             "remaining_seconds": rem_sec,
-            "confidence": conf,
+            "confidence": conf if conf is not None else 0.0,
+            "evidence_lines": list(inspection.get("evidence_lines") or []),
+            "inspection": inspection,
+            "error": None,
+        }
+
+    if unconfirmed_reasons:
+        return {
+            "allowed": False,
+            "code": "FREE_UNEQUIP_UNCONFIRMED",
+            "reason": f"免费解除装备存在未确认项 {unconfirmed_reasons}，Fail-Closed 阻断换装",
+            "allow_paid": False,
+            "free_unequip_active": False,
+            "remaining_text": inspection.get("remaining_text"),
+            "remaining_seconds": rem_sec,
+            "confidence": conf if conf is not None else 0.0,
+            "evidence_lines": list(inspection.get("evidence_lines") or []),
+            "inspection": inspection,
+            "error": None,
+        }
+
+    if conf is None:
+        return {
+            "allowed": False,
+            "code": "CONFIDENCE_UNVERIFIED",
+            "reason": "免费解除装备缺少真实 OCR 置信度，严禁伪造高分，Fail-Closed 阻断换装",
+            "allow_paid": False,
+            "free_unequip_active": False,
+            "remaining_text": inspection.get("remaining_text"),
+            "remaining_seconds": rem_sec,
+            "confidence": None,
             "evidence_lines": list(inspection.get("evidence_lines") or []),
             "inspection": inspection,
             "error": None,
@@ -1209,7 +1334,22 @@ def assert_free_unequip(
             "error": None,
         }
 
-    if rem_sec is not None and rem_sec <= 0:
+    if rem_sec is None:
+        return {
+            "allowed": False,
+            "code": "FREE_UNEQUIP_REMAINING_MISSING",
+            "reason": "免费解除装备缺少有效剩余倒计时，Fail-Closed 阻断换装",
+            "allow_paid": False,
+            "free_unequip_active": False,
+            "remaining_text": inspection.get("remaining_text"),
+            "remaining_seconds": None,
+            "confidence": conf,
+            "evidence_lines": list(inspection.get("evidence_lines") or []),
+            "inspection": inspection,
+            "error": None,
+        }
+
+    if rem_sec <= 0:
         return {
             "allowed": False,
             "code": "FREE_UNEQUIP_EXPIRED",
@@ -1344,6 +1484,48 @@ def _parse_int_clean(raw: Any) -> int | None:
     return None
 
 
+def _extract_hero_name_from_ocr(raw_ocr_lines: Sequence[str], constellation_name: str = "") -> str:
+    """从槽位原始 OCR 文本中回退提取英雄名（剔除属性/职业/星座/倍率/分数/空槽等噪声）。"""
+    ignore_tokens: set[str] = set(_ANY_TOKENS)
+    ignore_tokens.update(_nospace_lower(k) for k in _ELEMENT_ALIASES)
+    ignore_tokens.update(_nospace_lower(k) for k in _ROLE_ALIASES)
+    ignore_tokens.update(_nospace_lower(k) for k in _ZODIAC_ALIASES)
+    ignore_tokens.update(_nospace_lower(h) for h in _EMPTY_SLOT_HINTS)
+    if constellation_name:
+        ignore_tokens.add(_nospace_lower(constellation_name))
+
+    def _clean_candidate(line: str) -> str:
+        s = _SCORE_LABEL_RE.sub(" ", line)
+        s = _MULTIPLIER_2X_RE.sub(" ", s)
+        s = _MULTIPLIER_1X_RE.sub(" ", s)
+        s = _TIER_RE.sub(" ", s)
+        s = re.sub(r"\bLv\.?\s*\d+\b", " ", s, flags=re.IGNORECASE)
+        parts = [tok.strip() for tok in re.split(r"[\s/|·:：,，]+", s) if tok.strip()]
+        kept: list[str] = []
+        for tok in parts:
+            low_tok = _nospace_lower(tok)
+            if not low_tok or low_tok in ignore_tokens:
+                continue
+            if re.fullmatch(r"[0-9.,+%×xX-]+", tok):
+                continue
+            kept.append(tok)
+        return " ".join(kept).strip()
+
+    for line in raw_ocr_lines:
+        raw_line = str(line or "").strip()
+        if not raw_line:
+            continue
+        low_full = _nospace_lower(raw_line)
+        if low_full in ignore_tokens or re.fullmatch(r"[0-9.,+%×xX-]+", raw_line):
+            continue
+        cand = _clean_candidate(raw_line)
+        if not cand:
+            continue
+        if re.search(r"[\u4e00-\u9fff]{2,}|[A-Za-z][A-Za-z0-9_ -]{1,}", cand):
+            return cand
+    return ""
+
+
 def _parse_blessing_slot_record(
     raw_slot: Any,
     *,
@@ -1427,13 +1609,15 @@ def _parse_blessing_slot_record(
     if req_role is None:
         unconfirmed.append("required_role_unrecognized")
 
-    # 5. 英雄名与槽位状态（区分 filled / empty / unverified）
+    # 5. 英雄名与槽位状态（区分 filled / empty / unverified；实机仅传 raw_ocr 时支持回退提取）
     raw_hero = raw_slot_map.get("hero", raw_slot_map.get("hero_name", raw_slot_map.get("name")))
     hero_str = str(raw_hero).strip() if raw_hero is not None else ""
     is_explicit_empty = bool(raw_slot_map.get("is_empty")) or any(h in _nospace_lower(joined_ocr) for h in _EMPTY_SLOT_HINTS)
     if hero_str and any(h == _nospace_lower(hero_str) for h in _EMPTY_SLOT_HINTS):
         is_explicit_empty = True
         hero_str = ""
+    if not hero_str and not is_explicit_empty and raw_ocr_lines:
+        hero_str = _extract_hero_name_from_ocr(raw_ocr_lines, constellation_name=constellation_name)
 
     hero: str | None
     if hero_str:
@@ -1447,8 +1631,11 @@ def _parse_blessing_slot_record(
         slot_state = "unverified"
         unconfirmed.append("hero_unrecognized")
 
-    # 6. 分数（expected_es / score，未读到严格 None，不伪装 0）
-    raw_score = raw_slot_map.get("score", raw_slot_map.get("expected_es", raw_slot_map.get("es")))
+    # 6. 分数（raw_es 为未乘倍率原始分，expected_es 为乘倍率后的槽位加权分，与 Check #12 严格对齐）
+    raw_score = raw_slot_map.get("raw_es", raw_slot_map.get("score", raw_slot_map.get("es")))
+    if raw_score is None and raw_slot_map.get("expected_es") is not None:
+        exp_val = _parse_int_clean(raw_slot_map.get("expected_es"))
+        raw_score = (exp_val // multiplier) if (exp_val is not None and multiplier > 0) else exp_val
     score = _parse_int_clean(raw_score)
     if score is None and joined_ocr:
         m_sc = _SCORE_LABEL_RE.search(joined_ocr)
@@ -1472,7 +1659,8 @@ def _parse_blessing_slot_record(
         "required_role": req_role,
         "multiplier": multiplier,
         "hero": hero,
-        "expected_es": score,
+        "expected_es": weighted_score,
+        "raw_es": score,
         "score": score,
         "weighted_score": weighted_score,
         "slot_state": slot_state,
@@ -1502,6 +1690,7 @@ def parse_blessing_constellation_frame(
                 "multiplier": BLESSING_DEFAULT_MULTIPLIERS[s_idx],
                 "hero": None,
                 "expected_es": None,
+                "raw_es": None,
                 "score": None,
                 "weighted_score": None,
                 "slot_state": "unverified",
@@ -1602,6 +1791,7 @@ def parse_blessing_constellation_frame(
                     "multiplier": BLESSING_DEFAULT_MULTIPLIERS[s_idx],
                     "hero": None,
                     "expected_es": None,
+                    "raw_es": None,
                     "score": None,
                     "weighted_score": None,
                     "slot_state": "unverified",
@@ -1869,7 +2059,7 @@ def inspect_blessing_slots(
 # ---------------------------------------------------------------------------
 
 _EVENT_CLAIMED_RE = re.compile(
-    r"(?:已领取|已領取|领取完毕|領取完畢|领取完成|已获得|已獲得|claimed|received|collected)",
+    r"(?:已全部领取|已全部領取|全部已领取|全部已領取|已领取|已領取|领取完毕|領取完畢|领取完成|已获得|已獲得|claimed|received|collected)",
     re.IGNORECASE,
 )
 _EVENT_CLAIMABLE_RE = re.compile(
@@ -1944,11 +2134,11 @@ def classify_event_tier(
     if not txt:
         return EVENT_STATUS_UNKNOWN, "tier_ocr_empty"
 
-    # 1. 先检查“已领取”（防止「已领取」被误匹配为「领取」）
+    # 1. 先检查“已领取”（防止「已领取/已全部领取」被误匹配为「领取」）
     has_claimed = bool(_EVENT_CLAIMED_RE.search(txt))
-    # 剔除「已领取/领取完毕/领取完成/无法领取/claimed/received」后再检可领词
+    # 剔除「已全部领取/全部已领取/已领取/领取完毕/领取完成/无法领取/claimed/received」后再检可领词
     scrubbed = re.sub(
-        r"(?:已领取|已領取|领取完毕|領取完畢|领取完成|无法领取|不可领取|claimed|received|collected)",
+        r"(?:已全部领取|已全部領取|全部已领取|全部已領取|已领取|已領取|领取完毕|領取完畢|领取完成|无法领取|不可领取|claimed|received|collected)",
         "",
         txt,
         flags=re.IGNORECASE,
@@ -2294,7 +2484,10 @@ def inspect_events(
         return res
 
     captured_events: list[dict[str, Any]] = []
+    seen_event_keys: set[str] = set()
     opened = False
+    list_x1, list_y1, list_x2, list_y2 = EVENT_ROIS["event_list_panel"]
+    list_mid_x = (list_x1 + list_x2) // 2
     try:
         active_guard.safe_tap(
             driver,
@@ -2307,20 +2500,63 @@ def inspect_events(
         for page_idx in range(max(1, int(max_pages))):
             if hasattr(driver, "snap"):
                 driver.snap()
-            hdr_entries = _ocr_entries_from_driver_box(driver, EVENT_ROIS["event_detail_header"])
-            body_entries = _ocr_entries_from_driver_box(driver, EVENT_ROIS["event_detail_body"])
-            all_page_lines = [e["text"] for e in hdr_entries + body_entries]
-            active_guard.assert_popup_safe(all_page_lines, context=f"events_page_{page_idx + 1}")
-            if hdr_entries or body_entries:
-                title = hdr_entries[0]["text"] if hdr_entries else f"活动页_{page_idx + 1}"
-                captured_events.append(
-                    {
-                        "title": title,
-                        "time_text": " ".join(e["text"] for e in hdr_entries),
-                        "detail_inspected": bool(body_entries),
-                        "tiers": [{"name": f"条目{i + 1}", "raw_text": e["text"]} for i, e in enumerate(body_entries)],
-                    }
-                )
+            list_entries = _ocr_entries_from_driver_box(driver, EVENT_ROIS["event_list_panel"])
+            if list_entries:
+                n_items = len(list_entries)
+                step_y = max(36, (list_y2 - list_y1 - 40) // max(1, n_items))
+                for item_idx, item in enumerate(list_entries):
+                    item_title = str(item.get("text") or "").strip()
+                    if not item_title:
+                        continue
+                    item_key = _nospace_lower(item_title)
+                    if item_key in seen_event_keys:
+                        continue
+                    seen_event_keys.add(item_key)
+                    tap_x = int(item.get("cx") or list_mid_x)
+                    tap_y = int(item.get("cy") or min(list_y2 - 20, list_y1 + 30 + item_idx * step_y))
+                    active_guard.safe_tap(
+                        driver,
+                        "select_event_tab",
+                        (tap_x, tap_y),
+                        wait_s=0.35,
+                        desc=f"只读点选左侧活动项: {item_title}",
+                    )
+                    if hasattr(driver, "snap"):
+                        driver.snap()
+                    hdr_entries = _ocr_entries_from_driver_box(driver, EVENT_ROIS["event_detail_header"])
+                    body_entries = _ocr_entries_from_driver_box(driver, EVENT_ROIS["event_detail_body"])
+                    all_page_lines = [e["text"] for e in hdr_entries + body_entries]
+                    active_guard.assert_popup_safe(
+                        all_page_lines, context=f"events_page_{page_idx + 1}_item_{item_idx + 1}"
+                    )
+                    title = hdr_entries[0]["text"] if hdr_entries else item_title
+                    captured_events.append(
+                        {
+                            "title": title,
+                            "time_text": " ".join(e["text"] for e in hdr_entries),
+                            "detail_inspected": bool(body_entries),
+                            "tiers": [
+                                {"name": f"条目{i + 1}", "raw_text": e["text"]} for i, e in enumerate(body_entries)
+                            ],
+                        }
+                    )
+            else:
+                hdr_entries = _ocr_entries_from_driver_box(driver, EVENT_ROIS["event_detail_header"])
+                body_entries = _ocr_entries_from_driver_box(driver, EVENT_ROIS["event_detail_body"])
+                all_page_lines = [e["text"] for e in hdr_entries + body_entries]
+                active_guard.assert_popup_safe(all_page_lines, context=f"events_page_{page_idx + 1}")
+                if hdr_entries or body_entries:
+                    title = hdr_entries[0]["text"] if hdr_entries else f"活动页_{page_idx + 1}"
+                    captured_events.append(
+                        {
+                            "title": title,
+                            "time_text": " ".join(e["text"] for e in hdr_entries),
+                            "detail_inspected": bool(body_entries),
+                            "tiers": [
+                                {"name": f"条目{i + 1}", "raw_text": e["text"]} for i, e in enumerate(body_entries)
+                            ],
+                        }
+                    )
             if page_idx + 1 < max(1, int(max_pages)):
                 active_guard.safe_swipe(
                     driver,
@@ -2682,7 +2918,10 @@ def inspect_resources(
         if hasattr(driver, "snap"):
             driver.snap()
         bag_spec = RESOURCE_ROIS["equipment_bag"]
-        collected["equipment_bag"] = str(driver.ocr_line(bag_spec["roi"]) if hasattr(driver, "ocr_line") else "").strip()
+        bag_txt = driver.ocr_line(bag_spec["roi"]) if hasattr(driver, "ocr_line") else ""
+        if not str(bag_txt or "").strip() and hasattr(driver, "ocr_line"):
+            bag_txt = driver.ocr_line(bag_spec["fallback_roi"])
+        collected["equipment_bag"] = str(bag_txt or "").strip()
 
         active_guard.safe_tap(
             driver,
@@ -2694,7 +2933,10 @@ def inspect_resources(
         if hasattr(driver, "snap"):
             driver.snap()
         vault_spec = RESOURCE_ROIS["equipment_vault"]
-        collected["equipment_vault"] = str(driver.ocr_line(vault_spec["roi"]) if hasattr(driver, "ocr_line") else "").strip()
+        vault_txt = driver.ocr_line(vault_spec["roi"]) if hasattr(driver, "ocr_line") else ""
+        if not str(vault_txt or "").strip() and hasattr(driver, "ocr_line"):
+            vault_txt = driver.ocr_line(vault_spec["fallback_roi"])
+        collected["equipment_vault"] = str(vault_txt or "").strip()
     finally:
         if bag_opened:
             active_guard.safe_tap(

@@ -692,8 +692,10 @@ class TestAdventBossGuideAndTrialMatrix(unittest.TestCase):
         cp_t2 = ar.ADVENT_TEAM_CP_BOXES[2]
 
         drv = FakeAdventDriver(
-            frames=[frame_plus] * 30,
+            frames=[frame_plus] * 35,
             boxes_seq=[
+                # cand_a 开局已在备战页
+                [_box("战斗开始", 918, 659)],
                 # cand_a 编队 3 人（每人 1 次列表扫 + 1 次放置后扫）
                 [_box("测试A前", 1120, 260)],
                 [],
@@ -706,6 +708,9 @@ class TestAdventBossGuideAndTrialMatrix(unittest.TestCase):
                 [_box("测试A前", 240, 500), _box("35000/100000", 640, 70), _box("护盾", 640, 120)],
                 [_box("FAILED", 640, 220), _box("离开", 126, 660)],
                 [_box("请选择要进行的难度", 640, 120)],
+                # cand_b 开局位于难度选择页 -> 先重选地狱难度进入备战页再管理队伍 (P1-1)
+                [_box("请选择要进行的难度", 640, 120)],
+                [_box("战斗开始", 918, 659)],
                 # cand_b 编队 3 人
                 [_box("测试B前", 1120, 260)],
                 [],
@@ -761,6 +766,14 @@ class TestAdventBossGuideAndTrialMatrix(unittest.TestCase):
             self.assertIn("`cand_c`", res["markdown"])
             self.assertTrue(os.path.isfile(res["report_files"]["md_path"]))
             self.assertTrue(os.path.isfile(res["report_files"]["json_path"]))
+            # P1-1: 验证第 2 套候选先重选难度进备战页，再打开管理队伍
+            tap_labels = [lbl for _, lbl in drv.taps]
+            self.assertIn("select_advent_hell", tap_labels)
+            manage_indices = [i for i, lbl in enumerate(tap_labels) if lbl == "open_team_manage"]
+            self.assertEqual(len(manage_indices), 2)
+            sel_idx = tap_labels.index("select_advent_hell")
+            self.assertGreater(sel_idx, manage_indices[0])
+            self.assertLess(sel_idx, manage_indices[1])
 
     def test_trial_matrix_timeout_triggers_zero_loss_retreat(self) -> None:
         matrix_cfg = {
@@ -781,8 +794,9 @@ class TestAdventBossGuideAndTrialMatrix(unittest.TestCase):
         detail_roi = ar.ADVENT_TEAM_FILTER_COORDS["detail_guard_roi"]
         cp_t2 = ar.ADVENT_TEAM_CP_BOXES[2]
         drv = FakeAdventDriver(
-            frames=[frame_plus] * 20,
+            frames=[frame_plus] * 22,
             boxes_seq=[
+                [_box("战斗开始", 918, 659)],
                 [_box("超时前", 1120, 260)],
                 [],
                 [_box("超时后", 1120, 260)],
@@ -812,6 +826,102 @@ class TestAdventBossGuideAndTrialMatrix(unittest.TestCase):
         self.assertIn((1240, 40), taps)
         self.assertIn((639, 274), taps)
         self.assertIn((748, 460), taps)
+
+    def test_p2_11_exact_failure_limit_breaker_and_boss_hp_pct_and_bad_cli(self) -> None:
+        # (a) 候选数恰好等于 max_consecutive_failures (2 == 2) 且全败 -> breaker=True 且 ok=False
+        matrix_cfg = {
+            "diff": "hell",
+            "target_phase": "P2",
+            "per_trial_timeout_s": 120,
+            "max_consecutive_failures": 2,
+            "candidates": [
+                {"id": "c1", "team": {"front": "甲前", "back": "甲后", "top": "甲上"}},
+                {"id": "c2", "team": {"front": "乙前", "back": "乙后", "top": "乙上"}},
+            ],
+        }
+        now = [0.0]
+
+        def _tick(dt: float) -> None:
+            now[0] += dt
+
+        frame_plus = _make_blank_frame(yellow_plus_xy=(956, 260))
+        detail_roi = ar.ADVENT_TEAM_FILTER_COORDS["detail_guard_roi"]
+        cp_t2 = ar.ADVENT_TEAM_CP_BOXES[2]
+        drv = FakeAdventDriver(
+            frames=[frame_plus] * 35,
+            boxes_seq=[
+                [_box("战斗开始", 918, 659)],
+                [_box("甲前", 1120, 260)],
+                [],
+                [_box("甲后", 1120, 260)],
+                [],
+                [_box("甲上", 1120, 260)],
+                [],
+                [_box("战斗开始", 918, 659)],
+                [_box("FAILED", 640, 220), _box("离开", 126, 660)],
+                [_box("请选择要进行的难度", 640, 120)],
+                [_box("请选择要进行的难度", 640, 120)],
+                [_box("战斗开始", 918, 659)],
+                [_box("乙前", 1120, 260)],
+                [],
+                [_box("乙后", 1120, 260)],
+                [],
+                [_box("乙上", 1120, 260)],
+                [],
+                [_box("战斗开始", 918, 659)],
+                [_box("FAILED", 640, 220), _box("离开", 126, 660)],
+                [_box("请选择要进行的难度", 640, 120)],
+            ],
+            line_map={
+                detail_roi: [""],
+                cp_t2: [
+                    "0", "100,000",
+                    "100,000", "200,000",
+                    "200,000", "300,000",
+                    "300,000",
+                    "0", "100,000",
+                    "100,000", "200,000",
+                    "200,000", "300,000",
+                    "300,000",
+                ],
+            },
+        )
+        res = ar.AdventRunner(drv, dry_run=False, sleep_fn=_tick, clock_fn=lambda: now[0]).run_trial_matrix(
+            matrix_cfg, poll_interval_s=5.0
+        )
+        self.assertTrue(res["circuit_breaker_triggered"])
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["consecutive_failures"], 2)
+
+        # (b) parse_boss_hp_pct 不误匹配拉条/Buff 百分比，但正确提取显式血量与 Boss 顶栏血量
+        buff_boxes = [
+            _box("速攻值增加 25%", 300, 320),
+            _box("防御力提升 60%", 400, 360),
+            _box("暴击率 100%", 500, 400),
+            _box("效果命中 85%", 600, 80),
+        ]
+        self.assertIsNone(ar.parse_boss_hp_pct(buff_boxes, "速攻值增加 25% 防御力提升 60%"))
+        self.assertEqual(ar.parse_boss_hp_pct([_box("首领血量 42.5%", 640, 70)]), 42.5)
+        self.assertEqual(ar.parse_boss_hp_pct([_box("HP 38%", 640, 70)]), 38.0)
+        self.assertEqual(ar.parse_boss_hp_pct([_box("35000/100000", 640, 70)]), 35.0)
+        self.assertEqual(ar.parse_boss_hp_pct([_box("61.5%", 640, 75)]), 61.5)
+
+        # (c) 坏参数/不存在 plan 文件返回规范错误 JSON，不抛未捕获异常
+        script_path = os.path.join(SCRIPT_DIR, "advent_runner.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_plan = os.path.join(tmp, "missing_plan.json")
+            proc = subprocess.run(
+                [sys.executable, script_path, "advent", "--plan", bad_plan, "--dry-run", "--json-out"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["code"], "INVALID_PLAN")
 
     def test_advent_standalone_cli_new_flags_dry_run(self) -> None:
         # 校验 advent_runner.register_subparser 新增 4 个参数且不破坏原参数

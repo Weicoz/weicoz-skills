@@ -98,6 +98,12 @@ class TestSourceClassification(unittest.TestCase):
         non_e7_reddit = fc.classify_source("https://www.reddit.com/r/gaming/comments/xyz/")
         self.assertEqual(non_e7_reddit.tier, fc.SourceTier.UNTRUSTED_SUMMARY)
 
+        # P2-13: 路径前缀必须带 `/` 边界，防止 /r/EpicSeven_fake 或 /epicseven_fake 旁路
+        fake_reddit = fc.classify_source("https://www.reddit.com/r/EpicSeven_fake/comments/123/")
+        self.assertEqual(fake_reddit.tier, fc.SourceTier.UNTRUSTED_SUMMARY)
+        fake_stove = fc.classify_source("https://page.onstove.com/epicseven_fake/global/view/12345")
+        self.assertEqual(fake_stove.tier, fc.SourceTier.UNTRUSTED_SUMMARY)
+
     def test_blacklisted_stale_source_hard_reject(self) -> None:
         for u in ("https://epic7x.com/character/zio/", "www.epic7x.com/tier-list", "https://stale.example.org/guide"):
             cls = fc.classify_source(u, extra_blacklist=["stale.example.org"])
@@ -354,6 +360,41 @@ class TestBannerVerification(unittest.TestCase):
         self.assertEqual(len(card_mixed["rejected_sources"]), 1)
         self.assertEqual(card_mixed["rejected_sources"][0]["rejected_reason"], "stale_blacklisted_source")
 
+    def test_p1_3_banner_hero_name_mismatch_returns_unconfirmed(self) -> None:
+        doc = fc.document_from_text(
+            "This Hero is only available during the Limited Drop Rate Up event and will not be added to Covenant Summon.",
+            title="Limited Drop Rate Up: Amid & Sword of Autumn Eclipse",
+            url="https://page.onstove.com/epicseven/global/view/10900001",
+        )
+        # 公告讲的是 Amid，传入无关英雄名必须严格返回 UNCONFIRMED
+        res_miss = fc.verify_banner_limited(doc, hero_name="Krau")
+        self.assertEqual(res_miss["verdict"], "UNCONFIRMED")
+        self.assertFalse(res_miss["hero_matched"])
+        self.assertEqual(res_miss["reason"], "hero_name_not_mentioned_in_official_notice")
+
+        card_miss = fc.build_evidence_card(
+            topic="英雄名不匹配拦截测试",
+            mode="banner",
+            documents=[doc],
+            banner_result=res_miss,
+        )
+        self.assertEqual(card_miss["gate_verdict"], "FAIL")
+
+        # 传入匹配英文名或别名可正常判定 LIMITED
+        res_hit = fc.verify_banner_limited(doc, hero_name="雅蜜德")
+        self.assertEqual(res_hit["verdict"], "LIMITED")
+        self.assertTrue(res_hit["hero_matched"])
+
+        # 多篇公告混传时仅按命中目标英雄的公告判定，不串公告
+        cov_doc = fc.document_from_text(
+            "After the Drop Rate Up ends, this Hero will be added to Covenant Summon.",
+            title="Drop Rate Up: Krau",
+            url="https://page.onstove.com/epicseven/global/view/10900002",
+        )
+        res_krau = fc.verify_banner_limited([doc, cov_doc], hero_name="Krau")
+        self.assertEqual(res_krau["verdict"], "COVENANT_NON_LIMITED")
+        self.assertTrue(res_krau["hero_matched"])
+
 
 class TestScheduleWindowExtraction(unittest.TestCase):
     def test_utc_kst_zh_and_same_day_conversion_and_statuses(self) -> None:
@@ -412,6 +453,86 @@ class TestScheduleWindowExtraction(unittest.TestCase):
         windows_mid = fc.extract_schedule_windows(doc, reference_time="2025-06-06T00:00:00Z")
         self.assertEqual(windows_mid[0]["status"], "active")
         self.assertGreater(windows_mid[0]["remaining_hours"], 48.0)
+
+    def test_p1_2_schedule_excludes_untrusted_summary_and_requires_official_window(self) -> None:
+        # 1. 二手摘要含时间窗 -> extract_schedule_windows 必须跳过
+        summary_doc = fc.document_from_text(
+            "Advent Schedule: 6/5 (Thu) 03:00 ~ 6/19 (Thu) 02:59 UTC",
+            title="AI Summary Schedule",
+            url="summary://ai/schedule",
+            is_summary=True,
+        )
+        empty_official = fc.document_from_text(
+            "Welcome to Epic Seven news.",
+            title="General Notice",
+            url="https://page.onstove.com/epicseven/global/view/10910001",
+            published_at="2025-06-04T09:00:00Z",
+        )
+        ws = fc.extract_schedule_windows([empty_official, summary_doc], reference_time="2025-06-06T00:00:00Z")
+        self.assertEqual(ws, [])
+        card_sum = fc.build_evidence_card(
+            topic="二手摘要时间窗拦截测试",
+            mode="schedule",
+            documents=[empty_official, summary_doc],
+            schedule_windows=ws,
+        )
+        self.assertEqual(card_sum["gate_verdict"], "FAIL")
+
+        # 2. 仅有活跃社区时间窗而无官方主源时间窗 -> 门禁必须 FAIL
+        comm_doc = fc.document_from_text(
+            "Community Event: 6/5 (Thu) 03:00 ~ 6/19 (Thu) 02:59 UTC",
+            title="Bahamut Schedule",
+            url="https://forum.gamer.com.tw/C.php?bsn=34880&snA=77777",
+            published_at="2025-06-04T09:00:00Z",
+        )
+        ws_comm = fc.extract_schedule_windows([empty_official, comm_doc], reference_time="2025-06-06T00:00:00Z")
+        self.assertEqual(len(ws_comm), 1)
+        card_comm = fc.build_evidence_card(
+            topic="缺官方时间窗拦截测试",
+            mode="schedule",
+            documents=[empty_official, comm_doc],
+            schedule_windows=ws_comm,
+        )
+        self.assertEqual(card_comm["gate_verdict"], "FAIL")
+        self.assertIn("no_primary_official_schedule_window", card_comm["gate_reasons"])
+
+    def test_p2_13_cross_midnight_and_same_window_distinct_labels_and_optional_regex_group(self) -> None:
+        # 1. 跨午夜同日维护 (22:00 ~ 02:00 UTC) 自动 +1 天；同起止不同 label 均保留
+        doc = fc.document_from_text(
+            "\n".join(
+                [
+                    "Overnight Maintenance: 6/5 (Thu) 22:00 ~ 02:00 UTC",
+                    "Drop Rate Up A: 6/5 (Thu) 03:00 ~ 6/19 (Thu) 02:59 UTC",
+                    "Hunt Buff Event: 6/5 (Thu) 03:00 ~ 6/19 (Thu) 02:59 UTC",
+                ]
+            ),
+            title="June Schedule",
+            url="https://page.onstove.com/epicseven/global/view/10920001",
+            published_at="2025-06-04T09:00:00Z",
+        )
+        ws = fc.extract_schedule_windows(doc, reference_time="2025-06-06T00:00:00Z")
+        self.assertEqual(len(ws), 3)
+        self.assertEqual(ws[0]["start_utc"], "2025-06-05T22:00:00+00:00")
+        self.assertEqual(ws[0]["end_utc"], "2025-06-06T02:00:00+00:00")
+        self.assertTrue(ws[0]["crossed_midnight"])
+        labels = [w["label"] for w in ws[1:]]
+        self.assertEqual(len(set(labels)), 2)
+
+        # 2. numeric_expectation 多可选捕获组（group(1) 为 None）安全提取不抛 TypeError
+        num_doc = fc.document_from_text(
+            "该系统合计开放 30 个槽位。",
+            title="Slot Notice",
+            url="https://page.onstove.com/epicseven/cn/view/10920002",
+        )
+        claims = [
+            {
+                "claim_id": "opt_group_num",
+                "description": "可选捕获组安全测试",
+                "numeric_expectation": {"pattern": r"(?:(\d+)\s*座|(\d+)\s*个槽位)", "expected": 30},
+            }
+        ]
+        res = fc.verify_premise_claims([num_doc], claims)
+        self.assertEqual(res["claims"][0]["status"], "VERIFIED")
 
 
 class TestPremiseVerificationConstellationBlessing(unittest.TestCase):

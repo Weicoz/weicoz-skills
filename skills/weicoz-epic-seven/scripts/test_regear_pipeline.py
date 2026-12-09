@@ -746,6 +746,90 @@ class TestRegearPipelineAndCaptureIntegrity(unittest.TestCase):
         self.assertEqual(ns.min_heroes, 100)
         self.assertEqual(ns.expect_lv90_ids, "eq-1,eq-2")
 
+    def test_p2_12_zh_map_alignment_and_unconfirmed_none_slot_constraints(self) -> None:
+        # 1. zh_map 传入后，pure_mule_heroes 填中文名也能匹配英文英雄（与 regear_report 对齐）
+        eq_slots = ("Weapon", "Helmet", "Armor", "Necklace", "Ring", "Boots")
+        avail_items = [
+            {
+                "id": f"m_it_{i}",
+                "gear": part,
+                "set": ("SpeedSet", "HealthSet", "DefenseSet", "CritSet", "HitSet", "ResistSet")[i],
+                "rank": "Epic",
+                "level": 85,
+                "enhance": 15,
+                "main": {"type": "Speed" if part == "Boots" else "HealthPercent", "value": 40},
+                "substats": [
+                    {"type": "HealthPercent", "value": 15},
+                    {"type": "DefensePercent", "value": 12},
+                    {"type": "Speed", "value": 6},
+                ],
+                "storage": False,
+            }
+            for i, part in enumerate(eq_slots)
+        ]
+        plan_data = {
+            "heroes": [{"id": "h_custom", "name": "CustomOnlyHero", "equipment": {}}],
+            "items": list(avail_items),
+        }
+        # 槽位 1 故意将 required_attribute/required_role 置 None（模拟实屏未识别）
+        blessing_cfg = {
+            "expected_slots": 1,
+            "slots": [
+                {
+                    "constellation": "Aries",
+                    "required_zodiac": "aries",
+                    "required_attribute": None,
+                    "required_role": None,
+                    "multiplier": 1,
+                    "hero": "CustomOnlyHero",
+                }
+            ],
+        }
+        res = rp.fill_blessing_slots(
+            plan_data,
+            avail_items,
+            blessing_cfg,
+            set(),
+            pure_mule_heroes=["自定义专属中文名"],
+            zh_map={"CustomOnlyHero": "自定义专属中文名"},
+        )
+        # 确认经 zh_map 识别为纯仓管 mule，放行散件
+        self.assertEqual(res["slots"][0]["mode"], "mule")
+        # 确认未识别的 None 约束输出显式未确认提醒，绝不静默当无约束
+        self.assertEqual(len(res["unconfirmed_constraint_slots"]), 1)
+        missing = res["unconfirmed_constraint_slots"][0]["missing_constraints"]
+        self.assertIn("required_attribute", missing)
+        self.assertIn("required_role", missing)
+        self.assertTrue(any("未确认槽位约束" in w for w in res["warnings"]))
+
+        # 显式声明 "any" 的通用槽不误报未确认
+        blessing_any = {
+            "expected_slots": 1,
+            "slots": [
+                {
+                    "constellation": "Universal",
+                    "required_zodiac": "any",
+                    "required_attribute": "any",
+                    "required_role": "any",
+                    "multiplier": 1,
+                    "hero": "CustomOnlyHero",
+                }
+            ],
+        }
+        plan_data2 = {
+            "heroes": [{"id": "h_custom", "name": "CustomOnlyHero", "equipment": {}}],
+            "items": [dict(x) for x in avail_items],
+        }
+        res_any = rp.fill_blessing_slots(
+            plan_data2,
+            list(plan_data2["items"]),
+            blessing_any,
+            set(),
+            pure_mule_heroes=["自定义专属中文名"],
+            zh_map={"CustomOnlyHero": "自定义专属中文名"},
+        )
+        self.assertEqual(res_any["unconfirmed_constraint_slots"], [])
+
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("regear_pipeline.py", "test_regear_pipeline.py", "capture_pktmon.py"):
             path = os.path.join(SCRIPT_DIR, fname)

@@ -547,14 +547,24 @@ def _collect_blessing_slot_specs(
         ).strip()
         pref_sets = [str(s).strip() for s in (entry.get("preferred_sets") or ()) if str(s).strip()]
         excl_sets = [str(s).strip() for s in (entry.get("exclude_sets") or ()) if str(s).strip()]
+        norm_attr = rr._normalize_element_constraint(raw_attr)
+        norm_role = rr._normalize_hero_class(raw_role)
+        unconfirmed_constraints: list[str] = []
+        if not req_zodiac:
+            unconfirmed_constraints.append("required_zodiac")
+        if not norm_attr:
+            unconfirmed_constraints.append("required_attribute")
+        if not norm_role:
+            unconfirmed_constraints.append("required_role")
         specs.append(
             {
                 "slot_index": idx,
                 "constellation": cname,
                 "required_zodiac": req_zodiac,
                 "zodiac_explicit": zodiac_explicit,
-                "required_attribute": rr._normalize_element_constraint(raw_attr),
-                "required_role": rr._normalize_hero_class(raw_role),
+                "required_attribute": norm_attr,
+                "required_role": norm_role,
+                "unconfirmed_constraints": unconfirmed_constraints,
                 "multiplier": mult,
                 "hero": h_name,
                 "mode": slot_mode,
@@ -972,6 +982,7 @@ def fill_blessing_slots(
     pure_mule_heroes: list[str] | tuple[str, ...] | None = None,
     usable_blessing_heroes: Any = None,
     allow_222: bool = False,
+    zh_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Phase B：严格后置 6 座 30 槽星座祝福填槽（实用角色强制 4+2 实战套装与定位自洽，仅显式 pure_mule_heroes 放行纯散件，严禁静默降级）。"""
     slot_specs, expected_slots, cfg_errors = _collect_blessing_slot_specs(blessing_cfg)
@@ -997,7 +1008,7 @@ def fill_blessing_slots(
     for x in blessing_cfg.get("pure_mule_heroes") or ():
         if str(x).strip():
             merged_mule_list.append(str(x).strip())
-    pure_mule_tokens = rr._build_protected_tokens(merged_mule_list, [])
+    pure_mule_tokens = rr._build_protected_tokens(merged_mule_list, [], zh_map=zh_map)
 
     usable_cfg_map = _extract_usable_blessing_map(usable_blessing_heroes)
     usable_cfg_map.update(_extract_usable_blessing_map(blessing_cfg.get("usable_blessing_heroes")))
@@ -1028,7 +1039,25 @@ def fill_blessing_slots(
     pending_auto_slots: list[dict[str, Any]] = []
     unfilled_slots: list[dict[str, Any]] = []
     usable_blessing_unfilled: list[dict[str, Any]] = []
+    unconfirmed_constraint_slots: list[dict[str, Any]] = []
     warnings: list[str] = []
+
+    # 0) 对未识别/未声明 (None) 的槽位约束输出显式未确认提醒，严禁静默当作无约束
+    for spec in slot_specs:
+        missing_c = list(spec.get("unconfirmed_constraints") or ())
+        if missing_c:
+            unconfirmed_constraint_slots.append(
+                {
+                    "slot_index": spec["slot_index"],
+                    "constellation": spec["constellation"],
+                    "hero": spec.get("hero") or "",
+                    "missing_constraints": missing_c,
+                }
+            )
+            warnings.append(
+                f"未确认槽位约束: 槽位#{spec['slot_index']}({spec['constellation'] or '未命名'}) "
+                f"缺少 {','.join(missing_c)}，请实屏核实属性/职业/星座图标，严禁静默当作无约束"
+            )
 
     # 1) 先校验并锁定显式指定英雄的槽位
     for spec in slot_specs:
@@ -1141,10 +1170,11 @@ def fill_blessing_slots(
         h_obj = rslot["hero_obj"]
         h_name = rslot["hero_name"]
         h_tok = rr._norm_token(h_name)
+        h_zh = rr._resolve_hero_zh(h_obj, zh_map=zh_map)
         is_mule = (
             rslot.get("mode") == "mule"
             or bool(rslot.get("allow_offset_scrap"))
-            or rr._is_hero_in_tokens(h_obj, h_name, pure_mule_tokens)
+            or rr._is_hero_in_tokens(h_obj, h_zh, pure_mule_tokens)
         )
         rslot["effective_mode"] = "mule" if is_mule else "combat"
         if is_mule and h_name not in effective_mule_names:
@@ -1297,6 +1327,7 @@ def fill_blessing_slots(
         "slots": slots_out,
         "unfilled_slots": unfilled_slots,
         "usable_blessing_unfilled": usable_blessing_unfilled,
+        "unconfirmed_constraint_slots": unconfirmed_constraint_slots,
         "warnings": warnings,
         "pure_mule_heroes": effective_mule_names,
         "allow_222": global_allow_222,
@@ -1382,8 +1413,9 @@ def run_regear_pipeline(
     pure_bag_list = list(policy.get("pure_bag_heroes") or ())
     pure_bag_max_gs = rr._safe_float(policy.get("pure_bag_max_gs"), rr.DEFAULT_PURE_BAG_MAX_GS)
 
-    pve_tokens = rr._build_protected_tokens(pve_list, [])
-    prot_hero_tokens = rr._build_protected_tokens(prot_heroes_list, [])
+    meta_hd, zh_map = ge.load_fribbels_meta(fribbels_dir)
+    pve_tokens = rr._build_protected_tokens(pve_list, [], zh_map=zh_map)
+    prot_hero_tokens = rr._build_protected_tokens(prot_heroes_list, [], zh_map=zh_map)
     locked_hero_tokens = pve_tokens | prot_hero_tokens
 
     # 记录基准装备归属与 PvE 零改动快照
@@ -1411,7 +1443,7 @@ def run_regear_pipeline(
             iid = str(it.get("id") or "")
             if iid:
                 base_owner_map[iid] = b_tok
-        if rr._is_hero_in_tokens(bh, str(bh.get("name") or ""), locked_hero_tokens):
+        if rr._is_hero_in_tokens(bh, rr._resolve_hero_zh(bh, zh_map=zh_map), locked_hero_tokens):
             pve_baseline_eq[b_tok] = {s: str((beq.get(s) or {}).get("id") or "") for s in ge.ALL_SLOTS}
             for it in beq.values():
                 if it.get("id"):
@@ -1545,10 +1577,7 @@ def run_regear_pipeline(
     blessing_data_for_audit: dict[str, Any] | None = None
     blessing_cfg = policy.get("blessing")
     if isinstance(blessing_cfg, dict) and blessing_cfg.get("enabled"):
-        effective_herodata = herodata
-        if effective_herodata is None:
-            meta_hd, _ = ge.load_fribbels_meta(fribbels_dir)
-            effective_herodata = meta_hd if meta_hd else None
+        effective_herodata = herodata if herodata is not None else (meta_hd if meta_hd else None)
         # 收集当前所有未穿戴且非保管箱的剩余件
         currently_equipped: set[str] = set()
         for h_obj in plan_data.get("heroes") or ():
@@ -1570,6 +1599,7 @@ def run_regear_pipeline(
             pure_mule_heroes=top_pure_mules,
             usable_blessing_heroes=top_usable_blessing,
             allow_222=policy_allow_222,
+            zh_map=zh_map,
         )
         for bslot in blessing_data_for_audit.get("slots") or ():
             bh_name = str(bslot.get("hero") or "").strip()

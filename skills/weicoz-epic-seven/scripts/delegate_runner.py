@@ -43,6 +43,7 @@ DELEGATE_SCHEMA_VERSION: str = "1.0.0"
 EXPECTED_RESOLUTION: tuple[int, int] = fd.EXPECTED_RESOLUTION
 ALLOW_SKYSTONE_HARD_LOCK: bool = False
 DEFAULT_ENERGY_PER_UNIT: int = 80
+LEIF_ENERGY_VALUE: int = 80
 DEFAULT_SLIDER_MAX_UNITS: int = 100
 DEFAULT_ENERGY_BUDGET: int = 400
 DEFAULT_CHECKBOX_MIN_PIXELS: int = 18
@@ -517,21 +518,27 @@ def compute_slider_plan(
             expected_natural_energy = target_energy
             expected_leifs = 0
         else:
-            max_total = cur + leif_cap * unit_cost
+            max_total = cur + leif_cap * LEIF_ENERGY_VALUE
             if target_energy > max_total:
                 raise DelegateSafetyError(
                     "INSUFFICIENT_TOTAL_ENERGY",
-                    f"目标消耗体力 {target_energy} 超过当前行动力({cur}) + 允许叶子({leif_cap}×{unit_cost}={leif_cap * unit_cost})",
+                    (
+                        f"目标消耗体力 {target_energy} 超过当前行动力({cur}) + "
+                        f"允许叶子({leif_cap}×{LEIF_ENERGY_VALUE}={leif_cap * LEIF_ENERGY_VALUE})"
+                    ),
                     {
                         "target_energy": target_energy,
                         "current_energy": cur,
                         "max_leifs": leif_cap,
+                        "leif_energy_value": LEIF_ENERGY_VALUE,
                         "max_total_energy": max_total,
                     },
                 )
             expected_natural_energy = min(target_energy, cur)
             deficit = max(0, target_energy - cur)
-            expected_leifs = (deficit + unit_cost - 1) // unit_cost if deficit > 0 else 0
+            expected_leifs = (
+                (deficit + LEIF_ENERGY_VALUE - 1) // LEIF_ENERGY_VALUE if deficit > 0 else 0
+            )
             if expected_leifs > leif_cap:
                 raise DelegateSafetyError(
                     "LEIF_LIMIT_EXCEEDED",
@@ -652,13 +659,31 @@ def parse_delegate_popup(texts: str, boxes: Sequence[dict[str, Any]] | None = No
     forbidden_hits = [kw for kw in DELEGATE_FORBIDDEN_POPUP_KEYWORDS if kw in clean]
     in_popup = any(kw in clean for kw in DELEGATE_POPUP_KEYWORDS)
 
-    # 滑块刻度 N/100
+    # 滑块刻度 N/100（仅匹配弹窗区域 cy > 200 且分母固定为 100，严防错抓顶栏行动力如 480/154）
     slider_current: int | None = None
     slider_max: int | None = None
-    m_slider = re.search(r"(\d{1,3})\s*/\s*(100|\d{2,3})", raw)
-    if m_slider:
-        slider_current = int(m_slider.group(1))
-        slider_max = int(m_slider.group(2))
+    slider_pat = re.compile(r"(?<!\d)(\d{1,3})\s*/\s*100(?!\d)")
+    if boxes:
+        has_cy = any(isinstance(b, dict) and b.get("cy") is not None for b in boxes)
+        for box in boxes:
+            if not isinstance(box, dict):
+                continue
+            if has_cy and int(box.get("cy") or 0) <= 200:
+                continue
+            m_box = slider_pat.search(str(box.get("text") or ""))
+            if m_box:
+                cand = int(m_box.group(1))
+                if 0 <= cand <= DEFAULT_SLIDER_MAX_UNITS:
+                    slider_current = cand
+                    slider_max = DEFAULT_SLIDER_MAX_UNITS
+                    break
+    else:
+        m_slider = slider_pat.search(raw)
+        if m_slider:
+            cand = int(m_slider.group(1))
+            if 0 <= cand <= DEFAULT_SLIDER_MAX_UNITS:
+                slider_current = cand
+                slider_max = DEFAULT_SLIDER_MAX_UNITS
 
     # 预计场次
     estimated_runs: int | None = None
@@ -778,7 +803,12 @@ def verify_delegate_popup_safety(
         })
 
     planned_energy = parsed.get("planned_energy")
-    if planned_energy is not None:
+    if planned_energy is None:
+        reasons.append({
+            "code": "PLANNED_ENERGY_UNKNOWN",
+            "message": "弹窗 OCR 未识别到预计消耗行动力，严格 Fail-Closed 拒绝放行",
+        })
+    else:
         pe = int(planned_energy)
         if pe > int(max_energy):
             reasons.append({
@@ -787,13 +817,19 @@ def verify_delegate_popup_safety(
                 "planned_energy": pe,
                 "max_energy": int(max_energy),
             })
-        if max_leifs == 0 and current_energy is not None and pe > int(current_energy):
-            reasons.append({
-                "code": "INSUFFICIENT_NATURAL_ENERGY",
-                "message": f"max_leifs=0 下弹窗预计消耗体力 {pe} 超过当前持有行动力 {current_energy}",
-                "planned_energy": pe,
-                "current_energy": int(current_energy),
-            })
+        if max_leifs == 0:
+            if current_energy is None:
+                reasons.append({
+                    "code": "CURRENT_ENERGY_UNKNOWN",
+                    "message": "max_leifs=0 下无法确认当前持有行动力，严格 Fail-Closed 拒绝放行",
+                })
+            elif pe > int(current_energy):
+                reasons.append({
+                    "code": "INSUFFICIENT_NATURAL_ENERGY",
+                    "message": f"max_leifs=0 下弹窗预计消耗体力 {pe} 超过当前持有行动力 {current_energy}",
+                    "planned_energy": pe,
+                    "current_energy": int(current_energy),
+                })
 
     return {
         "ok": len(reasons) == 0,
@@ -843,11 +879,13 @@ def parse_delegated_status_screen(texts: str, boxes: Sequence[dict[str, Any]] | 
     else:
         state = "UNKNOWN"
 
+    is_unknown = state == "UNKNOWN"
     return {
-        "ok": True,
+        "ok": not is_unknown,
+        "status": "error" if is_unknown else "ok",
         "read_only": True,
         "state": state,
-        "active": state == "RUNNING",
+        "active": True if is_unknown else (state == "RUNNING"),
         "completed": state == "COMPLETED",
         "has_uncollected_reward": state == "COMPLETED",
         "completed_runs": completed_runs,
@@ -1151,8 +1189,8 @@ class DelegateRunner:
             cur = parsed.get("slider_current")
 
         return {
-            "ok": cur is None or cur == target_units,
-            "slider_units": cur if cur is not None else target_units,
+            "ok": cur is not None and cur == target_units,
+            "slider_units": cur,
             "target_units": target_units,
             "adjusted": True,
             "parsed": parsed,
@@ -1199,12 +1237,24 @@ class DelegateRunner:
         drv = self._require_live("start_delegated_battle")
         env_info = drv.verify_env()
 
-        # 读取战前页顶栏当前持有行动力（若调用方未显式覆写）
+        # 读取战前页顶栏当前持有行动力（若调用方未显式覆写）；无法确认时严格 Fail-Closed
         prep_img, prep_boxes, prep_texts = self._scan_screen()
         eff_current_energy = current_energy
         if eff_current_energy is None:
             top_energy_txt = drv.ocr_line(tuple(self.coords["top_energy_roi"]), img=prep_img)
             eff_current_energy = parse_current_energy(top_energy_txt)
+        if eff_current_energy is None:
+            return {
+                "schema_version": DELEGATE_SCHEMA_VERSION,
+                "mode": "execute",
+                "content_type": plan["content_type"],
+                "ok": False,
+                "status": "CURRENT_ENERGY_UNREADABLE_ABORT",
+                "reason_code": "CURRENT_ENERGY_UNKNOWN",
+                "message": "无法确认当前持有行动力（顶栏 OCR 为空），严格 Fail-Closed 中止托管",
+                "actions_executed": len(self.action_log),
+                "action_log": list(self.action_log),
+            }
 
         # 基于实读当前行动力再次校验自然体力预算红线
         slider_plan = compute_slider_plan(
@@ -1423,7 +1473,9 @@ class DelegateRunner:
             _, post_boxes, post_texts = self._scan_screen()
             clean_post = re.sub(r"\s+", "", post_texts)
             status_probe = parse_delegated_status_screen(post_texts, post_boxes)
-            if any(kw in clean_post for kw in DELEGATE_STARTED_KEYWORDS) or status_probe["active"]:
+            if any(kw in clean_post for kw in DELEGATE_STARTED_KEYWORDS) or (
+                status_probe.get("ok") and status_probe["active"]
+            ):
                 started_confirmed = True
                 confirm_evidence = post_texts
                 break
@@ -1498,6 +1550,17 @@ class DelegateRunner:
         _, boxes, texts = self._scan_screen()
         status = parse_delegated_status_screen(texts, boxes)
 
+        if status.get("state") == "UNKNOWN" or not status.get("ok"):
+            return {
+                "schema_version": DELEGATE_SCHEMA_VERSION,
+                "mode": "execute",
+                "ok": False,
+                "status": "DELEGATED_STATUS_UNKNOWN",
+                "message": "当前画面托管状态无法识别（UNKNOWN），严格 Fail-Closed 拒绝结算",
+                "delegated_status": status,
+                "actions_executed": len(self.action_log),
+                "action_log": list(self.action_log),
+            }
         if status["active"]:
             return {
                 "schema_version": DELEGATE_SCHEMA_VERSION,
@@ -1632,7 +1695,7 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument(
         "--mode",
         choices=list(DELEGATE_VALID_MODES),
-        default="advent",
+        default=None,
         help="目标副本类型（advent/hunt/altar/sidestory/rift，默认 advent）",
     )
     p.add_argument(
@@ -1644,13 +1707,13 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument(
         "--energy-budget",
         type=int,
-        default=DEFAULT_ENERGY_BUDGET,
+        default=None,
         help="自然体力预算（默认 400，按单格 80 换算为滑块 5/100）",
     )
     p.add_argument(
         "--energy-per-unit",
         type=int,
-        default=DEFAULT_ENERGY_PER_UNIT,
+        default=None,
         help="托管滑块单格消耗体力（默认 80）",
     )
     p.add_argument(
@@ -1662,7 +1725,7 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument(
         "--max-leifs",
         type=int,
-        default=0,
+        default=None,
         help="允许消耗生命之叶上限（默认硬锁 0；>0 必须同时传一致的 --confirm-max-leifs）",
     )
     p.add_argument(
@@ -1685,22 +1748,18 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
     return p
 
 
+def _pick_cli_or_cfg(cli_val: Any, cfg: dict[str, Any], key: str, default: Any) -> Any:
+    """参数优先级合并：显式 CLI > raw_cfg > 常量默认值。"""
+    if cli_val is not None:
+        return cli_val
+    if key in cfg and cfg[key] is not None:
+        return cfg[key]
+    return default
+
+
 def run_cli(args: Any, *, driver: DelegateDriverProtocol | None = None) -> int:
     """`delegate` 子命令统一执行入口（兼容 e7_cli.py 与独立脚本运行）。"""
-    cfg_path = str(getattr(args, "config", "") or "").strip()
-    raw_cfg: dict[str, Any] = _load_config_file(cfg_path) if cfg_path else {}
-
     action = str(getattr(args, "action", "start") or "start").strip().lower()
-    content_type = str(getattr(args, "mode", "") or raw_cfg.get("mode") or "advent").strip()
-    energy_budget = int(getattr(args, "energy_budget", raw_cfg.get("energy_budget", DEFAULT_ENERGY_BUDGET)))
-    energy_per_unit = int(getattr(args, "energy_per_unit", raw_cfg.get("energy_per_unit", DEFAULT_ENERGY_PER_UNIT)))
-    current_energy = getattr(args, "current_energy", raw_cfg.get("current_energy", None))
-    max_leifs = int(getattr(args, "max_leifs", raw_cfg.get("max_leifs", 0)))
-    confirm_max_leifs = getattr(args, "confirm_max_leifs", raw_cfg.get("confirm_max_leifs", None))
-    allow_skystone = bool(getattr(args, "allow_skystone", raw_cfg.get("allow_skystone", False)))
-    auto_pet = bool(getattr(args, "auto_pet", False)) or bool(raw_cfg.get("auto_pet", False))
-    coord_overrides = raw_cfg.get("coord_overrides")
-
     is_execute = bool(getattr(args, "execute", False)) and not bool(getattr(args, "dry_run", False))
     out_dir = str(getattr(args, "out_dir", "") or "").strip()
     audit_log = str(getattr(args, "audit_log", "") or "").strip()
@@ -1710,19 +1769,45 @@ def run_cli(args: Any, *, driver: DelegateDriverProtocol | None = None) -> int:
 
     owns_driver = False
     eff_driver = driver
-    need_live_driver = (action == "status") or is_execute
-    if eff_driver is None and need_live_driver:
-        inst_raw = getattr(args, "nemu_instance_id", "")
-        eff_driver = LiveDelegateDriver(
-            adb=str(getattr(args, "adb", "") or "").strip(),
-            serial=str(getattr(args, "serial", "") or "").strip(),
-            nemu_folder=str(getattr(args, "nemu_folder", "") or "").strip(),
-            nemu_instance_id=int(inst_raw) if str(inst_raw).strip() != "" else None,
-            out_dir=out_dir,
-        )
-        owns_driver = True
-
     try:
+        cfg_path = str(getattr(args, "config", "") or "").strip()
+        raw_cfg: dict[str, Any] = _load_config_file(cfg_path) if cfg_path else {}
+
+        mode_cli = getattr(args, "mode", None)
+        if isinstance(mode_cli, str) and not mode_cli.strip():
+            mode_cli = None
+        content_type = str(_pick_cli_or_cfg(mode_cli, raw_cfg, "mode", "advent")).strip() or "advent"
+        energy_budget = int(
+            _pick_cli_or_cfg(getattr(args, "energy_budget", None), raw_cfg, "energy_budget", DEFAULT_ENERGY_BUDGET)
+        )
+        energy_per_unit = int(
+            _pick_cli_or_cfg(
+                getattr(args, "energy_per_unit", None), raw_cfg, "energy_per_unit", DEFAULT_ENERGY_PER_UNIT
+            )
+        )
+        raw_current_energy = _pick_cli_or_cfg(getattr(args, "current_energy", None), raw_cfg, "current_energy", None)
+        current_energy = int(raw_current_energy) if raw_current_energy is not None else None
+        max_leifs = int(_pick_cli_or_cfg(getattr(args, "max_leifs", None), raw_cfg, "max_leifs", 0))
+        raw_confirm_leifs = _pick_cli_or_cfg(
+            getattr(args, "confirm_max_leifs", None), raw_cfg, "confirm_max_leifs", None
+        )
+        confirm_max_leifs = int(raw_confirm_leifs) if raw_confirm_leifs is not None else None
+        allow_skystone = bool(_pick_cli_or_cfg(getattr(args, "allow_skystone", None), raw_cfg, "allow_skystone", False))
+        auto_pet = bool(getattr(args, "auto_pet", False)) or bool(raw_cfg.get("auto_pet", False))
+        coord_overrides = raw_cfg.get("coord_overrides")
+
+        need_live_driver = (action == "status") or is_execute
+        if eff_driver is None and need_live_driver:
+            inst_raw = getattr(args, "nemu_instance_id", "")
+            eff_driver = LiveDelegateDriver(
+                adb=str(getattr(args, "adb", "") or "").strip(),
+                serial=str(getattr(args, "serial", "") or "").strip(),
+                nemu_folder=str(getattr(args, "nemu_folder", "") or "").strip(),
+                nemu_instance_id=int(inst_raw) if str(inst_raw).strip() != "" else None,
+                out_dir=out_dir,
+            )
+            owns_driver = True
+
         runner = DelegateRunner(
             eff_driver,
             dry_run=not is_execute,
@@ -1756,7 +1841,7 @@ def run_cli(args: Any, *, driver: DelegateDriverProtocol | None = None) -> int:
                 f"ok={res.get('ok')} status={status_val} actions={res.get('actions_executed', 0)}"
             )
         return 0 if res.get("ok") else 1
-    except (DelegateSafetyError, ValueError) as exc:
+    except (DelegateSafetyError, ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
         err = {
             "schema_version": DELEGATE_SCHEMA_VERSION,
             "action": action,

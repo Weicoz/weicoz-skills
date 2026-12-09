@@ -468,7 +468,7 @@ class TestDelegateCliAndHygiene(unittest.TestCase):
         self.assertEqual(ns.cmd, "delegate")
         self.assertEqual(ns.mode, "hunt")
         self.assertEqual(ns.energy_budget, 400)
-        self.assertEqual(ns.max_leifs, 0)
+        self.assertIsNone(ns.max_leifs)
 
         script_path = os.path.join(SCRIPT_DIR, "delegate_runner.py")
         with tempfile.TemporaryDirectory() as tmp:
@@ -503,6 +503,270 @@ class TestDelegateCliAndHygiene(unittest.TestCase):
             self.assertEqual(payload["slider"]["slider_label"], "5/100")
             self.assertEqual(payload["safety"]["leif_guard"], "HARD_LOCKED_ZERO")
             self.assertTrue(os.path.isfile(audit_path))
+
+    def test_p0_1_slider_ignores_top_bar_and_fail_closed_guards(self) -> None:
+        # 顶栏 480/154 与 80/100 (cy=30) 不得被当成滑块；弹窗内 3/100 (cy=380) 正确命中
+        boxes = [
+            _box("480/154", 580, 30),
+            _box("80/100", 700, 30),
+            _box("托管战斗", 640, 140),
+            _box("3/100", 640, 380),
+            _box("预计消耗行动力:240", 640, 480),
+        ]
+        raw = " ".join(b["text"] for b in boxes)
+        parsed = dr.parse_delegate_popup(raw, boxes)
+        self.assertEqual(parsed["slider_current"], 3)
+        self.assertEqual(parsed["slider_max"], 100)
+
+        # 纯文本中顶栏 480/154 排在前面时只认 /100 滑块
+        parsed_txt = dr.parse_delegate_popup("480/154 托管战斗 5/100 预计消耗行动力:400")
+        self.assertEqual(parsed_txt["slider_current"], 5)
+        self.assertEqual(parsed_txt["slider_max"], 100)
+
+        # 仅有顶栏 80/100 (cy=30) 且弹窗滑块缺失 -> 返回 None（不误读顶栏）
+        only_top = [_box("80/100", 580, 30), _box("托管战斗", 640, 140)]
+        parsed_none = dr.parse_delegate_popup("80/100 托管战斗", only_top)
+        self.assertIsNone(parsed_none["slider_current"])
+
+        # _calibrate_slider 未读出 OCR 时严格 Fail-Closed，绝不伪造 target_units
+        checked = _make_frame(checked=True)
+        energy_roi = dr.DELEGATE_COORDS["top_energy_roi"]
+        drv_slider_fail = FakeDelegateDriver(
+            frames=[checked] * 6,
+            boxes_seq=[
+                [_box("战斗开始", 918, 659)],
+                [_box("托管战斗", 640, 140), _box("480/154", 580, 30)],
+                [_box("托管战斗", 640, 140), _box("480/154", 580, 30)],
+                [_box("取消", 532, 460)],
+            ],
+            line_map={energy_roi: ["480/154"]},
+        )
+        res_sf = dr.DelegateRunner(drv_slider_fail, dry_run=False, sleep_fn=lambda _: None).start_delegated_battle(
+            content_type="advent", energy_budget=400
+        )
+        self.assertFalse(res_sf["ok"])
+        self.assertEqual(res_sf["status"], "SLIDER_CALIBRATION_ABORT")
+        self.assertIsNone(res_sf["slider"]["slider_units"])
+        self.assertNotIn((640, 628), [xy for xy, _ in drv_slider_fail.taps])
+        self.assertNotIn((748, 460), [xy for xy, _ in drv_slider_fail.taps])
+
+        # --execute 顶栏体力未读出（eff_current_energy is None）严格 Fail-Closed，0 点击中止
+        drv_no_en = FakeDelegateDriver(
+            frames=[checked] * 3,
+            boxes_seq=[[_box("战斗开始", 918, 659)]],
+            line_map={energy_roi: [""]},
+        )
+        res_ne = dr.DelegateRunner(drv_no_en, dry_run=False, sleep_fn=lambda _: None).start_delegated_battle(
+            content_type="hunt", energy_budget=400, max_leifs=0
+        )
+        self.assertFalse(res_ne["ok"])
+        self.assertEqual(res_ne["status"], "CURRENT_ENERGY_UNREADABLE_ABORT")
+        self.assertEqual(drv_no_en.taps, [])
+
+        # planned_energy is None 时 verify_delegate_popup_safety 严格 Fail-Closed
+        chk_none = dr.verify_delegate_popup_safety(
+            {"forbidden_hits": [], "planned_leifs": 0, "planned_energy": None},
+            max_energy=400,
+            max_leifs=0,
+            current_energy=480,
+        )
+        self.assertFalse(chk_none["ok"])
+        self.assertEqual(chk_none["primary_code"], "PLANNED_ENERGY_UNKNOWN")
+
+        # 实机弹窗未读出预计体力时拦截在点击开始前，绝不点开始/确认
+        drv_no_pe = FakeDelegateDriver(
+            frames=[checked] * 6,
+            boxes_seq=[
+                [_box("战斗开始", 918, 659)],
+                [_box("托管战斗", 640, 140), _box("5/100", 640, 380)],
+                [_box("托管战斗", 640, 140), _box("5/100", 640, 380), _box("取消", 532, 460)],
+            ],
+            line_map={energy_roi: ["480/154"]},
+        )
+        res_npe = dr.DelegateRunner(drv_no_pe, dry_run=False, sleep_fn=lambda _: None).start_delegated_battle(
+            content_type="advent", energy_budget=400, max_leifs=0
+        )
+        self.assertFalse(res_npe["ok"])
+        self.assertEqual(res_npe["status"], "PRE_START_OCR_ABORT")
+        self.assertEqual(res_npe["reason_code"], "PLANNED_ENERGY_UNKNOWN")
+        self.assertNotIn((640, 628), [xy for xy, _ in drv_no_pe.taps])
+        self.assertNotIn((748, 460), [xy for xy, _ in drv_no_pe.taps])
+
+    def test_p0_2_unknown_status_fail_closed_and_nonzero_exit(self) -> None:
+        # 黑屏/空读返回 UNKNOWN 时必须 ok=False, status="error", active=True，CLI 退出码非 0
+        drv_blank = FakeDelegateDriver(boxes_seq=[[]])
+        st = dr.check_delegated_status(drv_blank)
+        self.assertFalse(st["ok"])
+        self.assertEqual(st["status"], "error")
+        self.assertEqual(st["state"], "UNKNOWN")
+        self.assertTrue(st["active"])
+        self.assertEqual(drv_blank.taps, [])
+
+        ns = argparse.Namespace(
+            action="status",
+            mode=None,
+            energy_budget=None,
+            energy_per_unit=None,
+            current_energy=None,
+            max_leifs=None,
+            confirm_max_leifs=None,
+            auto_pet=False,
+            config="",
+            out_dir="",
+            audit_log="",
+            dry_run=False,
+            execute=False,
+            json_out=True,
+        )
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        try:
+            sys.stdout = buf
+            rc = dr.run_cli(ns, driver=FakeDelegateDriver(boxes_seq=[[]]))
+        finally:
+            sys.stdout = orig_stdout
+        self.assertNotEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["status"], "error")
+        self.assertEqual(payload["state"], "UNKNOWN")
+        self.assertTrue(payload["active"])
+
+        # 确认轮询遇到空读（UNKNOWN）绝不能误判为 DELEGATED_STARTED
+        checked = _make_frame(checked=True)
+        energy_roi = dr.DELEGATE_COORDS["top_energy_roi"]
+        drv_blank_post = FakeDelegateDriver(
+            frames=[checked] * 8,
+            boxes_seq=[
+                [_box("战斗开始", 918, 659)],
+                [_box("托管战斗", 640, 140), _box("5/100", 640, 380)],
+                [_box("托管战斗", 640, 140), _box("5/100", 640, 380), _box("消耗行动力:400", 640, 480)],
+                [_box("开始托管", 640, 260), _box("消耗行动力:400", 640, 350), _box("确认", 748, 460)],
+                [],
+            ],
+            line_map={energy_roi: ["500/154"]},
+        )
+        res_post = dr.DelegateRunner(drv_blank_post, dry_run=False, sleep_fn=lambda _: None).start_delegated_battle(
+            content_type="hunt", energy_budget=400, confirm_poll_attempts=2, confirm_poll_interval_s=0.0
+        )
+        self.assertFalse(res_post["ok"])
+        self.assertEqual(res_post["status"], "DELEGATED_START_UNCONFIRMED")
+
+    def test_p1_4_config_six_params_and_cli_override_and_p2_14_bad_inputs(self) -> None:
+        script_path = os.path.join(SCRIPT_DIR, "delegate_runner.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "delegate_cfg.json")
+            cfg_data = {
+                "mode": "rift",
+                "energy_budget": 320,
+                "energy_per_unit": 80,
+                "current_energy": 200,
+                "max_leifs": 2,
+                "confirm_max_leifs": 2,
+            }
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump(cfg_data, fh, ensure_ascii=False)
+
+            # 全部 6 项由 --config 驱动生效
+            proc_cfg = subprocess.run(
+                [sys.executable, script_path, "delegate", "--config", cfg_path, "--dry-run", "--json-out"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                check=False,
+            )
+            self.assertEqual(proc_cfg.returncode, 0, f"stderr={proc_cfg.stderr}\nstdout={proc_cfg.stdout}")
+            p1 = json.loads(proc_cfg.stdout)
+            self.assertEqual(p1["content_type"], "rift")
+            self.assertEqual(p1["slider"]["energy_budget"], 320)
+            self.assertEqual(p1["slider"]["energy_per_unit"], 80)
+            self.assertEqual(p1["slider"]["current_energy"], 200)
+            self.assertEqual(p1["safety"]["max_leifs"], 2)
+            self.assertEqual(p1["slider"]["expected_leifs"], 2)
+
+            # 显式 CLI 覆写 config
+            proc_ov = subprocess.run(
+                [
+                    sys.executable,
+                    script_path,
+                    "delegate",
+                    "--config",
+                    cfg_path,
+                    "--mode",
+                    "hunt",
+                    "--energy-budget",
+                    "240",
+                    "--current-energy",
+                    "300",
+                    "--max-leifs",
+                    "0",
+                    "--dry-run",
+                    "--json-out",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                check=False,
+            )
+            self.assertEqual(proc_ov.returncode, 0, f"stderr={proc_ov.stderr}\nstdout={proc_ov.stdout}")
+            p2 = json.loads(proc_ov.stdout)
+            self.assertEqual(p2["content_type"], "hunt")
+            self.assertEqual(p2["slider"]["energy_budget"], 240)
+            self.assertEqual(p2["slider"]["current_energy"], 300)
+            self.assertEqual(p2["safety"]["max_leifs"], 0)
+
+            # P2-14: 损坏 JSON / 不存在 config / 非法整数返回规范错误 JSON 而非未捕获 traceback
+            bad_cfg = os.path.join(tmp, "broken.json")
+            with open(bad_cfg, "w", encoding="utf-8") as fh:
+                fh.write("{not-valid-json")
+            proc_bad = subprocess.run(
+                [sys.executable, script_path, "delegate", "--config", bad_cfg, "--dry-run", "--json-out"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 1)
+            err_bad = json.loads(proc_bad.stdout)
+            self.assertFalse(err_bad["ok"])
+            self.assertEqual(err_bad["code"], "INVALID_CONFIG")
+
+            proc_bad_inst = subprocess.run(
+                [
+                    sys.executable,
+                    script_path,
+                    "delegate",
+                    "--action",
+                    "status",
+                    "--nemu-instance-id",
+                    "not_an_int",
+                    "--json-out",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                check=False,
+            )
+            self.assertEqual(proc_bad_inst.returncode, 1)
+            err_inst = json.loads(proc_bad_inst.stdout)
+            self.assertFalse(err_inst["ok"])
+
+    def test_p1_5_leif_energy_fixed_80_not_energy_per_unit(self) -> None:
+        self.assertEqual(dr.LEIF_ENERGY_VALUE, 80)
+        # energy_per_unit=160 时，160 现有体力 + 1 叶子(固定 80) = 240 < 320，必须拦截
+        with self.assertRaises(dr.DelegateSafetyError) as ctx:
+            dr.compute_slider_plan(320, current_energy=160, max_leifs=1, energy_per_unit=160)
+        self.assertEqual(ctx.exception.code, "INSUFFICIENT_TOTAL_ENERGY")
+
+        # 允许 2 叶子（2*80=160）时通过，expected_leifs 应为 2（而非 1）
+        sp = dr.compute_slider_plan(320, current_energy=160, max_leifs=2, energy_per_unit=160)
+        self.assertEqual(sp["target_units"], 2)
+        self.assertEqual(sp["target_energy"], 320)
+        self.assertEqual(sp["expected_leifs"], 2)
 
     def test_code_quality_and_hygiene(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
