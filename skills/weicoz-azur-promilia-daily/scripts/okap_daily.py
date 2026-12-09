@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as dt
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,7 +21,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 COMMISSION_GROUPS: dict[str, tuple[str, ...]] = {
     "daily_material": (
@@ -62,6 +64,158 @@ GROUP_COSTS: dict[str, int] = {
 
 # 1920x1080 归一化左侧角色槽位 Y 坐标
 SLOT_Y_POSITIONS: tuple[float, ...] = (0.140, 0.228, 0.318, 0.408)
+
+MAX_BIG_MONTH_CARD_RETRIES = 1
+
+_BEARER_PATTERN = re.compile(r"(Bearer\s+)([^\s\"',;}\]]+)", re.IGNORECASE)
+_SECRET_KEY_NAMES = frozenset({
+    "token",
+    "bearer_token",
+    "access_token",
+    "authorization",
+    "api_key",
+    "secret",
+})
+_BIG_MONTH_CARD_MARKERS = (
+    "page_big_month_card",
+    "big_month_card",
+    "大月卡",
+)
+_TIMEOUT_OR_JUMP_FAILURE_MARKERS = (
+    "timeout",
+    "timed out",
+    "waitfailed",
+    "wait_failed",
+    "超时",
+    "跳转失败",
+    "unknown page",
+    "failed",
+    "exception",
+    "error",
+    "30s",
+    "30.0s",
+    "30秒",
+)
+
+
+def make_big_month_card_timeout_warning() -> dict[str, Any]:
+    return {
+        "code": "BIG_MONTH_CARD_TIMEOUT",
+        "unclaimed": True,
+        "action_required": "手动核对大月卡页",
+    }
+
+
+def redact_secrets(obj: Any, secrets: Iterable[str] = ()) -> Any:
+    """递归脱敏 MCP Bearer Token 与敏感凭据，确保绝不回显或落盘。"""
+    secret_list = [s for s in secrets if isinstance(s, str) and len(s) >= 4]
+
+    def _scrub_str(text: str) -> str:
+        out = _BEARER_PATTERN.sub(r"\1[REDACTED]", text)
+        for secret in secret_list:
+            if secret in out:
+                out = out.replace(secret, "[REDACTED]")
+        return out
+
+    def _walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return _scrub_str(value)
+        if isinstance(value, dict):
+            cleaned: dict[str, Any] = {}
+            for k, v in value.items():
+                if str(k).strip().lower() in _SECRET_KEY_NAMES:
+                    cleaned[k] = "[REDACTED]"
+                else:
+                    cleaned[k] = _walk(v)
+            return cleaned
+        if isinstance(value, list):
+            return [_walk(item) for item in value]
+        if isinstance(value, tuple):
+            return [_walk(item) for item in value]
+        return value
+
+    return _walk(obj)
+
+
+def parse_run_summary(raw_result: Any) -> dict[str, Any] | None:
+    """安全解析 MCP run_code 返回的 summary 字典或字符串表示。"""
+    if isinstance(raw_result, dict):
+        return dict(raw_result)
+    if not isinstance(raw_result, str):
+        return None
+    stripped = raw_result.strip()
+    if not stripped:
+        return None
+    for loader in (json.loads, ast.literal_eval):
+        try:
+            parsed = loader(stripped)
+            if isinstance(parsed, dict):
+                return dict(parsed)
+        except Exception:
+            continue
+    return None
+
+
+def _contains_any(text: str, markers: tuple[str, ...]) -> bool:
+    lowered = text.lower()
+    return any(m in lowered for m in markers)
+
+
+def _flatten_strings(obj: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            out.extend(_flatten_strings(v))
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            out.extend(_flatten_strings(item))
+    return out
+
+
+def is_big_month_card_timeout(payload: Any) -> bool:
+    """识别 page_big_month_card 跳转/等待 30s 超时特征日志或异常状态。"""
+    if payload is None:
+        return False
+    if isinstance(payload, str):
+        return _contains_any(payload, _BIG_MONTH_CARD_MARKERS) and _contains_any(
+            payload, _TIMEOUT_OR_JUMP_FAILURE_MARKERS
+        )
+    if isinstance(payload, dict):
+        summary = parse_run_summary(payload.get("result"))
+        if summary is None and any(k in payload for k in ("claim", "big_month_card", "homestead", "commission")):
+            summary = payload
+
+        if summary is not None:
+            bmc_status = str(summary.get("big_month_card") or "")
+            claim_status = str(summary.get("claim") or "")
+            if bmc_status and _contains_any(bmc_status, _TIMEOUT_OR_JUMP_FAILURE_MARKERS):
+                return True
+            if claim_status and is_big_month_card_timeout(claim_status):
+                return True
+            for w in summary.get("warnings") or []:
+                if isinstance(w, dict) and w.get("code") == "BIG_MONTH_CARD_TIMEOUT":
+                    return True
+
+        # 检查顶层错误/日志/回溯字段
+        candidate_texts: list[str] = []
+        for field in ("error", "message", "traceback", "logs", "stderr"):
+            if field in payload and payload[field] is not None:
+                candidate_texts.extend(_flatten_strings(payload[field]))
+
+        # 若整体状态本身是失败/超时，也检查 result 原文
+        state = str(payload.get("state") or "").lower()
+        if state in ("failed", "timeout_waiting", "partial_failure", "error"):
+            if payload.get("result") is not None:
+                candidate_texts.extend(_flatten_strings(payload["result"]))
+
+        joined = "\n".join(candidate_texts)
+        if joined and is_big_month_card_timeout(joined):
+            return True
+        return False
+
+    return is_big_month_card_timeout("\n".join(_flatten_strings(payload)))
 
 
 def resolve_ok_ap_dir(cli_value: str | None = None) -> Path:
@@ -199,14 +353,22 @@ class McpClient:
         conn = json.loads(Path(files[0]).read_text(encoding="utf-8"))
         self.url: str = conn["url"]
         self.pid: int | None = conn.get("pid")
+        self._token: str = str(conn["token"])
         # 令牌仅保留于内存请求头，不打印也不序列化输出
         self._headers: dict[str, str] = {
-            "Authorization": f"Bearer {conn['token']}",
+            "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
         self._id = 1
         self._initialize()
+
+    def __repr__(self) -> str:
+        return f"McpClient(url={self.url!r}, pid={self.pid!r})"
+
+    @property
+    def _secrets(self) -> tuple[str, ...]:
+        return (self._token,) if self._token else ()
 
     def _post(self, payload: dict[str, Any], timeout: int = 30) -> dict[str, Any]:
         req = urllib.request.Request(
@@ -215,11 +377,18 @@ class McpClient:
             headers=self._headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
-            if sid:
-                self._headers["mcp-session-id"] = sid
-            raw = resp.read().decode("utf-8", errors="replace")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self._headers["mcp-session-id"] = sid
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            safe_msg = redact_secrets(f"HTTP {exc.code}: {exc.reason}", self._secrets)
+            raise RuntimeError(f"MCP 请求失败：{safe_msg}") from None
+        except urllib.error.URLError as exc:
+            safe_msg = redact_secrets(str(exc.reason), self._secrets)
+            raise RuntimeError(f"MCP 连接失败：{safe_msg}") from None
         for line in raw.splitlines():
             if line.startswith("data:"):
                 chunk = line[5:].strip()
@@ -235,7 +404,7 @@ class McpClient:
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "weicoz-azur-promilia-daily", "version": "1.0.0"},
+                "clientInfo": {"name": "weicoz-azur-promilia-daily", "version": "1.1.0"},
             },
         })
         self._id += 1
@@ -391,7 +560,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     cli = McpClient(conn_dir)
     if args.run_id:
         st = cli.call_tool("get_run_status", {"run_id": args.run_id})
-        print(json.dumps(st, ensure_ascii=False, indent=2))
+        print(json.dumps(redact_secrets(st, cli._secrets), ensure_ascii=False, indent=2))
         return 0
     if not _is_game_running():
         # 游戏未运行时不调用 run_code，防止 ok-ap prepare() 自动拉起游戏
@@ -425,7 +594,7 @@ boxes = t.ocr(frame=f)
 }
 """
     st = cli.run_code_wait(snippet, timeout_sec=25, poll_interval=1.0)
-    print(json.dumps(st, ensure_ascii=False, indent=2))
+    print(json.dumps(redact_secrets(st, cli._secrets), ensure_ascii=False, indent=2))
     return 0 if st.get("state") == "succeeded" else 1
 
 
@@ -509,7 +678,7 @@ t.sleep(2.5)
         "recommended_stages": parsed_sources,
         "raw_result": raw_res,
     }
-    print(json.dumps(output, ensure_ascii=False, indent=2))
+    print(json.dumps(redact_secrets(output, cli._secrets), ensure_ascii=False, indent=2))
     return 0 if st.get("state") == "succeeded" else 1
 
 
@@ -532,20 +701,16 @@ def cmd_configure(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    ok_ap_dir = resolve_ok_ap_dir(args.ok_ap_dir) if (args.ok_ap_dir or os.environ.get("OK_AP_DIR")) else None
-    conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
-    cli = McpClient(conn_dir)
-
-    stage_override = args.stage
-    if stage_override and not is_stage_allowed(stage_override, exclude_basic_training=not args.allow_basic_training):
-        raise SystemExit(
-            f"错误：关卡「{stage_override}」无效或属于被排除的基础训练；"
-            "如需允许基础训练请加 --allow-basic-training。"
-        )
-    in_game_auto_val = args.in_game_auto.lower() in ("1", "true", "yes", "on") if args.in_game_auto else None
-
-    snippet = f"""
+def build_daily_run_snippet(
+    *,
+    homestead: bool,
+    commission: bool,
+    claim: bool,
+    stage_override: str | None = None,
+    in_game_auto: bool | None = None,
+) -> str:
+    """构造日常主流程 MCP 代码片段（家园每日 -> 委托每日 -> 每日收菜）。"""
+    return f"""
 from src.tasks.onetime.daily_task import DailyTask
 from src.tasks.onetime.home_daily_task import HomeDailyTask
 from src.tasks.onetime.commission_daily_task import CommissionDailyTask, COMMISSION_COSTS
@@ -563,11 +728,19 @@ c.sleep(0.5)
 stage_override = {stage_override!r}
 if stage_override:
     c.config["选择委托"] = stage_override
-in_game_auto = {in_game_auto_val!r}
+in_game_auto = {in_game_auto!r}
 if in_game_auto is not None:
     c.config["使用游戏内自动战斗"] = in_game_auto
 
-summary = {{"homestead": "skipped", "commission": "skipped", "claim": "skipped", "stage": c.commission_name, "homestead_leveled_up": False}}
+summary = {{
+    "homestead": "skipped",
+    "commission": "skipped",
+    "claim": "skipped",
+    "big_month_card": "skipped",
+    "stage": c.commission_name,
+    "homestead_leveled_up": False,
+    "warnings": [],
+}}
 
 def clear_popups_to_known():
     for _ in range(10):
@@ -584,12 +757,12 @@ def clear_popups_to_known():
 # 1. 若已在委托战斗副本内，先收尾当前本轮
 f0 = c.next_frame()
 in_combat = c._game_auto_combat_enabled(f0)
-if in_combat is not None and {bool(args.commission)!r}:
+if in_combat is not None and {bool(commission)!r}:
     cost = COMMISSION_COSTS[c.commission_type]
     c._finish_commission(bool(in_combat), cost)
 
 # 2. 家园每日（带升级弹窗自愈）
-if {bool(args.homestead)!r}:
+if {bool(homestead)!r}:
     clear_popups_to_known()
     try:
         h.run_home_daily()
@@ -604,7 +777,7 @@ if {bool(args.homestead)!r}:
             raise
 
 # 3. 委托每日（支持 F4 超时但已入 page_commission 的自动续跑）
-if {bool(args.commission)!r}:
+if {bool(commission)!r}:
     for attempt in range(2):
         try:
             c.run()
@@ -616,13 +789,17 @@ if {bool(args.commission)!r}:
                 continue
             raise
 
-# 4. 每日收菜
-if {bool(args.claim)!r}:
+# 4. 每日收菜（大月卡超时由宿主层有界自愈处理，绝不重跑前置家园/委托）
+if {bool(claim)!r}:
     try:
         cl.run()
         summary["claim"] = "ok"
+        summary["big_month_card"] = "ok"
     except Exception as exc:
-        summary["claim"] = f"failed: {{type(exc).__name__}}: {{exc}}"
+        err_msg = f"{{type(exc).__name__}}: {{exc}}"
+        summary["claim"] = f"failed: {{err_msg}}"
+        if "page_big_month_card" in err_msg.lower() or "big_month_card" in err_msg.lower() or "大月卡" in err_msg:
+            summary["big_month_card"] = f"timeout: {{err_msg}}"
         try:
             cl.ui_ensure(page_main)
         except Exception:
@@ -630,14 +807,286 @@ if {bool(args.claim)!r}:
 
 summary
 """
+
+
+def build_big_month_card_recovery_snippet() -> str:
+    """构造大月卡超时后的有界自愈 MCP 代码片段。
+
+    严格只执行：清弹窗 / Esc 回 page_main -> 核验主界面就绪 -> 单独补领大月卡，
+    严禁导入或重复运行 HomeDailyTask 与 CommissionDailyTask。
+    """
+    return """
+from src.tasks.onetime.daily_task import DailyTask
+from src.tasks.onetime.claim_daily_task import ClaimDailyTask
+import src.data.page as page_mod
+from src.data.page import page_main
+
+d = self.get_task_by_class(DailyTask)
+cl = self.get_task_by_class(ClaimDailyTask)
+
+d.executor.interaction.activate()
+d.sleep(0.4)
+
+# 1. 清弹窗 + Esc 返回 page_main
+for _ in range(6):
+    if d.ui_page_appear(page_main):
+        break
+    d.click(d.safe_box)
+    d.sleep(0.6)
+    if d.ui_page_appear(page_main):
+        break
+    d.send_key("esc")
+    d.sleep(0.8)
+
+if not d.ui_page_appear(page_main):
+    d.ui_ensure(page_main)
+    d.sleep(0.8)
+
+main_ready = bool(d.ui_page_appear(page_main))
+recovery_result = {
+    "main_ready": main_ready,
+    "big_month_card": "pending",
+    "recovered": False,
+}
+
+if not main_ready:
+    recovery_result["big_month_card"] = "timeout: page_main not ready before page_big_month_card retry"
+else:
+    try:
+        dedicated = None
+        for attr in (
+            "claim_big_month_card",
+            "_claim_big_month_card",
+            "run_big_month_card",
+            "big_month_card",
+        ):
+            fn = getattr(cl, attr, None)
+            if callable(fn):
+                dedicated = fn
+                break
+
+        if dedicated is not None:
+            dedicated()
+        else:
+            page_bmc = getattr(page_mod, "page_big_month_card", None)
+            if page_bmc is not None:
+                cl.ui_ensure(page_bmc)
+                cl.sleep(1.0)
+                f = cl.next_frame()
+                for b in cl.ocr(frame=f):
+                    if any(kw in b.name for kw in ("一键领取", "全部领取", "领取")):
+                        cl.click(b)
+                        cl.sleep(0.8)
+                        cl.click(d.safe_box)
+                        cl.sleep(0.6)
+                cl.ui_ensure(page_main)
+            else:
+                # 兜底仅重跑收菜任务，绝不触碰家园与委托
+                cl.run()
+
+        recovery_result["big_month_card"] = "ok"
+        recovery_result["recovered"] = True
+    except Exception as exc:
+        recovery_result["big_month_card"] = f"timeout: {type(exc).__name__}: {exc}"
+        try:
+            d.send_key("esc")
+            d.sleep(0.6)
+            d.ui_ensure(page_main)
+        except Exception:
+            pass
+
+recovery_result
+"""
+
+
+def _extract_completed_summary(
+    initial_st: dict[str, Any],
+    *,
+    homestead: bool,
+    commission: bool,
+    claim: bool,
+) -> dict[str, Any]:
+    """从初始 MCP 状态中提取已完成的任务状态，绝不抹掉前置已完成日常记录。"""
+    parsed = parse_run_summary(initial_st.get("result"))
+    if parsed is not None:
+        summary = dict(parsed)
+        summary.setdefault("homestead", "ok" if homestead else "skipped")
+        summary.setdefault("commission", "ok" if commission else "skipped")
+        summary.setdefault("claim", "skipped")
+        summary.setdefault("big_month_card", "skipped")
+        summary.setdefault("warnings", [])
+        return summary
+
+    # 若异常直接冒泡导致 result 为空，从 completed_tasks / logs 推断前置完成态
+    completed = {str(x) for x in (initial_st.get("completed_tasks") or [])}
+    log_text = "\n".join(_flatten_strings(initial_st.get("logs") or []))
+    home_done = (
+        "HomeDailyTask" in completed
+        or "homestead" in completed
+        or "HomeDailyTask" in log_text
+    )
+    comm_done = (
+        "CommissionDailyTask" in completed
+        or "commission" in completed
+        or "CommissionDailyTask" in log_text
+    )
+    return {
+        "homestead": "ok" if (homestead and home_done) else ("unknown" if homestead else "skipped"),
+        "commission": "ok" if (commission and comm_done) else ("unknown" if commission else "skipped"),
+        "claim": f"failed: {initial_st.get('error') or 'unknown'}" if claim else "skipped",
+        "big_month_card": "timeout" if is_big_month_card_timeout(initial_st) else ("unknown" if claim else "skipped"),
+        "warnings": [],
+    }
+
+
+def run_daily_with_recovery(
+    cli: Any,
+    *,
+    homestead: bool,
+    commission: bool,
+    claim: bool,
+    stage_override: str | None = None,
+    in_game_auto: bool | None = None,
+    watch: bool = True,
+    timeout_sec: int = 900,
+    poll_interval: float = 10.0,
+    max_bmc_retries: int = MAX_BIG_MONTH_CARD_RETRIES,
+) -> tuple[dict[str, Any], int]:
+    """执行日常流水线并在命中 page_big_month_card 超时时触发有界（最多 1 次）自愈。"""
+    secrets = getattr(cli, "_secrets", ())
+    snippet = build_daily_run_snippet(
+        homestead=homestead,
+        commission=commission,
+        claim=claim,
+        stage_override=stage_override,
+        in_game_auto=in_game_auto,
+    )
     started = cli.run_code_async(snippet)
     run_id = started.get("run_id")
-    if not args.watch or not run_id:
-        print(json.dumps(started, ensure_ascii=False, indent=2))
-        return 0
-    final_st = cli.watch(run_id, timeout_sec=args.timeout, poll_interval=args.poll_interval)
-    print(json.dumps(final_st, ensure_ascii=False, indent=2))
-    return 0 if final_st.get("state") == "succeeded" else 1
+    if not watch or not run_id:
+        return redact_secrets(started, secrets), 0
+
+    final_st = cli.watch(run_id, timeout_sec=timeout_sec, poll_interval=poll_interval)
+    summary = _extract_completed_summary(
+        final_st,
+        homestead=homestead,
+        commission=commission,
+        claim=claim,
+    )
+
+    if not (claim and is_big_month_card_timeout(final_st)):
+        output = dict(final_st)
+        output["summary"] = summary
+        output.setdefault("warnings", list(summary.get("warnings") or []))
+        cleaned = redact_secrets(output, secrets)
+        claim_failed = isinstance(summary.get("claim"), str) and summary["claim"].startswith("failed:")
+        ok = cleaned.get("state") == "succeeded" and not claim_failed
+        return cleaned, (0 if ok else 1)
+
+    # 命中 page_big_month_card 超时：触发有界自愈（硬上限 1 次），绝不重跑家园/委托
+    bounded_retries = max(0, min(int(max_bmc_retries), MAX_BIG_MONTH_CARD_RETRIES))
+    recovery_info: dict[str, Any] = {
+        "triggered": True,
+        "attempts": 0,
+        "max_retries": bounded_retries,
+        "recovered": False,
+        "re_ran_homestead": False,
+        "re_ran_commission": False,
+    }
+    recovery_snippet = build_big_month_card_recovery_snippet()
+
+    for attempt in range(1, bounded_retries + 1):
+        recovery_info["attempts"] = attempt
+        rec_started = cli.run_code_async(recovery_snippet)
+        rec_run_id = rec_started.get("run_id")
+        if rec_run_id:
+            rec_st = cli.watch(
+                rec_run_id,
+                timeout_sec=min(timeout_sec, 120),
+                poll_interval=min(poll_interval, 2.0),
+            )
+            recovery_info["recovery_run_id"] = rec_run_id
+        else:
+            rec_st = rec_started
+
+        rec_parsed = parse_run_summary(rec_st.get("result")) or {}
+        rec_timed_out = is_big_month_card_timeout(rec_st)
+        rec_ok = (
+            rec_st.get("state") == "succeeded"
+            and not rec_timed_out
+            and rec_parsed.get("recovered", True) is True
+            and str(rec_parsed.get("big_month_card") or "ok") in ("ok", "recovered")
+        )
+        if rec_ok:
+            summary["claim"] = "ok"
+            summary["big_month_card"] = "recovered"
+            summary["warnings"] = []
+            recovery_info["recovered"] = True
+            recovery_info["main_ready"] = bool(rec_parsed.get("main_ready", True))
+            out = {
+                "state": "succeeded",
+                "run_id": run_id,
+                "summary": summary,
+                "warnings": [],
+                "big_month_card_recovery": recovery_info,
+            }
+            return redact_secrets(out, secrets), 0
+
+        recovery_info["last_error"] = (
+            rec_st.get("error")
+            or rec_parsed.get("big_month_card")
+            or f"recovery_state={rec_st.get('state')}"
+        )
+
+    # 重试后仍超时：保留前置已完成日常状态，不伪装全通，输出结构化告警
+    warning = make_big_month_card_timeout_warning()
+    existing_warnings = [
+        w for w in (summary.get("warnings") or [])
+        if not (isinstance(w, dict) and w.get("code") == "BIG_MONTH_CARD_TIMEOUT")
+    ]
+    warnings = [*existing_warnings, warning]
+    summary["claim"] = "partial_big_month_card_timeout"
+    summary["big_month_card"] = "timeout"
+    summary["warnings"] = warnings
+
+    out = {
+        "state": "partial_failure",
+        "all_succeeded": False,
+        "run_id": run_id,
+        "summary": summary,
+        "warnings": warnings,
+        "big_month_card_recovery": recovery_info,
+    }
+    return redact_secrets(out, secrets), 1
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    ok_ap_dir = resolve_ok_ap_dir(args.ok_ap_dir) if (args.ok_ap_dir or os.environ.get("OK_AP_DIR")) else None
+    conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
+    cli = McpClient(conn_dir)
+
+    stage_override = args.stage
+    if stage_override and not is_stage_allowed(stage_override, exclude_basic_training=not args.allow_basic_training):
+        raise SystemExit(
+            f"错误：关卡「{stage_override}」无效或属于被排除的基础训练；"
+            "如需允许基础训练请加 --allow-basic-training。"
+        )
+    in_game_auto_val = args.in_game_auto.lower() in ("1", "true", "yes", "on") if args.in_game_auto else None
+
+    result, exit_code = run_daily_with_recovery(
+        cli,
+        homestead=bool(args.homestead),
+        commission=bool(args.commission),
+        claim=bool(args.claim),
+        stage_override=stage_override,
+        in_game_auto=in_game_auto_val,
+        watch=bool(args.watch),
+        timeout_sec=args.timeout,
+        poll_interval=args.poll_interval,
+        max_bmc_retries=args.max_bmc_retries,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return exit_code
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
@@ -645,7 +1094,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
     cli = McpClient(conn_dir)
     st = cli.watch(args.run_id, timeout_sec=args.timeout, poll_interval=args.poll_interval)
-    print(json.dumps(st, ensure_ascii=False, indent=2))
+    print(json.dumps(redact_secrets(st, cli._secrets), ensure_ascii=False, indent=2))
     return 0 if st.get("state") == "succeeded" else 1
 
 
@@ -654,7 +1103,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
     conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
     cli = McpClient(conn_dir)
     st = cli.call_tool("stop_task", {"run_id": args.run_id})
-    print(json.dumps(st, ensure_ascii=False, indent=2))
+    print(json.dumps(redact_secrets(st, cli._secrets), ensure_ascii=False, indent=2))
     return 0
 
 
@@ -700,6 +1149,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--watch", action="store_true", help="阻塞监听直至任务结束")
     p_run.add_argument("--timeout", type=int, default=900, help="watch 最长等待秒数（默认 900）")
     p_run.add_argument("--poll-interval", type=float, default=10.0, help="watch 轮询间隔秒数（默认 10）")
+    p_run.add_argument(
+        "--max-bmc-retries",
+        type=int,
+        default=MAX_BIG_MONTH_CARD_RETRIES,
+        help="page_big_month_card 超时后的有界自愈重试次数（上限 1，默认 1）",
+    )
     p_run.set_defaults(func=cmd_run)
 
     p_watch = sub.add_parser("watch", help="监听已有 run_id 至结束")
