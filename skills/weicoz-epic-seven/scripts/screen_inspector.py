@@ -2757,7 +2757,15 @@ def _extract_raw_and_conf(item: Any) -> tuple[str, float]:
         return txt, conf
     if isinstance(item, (tuple, list)) and item:
         txt = str(item[0] or "").strip()
-        conf = float(item[1]) if len(item) >= 2 else 0.90
+        if len(item) >= 2 and item[1] is not None:
+            try:
+                conf = float(item[1])
+            except (TypeError, ValueError):
+                conf = 0.0
+        elif len(item) >= 2:
+            conf = 0.0
+        else:
+            conf = 0.90
         return txt, conf
     return str(item).strip(), 0.90
 
@@ -2961,6 +2969,15 @@ def _fmt_int(val: int | None) -> str:
     return f"{val:,}" if val is not None else "待确认（未验证）"
 
 
+def _fmt_conf(val: Any) -> str:
+    if val is None:
+        return "未验证(null)"
+    try:
+        return f"{float(val):.2f}"
+    except (TypeError, ValueError):
+        return "未验证(null)"
+
+
 def format_resources_markdown(resources_result: Mapping[str, Any]) -> str:
     """输出核心资产与背包容量 Markdown 简报片段（绝不把 null 伪装成 0）。"""
     metrics = resources_result.get("metrics") or {}
@@ -2983,15 +3000,15 @@ def format_resources_markdown(resources_result: Mapping[str, Any]) -> str:
             ratio = m.get("usage_ratio")
             pct = f" ({ratio * 100:.1f}%)" if ratio is not None else ""
             val_str = f"{used}/{cap_max}{pct}"
-            st_str = f"已核验 ({float(m.get('confidence', 0.0)):.2f})"
+            st_str = f"已核验 ({_fmt_conf(m.get('confidence'))})"
         elif spec["kind"] == "energy":
             val = m.get("value")
             mx = m.get("max_value")
             val_str = f"{val:,}/{mx:,}" if (val is not None and mx is not None) else _fmt_int(val)
-            st_str = f"已核验 ({float(m.get('confidence', 0.0)):.2f})"
+            st_str = f"已核验 ({_fmt_conf(m.get('confidence'))})"
         else:
             val_str = _fmt_int(m.get("value"))
-            st_str = f"已核验 ({float(m.get('confidence', 0.0)):.2f})"
+            st_str = f"已核验 ({_fmt_conf(m.get('confidence'))})"
         lines.append(f"| {label} | {val_str} | {st_str} | `{raw_txt}` |")
     return "\n".join(lines)
 
@@ -3007,11 +3024,13 @@ def format_inspection_markdown(report: Mapping[str, Any]) -> str:
     if isinstance(buffs, Mapping):
         free_str = "已激活" if buffs.get("free_unequip_active") else ("未激活" if buffs.get("verified") else "未验证（Fail-Closed 阻断换装）")
         rem_str = buffs.get("remaining_text") or "待确认"
+        raw_conf = buffs.get("confidence")
+        conf_str = f"{float(raw_conf):.2f}" if raw_conf is not None else "未验证(null)"
         lines.extend(
             [
                 "### 大厅 Buff 与免费换装门禁",
                 "",
-                f"- **免费解除装备**：{free_str}（剩余：{rem_str}，置信度：{float(buffs.get('confidence', 0.0)):.2f}）",
+                f"- **免费解除装备**：{free_str}（剩余：{rem_str}，置信度：{conf_str}）",
             ]
         )
         act_list = buffs.get("active_buffs") or []

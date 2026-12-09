@@ -928,6 +928,49 @@ class TestReadOnlyGuardAndOfflineMockCli(unittest.TestCase):
             self.assertIn("buffs", p2)
             self.assertNotIn("resources", p2)
 
+    def test_plain_string_buffs_confidence_none_markdown_and_cli_no_crash(self) -> None:
+        # 回归：纯字符串 OCR（confidence=None）走 format_inspection_markdown() 与 run_cli 绝不抛 TypeError
+        parsed = si.parse_buffs_from_ocr(["免费解除装备 剩余 1天 2小时"])
+        self.assertIsNone(parsed["confidence"])
+        md = si.format_inspection_markdown({"mode": "mock_offline", "buffs": parsed})
+        self.assertIn("未验证(null)", md)
+
+        # 资源指标 confidence=None 走 format_resources_markdown() 同样不抛 TypeError
+        res_md = si.format_resources_markdown(
+            {
+                "metrics": {
+                    "gold": {"value": 1000, "raw_text": "1,000", "confidence": None, "verified": True},
+                    "energy": {"value": 100, "max_value": 154, "raw_text": "100/154", "confidence": None, "verified": True},
+                    "equipment_bag": {"used": 200, "max": 500, "usage_ratio": 0.4, "raw_text": "200/500", "confidence": None, "verified": True},
+                }
+            }
+        )
+        self.assertIn("未验证(null)", res_md)
+
+        # run_cli 端到端：mock_frames/buffs.json 仅含纯字符串列表 -> --out-md 与 stdout 均 0 崩溃
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_dir = os.path.join(tmp, "mock_plain_str")
+            os.makedirs(mock_dir, exist_ok=True)
+            with open(os.path.join(mock_dir, "buffs.json"), "w", encoding="utf-8") as fh:
+                json.dump({"popup_lines": ["免费解除装备 剩余 5小时", "金币获得量增加 30%"]}, fh, ensure_ascii=False)
+            out_md = os.path.join(tmp, "plain_buffs.md")
+            parser = argparse.ArgumentParser()
+            sub = parser.add_subparsers(dest="cmd", required=True)
+            si.register_subparser(sub)
+            args = parser.parse_args(
+                ["inspect", "--buffs", "--mock-frames-dir", mock_dir, "--out-md", out_md, "--json-out"]
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = si.run_cli(args)
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertIsNone(payload["buffs"]["confidence"])
+            self.assertTrue(os.path.isfile(out_md))
+            with open(out_md, "r", encoding="utf-8") as fh:
+                md_text = fh.read()
+            self.assertIn("未验证(null)", md_text)
+
 
 if __name__ == "__main__":
     unittest.main()
