@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.13.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.14.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -165,6 +165,10 @@
         - **单房间严格只打 1 次四重硬锁（`once_per_room`）**：招募列表状态与已完成房间键去重、房间页已参加拦截、准备战斗页已参加拦截、战后记录闭环，杜绝同一房间重复耗体；灰态扫荡自动回退进战（`--allow-sweep` 默认关闭）；准备页以 5 队亮蓝高亮像素相对比对切队并防卡顿重复点击 `战斗开始`；
         - **天空石永久硬禁 + 生命之叶 3 重像素硬锁与双确认上限**：`ALLOW_SKYSTONE_HARD_LOCK=False` 拦截所有天空石绕过与按钮禁词；默认 `--max-leifs 0`（体力不足优雅取消停机 `OUT_OF_STAMINA`）；仅当 `--max-leifs N` 与 `--confirm-max-leifs N` 相等，且左卡 `(495,372)` 奶油黄选中边框 + 绿叶图标 + `80`/持有 `>0` 3 重像素硬锁全通过时才允许点击购买 `(748,550)`，购后核验弹窗关闭且顶栏天空石 ROI `(875,16,962,52)` 未下降（下降即 `SKYSTONE_DECREASED_ABORT` 熔断）；
         - **双帧旋转 AUTO、被抢杀自愈与一键领奖**：战斗右上 `🔄A (1126,36)` 采用 0.35s 双帧旋转差分 + 连续 2 轮静止门禁防误关 AUTO 并隔离战中 HUD 伤害量误判；被抢杀/远征结束弹窗自动点击 `点击关闭 (642,479)` 跳过继续；按 `--claim-interval` 与收尾自动回主地图点击 `查看全部结果 (861,665)` 领奖并落盘 JSON + Markdown 审计与断点续跑 checkpoint；完整 1280×720 坐标标定见 `references/adb-ops-templates.md` §13。
+    - **纯 3 远征像素极速轮转引擎（v1.14.0）**：
+      - **0.57ms 像素状态分类器（`classify_screen_pixels`）**：热路径彻底摆脱 4.3s 全屏 DBNet OCR（单步检测实测 `106×–365×` 提速、0 大模型读图、兼容 NumPy 与纯 Python 2D list、`frame=None` 优雅回退），覆盖 `r0_mean`/`lit_rows`（招募行亮起 `>=22.0`）、`map_green`（主地图右下绿按钮）、`slot_blue`（准备页 5 槽亮蓝）、`leaf_green`（体力弹窗绿叶）、`hp_green`（战斗顶栏首领血条）与 `tab_active_gold`（招募页 3 页签暖金激活校验）；
+      - **防卡顿数据刷新就绪强门禁 + 13ms 单行微裁扫描**：`_wait_recruit_list_ready()` 严格区分「行已渲染（`row_mean>=22.0`）」「网络加载中（无行且无空提示，持续轮询不误判空列表）」与「服务器确认空列表（`r0_mean<15.0` 且 `(805,395,1025,440)` 明确读出 `没有招募`）」；`scan_recruit_rows_fast()` 仅对亮起行跑 4 框 13ms `ocr_line()`（阶段/人数/入场/发现者），空行 0 OCR 直接跳过；
+      - **战斗零全屏 OCR 监控 + 3 远征 × 3 难度零死等轮转**：战斗期间只要 `hp_green >= 800` 全程 0 次全屏 `ocr_boxes()` + 纯像素 0.35s 双帧 AUTO 校验，血条消失后用微裁 `ocr_line()` 秒识结算并直点左下 `远征队列表 (129,660)`；默认开启 `--fast-rotate`（地图私邀 `poster_count > 0` 优先、阶段 `3/2/1` 全收且默认 `3>2>1` 优先、刷新冷却中 0 等待直切下只首领、`--max-refreshes` 默认 `1`、`--max-empty-cycles` 默认 `6`，可用 `--no-fast-rotate` 回退传统单首领深刷），全部硬安全红线（天空石永久硬禁、生命之叶 3 重硬锁与双确认、单房仅打 1 次四重硬锁、`--dry-run` 严格 0 点击）100% 保留，`test_expedition_runner.py` 扩展至 51 项回归测试全绿。
 
 ---
 
@@ -264,10 +268,11 @@ python "$CLI" advent --diff hard --team1 "front:英雄A:ice:knight,back:英雄B:
 python "$CLI" advent --diff hell --dump-guide --out-report "<boss_guide>" --dry-run
 python "$CLI" advent --trial-matrix "<trial_matrix.json>" --max-failures 2 --out-report "<trial_report>" --dry-run
 python "$CLI" advent --diff hell --retreat --dry-run
-# 2.1) 远征队全自动刷本与安全生命之叶补体（默认 --dry-run 且 --max-leifs 0，天空石永久硬禁）
-python "$CLI" expedition --bosses all --levels 1,2,3 --max-runs 30 --dry-run
-python "$CLI" expedition --bosses moroi,symaqus,gigantes --levels 2,3 --prefer-high-level --team-map "moroi=5,symaqus=3,gigantes=4" --dry-run
+# 2.1) 远征队像素极速轮转与安全生命之叶补体（默认 --dry-run、--fast-rotate、--max-leifs 0，天空石永久硬禁）
+python "$CLI" expedition --bosses all --levels 1,2,3 --max-runs 30 --max-empty-cycles 6 --dry-run
+python "$CLI" expedition --bosses moroi,symaqus,gigantes --levels 1,2,3 --team-map "moroi=5,symaqus=3,gigantes=4" --dry-run
 python "$CLI" expedition --bosses all --max-runs 15 --max-leifs 2 --confirm-max-leifs 2 --out-dir "<logs>" --dry-run
+python "$CLI" expedition --bosses moroi --no-fast-rotate --max-refreshes 8 --dry-run
 python "$CLI" delegate --mode advent --action start --energy-budget 400 --current-energy 480 --dry-run
 python "$CLI" delegate --action status --json-out
 python "$CLI" inspect --all --out-json "<inspect.json>" --out-blessing-json "<blessing_slots.json>" --out-md "<inspect.md>" --dry-run

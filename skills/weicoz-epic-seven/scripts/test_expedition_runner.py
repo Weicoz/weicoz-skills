@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""skills/weicoz-epic-seven/scripts/expedition_runner.py v1.1.0 完整离线单元测试（镜像实机 1280x720 UI）。"""
+"""skills/weicoz-epic-seven/scripts/expedition_runner.py v1.14.0 完整离线单元测试（镜像实机 1280x720 UI）。"""
 from __future__ import annotations
 
 import argparse
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import tokenize
 import unittest
+from contextlib import redirect_stdout
 from typing import Any
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -2055,6 +2056,508 @@ class TestExpeditionFlowRecoveryBattleAndAudit(unittest.TestCase):
                 self.assertIsNone(forbidden_path_re.search(src), f"{fname} 含硬编码个人路径")
                 self.assertIsNone(private_ip_re.search(src), f"{fname} 含私有 IP")
                 self.assertIsNone(secret_re.search(src), f"{fname} 含疑似凭据")
+
+
+class TestExpeditionPixelFastEngineV114(unittest.TestCase):
+    @staticmethod
+    def _make_pixel_frame(
+        *,
+        bg: tuple[int, int, int] = (30, 32, 38),
+        map_green: bool = False,
+        slot_blue_id: int | None = None,
+        leaf_green: bool = False,
+        hp_green: bool = False,
+        active_tab: str | None = None,
+        lit_rows: tuple[int, ...] = (),
+        dark_rows: bool = False,
+    ) -> Any:
+        frame = _blank_frame(fill=bg)
+        if dark_rows:
+            for y in er.EXP_RECRUIT_COORDS["row_ys"]:
+                _paint_rect(frame, er.build_recruit_row_lit_roi(int(y)), (0, 0, 0))
+        for idx in lit_rows:
+            y = int(er.EXP_RECRUIT_COORDS["row_ys"][idx])
+            _paint_rect(frame, er.build_recruit_row_lit_roi(y), (58, 60, 62))
+        if map_green:
+            _paint_rect(frame, (1035, 648, 1235, 688), (30, 175, 45))
+        if slot_blue_id is not None:
+            cx, cy = er.EXP_PREP_COORDS["team_slots"][slot_blue_id]
+            _paint_rect(frame, (cx - 50, cy - 18, cx + 60, cy + 18), (220, 145, 55))
+        if leaf_green:
+            _paint_rect(frame, (405, 335, 455, 395), (45, 195, 55))
+        if hp_green:
+            _paint_rect(frame, (285, 36, 745, 51), (40, 210, 45))
+        if active_tab is not None:
+            tab_roi = er.EXP_PIXEL_ROIS["recruit_tab_gold_rois"][active_tab]
+            _paint_rect(frame, (tab_roi[0] + 10, tab_roi[1] + 6, tab_roi[2] - 10, tab_roi[3] - 6), (80, 195, 235))
+        return frame
+
+    def test_classify_screen_pixels_distinguishes_8_screen_classes_and_python_list(self) -> None:
+        # 1) 主地图：map_green > 7000
+        f_map = self._make_pixel_frame(map_green=True)
+        px_map = er.classify_screen_pixels(f_map)
+        self.assertTrue(px_map["available"])
+        self.assertGreater(px_map["map_green"], 7000)
+        self.assertEqual(px_map["state_hint"], "MAP")
+
+        # 2) 空招募页：r0_mean < 1 且 active_tab == private
+        f_empty = self._make_pixel_frame(active_tab="private", dark_rows=True)
+        px_empty = er.classify_screen_pixels(f_empty)
+        self.assertLess(px_empty["r0_mean"], 1.0)
+        self.assertEqual(px_empty["lit_rows"], [])
+        self.assertEqual(px_empty["active_tab"], "private")
+        self.assertEqual(px_empty["state_hint"], "RECRUIT_EMPTY")
+
+        # 3) 有房间招募页：r0_mean > 50 且仅亮起行命中
+        f_rows = self._make_pixel_frame(active_tab="public", dark_rows=True, lit_rows=(0, 2))
+        px_rows = er.classify_screen_pixels(f_rows)
+        self.assertGreater(px_rows["r0_mean"], 50.0)
+        self.assertEqual(px_rows["lit_rows"], [0, 2])
+        self.assertEqual(px_rows["active_tab"], "public")
+        self.assertEqual(px_rows["state_hint"], "RECRUIT_HAS_ROWS")
+
+        # 4) 准备战斗页：slot_blue > 1000
+        f_prep = self._make_pixel_frame(slot_blue_id=5)
+        px_prep = er.classify_screen_pixels(f_prep)
+        self.assertGreater(px_prep["slot_blue"], 1000)
+        self.assertEqual(px_prep["state_hint"], "PREP")
+
+        # 5) 行动力不足弹窗：leaf_green > 800
+        f_stam = self._make_pixel_frame(leaf_green=True)
+        px_stam = er.classify_screen_pixels(f_stam)
+        self.assertGreater(px_stam["leaf_green"], 800)
+        self.assertEqual(px_stam["map_green"], 0)
+        self.assertEqual(px_stam["state_hint"], "STAMINA_POPUP")
+
+        # 6) 战斗中：hp_green > 5000
+        f_battle = self._make_pixel_frame(hp_green=True)
+        px_battle = er.classify_screen_pixels(f_battle)
+        self.assertGreater(px_battle["hp_green"], 5000)
+        self.assertEqual(px_battle["state_hint"], "BATTLE")
+
+        # 7) 结算/房间页：hp_green == 0 且无其他强特征
+        f_settle = self._make_pixel_frame(bg=(30, 32, 38))
+        px_settle = er.classify_screen_pixels(f_settle)
+        self.assertEqual(px_settle["hp_green"], 0)
+        self.assertEqual(px_settle["state_hint"], "SETTLE_OR_ROOM")
+
+        # 8) 黑屏加载帧
+        f_black = self._make_pixel_frame(bg=(0, 0, 0))
+        px_black = er.classify_screen_pixels(f_black)
+        self.assertEqual(px_black["state_hint"], "BLACK_LOADING")
+
+        # frame=None 优雅降级
+        px_none = er.classify_screen_pixels(None)
+        self.assertFalse(px_none["available"])
+        self.assertEqual(px_none["state_hint"], "UNKNOWN")
+
+        # 纯 Python 2D list 兼容验证（不依赖 NumPy）
+        py_battle = f_battle.tolist() if hasattr(f_battle, "tolist") else f_battle
+        px_py = er.classify_screen_pixels(py_battle)
+        self.assertEqual(px_py["hp_green"], px_battle["hp_green"])
+        self.assertEqual(px_py["state_hint"], "BATTLE")
+
+    def test_wait_recruit_list_ready_anti_lag_waits_through_loading_until_rows_render(self) -> None:
+        loading_frame = self._make_pixel_frame(active_tab="public", dark_rows=True)
+        loaded_frame = self._make_pixel_frame(active_tab="public", dark_rows=True, lit_rows=(0, 1))
+        frames = [loading_frame, loading_frame, loading_frame, loaded_frame]
+
+        class LagLoadingDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.snap_calls = 0
+                self.ocr_box_calls = 0
+                self.empty_roi_checks = 0
+
+            def snap(self) -> Any:
+                f = frames[min(self.snap_calls, len(frames) - 1)]
+                self.snap_calls += 1
+                return f
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                self.ocr_box_calls += 1
+                return []
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = img
+                if roi == tuple(er.EXP_PIXEL_ROIS["recruit_empty_roi"]):
+                    self.empty_roi_checks += 1
+                return ""
+
+        drv = LagLoadingDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            transition_poll_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        state = runner._wait_recruit_list_ready("public", timeout_s=6.0)
+        self.assertEqual(state, "HAS_ROWS")
+        self.assertEqual(drv.snap_calls, 4)
+        self.assertEqual(drv.empty_roi_checks, 3)
+        self.assertEqual(drv.ocr_box_calls, 0)
+
+    def test_wait_recruit_list_ready_confirms_empty_only_with_empty_micro_ocr_zero_full_ocr(self) -> None:
+        stale_tab_frame = self._make_pixel_frame(active_tab="private", dark_rows=True, lit_rows=(0,))
+        empty_public_frame = self._make_pixel_frame(active_tab="public", dark_rows=True)
+        frames = [stale_tab_frame, empty_public_frame]
+
+        class EmptyTabDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.snap_calls = 0
+                self.ocr_box_calls = 0
+                self.queried_rois: list[tuple[int, int, int, int]] = []
+
+            def snap(self) -> Any:
+                f = frames[min(self.snap_calls, len(frames) - 1)]
+                self.snap_calls += 1
+                return f
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                self.ocr_box_calls += 1
+                return []
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = img
+                self.queried_rois.append(roi)
+                if roi == tuple(er.EXP_PIXEL_ROIS["recruit_empty_roi"]):
+                    return "没有招募中的远征队"
+                return ""
+
+        drv = EmptyTabDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            transition_poll_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        state = runner._wait_recruit_list_ready("public", timeout_s=6.0)
+        self.assertEqual(state, "CONFIRMED_EMPTY")
+        self.assertEqual(drv.snap_calls, 2)
+        self.assertEqual(drv.ocr_box_calls, 0)
+        self.assertEqual(drv.queried_rois, [tuple(er.EXP_PIXEL_ROIS["recruit_empty_roi"])])
+
+    def test_scan_recruit_rows_fast_parses_all_3_levels_high_priority_and_skips_dark_rows(self) -> None:
+        # 仅 row 0/1/2 亮起（分别放 Lv1/Lv3/Lv2），row 3 暗态 -> row 3 必须 0 OCR
+        frame = self._make_pixel_frame(active_tab="public", dark_rows=True, lit_rows=(0, 1, 2))
+        row_ys = [int(y) for y in er.EXP_RECRUIT_COORDS["row_ys"]]
+        roi_map = {
+            er.build_fast_recruit_level_roi(row_ys[0]): "阶段：1",
+            er.build_fast_recruit_members_roi(row_ys[0]): "(1/8)",
+            er.build_fast_recruit_enter_roi(row_ys[0]): "入场",
+            er.build_fast_recruit_discoverer_roi(row_ys[0]): "发现者A",
+            er.build_fast_recruit_level_roi(row_ys[1]): "阶段：3",
+            er.build_fast_recruit_members_roi(row_ys[1]): "(4/8)",
+            er.build_fast_recruit_enter_roi(row_ys[1]): "入场",
+            er.build_fast_recruit_discoverer_roi(row_ys[1]): "发现者B",
+            er.build_fast_recruit_level_roi(row_ys[2]): "阶段：2",
+            er.build_fast_recruit_members_roi(row_ys[2]): "(2/8)",
+            er.build_fast_recruit_enter_roi(row_ys[2]): "入场",
+            er.build_fast_recruit_discoverer_roi(row_ys[2]): "发现者C",
+        }
+        dark_row_rois = {
+            er.build_fast_recruit_level_roi(row_ys[3]),
+            er.build_fast_recruit_members_roi(row_ys[3]),
+            er.build_fast_recruit_enter_roi(row_ys[3]),
+            er.build_fast_recruit_discoverer_roi(row_ys[3]),
+        }
+
+        class MicroCropDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ocr_box_calls = 0
+                self.ocr_line_rois: list[tuple[int, int, int, int]] = []
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                self.ocr_box_calls += 1
+                return []
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = img
+                self.ocr_line_rois.append(roi)
+                return roi_map.get(roi, "")
+
+        drv = MicroCropDriver()
+        runner = er.ExpeditionRunner(drv, dry_run=False, sleep_fn=lambda _: None)
+        rows = runner.scan_recruit_rows_fast(page_index=0, frame=frame)
+        self.assertEqual(drv.ocr_box_calls, 0)
+        self.assertEqual([r["level"] for r in rows], [1, 3, 2])
+        self.assertEqual([r["discoverer"] for r in rows], ["发现者A", "发现者B", "发现者C"])
+        self.assertTrue(all(not r["unavailable"] for r in rows))
+        self.assertEqual(len(drv.ocr_line_rois), 12)
+        self.assertTrue(dark_row_rois.isdisjoint(set(drv.ocr_line_rois)))
+
+        # 验证高阶优先 3 > 2 > 1，同时 Lv2 与 Lv1 均全收绝不跳过
+        pick1 = er.select_best_recruit_candidate(
+            rows, allowed_levels=(1, 2, 3), prefer_high_level=True, boss_id="moroi"
+        )
+        assert pick1 is not None
+        self.assertEqual(pick1["level"], 3)
+
+        done_keys = {er.make_room_dedup_key("moroi", 3, "发现者B")}
+        pick2 = er.select_best_recruit_candidate(
+            rows,
+            allowed_levels=(1, 2, 3),
+            prefer_high_level=True,
+            boss_id="moroi",
+            completed_room_keys={k for k in done_keys if k is not None},
+        )
+        assert pick2 is not None
+        self.assertEqual(pick2["level"], 2)
+
+        done_keys.add(er.make_room_dedup_key("moroi", 2, "发现者C"))
+        pick3 = er.select_best_recruit_candidate(
+            rows,
+            allowed_levels=(1, 2, 3),
+            prefer_high_level=True,
+            boss_id="moroi",
+            completed_room_keys={k for k in done_keys if k is not None},
+        )
+        assert pick3 is not None
+        self.assertEqual(pick3["level"], 1)
+
+    def test_fast_rotate_skips_refresh_cooldown_zero_wait_and_switches_to_next_boss(self) -> None:
+        recruit_script = {
+            "moroi": [{"private_p1": [], "public_p1": []}],
+            "symaqus": [
+                {
+                    "private_p1": [],
+                    "public_p1": [{"level": "阶段:1", "members": "(2/8)", "enter": "入场"}],
+                }
+            ],
+        }
+        sim = FakeExpeditionSimulator(recruit_script=recruit_script)
+        sim.refresh_cooldown_text = "剩余时间：5秒"
+        sleeps: list[float] = []
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            bosses="moroi,symaqus",
+            levels="1,2,3",
+            fast_rotate=True,
+            max_runs=1,
+            max_refreshes=1,
+            refresh_wait_s=3.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=sleeps.append,
+        )
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["runs_completed"], 1)
+        self.assertEqual(res["runs"][0]["boss_id"], "symaqus")
+        self.assertEqual(res["runs"][0]["level"], 1)
+        refresh_taps = [lbl for _, lbl in sim.taps if lbl.startswith("recruit_refresh")]
+        self.assertEqual(refresh_taps, [])
+        self.assertFalse(any(s >= 1.0 for s in sleeps), f"极速轮转遇冷却应 0 等待跳过，实际 sleeps={sleeps}")
+
+    def test_fast_rotate_prioritizes_private_invite_boss_and_multi_cycle_empty_stop(self) -> None:
+        # 地图私邀排序：poster_count > 0 排最前并按数量降序
+        sim = FakeExpeditionSimulator(
+            map_slots={
+                "slot_tl": {"name": "痛苦的追随者莫洛伊", "count": "0/3"},
+                "slot_tr": {"name": "绝望的史托玛库斯", "count": "1/3"},
+                "slot_bm": {"name": "破灭的巨灵", "count": "2/3"},
+            },
+            recruit_script={
+                "moroi": [{"private_p1": [], "public_p1": []}],
+                "symaqus": [{"private_p1": [], "public_p1": []}],
+                "gigantes": [{"private_p1": [], "public_p1": []}],
+            },
+        )
+        sleeps: list[float] = []
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            bosses="all",
+            fast_rotate=True,
+            max_runs=3,
+            max_refreshes=0,
+            max_empty_cycles=2,
+            empty_cycle_wait_s=0.5,
+            refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=sleeps.append,
+        )
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["stop_reason"], "NO_CANDIDATES_ACROSS_ALL_BOSSES")
+        self.assertEqual(res["runs_completed"], 0)
+        opened = [lbl for _, lbl in sim.taps if lbl.startswith("map_open_")]
+        self.assertEqual(
+            opened,
+            [
+                "map_open_gigantes",
+                "map_open_symaqus",
+                "map_open_moroi",
+                "map_open_gigantes",
+                "map_open_symaqus",
+                "map_open_moroi",
+            ],
+        )
+        self.assertEqual(sleeps.count(0.5), 1)
+
+    def test_battle_pixel_monitor_zero_full_ocr_while_hp_green_and_instant_micro_settle(self) -> None:
+        # 3 帧战斗中（hp_green > 5000 + AUTO 旋转中）-> 1 帧过场（hp_green=0 无字）-> 1 帧结算（微裁秒退）
+        f_b1 = self._make_pixel_frame(hp_green=True)
+        _paint_rect(f_b1, (1108, 22, 1144, 50), (235, 235, 235))
+        f_b2 = self._make_pixel_frame(hp_green=True)
+        _paint_rect(f_b2, (1108, 22, 1144, 50), (140, 140, 140))
+        f_cutscene = self._make_pixel_frame(bg=(25, 25, 30), hp_green=False)
+        f_settle = self._make_pixel_frame(bg=(28, 30, 36), hp_green=False)
+        seq_frames = [f_b1, f_b2, f_b1, f_b2, f_cutscene, f_settle]
+
+        class PixelBattleDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.snap_idx = 0
+                self.ocr_box_calls = 0
+                self.settle_frame_reached = False
+
+            def snap(self) -> Any:
+                idx = min(self.snap_idx, len(seq_frames) - 1)
+                self.snap_idx += 1
+                if idx == len(seq_frames) - 1:
+                    self.settle_frame_reached = True
+                return seq_frames[idx]
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                self.ocr_box_calls += 1
+                return []
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = img
+                if not self.settle_frame_reached:
+                    return ""
+                if roi == tuple(er.EXP_PIXEL_ROIS["settle_list_roi"]):
+                    return "远征队列表"
+                if roi == tuple(er.EXP_PIXEL_ROIS["settle_title_roi"]):
+                    return "讨伐成功"
+                if roi == tuple(er.EXP_PIXEL_ROIS["settle_damage_roi"]):
+                    return "1,234,567"
+                return ""
+
+        drv = PixelBattleDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            battle_poll_interval_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        settle = runner._monitor_battle_until_settled()
+        self.assertEqual(drv.ocr_box_calls, 0)
+        self.assertTrue(settle["settled"])
+        self.assertEqual(settle["outcome"], "VICTORY")
+        self.assertEqual(settle["damage"], 1234567)
+        self.assertIsNotNone(settle["action_box"])
+        self.assertEqual((settle["action_box"]["cx"], settle["action_box"]["cy"]), (129, 660))
+        auto_taps = [lbl for _, lbl in drv.taps if lbl == "battle_enable_auto"]
+        self.assertEqual(auto_taps, [])
+
+    def test_battle_pixel_monitor_stalled_auto_taps_once_with_zero_full_ocr(self) -> None:
+        # 静态银白 AUTO 图标（双帧 0.35s 差值为 0）连续 2 次后仅点 1 次 (1126,36)，全程 0 次全屏 ocr_boxes()
+        f_static = self._make_pixel_frame(hp_green=True)
+        _paint_rect(f_static, (1108, 22, 1144, 50), (220, 220, 220))
+        f_settle = self._make_pixel_frame(bg=(28, 30, 36), hp_green=False)
+        frames = [f_static, f_static, f_static, f_static, f_static, f_settle]
+
+        class PixelStaticAutoDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.snap_idx = 0
+                self.ocr_box_calls = 0
+                self.settled_now = False
+
+            def snap(self) -> Any:
+                idx = min(self.snap_idx, len(frames) - 1)
+                self.snap_idx += 1
+                if idx == len(frames) - 1:
+                    self.settled_now = True
+                return frames[idx]
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                self.ocr_box_calls += 1
+                return []
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = img
+                if not self.settled_now:
+                    return ""
+                if roi == tuple(er.EXP_PIXEL_ROIS["settle_list_roi"]):
+                    return "远征队列表"
+                if roi == tuple(er.EXP_PIXEL_ROIS["settle_title_roi"]):
+                    return "狂暴化"
+                return ""
+
+        drv = PixelStaticAutoDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            battle_poll_interval_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        settle = runner._monitor_battle_until_settled()
+        self.assertEqual(drv.ocr_box_calls, 0)
+        self.assertTrue(settle["settled"])
+        self.assertEqual(settle["outcome"], "ENRAGED")
+        auto_taps = [pt for pt, lbl in drv.taps if lbl == "battle_enable_auto"]
+        self.assertEqual(auto_taps, [(1126, 36)])
+
+    def test_cli_v114_fast_rotate_defaults_and_overrides_dry_run_zero_clicks(self) -> None:
+        parser = er.build_parser()
+
+        # 默认极速轮转模式：fast_rotate=True, prefer_high_level=True, max_refreshes=1, max_empty_cycles=6
+        args_default = parser.parse_args(["expedition", "--dry-run", "--json-out"])
+        buf_default = io.StringIO()
+        with redirect_stdout(buf_default):
+            rc_def = er.run_cli(args_default)
+        self.assertEqual(rc_def, 0)
+        out_def = json.loads(buf_default.getvalue())
+        self.assertEqual(out_def["schema_version"], "1.14.0")
+        self.assertEqual(out_def["actions_executed"], 0)
+        self.assertTrue(out_def["strategy"]["fast_rotate"])
+        self.assertTrue(out_def["strategy"]["prefer_high_level"])
+        self.assertEqual(out_def["strategy"]["max_refreshes"], 1)
+        self.assertEqual(out_def["strategy"]["max_empty_cycles"], 6)
+        self.assertEqual(out_def["strategy"]["allowed_levels"], [1, 2, 3])
+        self.assertFalse(out_def["safety"]["allow_skystone"])
+        self.assertEqual(out_def["safety"]["max_leifs"], 0)
+
+        # --no-fast-rotate 回退传统单首领深刷
+        args_legacy = parser.parse_args(
+            ["expedition", "--no-fast-rotate", "--no-prefer-high-level", "--dry-run", "--json-out"]
+        )
+        buf_legacy = io.StringIO()
+        with redirect_stdout(buf_legacy):
+            rc_leg = er.run_cli(args_legacy)
+        self.assertEqual(rc_leg, 0)
+        out_leg = json.loads(buf_legacy.getvalue())
+        self.assertEqual(out_leg["actions_executed"], 0)
+        self.assertFalse(out_leg["strategy"]["fast_rotate"])
+        self.assertFalse(out_leg["strategy"]["prefer_high_level"])
+        self.assertEqual(out_leg["strategy"]["max_refreshes"], 8)
+        self.assertEqual(out_leg["strategy"]["max_empty_cycles"], 1)
+        self.assertEqual(out_leg["strategy"]["tap_wait_s"], 0.9)
+
+        # 显式 --max-empty-cycles 覆写
+        args_cyc = parser.parse_args(["expedition", "--max-empty-cycles", "4", "--dry-run", "--json-out"])
+        buf_cyc = io.StringIO()
+        with redirect_stdout(buf_cyc):
+            rc_cyc = er.run_cli(args_cyc)
+        self.assertEqual(rc_cyc, 0)
+        out_cyc = json.loads(buf_cyc.getvalue())
+        self.assertEqual(out_cyc["strategy"]["max_empty_cycles"], 4)
 
 
 if __name__ == "__main__":

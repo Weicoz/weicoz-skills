@@ -1,25 +1,18 @@
 #!/usr/bin/env python3
-"""《第七史诗》1280x720 国际服简中远征队全自动刷本与安全补体模块（v1.1.0，开源零硬编码）。
+"""《第七史诗》1280x720 国际服简中远征队像素极速轮转与安全补体模块（v1.14.0，开源零硬编码）。
 
 全面复用 scripts/e7_fast_driver.py（E7FastDriver / FastScreenCapture / PersistentAdbShell /
-FastOcrEngine / wait_until），实现远征队闭环自动化：
-1. 动态解析远征主地图 3 张首领通缉卡（不写死固定位置）与默认首领->远征队映射（支持 --team-map 覆写）。
-2. 首领招募列表页：非公开招募（邀请通缉）优先 -> 公开招募（公共通缉）兜底 -> 支持下滚扫第 2 页 ->
-   白名单入场校验 + 过滤阶段（默认 1,2,3，可选 --prefer-high-level）-> 自动跳过 8/8 满房/已参加/不可入场 ->
-   空列表或不可用房间自动跳行/刷新轮转防死循环。
-3. 远征房间页（可选 --allow-sweep 且校验亮起与赛季最高伤害记录，默认关闭稳妥进战）-> 准备战斗页切对应首领队
-   （5 槽相对高亮像素比对 + 自定义队名标题辅助，支持改名如「光远征」且绝不误判未选中槽位）->
-   防卡顿到达确认（离开准备页后绝不重按战斗开始避免误点 S3/灵魂燃烧）。
-4. 行动力不足「生命之叶」补体 3 重硬锁（实屏校准 1280x720，无中文文字依赖，最高安全优先级）：
-   - 天空石永久硬禁（ALLOW_SKYSTONE_HARD_LOCK=False），任何参数、配置布尔绕过或弹窗禁词均强制拦截；
-   - 默认 --max-leifs 0（遇体力不足立即取消弹窗并轮询确认关闭，优雅停机返回 OUT_OF_STAMINA）；
-   - 仅当 --max-leifs N 与 --confirm-max-leifs N 为相等正整数时允许消耗生命之叶；
-   - 3 重硬锁：显式点击左卡 (495,372) -> 左卡选中黄框像素显著高于右卡 + 左卡绿叶图标像素 + 左卡含 80 且持有>0 ->
-     点击购买 (745,550) 后轮询确认关闭并复核天空石未下降（下降即 SKYSTONE_DECREASED_ABORT 熔断），闭环确认后才计次。
-5. 战斗监控（排除银白 OFF 误判的自动战斗开启 -> 排除断线弹窗的多步结算退回 -> 实时逐场 stdout 战报 ->
-   周期与轮转点击「查看全部结果」）与异常不丢态的 JSON + Markdown 审计报告 / 断点续跑落盘。
-6. 默认 --dry-run（严格 0 点击），仅显式 --execute 才驱动实机点击；暴露标准 CLI 挂接接口
-   register_subparser / run_cli / main 以便接入 e7_cli.py expedition。
+FastOcrEngine / wait_until），实现 0.57ms 像素门禁 + 13ms 微裁 OCR 的极速远征闭环：
+1. 纯像素快速状态分类器 classify_screen_pixels（<1ms/帧，兼容 NumPy 与纯 Python 2D list，frame=None 优雅回退）：
+   识别主地图、招募空列表/有房间、准备页、体力弹窗、战斗中、结算与黑屏加载，热路径彻底告别 4.3s 全屏 DBNet OCR。
+2. 防卡顿数据就绪强门禁 _wait_recruit_list_ready + 单行微裁扫描 scan_recruit_rows_fast：
+   切换页签/刷新后严格区分「网络加载中」与「没有招募中的远征队」（绝不误判空列表），空行 0 OCR 直接跳过。
+3. 光/暗/水 3 远征 × 阶段 3/2/1 全难度时间优先极速轮转（默认 --fast-rotate）：
+   地图私邀优先 -> 同页 3>2>1 全收不跳过 -> 空首领刷新冷却 0 等待直切下只 -> 跨首领多轮循环（--max-empty-cycles 6）。
+4. 战斗监控零全屏 OCR：首领绿血条在屏期间 0 次全屏 ocr_boxes() + 0.35s 双帧纯像素 AUTO 校验，
+   血条消失时用微裁 ocr_line 秒识结算并直点左下「远征队列表 (129,660)」。
+5. 完整保留全部硬安全红线：0 大模型读图、天空石永久硬禁（SKYSTONE_DECREASED_ABORT + 顶栏复核）、
+   生命之叶双标确认 + 3 重视觉硬锁、once_per_room=True 四重硬锁、被抢杀弹窗、灰态扫荡回退与 --dry-run 严格 0 点击。
 """
 from __future__ import annotations
 
@@ -45,12 +38,13 @@ except ImportError:
     np = None  # type: ignore
 
 
-EXPEDITION_SCHEMA_VERSION: str = "1.1.0"
+EXPEDITION_SCHEMA_VERSION: str = "1.14.0"
 EXPECTED_RESOLUTION: tuple[int, int] = fd.EXPECTED_RESOLUTION
 ALLOW_SKYSTONE_HARD_LOCK: bool = False
 
 DEFAULT_MAX_RUNS: int = 30
 DEFAULT_MAX_REFRESHES: int = 8
+DEFAULT_FAST_MAX_REFRESHES: int = 1
 DEFAULT_REFRESH_WAIT_S: float = 3.0
 DEFAULT_CLAIM_INTERVAL: int = 3
 DEFAULT_BATTLE_TIMEOUT_S: float = 480.0
@@ -59,9 +53,23 @@ DEFAULT_BATTLE_LOAD_TIMEOUT_S: float = 15.0
 DEFAULT_TRANSITION_TIMEOUT_S: float = 12.0
 DEFAULT_TRANSITION_POLL_S: float = 0.08
 DEFAULT_TAP_WAIT_S: float = 0.9
+DEFAULT_FAST_TAP_WAIT_S: float = 0.15
+DEFAULT_MAX_EMPTY_CYCLES: int = 6
+DEFAULT_EMPTY_CYCLE_WAIT_S: float = 2.0
+DEFAULT_RECRUIT_READY_TIMEOUT_S: float = 6.0
 DEFAULT_MIN_WAIT_POLLS: int = 2
 DEFAULT_MAX_LAG_RETRIES: int = 2
 DEFAULT_MAX_UNAVAILABLE_RETRIES: int = 5
+
+PIXEL_ROW_LIT_MIN_MEAN: float = 22.0
+PIXEL_ROW_EMPTY_MAX_MEAN: float = 15.0
+PIXEL_MAP_GREEN_MIN_PX: int = 1000
+PIXEL_PREP_SLOT_BLUE_MIN_PX: int = 300
+PIXEL_LEAF_GREEN_HINT_MIN_PX: int = 200
+PIXEL_BATTLE_HP_GREEN_MIN_PX: int = 800
+PIXEL_BATTLE_HP_GREEN_LOW_PX: int = 400
+PIXEL_TAB_GOLD_MIN_PX: int = 60
+PIXEL_TAB_GOLD_MARGIN_PX: int = 20
 
 STAMINA_LEFT_YELLOW_MIN_PX: int = 80
 STAMINA_RIGHT_YELLOW_MAX_PX: int = 20
@@ -276,6 +284,31 @@ EXP_SETTLE_COORDS: dict[str, Any] = {
     "confirm_btn": (1168, 660),
     "leave_btn": (126, 665),
     "center_tap": (640, 360),
+}
+
+# 实机 1280x720 0.57ms 像素快检与 13ms 微裁单行 OCR 区域
+EXP_PIXEL_ROIS: dict[str, Any] = {
+    "row_lit_x": (1120, 1250),
+    "row_lit_dy": (-45, 35),
+    "map_green_roi": (1030, 645, 1240, 690),
+    "battle_hp_green_roi": (280, 35, 750, 52),
+    "recruit_empty_roi": (805, 395, 1025, 440),
+    "recruit_tab_gold_rois": {
+        "private": (580, 78, 800, 126),
+        "public": (805, 78, 1028, 126),
+        "ongoing": (1032, 78, 1255, 126),
+    },
+    "fast_level_x": (845, 945),
+    "fast_level_dy": (-44, -12),
+    "fast_members_x": (1140, 1235),
+    "fast_members_dy": (-44, -6),
+    "fast_enter_x": (1145, 1230),
+    "fast_enter_dy": (-12, 26),
+    "fast_discoverer_x": (655, 830),
+    "fast_discoverer_dy": (-12, 26),
+    "settle_list_roi": (65, 642, 195, 678),
+    "settle_title_roi": (580, 165, 700, 215),
+    "settle_damage_roi": (550, 355, 730, 415),
 }
 
 # ============================================================================
@@ -757,6 +790,31 @@ def verify_expedition_coordinate_invariants(
         if not _is_valid_point(settle_c.get(key)):
             errors.append(f"settle.{key} 越界: {settle_c.get(key)}")
 
+    for rkey in (
+        "map_green_roi",
+        "battle_hp_green_roi",
+        "recruit_empty_roi",
+        "settle_list_roi",
+        "settle_title_roi",
+        "settle_damage_roi",
+    ):
+        if not _is_valid_roi(EXP_PIXEL_ROIS.get(rkey)):
+            errors.append(f"pixel.{rkey} 越界: {EXP_PIXEL_ROIS.get(rkey)}")
+    for tab_k, tab_roi in EXP_PIXEL_ROIS["recruit_tab_gold_rois"].items():
+        if not _is_valid_roi(tab_roi):
+            errors.append(f"pixel.recruit_tab_gold_rois.{tab_k} 越界: {tab_roi}")
+    if isinstance(row_ys, (tuple, list)) and len(row_ys) == 4:
+        for idx, y in enumerate(row_ys):
+            for name, roi in (
+                ("row_lit_roi", build_recruit_row_lit_roi(int(y))),
+                ("fast_level_roi", build_fast_recruit_level_roi(int(y))),
+                ("fast_members_roi", build_fast_recruit_members_roi(int(y))),
+                ("fast_enter_roi", build_fast_recruit_enter_roi(int(y))),
+                ("fast_discoverer_roi", build_fast_recruit_discoverer_roi(int(y))),
+            ):
+                if not _is_valid_roi(roi):
+                    errors.append(f"pixel.row[{idx}].{name} 越界: {roi}")
+
     return {"ok": len(errors) == 0, "errors": errors}
 
 
@@ -808,6 +866,37 @@ def build_recruit_row_enter_roi(y: int, recruit_coords: dict[str, Any] | None = 
     x1, x2 = int(rc["enter_roi_x"][0]), int(rc["enter_roi_x"][1])
     dy1, dy2 = int(rc["enter_roi_dy"][0]), int(rc["enter_roi_dy"][1])
     return (x1, int(y) + dy1, x2, int(y) + dy2)
+
+
+def build_recruit_row_lit_roi(y: int) -> tuple[int, int, int, int]:
+    """构建招募行亮起像素检测微区（row 0 y=250 -> (1120, 205, 1250, 285)）。"""
+    x1, x2 = EXP_PIXEL_ROIS["row_lit_x"]
+    dy1, dy2 = EXP_PIXEL_ROIS["row_lit_dy"]
+    return (int(x1), max(0, int(y) + int(dy1)), int(x2), min(EXPECTED_RESOLUTION[1], int(y) + int(dy2)))
+
+
+def build_fast_recruit_level_roi(y: int) -> tuple[int, int, int, int]:
+    x1, x2 = EXP_PIXEL_ROIS["fast_level_x"]
+    dy1, dy2 = EXP_PIXEL_ROIS["fast_level_dy"]
+    return (int(x1), int(y) + int(dy1), int(x2), int(y) + int(dy2))
+
+
+def build_fast_recruit_members_roi(y: int) -> tuple[int, int, int, int]:
+    x1, x2 = EXP_PIXEL_ROIS["fast_members_x"]
+    dy1, dy2 = EXP_PIXEL_ROIS["fast_members_dy"]
+    return (int(x1), int(y) + int(dy1), int(x2), int(y) + int(dy2))
+
+
+def build_fast_recruit_enter_roi(y: int) -> tuple[int, int, int, int]:
+    x1, x2 = EXP_PIXEL_ROIS["fast_enter_x"]
+    dy1, dy2 = EXP_PIXEL_ROIS["fast_enter_dy"]
+    return (int(x1), int(y) + int(dy1), int(x2), int(y) + int(dy2))
+
+
+def build_fast_recruit_discoverer_roi(y: int) -> tuple[int, int, int, int]:
+    x1, x2 = EXP_PIXEL_ROIS["fast_discoverer_x"]
+    dy1, dy2 = EXP_PIXEL_ROIS["fast_discoverer_dy"]
+    return (int(x1), int(y) + int(dy1), int(x2), int(y) + int(dy2))
 
 
 def normalize_boss_id(raw: str) -> str:
@@ -1332,6 +1421,216 @@ def count_green_leaf_pixels(frame: Any, roi: tuple[int, int, int, int]) -> int:
             if g_v > r_v + 15 and g_v > b_v + 15 and g_v >= 80:
                 cnt += 1
     return cnt
+
+
+def _roi_mean_brightness(frame: Any, roi: tuple[int, int, int, int]) -> float:
+    """计算指定 ROI 的平均像素亮度（BGR 三通道均值，兼容 NumPy 与纯 Python 2D 列表）。"""
+    if frame is None:
+        return 0.0
+    crop = fd.crop_roi(frame, roi)
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.size == 0:
+            return 0.0
+        return float(crop.mean())
+    total = 0
+    count = 0
+    for row in crop:
+        for px in row:
+            total += int(px[0]) + int(px[1]) + int(px[2])
+            count += 3
+    return (total / count) if count else 0.0
+
+
+def _count_map_green_pixels(frame: Any, roi: tuple[int, int, int, int]) -> int:
+    """统计远征主地图右下绿按钮像素数（(g - r > 15) & (g > 45)）。"""
+    if frame is None:
+        return 0
+    crop = fd.crop_roi(frame, roi)
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.ndim < 3 or crop.size == 0:
+            return 0
+        g = crop[:, :, 1].astype(np.int16)
+        r = crop[:, :, 2].astype(np.int16)
+        return int(((g - r > 15) & (g > 45)).sum())
+    cnt = 0
+    for row in crop:
+        for px in row:
+            g_v, r_v = int(px[1]), int(px[2])
+            if (g_v - r_v) > 15 and g_v > 45:
+                cnt += 1
+    return cnt
+
+
+def _count_battle_hp_green_pixels(frame: Any, roi: tuple[int, int, int, int]) -> int:
+    """统计战斗顶栏首领绿血条像素数（(g > 140) & (g - b > 40)）。"""
+    if frame is None:
+        return 0
+    crop = fd.crop_roi(frame, roi)
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.ndim < 3 or crop.size == 0:
+            return 0
+        b = crop[:, :, 0].astype(np.int16)
+        g = crop[:, :, 1].astype(np.int16)
+        return int(((g > 140) & ((g - b) > 40)).sum())
+    cnt = 0
+    for row in crop:
+        for px in row:
+            b_v, g_v = int(px[0]), int(px[1])
+            if g_v > 140 and (g_v - b_v) > 40:
+                cnt += 1
+    return cnt
+
+
+def _count_slot_blue_pixels(frame: Any, roi: tuple[int, int, int, int]) -> int:
+    """统计准备战斗页左侧队槽亮蓝像素数（(b > 140) & (b - r > 20)）。"""
+    if frame is None:
+        return 0
+    crop = fd.crop_roi(frame, roi)
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.ndim < 3 or crop.size == 0:
+            return 0
+        b = crop[:, :, 0].astype(np.int16)
+        r = crop[:, :, 2].astype(np.int16)
+        return int(((b > 140) & ((b - r) > 20)).sum())
+    cnt = 0
+    for row in crop:
+        for px in row:
+            b_v, r_v = int(px[0]), int(px[2])
+            if b_v > 140 and (b_v - r_v) > 20:
+                cnt += 1
+    return cnt
+
+
+def _estimate_frame_mean(frame: Any) -> float:
+    """降采样快速估算整帧亮度均值（用于区分纯黑加载帧，耗时 <0.02ms）。"""
+    if frame is None:
+        return 0.0
+    if np is not None and isinstance(frame, np.ndarray):
+        if frame.size == 0:
+            return 0.0
+        return float(frame[::16, ::16].mean())
+    total = 0
+    count = 0
+    for row in frame[::16]:
+        for px in row[::16]:
+            total += int(px[0]) + int(px[1]) + int(px[2])
+            count += 3
+    return (total / count) if count else 0.0
+
+
+def classify_screen_pixels(
+    frame: Any,
+    coords: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """纯像素快速状态分类器（实测 ~0.57ms/帧，兼容 NumPy 与纯 Python 2D list，frame=None 优雅降级）。
+
+    输出核心像素指标与 state_hint：
+    - r0_mean / row_means / lit_rows：招募行 0..3 入场按钮区亮度与亮起行下标（>=22.0 亮起，空行 0 OCR）
+    - map_green：主地图右下绿按钮像素（实机 ~7837 vs 招募/弹窗 0）
+    - slot_blue：准备页左栏 5 队槽最大亮蓝像素（实机 ~1331 vs 房间 45 / 地图 19 / 招募 0）
+    - leaf_green：体力弹窗左卡绿叶像素（实机 841~1319 vs 战斗/房间 0）
+    - hp_green：战斗顶栏首领血条亮绿像素（实机 ~5664 vs 结算 0）
+    - tab_active_gold / active_tab：招募页顶栏 3 个页签（private/public/ongoing）暖金激活像素与当前页签
+    """
+    if frame is None:
+        return {
+            "available": False,
+            "r0_mean": 0.0,
+            "row_means": [],
+            "lit_rows": [],
+            "map_green": 0,
+            "slot_blue": 0,
+            "leaf_green": 0,
+            "hp_green": 0,
+            "tab_active_gold": {"private": 0, "public": 0, "ongoing": 0},
+            "active_tab": None,
+            "frame_mean": 0.0,
+            "state_hint": "UNKNOWN",
+        }
+
+    rec_c = coords["recruit"] if (coords and "recruit" in coords) else EXP_RECRUIT_COORDS
+    prep_c = coords["prep"] if (coords and "prep" in coords) else EXP_PREP_COORDS
+    stam_c = coords["stamina"] if (coords and "stamina" in coords) else EXP_STAMINA_COORDS
+
+    row_ys = [int(y) for y in rec_c.get("row_ys", EXP_RECRUIT_COORDS["row_ys"])]
+    row_means = [round(_roi_mean_brightness(frame, build_recruit_row_lit_roi(y)), 2) for y in row_ys]
+    r0_mean = row_means[0] if row_means else 0.0
+    lit_rows = [idx for idx, m in enumerate(row_means) if m >= PIXEL_ROW_LIT_MIN_MEAN]
+
+    map_green = _count_map_green_pixels(frame, tuple(EXP_PIXEL_ROIS["map_green_roi"]))
+
+    team_slots = prep_c.get("team_slots", EXP_PREP_COORDS["team_slots"])
+    slot_blue = 0
+    for tid in VALID_TEAM_SLOTS:
+        pt = team_slots.get(tid)
+        if pt is None:
+            continue
+        cx, cy = int(pt[0]), int(pt[1])
+        s_roi = (
+            max(0, cx - 63),
+            max(0, cy - 24),
+            min(EXPECTED_RESOLUTION[0], cx + 77),
+            min(EXPECTED_RESOLUTION[1], cy + 24),
+        )
+        sb = _count_slot_blue_pixels(frame, s_roi)
+        if sb > slot_blue:
+            slot_blue = sb
+
+    leaf_green = count_green_leaf_pixels(frame, tuple(stam_c["leif_icon_roi"]))
+    hp_green = _count_battle_hp_green_pixels(frame, tuple(EXP_PIXEL_ROIS["battle_hp_green_roi"]))
+
+    tab_rois = EXP_PIXEL_ROIS["recruit_tab_gold_rois"]
+    tab_gold = {
+        t_name: count_yellow_border_pixels(frame, tuple(t_roi))
+        for t_name, t_roi in tab_rois.items()
+    }
+    ranked_tabs = sorted(tab_gold.items(), key=lambda kv: kv[1], reverse=True)
+    active_tab: str | None = None
+    if ranked_tabs and ranked_tabs[0][1] >= PIXEL_TAB_GOLD_MIN_PX:
+        second_v = ranked_tabs[1][1] if len(ranked_tabs) > 1 else 0
+        if (ranked_tabs[0][1] - second_v) >= PIXEL_TAB_GOLD_MARGIN_PX:
+            active_tab = ranked_tabs[0][0]
+
+    frame_mean = round(_estimate_frame_mean(frame), 2)
+
+    if hp_green >= PIXEL_BATTLE_HP_GREEN_MIN_PX:
+        state_hint = "BATTLE"
+    elif leaf_green >= PIXEL_LEAF_GREEN_HINT_MIN_PX and map_green < PIXEL_MAP_GREEN_MIN_PX:
+        state_hint = "STAMINA_POPUP"
+    elif map_green >= PIXEL_MAP_GREEN_MIN_PX:
+        state_hint = "MAP"
+    elif slot_blue >= PIXEL_PREP_SLOT_BLUE_MIN_PX:
+        state_hint = "PREP"
+    elif active_tab is not None:
+        if lit_rows:
+            state_hint = "RECRUIT_HAS_ROWS"
+        elif r0_mean < PIXEL_ROW_EMPTY_MAX_MEAN:
+            state_hint = "RECRUIT_EMPTY"
+        else:
+            state_hint = "RECRUIT_LOADING"
+    elif frame_mean < 12.0:
+        state_hint = "BLACK_LOADING"
+    elif r0_mean < PIXEL_ROW_EMPTY_MAX_MEAN:
+        state_hint = "RECRUIT_EMPTY"
+    elif r0_mean >= 45.0 and lit_rows:
+        state_hint = "RECRUIT_HAS_ROWS"
+    else:
+        state_hint = "SETTLE_OR_ROOM"
+
+    return {
+        "available": True,
+        "r0_mean": r0_mean,
+        "row_means": row_means,
+        "lit_rows": lit_rows,
+        "map_green": map_green,
+        "slot_blue": slot_blue,
+        "leaf_green": leaf_green,
+        "hp_green": hp_green,
+        "tab_active_gold": tab_gold,
+        "active_tab": active_tab,
+        "frame_mean": frame_mean,
+        "state_hint": state_hint,
+    }
 
 
 def verify_stamina_leif_visual_lock(
@@ -2013,11 +2312,11 @@ class ExpeditionRunner:
         dry_run: bool = True,
         bosses: str | Sequence[str] | None = "all",
         levels: str | Sequence[int] | None = "1,2,3",
-        prefer_high_level: bool = False,
+        prefer_high_level: bool = True,
         team_map: str | dict[str, Any] | None = None,
         team_names: str | dict[str, Any] | None = None,
         max_runs: int = DEFAULT_MAX_RUNS,
-        max_refreshes: int = DEFAULT_MAX_REFRESHES,
+        max_refreshes: int | None = None,
         refresh_wait_s: float = DEFAULT_REFRESH_WAIT_S,
         claim_interval: int = DEFAULT_CLAIM_INTERVAL,
         max_leifs: Any = 0,
@@ -2025,6 +2324,10 @@ class ExpeditionRunner:
         allow_skystone: bool = False,
         allow_sweep: bool = False,
         skip_maxed: bool = True,
+        fast_rotate: bool = True,
+        max_empty_cycles: int | None = None,
+        empty_cycle_wait_s: float = DEFAULT_EMPTY_CYCLE_WAIT_S,
+        recruit_ready_timeout_s: float = DEFAULT_RECRUIT_READY_TIMEOUT_S,
         battle_timeout_s: float = DEFAULT_BATTLE_TIMEOUT_S,
         battle_poll_interval_s: float = DEFAULT_BATTLE_POLL_INTERVAL_S,
         battle_load_timeout_s: float = DEFAULT_BATTLE_LOAD_TIMEOUT_S,
@@ -2032,7 +2335,7 @@ class ExpeditionRunner:
         transition_poll_s: float = DEFAULT_TRANSITION_POLL_S,
         max_lag_retries: int = DEFAULT_MAX_LAG_RETRIES,
         max_unavailable_retries: int = DEFAULT_MAX_UNAVAILABLE_RETRIES,
-        tap_wait_s: float = DEFAULT_TAP_WAIT_S,
+        tap_wait_s: float | None = None,
         coord_overrides: dict[str, Any] | None = None,
         raw_config: dict[str, Any] | None = None,
         checkpoint_path: str = "",
@@ -2046,16 +2349,44 @@ class ExpeditionRunner:
             allow_skystone=allow_skystone,
             raw_config=raw_config,
         )
+        eff_fast_rotate = bool(fast_rotate)
+        raw_refreshes = (
+            (DEFAULT_FAST_MAX_REFRESHES if eff_fast_rotate else DEFAULT_MAX_REFRESHES)
+            if max_refreshes is None
+            else max_refreshes
+        )
+        raw_empty_cycles = (
+            (DEFAULT_MAX_EMPTY_CYCLES if eff_fast_rotate else 1)
+            if max_empty_cycles is None
+            else max_empty_cycles
+        )
+        eff_tap_wait_s = (
+            (DEFAULT_FAST_TAP_WAIT_S if eff_fast_rotate else DEFAULT_TAP_WAIT_S)
+            if tap_wait_s is None
+            else float(tap_wait_s)
+        )
         parsed_runs = _parse_strict_int(max_runs, "max_runs")
-        parsed_refreshes = _parse_strict_int(max_refreshes, "max_refreshes")
+        parsed_refreshes = _parse_strict_int(raw_refreshes, "max_refreshes")
         parsed_claim = _parse_strict_int(claim_interval, "claim_interval")
-        assert parsed_runs is not None and parsed_refreshes is not None and parsed_claim is not None
+        parsed_empty_cycles = _parse_strict_int(raw_empty_cycles, "max_empty_cycles")
+        assert (
+            parsed_runs is not None
+            and parsed_refreshes is not None
+            and parsed_claim is not None
+            and parsed_empty_cycles is not None
+        )
         if parsed_runs < 1:
             raise ValueError(f"max_runs 必须 >= 1，收到: {parsed_runs}")
         if parsed_refreshes < 0:
             raise ValueError(f"max_refreshes 必须 >= 0，收到: {parsed_refreshes}")
+        if parsed_empty_cycles < 1:
+            raise ValueError(f"max_empty_cycles 必须 >= 1，收到: {parsed_empty_cycles}")
         if float(refresh_wait_s) < 0:
             raise ValueError(f"refresh_wait_s 必须 >= 0，收到: {refresh_wait_s}")
+        if float(empty_cycle_wait_s) < 0:
+            raise ValueError(f"empty_cycle_wait_s 必须 >= 0，收到: {empty_cycle_wait_s}")
+        if float(recruit_ready_timeout_s) < 0:
+            raise ValueError(f"recruit_ready_timeout_s 必须 >= 0，收到: {recruit_ready_timeout_s}")
         if parsed_claim < 0:
             raise ValueError(f"claim_interval 必须 >= 0，收到: {parsed_claim}")
 
@@ -2064,6 +2395,10 @@ class ExpeditionRunner:
         self.boss_filter = parse_boss_filter(bosses)
         self.allowed_levels = parse_levels(levels)
         self.prefer_high_level = bool(prefer_high_level)
+        self.fast_rotate = eff_fast_rotate
+        self.max_empty_cycles = parsed_empty_cycles
+        self.empty_cycle_wait_s = float(empty_cycle_wait_s)
+        self.recruit_ready_timeout_s = float(recruit_ready_timeout_s)
         self.team_map = parse_team_map(team_map)
         self.team_names = parse_team_names(team_names)
         self.max_runs = parsed_runs
@@ -2081,7 +2416,7 @@ class ExpeditionRunner:
         self.transition_poll_s = float(transition_poll_s)
         self.max_lag_retries = max(0, int(max_lag_retries))
         self.max_unavailable_retries = max(1, int(max_unavailable_retries))
-        self.tap_wait_s = max(0.0, float(tap_wait_s))
+        self.tap_wait_s = max(0.0, eff_tap_wait_s)
         self.coords = resolve_expedition_coords(coord_overrides)
         self.checkpoint_path = str(checkpoint_path or "").strip()
         self._progress_cb = progress_cb
@@ -2103,6 +2438,7 @@ class ExpeditionRunner:
         self.env_info: dict[str, Any] = {}
         self._last_frame: Any = None
         self._last_boxes: list[dict[str, Any]] = []
+        self._last_pixel_info: dict[str, Any] = classify_screen_pixels(None)
 
         if self.checkpoint_path and os.path.isfile(self.checkpoint_path):
             ckpt = load_checkpoint(self.checkpoint_path)
@@ -2161,12 +2497,22 @@ class ExpeditionRunner:
         self.tap_log.append({"type": "back", "label": label})
         self.driver.keyevent_back(wait_s=eff_wait, label=label)
 
+    def _refresh_frame_only(self) -> tuple[Any, dict[str, Any]]:
+        """零全屏 OCR 极速抓帧并计算 0.57ms 像素特征。"""
+        assert self.driver is not None
+        frame = self.driver.snap()
+        px = classify_screen_pixels(frame, self.coords)
+        self._last_frame = frame
+        self._last_pixel_info = px
+        return frame, px
+
     def _refresh_screen(self) -> tuple[Any, list[dict[str, Any]]]:
         assert self.driver is not None
         frame = self.driver.snap()
         boxes = self.driver.ocr_boxes(frame)
         self._last_frame = frame
         self._last_boxes = boxes
+        self._last_pixel_info = classify_screen_pixels(frame, self.coords)
         return frame, boxes
 
     def _wait_until(
@@ -2177,17 +2523,20 @@ class ExpeditionRunner:
         interval_s: float | None = None,
         max_polls: int = 20,
         min_polls: int = DEFAULT_MIN_WAIT_POLLS,
+        use_ocr: bool = True,
     ) -> bool:
-        """轮询等待目标条件成立（保证真实时钟下即使单次 OCR 超 timeout 也至少完整轮询 min_polls 次）。"""
+        """轮询等待目标条件成立（支持 use_ocr=False 走 0.57ms 纯像素快检，且至少轮询 min_polls 次）。"""
         eff_timeout = self.transition_timeout_s if timeout_s is None else float(timeout_s)
         eff_interval = self.transition_poll_s if interval_s is None else float(interval_s)
         eff_min_polls = min(max(1, int(min_polls)), max(1, int(max_polls)))
         polls_done = 0
 
-        def _counted_refresh() -> tuple[Any, list[dict[str, Any]]]:
+        def _counted_refresh() -> Any:
             nonlocal polls_done
             polls_done += 1
-            return self._refresh_screen()
+            if use_ocr:
+                return self._refresh_screen()
+            return self._refresh_frame_only()
 
         if eff_interval > 0:
             eff_polls = max(max_polls, int(eff_timeout / max(eff_interval, 0.02)) + 10)
@@ -2232,6 +2581,7 @@ class ExpeditionRunner:
         max_polls: int = 8,
         fail_code: str = "PAGE_TRANSITION_TIMEOUT",
         fail_message: str = "",
+        use_ocr: bool = True,
     ) -> bool:
         """统一防卡顿页面到达轮询器：重试前先复查 pred 防止把已打开页面点关，彻底超时 Fail-Closed。"""
         eff_retries = self.max_lag_retries if max_retries is None else max(0, int(max_retries))
@@ -2241,14 +2591,17 @@ class ExpeditionRunner:
             if attempt > 0:
                 if pred():
                     return True
-                self._refresh_screen()
+                if use_ocr:
+                    self._refresh_screen()
+                else:
+                    self._refresh_frame_only()
                 if pred():
                     return True
                 retries_used += 1
                 self.lag_retries += 1
             tap_label = label if attempt == 0 else f"{label}_retry{attempt}"
             self._safe_tap(xy, tap_label)
-            if self._wait_until(pred, timeout_s=timeout_s, max_polls=max_polls):
+            if self._wait_until(pred, timeout_s=timeout_s, max_polls=max_polls, use_ocr=use_ocr):
                 return True
         if fail_code:
             raise ExpeditionSafetyError(
@@ -2261,6 +2614,36 @@ class ExpeditionRunner:
     # ------------------------------------------------------------------
     # 页面识别与动态扫描原语
     # ------------------------------------------------------------------
+
+    def _is_on_map_page_fast(self) -> bool:
+        """优先凭 0.57ms 像素特征判定远征主地图，像素特征未命中时回退 OCR 判定。"""
+        if self._last_frame is not None:
+            px = classify_screen_pixels(self._last_frame, self.coords)
+            self._last_pixel_info = px
+            if (
+                px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
+                and px["active_tab"] is None
+                and px["leaf_green"] < PIXEL_LEAF_GREEN_HINT_MIN_PX
+                and px["slot_blue"] < PIXEL_PREP_SLOT_BLUE_MIN_PX
+                and px["hp_green"] < PIXEL_BATTLE_HP_GREEN_MIN_PX
+            ):
+                return True
+        return self._is_on_map_page()
+
+    def _is_on_recruit_page_fast(self) -> bool:
+        """优先凭 0.57ms 顶栏页签暖金像素判定招募列表页，像素未命中时回退 OCR 判定。"""
+        if self._last_frame is not None:
+            px = classify_screen_pixels(self._last_frame, self.coords)
+            self._last_pixel_info = px
+            if (
+                px["active_tab"] is not None
+                and px["map_green"] < PIXEL_MAP_GREEN_MIN_PX
+                and px["leaf_green"] < PIXEL_LEAF_GREEN_HINT_MIN_PX
+                and px["slot_blue"] < PIXEL_PREP_SLOT_BLUE_MIN_PX
+                and px["hp_green"] < PIXEL_BATTLE_HP_GREEN_MIN_PX
+            ):
+                return True
+        return self._is_on_recruit_page()
 
     def _is_on_prep_page(self) -> bool:
         txt = join_boxes_text(self._last_boxes)
@@ -2420,7 +2803,7 @@ class ExpeditionRunner:
         return detected
 
     def _resolve_target_boss_queue(self, detected: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-        """按 --bosses 过滤顺序与动态地图解析结果构建本轮刷本首领队列。"""
+        """按 --bosses 过滤顺序与动态地图解析结果构建本轮刷本首领队列（极速模式下私邀数 >0 优先）。"""
         if self.boss_filter:
             ordered_ids = [bid for bid in self.boss_filter if bid in detected]
         else:
@@ -2432,7 +2815,111 @@ class ExpeditionRunner:
                 self._emit(f"[expedition] 跳过已满额首领: {info['boss_zh']} ({bid})")
                 continue
             queue.append(info)
+        if self.fast_rotate and len(queue) > 1:
+            def _poster_rank(item: dict[str, Any]) -> tuple[int, int]:
+                cnt_info = item.get("count_info") or {}
+                p_cnt = cnt_info.get("poster_count")
+                if isinstance(p_cnt, int) and p_cnt > 0:
+                    return (0, -p_cnt)
+                return (1, 0)
+
+            queue.sort(key=_poster_rank)
         return queue
+
+    def _wait_recruit_list_ready(
+        self,
+        tab_name: str,
+        *,
+        timeout_s: float | None = None,
+    ) -> str:
+        """防卡顿数据刷新强就绪门禁：严格区分行已渲染 / 明确空列表 / 网络加载中，绝不误判空列表。
+
+        返回值：
+        - "HAS_ROWS": 至少 1 行像素亮度 >= 22.0，数据已就绪；
+        - "CONFIRMED_EMPTY": r0_mean < 15.0 且空列表微区 (805,395,1025,440) 明确读出「没有招募」；
+        - "FALLBACK_OCR": frame 为 None，需回退旧 OCR 路径；
+        - "TIMEOUT": 超时仍未确认，交由上层安全回退 OCR 核验。
+        """
+        assert self.driver is not None
+        eff_timeout = self.recruit_ready_timeout_s if timeout_s is None else max(0.0, float(timeout_s))
+        eff_interval = self.transition_poll_s
+        deadline = self._clock_fn() + eff_timeout
+        max_polls = (
+            max(6, int(eff_timeout / max(eff_interval, 0.02)) + 10)
+            if eff_interval > 0
+            else 20
+        )
+        empty_roi = tuple(EXP_PIXEL_ROIS["recruit_empty_roi"])
+
+        for poll_idx in range(max_polls):
+            frame, px = self._refresh_frame_only()
+            if not px["available"] or frame is None:
+                return "FALLBACK_OCR"
+            if px["active_tab"] is not None and px["active_tab"] != tab_name:
+                pass
+            elif px["lit_rows"]:
+                return "HAS_ROWS"
+            elif px["r0_mean"] < PIXEL_ROW_EMPTY_MAX_MEAN:
+                empty_txt = self.driver.ocr_line(empty_roi, img=frame)
+                if "没有招募" in str(empty_txt or ""):
+                    return "CONFIRMED_EMPTY"
+
+            if eff_interval > 0:
+                if self._clock_fn() >= deadline:
+                    break
+                self._sleep_fn(eff_interval)
+            elif poll_idx >= max_polls - 1:
+                break
+        return "TIMEOUT"
+
+    def scan_recruit_rows_fast(
+        self,
+        *,
+        page_index: int = 0,
+        frame: Any = None,
+    ) -> list[dict[str, Any]]:
+        """单行微裁快速扫描：仅对像素亮起行（mean>=22.0）跑 4 框 13ms ocr_line()，空行 0 OCR 直接跳过。"""
+        assert self.driver is not None
+        eff_frame = self._last_frame if frame is None else frame
+        if eff_frame is None:
+            eff_frame = self.driver.snap()
+            self._last_frame = eff_frame
+        px = classify_screen_pixels(eff_frame, self.coords)
+        self._last_pixel_info = px
+        if not px["available"] or not px["lit_rows"]:
+            return []
+
+        rc = self.coords["recruit"]
+        row_ys = [int(y) for y in rc["row_ys"]]
+        rows: list[dict[str, Any]] = []
+        for idx in px["lit_rows"]:
+            if idx < 0 or idx >= len(row_ys):
+                continue
+            y_int = row_ys[idx]
+            lv_txt = str(self.driver.ocr_line(build_fast_recruit_level_roi(y_int), img=eff_frame) or "").strip()
+            mb_txt = str(self.driver.ocr_line(build_fast_recruit_members_roi(y_int), img=eff_frame) or "").strip()
+            en_txt = str(self.driver.ocr_line(build_fast_recruit_enter_roi(y_int), img=eff_frame) or "").strip()
+            disc_txt = str(self.driver.ocr_line(build_fast_recruit_discoverer_roi(y_int), img=eff_frame) or "").strip()
+            level = parse_recruit_level(lv_txt)
+            members = parse_recruit_members(mb_txt)
+            if level is None and members is None and not en_txt:
+                continue
+            unavail = is_row_unavailable(lv_txt, mb_txt, en_txt)
+            rows.append({
+                "page": page_index,
+                "row_index": idx,
+                "y": y_int,
+                "level": level,
+                "level_raw": lv_txt,
+                "discoverer": disc_txt,
+                "members_current": members[0] if members else None,
+                "members_max": members[1] if members else None,
+                "members_raw": mb_txt,
+                "enter_raw": en_txt,
+                "unavailable": unavail,
+                "enter_xy": (int(rc["enter_btn_x"]), y_int),
+            })
+        return rows
 
     def scan_recruit_rows(self, *, page_index: int = 0) -> list[dict[str, Any]]:
         """解析当前招募列表可见最多 4 行（优先直接复用 _last_boxes 按 Y 带分区，无候选框时回退 ocr_line）。"""
@@ -2550,7 +3037,10 @@ class ExpeditionRunner:
     _scan_recruit_page_rows = scan_recruit_rows
 
     def _ensure_on_recruit_page_for_boss(self, boss_info: dict[str, Any]) -> None:
-        """确保当前真实处于招募列表页（若因异常退回准备页/房间页/地图页，自动安全恢复）。"""
+        """确保当前真实处于招募列表页（优先 0.57ms 像素快检，异常退回准备/房间/地图时安全恢复）。"""
+        self._refresh_frame_only()
+        if self._is_on_recruit_page_fast():
+            return
         self._refresh_screen()
         if self._is_on_recruit_page():
             return
@@ -2574,7 +3064,7 @@ class ExpeditionRunner:
             )
         if self._is_on_map_page():
             self._enter_boss_recruit_from_map(boss_info)
-        if not self._is_on_recruit_page():
+        if not self._is_on_recruit_page_fast():
             raise ExpeditionSafetyError(
                 "PAGE_DESYNC_NOT_RECRUIT",
                 "跨页状态恢复后仍未处于招募列表页，已 Fail-Closed 中止",
@@ -2588,26 +3078,36 @@ class ExpeditionRunner:
         boss_id: str = "",
         exclude_keys: set[tuple[Any, ...]] | None = None,
     ) -> dict[str, Any] | None:
-        """在指定页签（private/public）等待切换就绪后扫描第 1 页与必要时第 2 页。"""
-        if not self._is_on_recruit_page():
+        """在指定页签（private/public）执行防卡顿数据就绪门禁 + 微裁快扫（必要时下滚扫第 2 页）。"""
+        if not self._is_on_recruit_page_fast():
             self._refresh_screen()
             if not self._is_on_recruit_page():
                 raise ExpeditionSafetyError("PAGE_DESYNC_NOT_RECRUIT", "非招募列表页严禁点击页签")
         rc = self.coords["recruit"]
         tab_xy = tuple(rc["tab_private"] if tab_name == "private" else rc["tab_public"])
         self._safe_tap(tab_xy, f"recruit_tab_{tab_name}")
-        # 等待页签切换与列表渲染就绪后再扫描行
-        self._wait_until(
-            lambda: self._is_on_recruit_page() and not self._has_room_unavailable_notice(),
-            timeout_s=min(1.5, self.transition_timeout_s),
-            max_polls=4,
-        )
 
-        # 若明确命中空列表提示「没有招募中的远征队」，跳过无意义的行扫与翻页
-        if any(k in join_boxes_text(self._last_boxes) for k in RECRUIT_EMPTY_KEYWORDS):
+        ready_state = self._wait_recruit_list_ready(tab_name)
+        if ready_state == "CONFIRMED_EMPTY":
             return None
 
-        page1_rows = self._scan_recruit_page_rows(page_index=0)
+        used_fast_rows = False
+        page1_rows: list[dict[str, Any]] = []
+        if ready_state == "HAS_ROWS":
+            page1_rows = self.scan_recruit_rows_fast(page_index=0, frame=self._last_frame)
+            if page1_rows:
+                used_fast_rows = True
+
+        if not used_fast_rows:
+            self._wait_until(
+                lambda: self._is_on_recruit_page() and not self._has_room_unavailable_notice(),
+                timeout_s=min(1.5, self.transition_timeout_s),
+                max_polls=4,
+            )
+            if any(k in join_boxes_text(self._last_boxes) for k in RECRUIT_EMPTY_KEYWORDS):
+                return None
+            page1_rows = self._scan_recruit_page_rows(page_index=0)
+
         best_p1 = select_best_recruit_candidate(
             page1_rows,
             allowed_levels=self.allowed_levels,
@@ -2635,8 +3135,13 @@ class ExpeditionRunner:
             tuple(rc["list_scroll_end"]),
             f"recruit_scroll_p2_{tab_name}",
         )
-        self._refresh_screen()
-        page2_rows = self.scan_recruit_rows(page_index=1)
+        page2_rows: list[dict[str, Any]] = []
+        if used_fast_rows:
+            self._refresh_frame_only()
+            page2_rows = self.scan_recruit_rows_fast(page_index=1, frame=self._last_frame)
+        if not page2_rows:
+            self._refresh_screen()
+            page2_rows = self.scan_recruit_rows(page_index=1)
         best_p2 = select_best_recruit_candidate(
             page2_rows,
             allowed_levels=self.allowed_levels,
@@ -2663,8 +3168,13 @@ class ExpeditionRunner:
             return best_p1
         return None
 
-    def _tap_recruit_refresh_respecting_cooldown(self, label: str) -> None:
-        """点击重新整理 (1177,156) 前读取冷却区，若显示「剩余时间：N秒」先等待冷却结束再点击。"""
+    def _tap_recruit_refresh_respecting_cooldown(
+        self,
+        label: str,
+        *,
+        skip_on_cooldown: bool = False,
+    ) -> bool:
+        """点击重新整理 (1177,156) 前读取冷却区；极速轮转遇冷却 0 等待跳过，返回 False。"""
         assert self.driver is not None
         rc = self.coords["recruit"]
         cd_raw = self.driver.ocr_line(tuple(rc["refresh_cooldown_roi"]), img=self._last_frame)
@@ -2672,10 +3182,15 @@ class ExpeditionRunner:
         if cd_sec is None:
             cd_sec = parse_refresh_cooldown_seconds(join_boxes_text(self._last_boxes))
         if cd_sec is not None and cd_sec > 0:
+            if skip_on_cooldown:
+                self._emit(f"[expedition] 刷新冷却中（剩余 {cd_sec}s），极速轮转 0 等待跳过并切换下一首领")
+                return False
             self._sleep_fn(min(cd_sec + 0.3, max(self.refresh_wait_s, 15.0)))
         self._safe_tap(tuple(rc["refresh_btn"]), label, wait_s=0.0)
-        if self.refresh_wait_s > 0:
-            self._sleep_fn(self.refresh_wait_s)
+        eff_wait = min(self.refresh_wait_s, 0.25) if self.fast_rotate else self.refresh_wait_s
+        if eff_wait > 0:
+            self._sleep_fn(eff_wait)
+        return True
 
     def _find_candidate_with_refresh(
         self,
@@ -2683,12 +3198,18 @@ class ExpeditionRunner:
         *,
         exclude_keys: set[tuple[Any, ...]] | None = None,
         force_refresh_first: bool = False,
+        skip_on_cooldown: bool = False,
     ) -> dict[str, Any] | None:
         """非公开招募优先 -> 公开招募兜底 -> 支持跳过刚失效行并在必要时刷新最多 max_refreshes 次。"""
         active_excludes = set(exclude_keys or set())
 
         if force_refresh_first and self.max_refreshes > 0:
-            self._tap_recruit_refresh_respecting_cooldown("recruit_refresh_after_unavailable")
+            refreshed = self._tap_recruit_refresh_respecting_cooldown(
+                "recruit_refresh_after_unavailable",
+                skip_on_cooldown=skip_on_cooldown,
+            )
+            if not refreshed:
+                return None
             active_excludes.clear()
 
         for refresh_idx in range(self.max_refreshes + 1):
@@ -2705,7 +3226,12 @@ class ExpeditionRunner:
                 self._emit(
                     f"[expedition] {boss_info['boss_zh']} 暂无可用房间，刷新 ({refresh_idx + 1}/{self.max_refreshes})..."
                 )
-                self._tap_recruit_refresh_respecting_cooldown(f"recruit_refresh_{refresh_idx + 1}")
+                refreshed = self._tap_recruit_refresh_respecting_cooldown(
+                    f"recruit_refresh_{refresh_idx + 1}",
+                    skip_on_cooldown=skip_on_cooldown,
+                )
+                if not refreshed:
+                    return None
                 active_excludes.clear()
         return None
 
@@ -3001,10 +3527,11 @@ class ExpeditionRunner:
         }
 
     def _select_team_on_prep(self, team_id: int) -> None:
-        """在准备战斗页切换到指定首领队并通过 5 槽相对高亮像素校验选中态。"""
+        """在准备战斗页切换到指定首领队并通过 5 槽相对高亮像素校验选中态（有帧无自定义队名时 0 OCR）。"""
         team_slots = self.coords["prep"]["team_slots"]
         slot_xy = tuple(team_slots[int(team_id)])
         title_roi = tuple(self.coords["prep"]["team_title_roi"])
+        need_ocr = (self._last_frame is None) or bool(self.team_names)
         self._tap_and_wait_arrival(
             slot_xy,
             f"prep_select_team_{team_id}",
@@ -3018,6 +3545,7 @@ class ExpeditionRunner:
             ),
             fail_code="TEAM_SELECT_TIMEOUT",
             fail_message=f"切换远征队 {team_id} 相对高亮校验超时（未选中或疑似卡顿吞点）",
+            use_ocr=need_ocr,
         )
 
     def _start_battle_with_stamina_guard(self, boss_info: dict[str, Any]) -> tuple[bool, str]:
@@ -3138,13 +3666,122 @@ class ExpeditionRunner:
             return True
         return False
 
+    def _ensure_auto_battle_enabled_pixels(self, auto_state: dict[str, Any]) -> bool:
+        """战斗零全屏 OCR 模式的纯像素自动战斗校验（0.35s 双帧旋转检测 + 连续 2 次静态才点 1 次）。"""
+        if auto_state.get("tapped") or self._last_frame is None:
+            return False
+        auto_roi = tuple(self.coords["battle"]["auto_battle_roi"])
+        auto_btn = tuple(self.coords["battle"]["auto_battle_btn"])
+        if is_auto_battle_enabled(self._last_frame, (), auto_roi):
+            auto_state["static_streak"] = 0
+            return False
+        frame2 = None
+        if self.driver is not None:
+            self._sleep_fn(AUTO_BATTLE_SPIN_SAMPLE_DELAY_S)
+            frame2 = self.driver.snap()
+        if frame2 is not None and is_auto_battle_enabled(self._last_frame, (), auto_roi, frame2=frame2):
+            auto_state["static_streak"] = 0
+            return False
+        auto_state["static_streak"] = int(auto_state.get("static_streak", 0)) + 1
+        if auto_state["static_streak"] >= 2:
+            self._safe_tap(auto_btn, "battle_enable_auto")
+            auto_state["tapped"] = True
+            return True
+        return False
+
+    def _detect_settlement_fast_micro_ocr(self) -> dict[str, Any] | None:
+        """战斗血条消失后用 13ms 微裁 ocr_line 秒识结算页（0 次全屏 ocr_boxes()）。"""
+        if self.driver is None or self._last_frame is None:
+            return None
+        list_txt = str(
+            self.driver.ocr_line(tuple(EXP_PIXEL_ROIS["settle_list_roi"]), img=self._last_frame) or ""
+        ).strip()
+        title_txt = str(
+            self.driver.ocr_line(tuple(EXP_PIXEL_ROIS["settle_title_roi"]), img=self._last_frame) or ""
+        ).strip()
+        combined = f"{title_txt} | {list_txt}".strip(" |")
+        if any(k in combined for k in NETWORK_ERROR_KEYWORDS):
+            return {
+                "settled": False,
+                "network_error": True,
+                "in_battle_hud": False,
+                "outcome": "NETWORK_ERROR",
+                "damage": None,
+                "action_box": None,
+                "strong_hits": [],
+                "full_text": combined,
+            }
+        has_list_btn = ("远征队列表" in list_txt) or ("离开" in list_txt)
+        title_lower = title_txt.lower()
+        title_markers = (
+            "狂暴化",
+            "讨伐成功",
+            "讨伐失败",
+            "战斗胜利",
+            "战斗失败",
+            "战斗结果",
+            "远征队结果",
+            "胜利",
+            "失败",
+        )
+        has_title = any(k in title_txt for k in title_markers) or ("result" in title_lower)
+        if not (has_list_btn or has_title):
+            return None
+
+        dmg_txt = str(
+            self.driver.ocr_line(tuple(EXP_PIXEL_ROIS["settle_damage_roi"]), img=self._last_frame) or ""
+        ).strip()
+        damage = _parse_grouped_damage_int(dmg_txt)
+        if damage is None and dmg_txt.isdigit():
+            damage = int(dmg_txt)
+
+        outcome = "SETTLED"
+        if "胜利" in title_txt or "讨伐成功" in title_txt:
+            outcome = "VICTORY"
+        elif "失败" in title_txt or "全灭" in title_txt:
+            outcome = "DEFEAT"
+        elif "狂暴化" in title_txt:
+            outcome = "ENRAGED"
+
+        list_xy = tuple(self.coords["settle"]["list_btn"])
+        action_box: dict[str, Any] | None = None
+        if has_list_btn:
+            action_box = {
+                "text": list_txt or "远征队列表",
+                "cx": int(list_xy[0]),
+                "cy": int(list_xy[1]),
+            }
+        synth_boxes: list[dict[str, Any]] = []
+        if title_txt:
+            synth_boxes.append({"text": title_txt, "cx": 640, "cy": 188})
+        if dmg_txt:
+            synth_boxes.append({"text": "伤害量", "cx": 640, "cy": 333})
+            synth_boxes.append({"text": dmg_txt, "cx": 640, "cy": 385})
+        if action_box is not None:
+            synth_boxes.append(action_box)
+        self._last_boxes = synth_boxes
+
+        return {
+            "settled": True,
+            "network_error": False,
+            "in_battle_hud": False,
+            "outcome": outcome,
+            "damage": damage,
+            "action_box": action_box,
+            "strong_hits": [k for k in title_markers if k in title_txt],
+            "full_text": f"{title_txt} | {dmg_txt} | {list_txt}".strip(" |"),
+        }
+
     def _monitor_battle_until_settled(self) -> dict[str, Any]:
-        """监控战斗：双帧校验自动战斗状态，轮询直到出现真实结算页或超时 Fail-Closed。"""
+        """监控战斗：首领绿血条存在时 0 次全屏 ocr_boxes()，血条消失微裁秒识结算，兼容旧单测。"""
         auto_state: dict[str, Any] = {
             "tapped": False,
             "static_streak": 0,
             "last_hud_damage": None,
         }
+        pixel_battle_seen = False
+        if self._last_frame is None and not self._last_boxes and self.driver is not None:
+            self._refresh_frame_only()
 
         deadline = self._clock_fn() + max(0.0, self.battle_timeout_s)
         max_polls = (
@@ -3153,20 +3790,42 @@ class ExpeditionRunner:
             else 50
         )
         for poll_idx in range(max_polls):
-            # 大招动画无字帧（boxes == []）视为仍在战斗中，继续轮询且不误点自动战斗
-            if self._last_boxes:
+            px = (
+                classify_screen_pixels(self._last_frame, self.coords)
+                if self._last_frame is not None
+                else classify_screen_pixels(None)
+            )
+            self._last_pixel_info = px
+            use_pixel_only_refresh = False
+
+            if px["available"] and px["hp_green"] >= PIXEL_BATTLE_HP_GREEN_MIN_PX:
+                pixel_battle_seen = True
+                use_pixel_only_refresh = True
+                self._ensure_auto_battle_enabled_pixels(auto_state)
+            elif pixel_battle_seen and px["available"] and px["hp_green"] < PIXEL_BATTLE_HP_GREEN_LOW_PX:
+                use_pixel_only_refresh = True
+                fast_settle = self._detect_settlement_fast_micro_ocr()
+                if fast_settle is not None and fast_settle.get("settled"):
+                    return fast_settle
+            elif pixel_battle_seen and px["available"]:
+                use_pixel_only_refresh = True
+            elif self._last_boxes:
                 settle = detect_settlement_state(self._last_boxes)
                 if settle["settled"]:
                     return settle
                 if not settle.get("network_error"):
                     self._ensure_auto_battle_enabled(auto_state)
+
             if self.battle_poll_interval_s > 0:
                 if self._clock_fn() >= deadline:
                     break
                 self._sleep_fn(self.battle_poll_interval_s)
             elif poll_idx >= max_polls - 1:
                 break
-            self._refresh_screen()
+            if use_pixel_only_refresh:
+                self._refresh_frame_only()
+            else:
+                self._refresh_screen()
 
         raise ExpeditionSafetyError(
             "BATTLE_MONITOR_TIMEOUT",
@@ -3175,15 +3834,15 @@ class ExpeditionRunner:
         )
 
     def _exit_settlement(self, *, max_steps: int = 6) -> None:
-        """多步结算安全退回：动态重定位离开/确认或轻触中央跳过中间页，若落回房间页则自动退回招募页。"""
+        """多步结算安全退回：优先 0.57ms 像素检测返回招募/地图页，若落回房间页自动退回招募页。"""
         for step in range(max_steps):
-            if self._is_on_recruit_page() or self._is_on_map_page():
+            if self._is_on_recruit_page_fast() or self._is_on_map_page_fast():
                 return
             if self._is_on_room_page() and not detect_settlement_state(self._last_boxes)["settled"]:
                 self._tap_and_wait_arrival(
                     tuple(self.coords["room"]["back_btn"]),
                     "settle_room_back_to_recruit",
-                    lambda: self._is_on_recruit_page() or self._is_on_map_page(),
+                    lambda: self._is_on_recruit_page_fast() or self._is_on_map_page_fast(),
                     fail_code="SETTLE_EXIT_TIMEOUT",
                     fail_message="结算后落回房间页，退回招募页超时",
                 )
@@ -3204,23 +3863,36 @@ class ExpeditionRunner:
                 tap_label = f"settle_advance_center_{step + 1}"
             prev_sig = join_boxes_text(self._last_boxes)
             self._safe_tap(tap_xy, tap_label)
-            self._wait_until(
-                lambda: (
+
+            def _settle_advanced() -> bool:
+                px = self._last_pixel_info
+                if px.get("available"):
+                    if (
+                        px["active_tab"] is not None
+                        and px["map_green"] < PIXEL_MAP_GREEN_MIN_PX
+                    ) or (
+                        px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
+                        and px["active_tab"] is None
+                    ):
+                        return True
+                if self.driver is not None and self._last_frame is not None:
+                    self._last_boxes = self.driver.ocr_boxes(self._last_frame)
+                return (
                     self._is_on_recruit_page()
                     or self._is_on_map_page()
                     or self._is_on_room_page()
                     or (join_boxes_text(self._last_boxes) != prev_sig)
-                ),
-                max_polls=4,
-            )
+                )
 
-        if self._is_on_recruit_page() or self._is_on_map_page():
+            self._wait_until(_settle_advanced, max_polls=4, use_ocr=False)
+
+        if self._is_on_recruit_page_fast() or self._is_on_map_page_fast():
             return
         if self._is_on_room_page():
             self._tap_and_wait_arrival(
                 tuple(self.coords["room"]["back_btn"]),
                 "settle_room_back_final",
-                lambda: self._is_on_recruit_page() or self._is_on_map_page(),
+                lambda: self._is_on_recruit_page_fast() or self._is_on_map_page_fast(),
                 fail_code="SETTLE_EXIT_TIMEOUT",
                 fail_message="结算后从房间页退回招募页超时",
             )
@@ -3232,23 +3904,55 @@ class ExpeditionRunner:
         )
 
     def _return_to_map_from_recruit(self) -> None:
-        if self._is_on_map_page():
+        if self._is_on_map_page_fast():
             return
+
+        def _arrived_map() -> bool:
+            px = self._last_pixel_info
+            if px.get("available"):
+                if (
+                    px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
+                    and px["active_tab"] is None
+                    and px["leaf_green"] < PIXEL_LEAF_GREEN_HINT_MIN_PX
+                ):
+                    return True
+                if px["active_tab"] is not None:
+                    return False
+            if self.driver is not None and self._last_frame is not None:
+                self._last_boxes = self.driver.ocr_boxes(self._last_frame)
+            return self._is_on_map_page()
+
         self._tap_and_wait_arrival(
             tuple(self.coords["recruit"]["back_btn"]),
             "recruit_back_to_map",
-            self._is_on_map_page,
+            _arrived_map,
             fail_code="RETURN_MAP_TIMEOUT",
             fail_message="从招募列表返回远征主地图超时",
+            use_ocr=False,
         )
 
     def _enter_boss_recruit_from_map(self, boss_info: dict[str, Any]) -> None:
+        def _arrived_recruit() -> bool:
+            px = self._last_pixel_info
+            if px.get("available"):
+                if (
+                    px["active_tab"] is not None
+                    and px["map_green"] < PIXEL_MAP_GREEN_MIN_PX
+                ):
+                    return True
+                if px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX:
+                    return False
+            if self.driver is not None and self._last_frame is not None:
+                self._last_boxes = self.driver.ocr_boxes(self._last_frame)
+            return self._is_on_recruit_page()
+
         self._tap_and_wait_arrival(
             tuple(boss_info["tap"]),
             f"map_open_{boss_info['boss_id']}",
-            self._is_on_recruit_page,
+            _arrived_recruit,
             fail_code="ENTER_RECRUIT_TIMEOUT",
             fail_message=f"点击首领 {boss_info['boss_zh']} 进入招募列表超时",
+            use_ocr=False,
         )
 
     def claim_all_results_on_map(self) -> bool:
@@ -3368,6 +4072,9 @@ class ExpeditionRunner:
                 "boss_filter": self.boss_filter if self.boss_filter else ["all"],
                 "allowed_levels": list(self.allowed_levels),
                 "prefer_high_level": self.prefer_high_level,
+                "fast_rotate": self.fast_rotate,
+                "max_empty_cycles": self.max_empty_cycles,
+                "tap_wait_s": self.tap_wait_s,
                 "recruit_priority": ["private", "public"],
                 "max_refreshes": self.max_refreshes,
                 "refresh_wait_s": self.refresh_wait_s,
@@ -3433,12 +4140,23 @@ class ExpeditionRunner:
 
         stop_reason = "MAX_RUNS_REACHED"
         boss_idx = 0
-        consecutive_empty_bosses = 0
+        empty_bosses_in_cycle = 0
+        empty_cycles = 0
+        skip_cd_on_rotate = self.fast_rotate and len(queue) > 1
 
         while len(self.runs) < self.max_runs:
-            if consecutive_empty_bosses >= len(queue):
-                stop_reason = "NO_CANDIDATES_ACROSS_ALL_BOSSES"
-                break
+            if empty_bosses_in_cycle >= len(queue):
+                empty_cycles += 1
+                empty_bosses_in_cycle = 0
+                if empty_cycles >= self.max_empty_cycles:
+                    stop_reason = "NO_CANDIDATES_ACROSS_ALL_BOSSES"
+                    break
+                self._emit(
+                    f"[expedition] 第 {empty_cycles}/{self.max_empty_cycles} 轮 3 远征均暂无房间，"
+                    f"等待 {self.empty_cycle_wait_s:.1f}s 后继续下一轮极速轮转..."
+                )
+                if self.empty_cycle_wait_s > 0:
+                    self._sleep_fn(self.empty_cycle_wait_s)
 
             boss_info = queue[boss_idx % len(queue)]
             self._enter_boss_recruit_from_map(boss_info)
@@ -3461,6 +4179,7 @@ class ExpeditionRunner:
                     boss_info,
                     exclude_keys=excluded_candidates,
                     force_refresh_first=force_refresh_next,
+                    skip_on_cooldown=skip_cd_on_rotate,
                 )
                 force_refresh_next = False
                 if candidate is None:
@@ -3500,7 +4219,8 @@ class ExpeditionRunner:
                     if room_dedup_key is not None:
                         self.completed_room_keys.add(room_dedup_key)
                     found_any_for_boss = True
-                    consecutive_empty_bosses = 0
+                    empty_bosses_in_cycle = 0
+                    empty_cycles = 0
                     self.runs.append(sweep_rec)
                     self.runs_since_claim += 1
                     self._emit(self._format_single_run_report(sweep_rec))
@@ -3570,7 +4290,8 @@ class ExpeditionRunner:
                     if room_dedup_key is not None:
                         self.completed_room_keys.add(room_dedup_key)
                     found_any_for_boss = True
-                    consecutive_empty_bosses = 0
+                    empty_bosses_in_cycle = 0
+                    empty_cycles = 0
                     self.runs.append(rec)
                     self.runs_since_claim += 1
                     self._emit(self._format_single_run_report(rec))
@@ -3578,19 +4299,19 @@ class ExpeditionRunner:
                     self._exit_settlement()
 
                 if self.claim_interval > 0 and self.runs_since_claim >= self.claim_interval:
-                    if not self._is_on_map_page():
+                    if not self._is_on_map_page_fast():
                         self._return_to_map_from_recruit()
                     self.claim_all_results_on_map()
                     if len(self.runs) < self.max_runs:
                         self._enter_boss_recruit_from_map(boss_info)
 
-                if len(self.runs) < self.max_runs and self._is_on_map_page():
+                if len(self.runs) < self.max_runs and self._is_on_map_page_fast():
                     self._enter_boss_recruit_from_map(boss_info)
 
             if boss_stopped_globally:
                 break
 
-            if not self._is_on_map_page():
+            if not self._is_on_map_page_fast():
                 self._return_to_map_from_recruit()
             if self.runs_since_claim > 0:
                 self.claim_all_results_on_map()
@@ -3598,10 +4319,10 @@ class ExpeditionRunner:
             if len(self.runs) >= self.max_runs:
                 break
             if not found_any_for_boss:
-                consecutive_empty_bosses += 1
+                empty_bosses_in_cycle += 1
             boss_idx += 1
 
-        if self._is_on_map_page() and self.runs_since_claim > 0:
+        if self._is_on_map_page_fast() and self.runs_since_claim > 0:
             self.claim_all_results_on_map()
 
         self._persist_checkpoint(stop_reason)
@@ -3634,7 +4355,14 @@ class ExpeditionRunner:
             "team_map": dict(self.team_map),
             "detected_bosses": self.detected_bosses,
             "safety": dict(self.safety),
-            "strategy": {"once_per_room": self.once_per_room},
+            "strategy": {
+                "once_per_room": self.once_per_room,
+                "fast_rotate": self.fast_rotate,
+                "prefer_high_level": self.prefer_high_level,
+                "max_refreshes": self.max_refreshes,
+                "max_empty_cycles": self.max_empty_cycles,
+                "tap_wait_s": self.tap_wait_s,
+            },
             "runs": list(self.runs),
             "tap_log": list(self.tap_log[-60:]),
         }
@@ -3675,12 +4403,43 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
         default=None,
         help="目标首领列表（默认 all 自动识别地图 3 首领；支持逗号分隔如 moroi,symaqus,gigantes 或中文名）",
     )
-    p.add_argument("--levels", default=None, help="允许入场的远征阶段（默认 1,2,3）")
-    p.add_argument("--prefer-high-level", action="store_true", default=None, help="优先选择高阶段房间（3 > 2 > 1）")
+    p.add_argument("--levels", default=None, help="允许入场的远征阶段（默认 1,2,3 全收不跳过）")
+    p.add_argument(
+        "--prefer-high-level",
+        action="store_true",
+        default=None,
+        help="同页优先选择高阶段房间（3 > 2 > 1，默认开启；阶段 2/1 仍立刻入场不跳过）",
+    )
+    p.add_argument(
+        "--no-prefer-high-level",
+        dest="prefer_high_level",
+        action="store_false",
+        default=None,
+        help="关闭高阶段优先排序，按列表顺序入场",
+    )
+    p.add_argument(
+        "--fast-rotate",
+        action="store_true",
+        default=None,
+        help="开启 3 远征像素极速轮转模式（默认开启：私邀优先、冷却 0 等待直切下只、跨首领多轮扫荡）",
+    )
+    p.add_argument(
+        "--no-fast-rotate",
+        dest="fast_rotate",
+        action="store_false",
+        default=None,
+        help="关闭极速轮转，回退传统单首领深刷模式（默认 max_refreshes=8）",
+    )
+    p.add_argument("--max-empty-cycles", type=int, default=None, help="极速轮转全首领空列表最大循环轮数（默认 6）")
     p.add_argument("--team-map", default=None, help="覆写默认首领->远征队映射（如 moroi=5,symaqus=3 或 JSON）")
     p.add_argument("--team-names", default=None, help="可选自定义远征队名映射（如 5=光远征,3=水远征 或 JSON）")
     p.add_argument("--max-runs", type=int, default=None, help="最大执行场次（默认 30）")
-    p.add_argument("--max-refreshes", type=int, default=None, help="单首领空列表最大刷新次数（默认 8）")
+    p.add_argument(
+        "--max-refreshes",
+        type=int,
+        default=None,
+        help="单首领空列表最大刷新次数（极速轮转默认 1，--no-fast-rotate 默认 8）",
+    )
     p.add_argument("--refresh-wait", type=float, default=None, help="每次刷新等待秒数（默认 3.0）")
     p.add_argument("--claim-interval", type=int, default=None, help="每完成 N 场领取全部结果（默认 3）")
     p.add_argument(
@@ -3739,14 +4498,22 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
 
         bosses = _pick_cli_or_cfg(getattr(args, "bosses", None), raw_cfg, "bosses", "all")
         levels = _pick_cli_or_cfg(getattr(args, "levels", None), raw_cfg, "levels", "1,2,3")
+        fast_rotate = bool(
+            _pick_cli_or_cfg(getattr(args, "fast_rotate", None), raw_cfg, "fast_rotate", True)
+        )
         prefer_high_level = bool(
-            _pick_cli_or_cfg(getattr(args, "prefer_high_level", None), raw_cfg, "prefer_high_level", False)
+            _pick_cli_or_cfg(getattr(args, "prefer_high_level", None), raw_cfg, "prefer_high_level", True)
         )
         team_map = _pick_cli_or_cfg(getattr(args, "team_map", None), raw_cfg, "team_map", None)
         team_names = _pick_cli_or_cfg(getattr(args, "team_names", None), raw_cfg, "team_names", None)
         max_runs = _pick_cli_or_cfg(getattr(args, "max_runs", None), raw_cfg, "max_runs", DEFAULT_MAX_RUNS)
+        default_refreshes = DEFAULT_FAST_MAX_REFRESHES if fast_rotate else DEFAULT_MAX_REFRESHES
         max_refreshes = _pick_cli_or_cfg(
-            getattr(args, "max_refreshes", None), raw_cfg, "max_refreshes", DEFAULT_MAX_REFRESHES
+            getattr(args, "max_refreshes", None), raw_cfg, "max_refreshes", default_refreshes
+        )
+        default_empty_cycles = DEFAULT_MAX_EMPTY_CYCLES if fast_rotate else 1
+        max_empty_cycles = _pick_cli_or_cfg(
+            getattr(args, "max_empty_cycles", None), raw_cfg, "max_empty_cycles", default_empty_cycles
         )
         refresh_wait_s = float(
             _pick_cli_or_cfg(getattr(args, "refresh_wait", None), raw_cfg, "refresh_wait", DEFAULT_REFRESH_WAIT_S)
@@ -3794,6 +4561,8 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
             bosses=bosses,
             levels=levels,
             prefer_high_level=prefer_high_level,
+            fast_rotate=fast_rotate,
+            max_empty_cycles=max_empty_cycles,
             team_map=team_map,
             team_names=team_names,
             max_runs=max_runs,

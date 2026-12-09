@@ -1,13 +1,13 @@
 ---
 name: weicoz-epic-seven
-version: 1.13.0
+version: 1.14.0
 description: >-
-  《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、15 项机械硬门禁审核、全自动零金币换装、按 ID 上锁解锁、敲铁炼金、变换石打石、日清与商店巡检、星座祝福塞槽、降临本编队/情报采录/试阵矩阵、远征队全自动刷本与安全生命之叶补体、通用原生托管、纯只读实屏巡检、官方主源攻略核验及 AES/Fribbels 统一驱动入口：
-  以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持动态环境探测、pktmon 代理兼容抓包、全中文账号体检、双轨强化止损与 K1–K8 保底、regear-plan 多波次编排、regear-report 15 项硬门禁、equip 全自动零金币换装、lock 自动上锁解锁（I8 边界保护）、craft 10 连敲铁/炼金塔定向炼制、apply-mod 属性变换石 6 重门禁实机打石、daily-audit 每日 07:00 日清巡检与抓包增量对比、shop-audit 商店只读清点与确认式购买、blessing-assign 6 座 30 槽星座祝福塞槽、advent 降临本编队/情报/试阵、expedition 远征队全自动刷本（动态识图 3 首领、非公开优先/公开自动刷新、单房仅打 1 次四重硬锁、天空石永久硬禁+生命之叶 3 重像素硬锁）、delegate 通用原生托管（0 叶子 0 天空石硬锁）、inspect 纯只读实屏巡检（含 BlessingIconMatcher 纯图标 ZNCC 匹配）、fact-check STOVE 官方核验、sync-aes、driver-status 与纯 ADB 安全清仓。
+  《第七史诗》（Epic Seven）国际服统一规则真源、配装分析、强化止损、安全清包、声明式多波次配装编排、15 项机械硬门禁审核、全自动零金币换装、按 ID 上锁解锁、敲铁炼金、变换石打石、日清与商店巡检、星座祝福塞槽、降临本编队/情报采录/试阵矩阵、远征队像素极速轮转刷本与安全生命之叶补体、通用原生托管、纯只读实屏巡检、官方主源攻略核验及 AES/Fribbels 统一驱动入口：
+  以 references/gear_rules.json 为单一规则真源并配套 golden_cases.json 跨仓回归夹具，支持动态环境探测、pktmon 代理兼容抓包、全中文账号体检、双轨强化止损与 K1–K8 保底、regear-plan 多波次编排、regear-report 15 项硬门禁、equip 全自动零金币换装、lock 自动上锁解锁（I8 边界保护）、craft 10 连敲铁/炼金塔定向炼制、apply-mod 属性变换石 6 重门禁实机打石、daily-audit 每日 07:00 日清巡检与抓包增量对比、shop-audit 商店只读清点与确认式购买、blessing-assign 6 座 30 槽星座祝福塞槽、advent 降临本编队/情报/试阵、expedition 远征队像素极速轮转引擎（0.57ms 像素门禁、13ms 微裁 OCR、防卡顿数据就绪校验、光/暗/水 3 远征 × 阶段 3/2/1 全难度零死等快轮、战斗零全屏 OCR、单房仅打 1 次四重硬锁、天空石永久硬禁+生命之叶 3 重像素硬锁）、delegate 通用原生托管（0 叶子 0 天空石硬锁）、inspect 纯只读实屏巡检（含 BlessingIconMatcher 纯图标 ZNCC 匹配）、fact-check STOVE 官方核验、sync-aes、driver-status 与纯 ADB 安全清仓。
   用于处理《第七史诗》日常巡检、刷本前同步、抓包采数、账号诊断、装备上锁/清包/强化/敲铁/炼金/重铸/打石、多波次配装编排与审核、实机换装与星座祝福填槽、商店清点采购、远征队全自动刷本、原生托管刷本、实屏只读巡检、权威攻略核验与降临本试阵监控。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v1.13.0）
+# 《第七史诗》统一操作与配装决策 SOP（v1.14.0）
 
 一句话：本 Skill 以 `references/gear_rules.json`（规则 `v2.2`）为唯一规则真源（`E7_GEAR_RULES_PATH` 可覆盖），统一驱动本机抓包、体检、强化止损、清包与 `AutoEpicSeven` / `Fribbels` 协作；完整人类手册见同目录 [`README.md`](./README.md)。
 
@@ -27,7 +27,7 @@ description: >-
 | 配装 15 项机械硬门禁与透明审核报告 | `scripts/e7_cli.py regear-report` + `scripts/regear_report.py` | 0 Token 秒级执行 15 项机械硬门禁（Check #1–#14 保持兼容 + Check #15「实用角色禁无套装散件与定位自洽检查」：覆盖 Phase A/B 全部 6 件非 `pure_mule_heroes` 角色，0 套装/零散 2 件套一律 P0 `USABLE_HERO_BROKEN_SET`，HP 坦克/斗士/精灵师右三攻%主属或攻%畸高血%过低倒挂报 P1 `ROLE_STAT_INVERSION`，支持 `--pure-mule-heroes`/`--allow-222`/`--require-4-plus-2`），输出 `verdict=PASS\|NEEDS_FIX`、`--strict-exit` 与 Orca/浏览器双兼容交互式 HTML 审核报告；SOP 见 `references/regear-review-checklist.md` |
 | 高性能实机全自动换装状态机 | `scripts/e7_cli.py equip` + `scripts/equip_runner.py` | 1280×720 简中高性能引擎（全面复用 `e7_fast_driver.py`：`nemu_ipc` 11ms 内存直读 + 持久 `adb shell` 36ms 触控 + `ocr_line` 10ms 单行区 + 左卡 0.2ms 亮带切行批量 `ocr_lines`）：零惯性 Tap-to-Advance 英雄轮盘 + 100% 召回小桶 `(1100,335)` 单步标题栏兜底（含全星级回退与别名容错）+ `enter_s` 防截断/防误触优化（实机 74/74 英雄、357 槽、0 金币、0 失败）→ 实测副词条 1–4 筛选代价模型 + 三大卡顿热点状态确认 + 套装弹窗像素预筛+双 ROI 绝对锚点 `is_set_popup_open()`；三重零风险硬门禁与双格式 checkpoint，默认 `--dry-run` |
 | 降临本编队/情报采录与试阵矩阵 | `scripts/e7_cli.py advent` + `scripts/advent_runner.py` | 复用 `e7_fast_driver.py` 的两层解耦自动化：Layer A 原语（大厅清弹窗、战斗→赛季→降临导航、宠物同行 `(88,639)->(482,616)` 与托管 `(224,679)`、3队×4选3 菱形槽与战力增量守卫、属性+职业双筛选 0 翻页、黄色 `+` 防重选与「传送英雄」`keyevent 4` 自愈、跨队占位先覆盖释放指引、战斗中 `? (1004,40)` 攻掠首领、CLEAR/FAILED/跳过/阶段追踪、零损耗撤退 `(1240,40)->放弃战斗->结束`、结算离开 `(126,660)`/下一个难度 `(1180,593)`）+ Layer B 声明式策略执行 + 新增 `--dump-guide`（自动切换 P1/P2/P3 页签滚动采录首领机制并输出 JSON+MD 档案）与 `--trial-matrix`（零换装硬锁、按候选阵顺序试打记录推进深度/Boss 残血/翻车归因、连败 `--max-failures` 熔断对比表）；默认 `--dry-run`，硬守卫严禁自动消耗叶子或天空石买体力；坐标见 `references/adb-ops-templates.md` §10 |
-| 远征队全自动刷本与安全补体 | `scripts/e7_cli.py expedition` + `scripts/expedition_runner.py` | 复用 `e7_fast_driver.py` 的 1280×720 远征队闭环自动化：动态识图主地图 3 首领与默认首领→队伍映射（支持 `--team-map`/`--team-names`）；非公开邀请优先/公开招募兜底与自动刷新、全等级 `1/2/3`（可选 `--prefer-high-level`）；单房间严格只打 1 次四重硬锁（`once_per_room`：招募行状态与已打房间键、房间页状态、准备页状态、战后记录）；天空石永久硬禁（`ALLOW_SKYSTONE_HARD_LOCK=False`）+ 生命之叶 3 重像素硬锁（左卡 `(495,372)` 奶油黄边框 + 绿叶图标 + `80` 且持有 `>0`）与 `--max-leifs`/`--confirm-max-leifs` 双确认上限（默认 `0`）+ 买后天空石未降复核；双帧旋转 `🔄A (1126,36)` 防误关 AUTO、被抢杀弹窗自动关闭跳过、一键 `查看全部结果 (861,665)` 领奖；默认 `--dry-run`，坐标见 `references/adb-ops-templates.md` §13 |
+| 远征队像素极速轮转与安全补体 | `scripts/e7_cli.py expedition` + `scripts/expedition_runner.py` | 复用 `e7_fast_driver.py` 的 1280×720 纯 3 远征像素极速引擎（0 大模型读图、单步 `106×–365×` 提速）：0.57ms 像素状态分类器 `classify_screen_pixels()` + 防卡顿数据就绪强门禁 `_wait_recruit_list_ready()`（严格区分加载中与「没有招募中的远征队」）+ 13ms 单行微裁 `scan_recruit_rows_fast()`（空行 0 OCR）；默认 `--fast-rotate`（地图私邀优先、阶段 `3/2/1` 全收且 `3>2>1` 优先、刷新冷却 0 等待直切下只、跨首领多轮 `--max-empty-cycles 6`）；战斗中首领绿血条存在期间 0 次全屏 `ocr_boxes()` + 0.35s 双帧旋转 `🔄A (1126,36)` 防误关 AUTO + 血条消失微裁秒退结算；完整保留单房只打 1 次四重硬锁（`once_per_room`）、天空石永久硬禁（`ALLOW_SKYSTONE_HARD_LOCK=False` + `SKYSTONE_DECREASED_ABORT`）、生命之叶 3 重像素硬锁与 `--max-leifs`/`--confirm-max-leifs` 双确认上限（默认 `0`）、被抢杀弹窗跳过与一键 `查看全部结果 (861,665)` 领奖；默认 `--dry-run`，坐标见 `references/adb-ops-templates.md` §13 |
 | 通用原生托管战斗自动化 | `scripts/e7_cli.py delegate` + `scripts/delegate_runner.py` | 覆盖降临/讨伐/精灵祭坛/支线/裂隙（`--mode advent\|hunt\|altar\|sidestory\|rift`）的原生托管状态机：默认 `--dry-run` 且硬锁 `max_leifs=0`、`allow_skystone=False`（天空石永久硬禁，消费叶子需同时传一致 `--max-leifs` 与 `--confirm-max-leifs`）；前置检查宠物同行（支持 `--auto-pet`）与 1 次首通记录；强制勾选「优先使用持有的行动力 `(571,322)`」并像素/OCR 回读确认、按 `--energy-budget` 换算滑块且不超持有体力、开始/确认弹窗全量 OCR 禁词核验；支持 `--action start\|status\|collect`（`check_delegated_status` 只读查运行态供跨游切换安全核对）；坐标见 `references/adb-ops-templates.md` §11 |
 | 纯只读零消耗实屏巡检器 | `scripts/e7_cli.py inspect` + `scripts/screen_inspector.py` | 严格只读白名单 + 写操作禁词熔断 + Fail-Closed：`--buffs`（`assert_free_unequip()` 换装前置门禁）、`--blessing-slots`（集成 `BlessingIconMatcher` 11 张属性/职业纯图标 ZNCC 匹配与 `export_blessing_icon_crops`，缺模板/低置信 Fail-Closed 绝不脑补，支持 `E7_BLESSING_ICONS_DIR` 与 `--out-blessing-json` 兼容 Check #12）、`--events`（临期置顶告警）、`--resources`（资产与容量）；默认 `--dry-run` |
 | 官方主源攻略核验与反二手门禁 | `scripts/e7_cli.py fact-check` + `scripts/fact_checker.py` | 纯标准库离线可测核验门禁：来源四级分级（`PRIMARY_OFFICIAL` / `ACTIVE_COMMUNITY` / `BLOCKED_STALE` 硬拦 `epic7x.com` / `UNTRUSTED_SUMMARY` 硬拦 AI 与搜索摘要）；STOVE 公告正文拉取与 HTML/JSON/本地文件解析；内置三类确定性核验器（`--mode banner` 卡池是否真限定、`--mode schedule` 活动/降临/维护时间窗与 UTC/UTC+8 换算、`--mode premise` 规则前提断言与自动生成 `live_screen_todo`），输出 JSON+Markdown 证据卡并支持 `--strict-exit`（`FAIL=1` / `NEEDS_LIVE_SCREEN=2`） |
@@ -85,7 +85,7 @@ python "$CLI" advent --plan "<advent_plan.json>" --diff hell --team-setup --batt
 python "$CLI" advent --diff hell --dump-guide --out-report "<boss_guide>" --dry-run
 python "$CLI" advent --trial-matrix "<trial_matrix.json>" --max-failures 2 --out-report "<trial_report>" --dry-run
 python "$CLI" advent --diff hard --retreat --dry-run
-python "$CLI" expedition --bosses all --levels 1,2,3 --max-runs 30 --dry-run
+python "$CLI" expedition --bosses all --levels 1,2,3 --max-runs 30 --max-empty-cycles 6 --dry-run
 python "$CLI" expedition --bosses moroi,symaqus,gigantes --max-leifs 2 --confirm-max-leifs 2 --dry-run
 python "$CLI" delegate --mode advent --action start --energy-budget 400 --current-energy 480 --dry-run
 python "$CLI" delegate --action status --json-out
@@ -128,4 +128,5 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
 
 ## 5. 变更记录
 
-- **v1.13.0**：集成远征队全自动刷本与安全生命之叶补体模块（`scripts/expedition_runner.py` + `scripts/test_expedition_runner.py` + `e7_cli.py expedition`），支持主地图 3 首领动态识图、非公开邀请优先/公开招募自动刷新、全等级 `1/2/3` 筛选、单房间严格只打 1 次四重硬锁（`once_per_room`）、天空石永久硬禁 + 生命之叶 3 重像素硬锁与双确认上限、双帧旋转 `🔄A (1126,36)` AUTO 识别、被抢杀弹窗自动跳过与一键 `查看全部结果 (861,665)` 领奖，同步沉淀 1280×720 远征全页实测坐标模板至 `references/adb-ops-templates.md` §13（完整历史见 [`README.md`](./README.md)）。
+- **v1.14.0**：升级远征队模块为纯 3 远征像素极速轮转引擎（`scripts/expedition_runner.py` + `scripts/test_expedition_runner.py` 51 项回归测试），新增 0.57ms 像素状态分类器 `classify_screen_pixels()`、防卡顿数据刷新就绪强门禁 `_wait_recruit_list_ready()`、13ms 单行微裁快扫 `scan_recruit_rows_fast()`（空行 0 OCR）、战斗零全屏 OCR 监控（绿血条在屏 0 次 `ocr_boxes()` + 血条消失微裁秒退结算）与默认 `--fast-rotate` 3 远征 × 阶段 3/2/1 全难度零死等轮转（私邀优先、刷新冷却 0 等待直切下只、`--max-empty-cycles 6`，可用 `--no-fast-rotate` 回退），100% 保留全部天空石/生命之叶/单房仅打 1 次硬安全红线（完整历史见 [`README.md`](./README.md)）。
+- **v1.13.0**：集成远征队全自动刷本与安全生命之叶补体模块（`scripts/expedition_runner.py` + `scripts/test_expedition_runner.py` + `e7_cli.py expedition`），支持主地图 3 首领动态识图、非公开邀请优先/公开招募自动刷新、全等级 `1/2/3` 筛选、单房间严格只打 1 次四重硬锁（`once_per_room`）、天空石永久硬禁 + 生命之叶 3 重像素硬锁与双确认上限、双帧旋转 `🔄A (1126,36)` AUTO 识别、被抢杀弹窗自动跳过与一键 `查看全部结果 (861,665)` 领奖，同步沉淀 1280×720 远征全页实测坐标模板至 `references/adb-ops-templates.md` §13。
