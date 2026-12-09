@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -19,9 +20,10 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 try:
     import cv2  # type: ignore
@@ -557,6 +559,103 @@ def run_adb(adb: str, serial: str, *cmd_args: str, timeout: float | None = None)
     return res.stdout.strip()
 
 
+_C_STDOUT_LOCK = threading.RLock()
+_C_FFLUSH_FUNCS: tuple[Callable[[Any], Any], ...] | None = None
+
+
+def _load_c_fflush_funcs() -> tuple[Callable[[Any], Any], ...]:
+    """懒加载 C 运行时 fflush 函数（用于释放 DLL 缓冲到 NUL，防止恢复 fd 1 后延迟刷出）。"""
+    funcs: list[Callable[[Any], Any]] = []
+    if sys.platform == "win32":
+        for dll_name in ("ucrtbase", "msvcrt"):
+            try:
+                fn = ctypes.CDLL(dll_name).fflush
+                fn.argtypes = [ctypes.c_void_p]
+                fn.restype = ctypes.c_int
+                funcs.append(fn)
+            except Exception:
+                pass
+    else:
+        try:
+            fn = ctypes.CDLL(None).fflush
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = ctypes.c_int
+            funcs.append(fn)
+        except Exception:
+            pass
+    return tuple(funcs)
+
+
+def _flush_c_stdouts() -> None:
+    global _C_FFLUSH_FUNCS
+    if _C_FFLUSH_FUNCS is None:
+        _C_FFLUSH_FUNCS = _load_c_fflush_funcs()
+    for fn in _C_FFLUSH_FUNCS:
+        try:
+            fn(None)
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def _suppress_c_stdout() -> Iterator[None]:
+    """静默原生 DLL 向 OS fd 1（stdout）打印的 C 层噪点，异常安全且无有效 fd 1 时自动跳过。"""
+    with _C_STDOUT_LOCK:
+        try:
+            if sys.stdout is not None:
+                sys.stdout.flush()
+        except Exception:
+            pass
+        _flush_c_stdouts()
+
+        saved_fd: int | None = None
+        devnull_fd: int | None = None
+        redirected = False
+        try:
+            saved_fd = os.dup(1)
+            devnull_fd = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull_fd, 1)
+            redirected = True
+        except (OSError, ValueError):
+            if devnull_fd is not None:
+                try:
+                    os.close(devnull_fd)
+                except OSError:
+                    pass
+                devnull_fd = None
+            if saved_fd is not None:
+                try:
+                    os.close(saved_fd)
+                except OSError:
+                    pass
+                saved_fd = None
+
+        try:
+            yield
+        finally:
+            if redirected and saved_fd is not None:
+                try:
+                    if sys.stdout is not None:
+                        sys.stdout.flush()
+                except Exception:
+                    pass
+                _flush_c_stdouts()
+                try:
+                    os.dup2(saved_fd, 1)
+                except OSError:
+                    pass
+            if devnull_fd is not None:
+                try:
+                    os.close(devnull_fd)
+                except OSError:
+                    pass
+            if saved_fd is not None:
+                try:
+                    os.close(saved_fd)
+                except OSError:
+                    pass
+
+
 class NemuIpcCapture:
     """MuMu 12/15 external_renderer_ipc.dll 共享内存极速截屏句柄（~5-11ms/帧，只读抓帧不发触控）。"""
 
@@ -575,7 +674,8 @@ class NemuIpcCapture:
         self._buf: Any = None
         self._w = ctypes.c_int(0)
         self._h = ctypes.c_int(0)
-        self._lib = ctypes.CDLL(self.dll_path)
+        with _suppress_c_stdout():
+            self._lib = ctypes.CDLL(self.dll_path)
         self._lib.nemu_connect.argtypes = [ctypes.c_wchar_p, ctypes.c_int]
         self._lib.nemu_connect.restype = ctypes.c_int
         self._lib.nemu_disconnect.argtypes = [ctypes.c_int]
@@ -588,31 +688,34 @@ class NemuIpcCapture:
             ctypes.c_void_p,
         ]
         self._lib.nemu_capture_display.restype = ctypes.c_int
-        self._cid = self._lib.nemu_connect(self.folder, self.instance_id)
+        with _suppress_c_stdout():
+            self._cid = self._lib.nemu_connect(self.folder, self.instance_id)
         if self._cid <= 0:
             raise RuntimeError(f"nemu_connect 失败 (instance_id={self.instance_id})")
 
     def capture_rgba(self) -> tuple[int, int, bytes]:
         if self._w.value <= 0 or self._h.value <= 0:
-            rc = self._lib.nemu_capture_display(
-                self._cid,
-                self.display_id,
-                0,
-                ctypes.byref(self._w),
-                ctypes.byref(self._h),
-                None,
-            )
+            with _suppress_c_stdout():
+                rc = self._lib.nemu_capture_display(
+                    self._cid,
+                    self.display_id,
+                    0,
+                    ctypes.byref(self._w),
+                    ctypes.byref(self._h),
+                    None,
+                )
             if rc != 0 or self._w.value <= 0 or self._h.value <= 0:
                 raise RuntimeError(f"nemu_capture_display 探测失败 (rc={rc})")
             self._buf = (ctypes.c_ubyte * (self._w.value * self._h.value * 4))()
-        rc = self._lib.nemu_capture_display(
-            self._cid,
-            self.display_id,
-            len(self._buf),
-            ctypes.byref(self._w),
-            ctypes.byref(self._h),
-            self._buf,
-        )
+        with _suppress_c_stdout():
+            rc = self._lib.nemu_capture_display(
+                self._cid,
+                self.display_id,
+                len(self._buf),
+                ctypes.byref(self._w),
+                ctypes.byref(self._h),
+                self._buf,
+            )
         if rc != 0:
             raise RuntimeError(f"nemu_capture_display 抓帧失败 (rc={rc})")
         return self._w.value, self._h.value, bytes(self._buf)
@@ -630,7 +733,8 @@ class NemuIpcCapture:
     def close(self) -> None:
         if getattr(self, "_cid", 0) > 0:
             try:
-                self._lib.nemu_disconnect(self._cid)
+                with _suppress_c_stdout():
+                    self._lib.nemu_disconnect(self._cid)
             finally:
                 self._cid = 0
 

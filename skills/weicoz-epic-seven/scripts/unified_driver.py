@@ -7,6 +7,7 @@ from typing import Any
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
+import e7_fast_driver as fd
 import gear_eval as ge
 
 _env = lambda *ns: next((v for n in ns if (v := os.environ.get(n, "").strip())), "")
@@ -285,8 +286,16 @@ def collect_driver_status(*, rules_path: str = "", probe_live: bool = False) -> 
         "mcp_server_hint": "fribbels",
         "ready": _tool_ok(f_ctl) or f_dir_ok,
     }
-    adb_bin = _env("E7_ADB_PATH") or (shutil.which("adb") or "")
-    adb_ser = _env("E7_ADB_SERIAL")
+    disc = fd.discover_adb_and_nemu()
+    disc_sources = disc.get("sources") if isinstance(disc.get("sources"), dict) else {}
+    adb_src = str(disc_sources.get("adb_path") or "none")
+    raw_adb = str(disc.get("adb_path") or "").strip()
+    adb_ready = _tool_ok(raw_adb)
+    adb_bin = "" if (adb_src == "fallback" and not adb_ready) else raw_adb
+    adb_ser = str(disc.get("serial") or "").strip()
+    nemu_folder = str(disc.get("nemu_folder") or "").strip()
+    nemu_dll = str(disc.get("nemu_dll") or "").strip()
+    nemu_ready = bool(nemu_dll and os.path.isfile(nemu_dll))
     try:
         from PIL import Image as _P  # noqa: F401
         pil_ok = True
@@ -296,15 +305,21 @@ def collect_driver_status(*, rules_path: str = "", probe_live: bool = False) -> 
     adb_info: dict[str, Any] = {
         "env_vars": [
             "E7_ADB_PATH", "E7_ADB_SERIAL", "E7_NEMU_FOLDER",
-            "E7_NEMU_INSTANCE_ID", "E7_CAPTURE_BACKEND",
+            "E7_NEMU_INSTANCE_ID", "E7_CAPTURE_BACKEND", "E7_AES_CONFIG_JSON",
         ],
-        "adb_ready": _tool_ok(adb_bin),
+        "adb_ready": adb_ready,
         "adb_path": _redact_path(adb_bin),
+        "adb_source": adb_src,
         "serial_configured": bool(adb_ser),
         "serial": ser_safe,
+        "serial_source": str(disc_sources.get("serial") or "none"),
         "pillow_ready": pil_ok,
-        "nemu_configured": bool(_env("E7_NEMU_FOLDER")),
-        "ready": _tool_ok(adb_bin) and bool(adb_ser),
+        "nemu_configured": bool(nemu_folder),
+        "nemu_ready": nemu_ready,
+        "nemu_folder": _redact_path(nemu_folder),
+        "nemu_dll": _redact_path(nemu_dll),
+        "nemu_source": str(disc_sources.get("nemu_folder") or "none"),
+        "ready": adb_ready and (bool(adb_ser) or nemu_ready),
     }
     return {
         "overall_ready": bool(r_info["ready"]),
@@ -344,6 +359,6 @@ def run_driver_status(args) -> int:
     print(
         f"[{'OK' if adb['ready'] else 'WARN'}] ADB/nemu_ipc : "
         f"adb={adb['adb_ready']} | serial={adb['serial_configured']} | "
-        f"nemu={adb['nemu_configured']} | Pillow={adb['pillow_ready']}"
+        f"nemu={adb['nemu_ready']} | Pillow={adb['pillow_ready']}"
     )
     return 0 if rep["overall_ready"] else 1

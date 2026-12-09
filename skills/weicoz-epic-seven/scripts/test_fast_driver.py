@@ -27,6 +27,7 @@ import e7_cli
 import e7_fast_driver as fd
 import equip_runner as er
 import reforge_runner as rf
+import unified_driver as ud
 
 try:
     import numpy as np  # type: ignore
@@ -552,6 +553,220 @@ class TestFastDriverCore(unittest.TestCase):
                 self.assertEqual(disc_reg["nemu_folder"], mumu_reg)
                 self.assertEqual(disc_reg["sources"]["adb_path"], "winreg")
                 self.assertEqual(disc_reg["sources"]["nemu_folder"], "winreg")
+
+    def test_suppress_c_stdout_real_fd_restore_exception_and_fallback(self) -> None:
+        # 1) 真实子进程管道验证：C 层 / OS fd 1 输出被完全吞掉，恢复后 JSON 管道零污染且异常安全
+        probe_script = "\n".join(
+            [
+                "import ctypes, os, sys",
+                f"sys.path.insert(0, {SCRIPT_DIR!r})",
+                "import e7_fast_driver as fd",
+                "print('BEFORE_SUPPRESS')",
+                "with fd._suppress_c_stdout():",
+                "    os.write(1, b'product: MuMuPlayer-15.0-0\\n')",
+                "    os.write(1, b'nemu_connect instance_name: MuMuPlayer-15.0-0\\n')",
+                "    if sys.platform == 'win32':",
+                "        try:",
+                "            ctypes.CDLL('msvcrt').puts(b'connect not same day')",
+                "        except Exception:",
+                "            pass",
+                "print('{\"ok\": true}')",
+                "try:",
+                "    with fd._suppress_c_stdout():",
+                "        os.write(1, b'NOISE_BEFORE_EXC\\n')",
+                "        raise RuntimeError('boom')",
+                "except RuntimeError as exc:",
+                "    print(f'CAUGHT:{exc}')",
+            ]
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("MuMuPlayer-15.0-0", proc.stdout)
+        self.assertNotIn("nemu_connect", proc.stdout)
+        self.assertNotIn("connect not same day", proc.stdout)
+        self.assertNotIn("NOISE_BEFORE_EXC", proc.stdout)
+        self.assertEqual(proc.stdout.splitlines(), ["BEFORE_SUPPRESS", '{"ok": true}', "CAUGHT:boom"])
+
+        # 2) 无有效标准 fd 1（如 pythonw / 关闭 fd 1）时安全降级跳过，不崩溃且正常传播内部异常
+        ran: list[str] = []
+        with mock.patch.object(fd.os, "dup", side_effect=OSError("bad fd")):
+            with fd._suppress_c_stdout():
+                ran.append("ok")
+        self.assertEqual(ran, ["ok"])
+
+        with mock.patch.object(fd.os, "dup", side_effect=ValueError("invalid fd")):
+            with self.assertRaises(KeyError):
+                with fd._suppress_c_stdout():
+                    raise KeyError("inner")
+
+        # 3) dup 成功但 dup2 失败时自动释放临时 fd，零句柄泄漏
+        closed_fds: list[int] = []
+        with mock.patch.object(fd.os, "dup", return_value=101), \
+             mock.patch.object(fd.os, "open", return_value=102), \
+             mock.patch.object(fd.os, "dup2", side_effect=OSError("dup2 failed")), \
+             mock.patch.object(fd.os, "close", side_effect=closed_fds.append):
+            with fd._suppress_c_stdout():
+                ran.append("dup2_fallback")
+        self.assertIn("dup2_fallback", ran)
+        self.assertEqual(sorted(closed_fds), [101, 102])
+
+        # 4) NemuIpcCapture 的 CDLL/connect/capture/disconnect 全链路包裹 _suppress_c_stdout
+        with tempfile.TemporaryDirectory() as td:
+            dll_dir = os.path.join(td, "MuMu")
+            dll_path = os.path.join(dll_dir, "nx_main", "sdk", "external_renderer_ipc.dll")
+            os.makedirs(os.path.dirname(dll_path), exist_ok=True)
+            with open(dll_path, "wb") as fh:
+                fh.write(b"MZ")
+
+            nemu_probe = "\n".join(
+                [
+                    "import ctypes, json, os, sys",
+                    "from unittest import mock",
+                    f"sys.path.insert(0, {SCRIPT_DIR!r})",
+                    "import e7_fast_driver as fd",
+                    "class _NoisyFn:",
+                    "    def __init__(self, fn):",
+                    "        self._fn = fn",
+                    "        self.argtypes = None",
+                    "        self.restype = None",
+                    "    def __call__(self, *args):",
+                    "        return self._fn(*args)",
+                    "class _NoisyDll:",
+                    "    def __init__(self):",
+                    "        self.nemu_connect = _NoisyFn(self._connect)",
+                    "        self.nemu_capture_display = _NoisyFn(self._capture)",
+                    "        self.nemu_disconnect = _NoisyFn(self._disconnect)",
+                    "    def _connect(self, folder, inst):",
+                    "        os.write(1, b'nemu_connect noisy stdout\\n')",
+                    "        return 7",
+                    "    def _capture(self, cid, did, size, w_ptr, h_ptr, buf):",
+                    "        os.write(1, b'nemu_capture noisy stdout\\n')",
+                    "        w_ptr._obj.value = 2",
+                    "        h_ptr._obj.value = 2",
+                    "        if buf is not None:",
+                    "            for i in range(len(buf)):",
+                    "                buf[i] = 255 if i % 4 == 3 else 12",
+                    "        return 0",
+                    "    def _disconnect(self, cid):",
+                    "        os.write(1, b'nemu_disconnect noisy stdout\\n')",
+                    "        return 0",
+                    "with mock.patch.object(fd.ctypes, 'CDLL', return_value=_NoisyDll()):",
+                    f"    with fd.NemuIpcCapture(nemu_folder={dll_dir!r}, instance_id=0) as cap:",
+                    "        w, h, raw = cap.capture_rgba()",
+                    "print(json.dumps({'w': w, 'h': h, 'nbytes': len(raw)}))",
+                ]
+            )
+            proc2 = subprocess.run(
+                [sys.executable, "-c", nemu_probe],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertNotIn("noisy stdout", proc2.stdout)
+            payload = json.loads(proc2.stdout.strip())
+            self.assertEqual(payload, {"w": 2, "h": 2, "nbytes": 16})
+
+    def test_unified_driver_status_auto_discovery_and_redaction(self) -> None:
+        clean_env = {
+            "E7_ADB_PATH": "",
+            "E7_ADB_SERIAL": "",
+            "E7_NEMU_FOLDER": "",
+            "E7_AES_CONFIG_JSON": "",
+            "E7_AES_CTL": "",
+            "E7_AES_API_URL": "",
+            "AES_LOCAL_API_URL": "",
+            "E7_AES_API_TOKEN": "",
+            "AES_LOCAL_API_TOKEN": "",
+            "E7_FRIBBELS_CTL": "",
+            "E7_FRIBBELS_DIR": "",
+            "E7_EXPORT_JSON": "",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            mumu_root = os.path.join(td, "Emulators", "MuMuPlayer-12.0")
+            dll_path = os.path.join(mumu_root, "nx_main", "sdk", "external_renderer_ipc.dll")
+            nx_adb = os.path.join(mumu_root, "nx_device", "12.0", "shell", "adb.exe")
+            for p in (dll_path, nx_adb):
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as fh:
+                    fh.write(b"MZ")
+
+            # 1) 零环境变量下经 winreg 自动发现 MuMu 与 adb.exe，并脱敏宿主机目录
+            with mock.patch.dict(os.environ, clean_env, clear=False), \
+                 mock.patch.object(ud.shutil, "which", return_value=None), \
+                 mock.patch.object(fd.shutil, "which", return_value=None), \
+                 mock.patch.object(fd, "_probe_windows_registry_nemu", return_value=[mumu_root]), \
+                 mock.patch.object(fd, "_probe_standard_drive_nemu", return_value=[]), \
+                 mock.patch.object(ud.os.path, "expanduser", return_value=td):
+                rep = ud.collect_driver_status()
+                adb = rep["components"]["adb"]
+                self.assertTrue(adb["adb_ready"])
+                self.assertEqual(adb["adb_source"], "winreg")
+                self.assertTrue(adb["nemu_configured"])
+                self.assertTrue(adb["nemu_ready"])
+                self.assertEqual(adb["nemu_source"], "winreg")
+                self.assertTrue(adb["ready"])
+                self.assertEqual(adb["adb_path"], "~/Emulators/MuMuPlayer-12.0/nx_device/12.0/shell/adb.exe")
+                self.assertEqual(adb["nemu_folder"], "~/Emulators/MuMuPlayer-12.0")
+                self.assertEqual(adb["nemu_dll"], "~/Emulators/MuMuPlayer-12.0/nx_main/sdk/external_renderer_ipc.dll")
+                dumped = json.dumps(rep, ensure_ascii=False)
+                self.assertNotIn(td, dumped)
+
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", buf):
+                    rc = ud.run_driver_status(SimpleNamespace(rules="", probe_live=False, json_out=False))
+                self.assertEqual(rc, 0)
+                self.assertIn("[OK] ADB/nemu_ipc : adb=True | serial=False | nemu=True", buf.getvalue())
+
+            # 2) 全缺失时保持 adb=False | nemu=False 且不泄露回退占位路径
+            with mock.patch.dict(os.environ, clean_env, clear=False), \
+                 mock.patch.object(ud.shutil, "which", return_value=None), \
+                 mock.patch.object(fd.shutil, "which", return_value=None), \
+                 mock.patch.object(fd, "_probe_windows_registry_nemu", return_value=[]), \
+                 mock.patch.object(fd, "_probe_standard_drive_nemu", return_value=[]):
+                rep_empty = ud.collect_driver_status()
+                adb_e = rep_empty["components"]["adb"]
+                self.assertFalse(adb_e["adb_ready"])
+                self.assertEqual(adb_e["adb_path"], "")
+                self.assertEqual(adb_e["adb_source"], "fallback")
+                self.assertFalse(adb_e["nemu_configured"])
+                self.assertFalse(adb_e["nemu_ready"])
+                self.assertFalse(adb_e["ready"])
+
+            # 3) 非本机序列号与 API Token 脱敏 + 空目录 E7_NEMU_FOLDER 报 nemu_ready=False
+            empty_dir = os.path.join(td, "empty_nemu")
+            os.makedirs(empty_dir, exist_ok=True)
+            secret_tok = "tok_never_leak_driver_status_777"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **clean_env,
+                    "E7_NEMU_FOLDER": empty_dir,
+                    "E7_ADB_SERIAL": "USB-SERIAL-998877",
+                    "E7_AES_API_TOKEN": secret_tok,
+                },
+                clear=False,
+            ), mock.patch.object(ud.shutil, "which", return_value=None), \
+                 mock.patch.object(fd.shutil, "which", return_value=None), \
+                 mock.patch.object(fd, "_probe_windows_registry_nemu", return_value=[]), \
+                 mock.patch.object(fd, "_probe_standard_drive_nemu", return_value=[]), \
+                 mock.patch.object(ud.os.path, "expanduser", return_value=td):
+                rep_sec = ud.collect_driver_status()
+                adb_s = rep_sec["components"]["adb"]
+                self.assertTrue(adb_s["nemu_configured"])
+                self.assertFalse(adb_s["nemu_ready"])
+                self.assertEqual(adb_s["serial"], "configured(redacted)")
+                dumped_sec = json.dumps(rep_sec, ensure_ascii=False)
+                self.assertNotIn(secret_tok, dumped_sec)
+                self.assertNotIn("USB-SERIAL-998877", dumped_sec)
+                self.assertNotIn(td, dumped_sec)
 
 
 class TestRunnersFastDriverIntegration(unittest.TestCase):
