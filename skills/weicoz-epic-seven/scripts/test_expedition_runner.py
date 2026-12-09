@@ -622,6 +622,7 @@ class TestExpeditionPolicyAndParsers(unittest.TestCase):
         self.assertEqual(er.EXP_BATTLE_COORDS["auto_battle_btn"], (1126, 36))
         self.assertEqual(er.EXP_BATTLE_COORDS["auto_battle_roi"], (1100, 14, 1154, 60))
         self.assertEqual(er.EXP_BATTLE_COORDS["pause_btn"], (1240, 36))
+        self.assertEqual(er.EXP_PREP_COORDS["top_skystone_roi"], (875, 16, 962, 52))
 
         ov = er.resolve_expedition_coords({"map": {"claim_all_btn": [860, 660]}})
         self.assertEqual(ov["map"]["claim_all_btn"], (860, 660))
@@ -1946,6 +1947,84 @@ class TestExpeditionFlowRecoveryBattleAndAudit(unittest.TestCase):
         self.assertEqual(drv.state, "map")
         close_taps = [pt for pt, lbl in drv.taps if lbl.startswith("claim_all_click_close")]
         self.assertEqual(close_taps, [(603, 694)])
+
+    def test_boss_defeated_click_close_popup_recovers_to_next_room(self) -> None:
+        # 实机 Wave 2：公开房点准备战斗瞬间被同伴击杀，弹「远征队结束 / 已击退首领 / 无法再入场 / 点击关闭」
+        killed_once = [False]
+
+        class BossKilledPopupDriver(FakeExpeditionSimulator):
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                if self.state == "room" and _near(xy, er.EXP_ROOM_COORDS["prep_battle_btn"]) and not killed_once[0]:
+                    killed_once[0] = True
+                    self.taps.append(((int(xy[0]), int(xy[1])), label))
+                    self.state = "boss_killed_modal"
+                    return
+                if self.state == "boss_killed_modal" and _near(xy, (642, 479), tol=40):
+                    self.taps.append(((int(xy[0]), int(xy[1])), label))
+                    self.state = "recruit"
+                    return
+                super().tap(xy, wait_s=wait_s, label=label)
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                if self.state == "boss_killed_modal":
+                    return [
+                        _box("远征队结束", 640, 218),
+                        _box("已击退首领。", 640, 348),
+                        _box("无法再入场。", 640, 369),
+                        _box("点击关闭", 642, 479),
+                    ]
+                return super().ocr_boxes(img, crop)
+
+        sim = BossKilledPopupDriver(
+            recruit_script={
+                "gigantes": [
+                    {
+                        "private_p1": [],
+                        "public_p1": [
+                            {"level": "阶段:3", "members": "(5/8)", "enter": "入场"},
+                            {"level": "阶段:3", "members": "(2/8)", "enter": "入场"},
+                        ],
+                    },
+                    {
+                        "private_p1": [],
+                        "public_p1": [
+                            {"level": "阶段:3", "members": "(1/8)", "enter": "入场"},
+                        ],
+                    },
+                ]
+            }
+        )
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            bosses="gigantes",
+            max_runs=1,
+            max_refreshes=2,
+            refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["runs_completed"], 1)
+        dismiss_pts = [pt for pt, lbl in sim.taps if lbl == "room_unavailable_confirm"]
+        self.assertEqual(dismiss_pts, [(642, 479)])
+
+    def test_read_top_skystones_ignores_gold_and_reads_exact_21612(self) -> None:
+        sim = FakeExpeditionSimulator(skystones=21612)
+        runner = er.ExpeditionRunner(sim, dry_run=False, sleep_fn=lambda _: None)
+        runner._last_frame = _blank_frame()
+        runner._last_boxes = [
+            _box("620,414,270", 781, 34),
+            _box("21,612", 915, 34),
+            _box("战斗开始", 1110, 668),
+        ]
+        self.assertEqual(runner._read_top_skystones(), 21612)
+        # 无天空石 box 时回退窄 ROI (875,16,962,52) 同样不串读左侧金币
+        runner._last_boxes = [_box("620,414,270", 781, 34)]
+        self.assertEqual(runner._read_top_skystones(), 21612)
 
     def test_code_quality_hygiene_and_no_dead_constants(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")

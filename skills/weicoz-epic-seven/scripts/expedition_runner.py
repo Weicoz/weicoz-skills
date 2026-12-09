@@ -240,7 +240,7 @@ EXP_PREP_COORDS: dict[str, Any] = {
         5: (68, 342),
     },
     "team_title_roi": (180, 55, 560, 115),
-    "top_skystone_roi": (760, 10, 895, 52),
+    "top_skystone_roi": (875, 16, 962, 52),
     "start_battle_btn": (1110, 668),
     "back_btn": (48, 34),
 }
@@ -342,6 +342,9 @@ ROOM_UNAVAILABLE_KEYWORDS: tuple[str, ...] = (
     "人数已满",
     "已满",
     "已结束",
+    "远征队结束",
+    "已击退首领",
+    "无法再入场",
     "战斗已结束",
     "无法参与",
     "不可入场",
@@ -2317,7 +2320,14 @@ class ExpeditionRunner:
         return is_frame_non_black(self._last_frame)
 
     def _read_top_skystones(self) -> int | None:
-        """从顶部资源栏尝试读取当前天空石数值（无法解析返回 None，不强行臆测）。"""
+        """从顶部资源栏精准读取天空石（优先 _last_boxes 865<=cx<=970, cy<=55 避开左侧金币，无框回退 ocr_line）。"""
+        for b in self._last_boxes:
+            cx = int(b.get("cx", 0))
+            cy = int(b.get("cy", 999))
+            if 865 <= cx <= 970 and cy <= 55:
+                val = _parse_plain_int_text(str(b.get("text") or ""))
+                if val is not None:
+                    return val
         assert self.driver is not None
         roi = tuple(self.coords["prep"]["top_skystone_roi"])
         raw = self.driver.ocr_line(roi, img=self._last_frame)
@@ -2880,9 +2890,9 @@ class ExpeditionRunner:
     def _dismiss_room_unavailable_popup(self) -> None:
         ok_box = find_box_by_keywords(
             self._last_boxes,
-            ("确认", "关闭"),
+            ("点击关闭", "确认", "关闭"),
             min_y=360,
-            max_y=600,
+            max_y=640,
             exclude_keywords=SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS,
         )
         ok_xy = (
