@@ -503,6 +503,409 @@ class TestAdventGuardsAndStateMachine(unittest.TestCase):
         self.assertEqual(drv.taps, [((520, 480), "stamina_guard_close_pre_start_hard")])
 
 
+class TestAdventBossGuideAndTrialMatrix(unittest.TestCase):
+    def test_dump_boss_guide_three_phases_ocr_and_report_files(self) -> None:
+        drv = FakeAdventDriver(
+            boxes_seq=[
+                [_box("1阶段", 295, 165), _box("2阶段", 455, 165), _box("3阶段", 615, 165)],
+                [
+                    _box("第1阶段：熔岩领主", 640, 220),
+                    _box("受到非自己回合攻击时发动反击并增伤", 640, 300),
+                    _box("首领周期性获得强化效果与护盾，需要及时驱散", 640, 360),
+                ],
+                [
+                    _box("受到非自己回合攻击时发动反击并增伤", 640, 300),  # 重复行须去重
+                    _box("暴击命中时叠加易伤层数", 640, 420),
+                ],
+                [_box("1阶段", 295, 165), _box("2阶段", 455, 165), _box("3阶段", 615, 165)],
+                [
+                    _box("第2阶段：炽焰核心", 640, 220),
+                    _box("附加多层烧伤并在大招时引爆全部烧伤", 640, 320),
+                ],
+                [
+                    _box("第2阶段：炽焰核心", 640, 220),
+                    _box("需要寒气精灵师快速解除弱化效果", 640, 400),
+                ],
+                [_box("1阶段", 295, 165), _box("2阶段", 455, 165), _box("3阶段", 615, 165)],
+                [
+                    _box("第3阶段：终焉化身", 640, 220),
+                    _box("生命值低于50%进入狂暴并拉升速攻值", 640, 320),
+                ],
+                [
+                    _box("暴击叠加易伤达到上限后全队伤害增加", 640, 400),
+                ],
+                [_box("点击关闭", 640, 694)],
+            ]
+        )
+        runner = ar.AdventRunner(drv, dry_run=False, sleep_fn=lambda _: None)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_md = os.path.join(tmp, "boss_guide.md")
+            res = runner.dump_boss_guide(
+                in_battle=True,
+                scroll_pages=1,
+                diff="hell",
+                scenario="flame_advent",
+                out_report=out_md,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(drv.taps[0][0], (1004, 40))
+            self.assertEqual(drv.taps[-1][0], (640, 694))
+            self.assertEqual([p["phase"] for p in res["phases"]], ["P1", "P2", "P3"])
+
+            p1, p2, p3 = res["phases"]
+            p1_cats = {m["category"] for m in p1["mechanics"]}
+            self.assertIn("counter_offturn_punish", p1_cats)
+            self.assertIn("buff_dispel", p1_cats)
+            self.assertIn("crit_vulnerability", p1_cats)
+            # 重复文本只保留 1 条
+            self.assertEqual(p1["lines"].count("受到非自己回合攻击时发动反击并增伤"), 1)
+
+            p2_cats = {m["category"] for m in p2["mechanics"]}
+            self.assertIn("burn_debuff_detonate", p2_cats)
+            self.assertIn("element_class_rule", p2_cats)
+
+            p3_cats = {m["category"] for m in p3["mechanics"]}
+            self.assertIn("phase_enrage_summon", p3_cats)
+            self.assertIn("cr_speed_control", p3_cats)
+
+            self.assertTrue(os.path.isfile(res["report_files"]["md_path"]))
+            self.assertTrue(os.path.isfile(res["report_files"]["json_path"]))
+            self.assertIn("## 阶段机制总览", res["markdown"])
+
+    def test_trial_matrix_guards_and_wipe_reason_classification(self) -> None:
+        base_matrix = {
+            "scenario": "hell_p2_trial",
+            "diff": "hell",
+            "target_phase": "P2",
+            "candidates": [
+                {"id": "c1", "team": {"front": "英雄1", "back": "英雄2", "top": "英雄3"}},
+            ],
+        }
+        # 零拆装断言拦截
+        for bad_extra in ({"allow_gear_swap": True}, {"zero_gear_swap": False}, {"regear": True}):
+            with self.assertRaises(ar.AdventSafetyError) as ctx:
+                ar.validate_trial_matrix({**base_matrix, **bad_extra})
+            self.assertEqual(ctx.exception.code, "GEAR_SWAP_FORBIDDEN")
+
+        # 零买体力硬守卫拦截
+        with self.assertRaises(ar.AdventSafetyError) as ctx2:
+            ar.validate_trial_matrix({**base_matrix, "use_leif": True})
+        self.assertEqual(ctx2.exception.code, "STAMINA_REFILL_FORBIDDEN")
+
+        # 5 类团灭原因全覆盖
+        self.assertEqual(
+            ar.classify_wipe_reason(
+                "DEFEAT",
+                reached_phase="P2",
+                target_phase="P2",
+                min_boss_hp_pct=62.0,
+                elapsed_s=95,
+                battle_logs=["首领获得免疫与护盾 未驱散"],
+            ),
+            "dispel_gap",
+        )
+        self.assertEqual(
+            ar.classify_wipe_reason(
+                "DEFEAT",
+                reached_phase="P2",
+                target_phase="P2",
+                min_boss_hp_pct=48.0,
+                elapsed_s=130,
+                battle_logs=["进入狂暴阶段"],
+            ),
+            "dps_shortfall",
+        )
+        self.assertEqual(
+            ar.classify_wipe_reason(
+                "DEFEAT",
+                reached_phase="P1",
+                target_phase="P2",
+                min_boss_hp_pct=80.0,
+                elapsed_s=28,
+                battle_logs=["烧伤引爆阵亡"],
+            ),
+            "survivability",
+        )
+        self.assertEqual(
+            ar.classify_wipe_reason(
+                "TIMEOUT",
+                reached_phase="P2",
+                target_phase="P2",
+                min_boss_hp_pct=40.0,
+                elapsed_s=240,
+            ),
+            "timeout",
+        )
+        self.assertEqual(
+            ar.classify_wipe_reason(
+                "DEFEAT",
+                reached_phase="P2",
+                target_phase="P2",
+                min_boss_hp_pct=None,
+                elapsed_s=90,
+            ),
+            "unknown",
+        )
+        self.assertEqual(
+            ar.classify_wipe_reason(
+                "VICTORY",
+                reached_phase="P3",
+                target_phase="P2",
+                min_boss_hp_pct=0.0,
+                elapsed_s=180,
+            ),
+            "none",
+        )
+
+    def test_trial_matrix_circuit_breaker_and_markdown_comparison(self) -> None:
+        matrix_cfg = {
+            "scenario": "hell_p2_ablation",
+            "diff": "hell",
+            "target_phase": "P2",
+            "per_trial_timeout_s": 180,
+            "max_consecutive_failures": 2,
+            "candidates": [
+                {
+                    "id": "cand_a",
+                    "name": "双驱散方案A",
+                    "team": {"front": "测试A前", "back": "测试A后", "top": "测试A上"},
+                },
+                {
+                    "id": "cand_b",
+                    "name": "高爆方案B",
+                    "team": {"front": "测试B前", "back": "测试B后", "top": "测试B上"},
+                },
+                {
+                    "id": "cand_c",
+                    "name": "备用方案C",
+                    "team": {"front": "测试C前", "back": "测试C后", "top": "测试C上"},
+                },
+            ],
+        }
+        now = [0.0]
+
+        def _tick(dt: float) -> None:
+            now[0] += dt
+
+        frame_plus = _make_blank_frame(yellow_plus_xy=(956, 260))
+        detail_roi = ar.ADVENT_TEAM_FILTER_COORDS["detail_guard_roi"]
+        cp_t2 = ar.ADVENT_TEAM_CP_BOXES[2]
+
+        drv = FakeAdventDriver(
+            frames=[frame_plus] * 30,
+            boxes_seq=[
+                # cand_a 编队 3 人（每人 1 次列表扫 + 1 次放置后扫）
+                [_box("测试A前", 1120, 260)],
+                [],
+                [_box("测试A后", 1120, 260)],
+                [],
+                [_box("测试A上", 1120, 260)],
+                [],
+                # cand_a 开战 -> P2 剩 35% 血因护盾未驱散团灭 -> 离开回难度页
+                [_box("战斗开始", 918, 659)],
+                [_box("测试A前", 240, 500), _box("35000/100000", 640, 70), _box("护盾", 640, 120)],
+                [_box("FAILED", 640, 220), _box("离开", 126, 660)],
+                [_box("请选择要进行的难度", 640, 120)],
+                # cand_b 编队 3 人
+                [_box("测试B前", 1120, 260)],
+                [],
+                [_box("测试B后", 1120, 260)],
+                [],
+                [_box("测试B上", 1120, 260)],
+                [],
+                # cand_b 开战 -> 早期暴毙团灭 -> 离开回难度页
+                [_box("战斗开始", 918, 659)],
+                [_box("测试B前", 240, 500), _box("78000/100000", 640, 70), _box("烧伤引爆", 640, 120)],
+                [_box("FAILED", 640, 220), _box("离开", 126, 660)],
+                [_box("请选择要进行的难度", 640, 120)],
+            ],
+            line_map={
+                detail_roi: [""],
+                cp_t2: [
+                    "0", "100,000",
+                    "100,000", "200,000",
+                    "200,000", "300,000",
+                    "300,000",
+                    "0", "110,000",
+                    "110,000", "210,000",
+                    "210,000", "310,000",
+                    "310,000",
+                ],
+            },
+        )
+        runner = ar.AdventRunner(
+            drv,
+            dry_run=False,
+            sleep_fn=_tick,
+            clock_fn=lambda: now[0],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_report = os.path.join(tmp, "trial_report.md")
+            res = runner.run_trial_matrix(matrix_cfg, poll_interval_s=15.0, out_report=out_report)
+
+            self.assertTrue(res["circuit_breaker_triggered"])
+            self.assertEqual(res["consecutive_failures"], 2)
+            self.assertEqual(len(res["trials"]), 2)
+            self.assertEqual(res["skipped_candidates"], ["cand_c"])
+            self.assertTrue(res["zero_gear_swap_asserted"])
+            self.assertTrue(res["zero_stamina_loss_guard"])
+
+            # 排名第 1 应为推进更深/血量更低的 cand_a (35.0% vs 78.0%)
+            self.assertEqual(res["ranked_trials"][0]["candidate_id"], "cand_a")
+            self.assertEqual(res["ranked_trials"][0]["min_boss_hp_pct"], 35.0)
+            self.assertEqual(res["ranked_trials"][0]["wipe_reason"], "dispel_gap")
+            self.assertEqual(res["ranked_trials"][1]["candidate_id"], "cand_b")
+            self.assertEqual(res["ranked_trials"][1]["wipe_reason"], "survivability")
+
+            self.assertIn("双驱散方案A", res["markdown"])
+            self.assertIn("`cand_c`", res["markdown"])
+            self.assertTrue(os.path.isfile(res["report_files"]["md_path"]))
+            self.assertTrue(os.path.isfile(res["report_files"]["json_path"]))
+
+    def test_trial_matrix_timeout_triggers_zero_loss_retreat(self) -> None:
+        matrix_cfg = {
+            "diff": "hell",
+            "target_phase": "P2",
+            "per_trial_timeout_s": 20,
+            "max_consecutive_failures": 2,
+            "candidates": [
+                {"id": "cand_timeout", "team": {"front": "超时前", "back": "超时后", "top": "超时上"}},
+            ],
+        }
+        now = [0.0]
+
+        def _tick(dt: float) -> None:
+            now[0] += dt
+
+        frame_plus = _make_blank_frame(yellow_plus_xy=(956, 260))
+        detail_roi = ar.ADVENT_TEAM_FILTER_COORDS["detail_guard_roi"]
+        cp_t2 = ar.ADVENT_TEAM_CP_BOXES[2]
+        drv = FakeAdventDriver(
+            frames=[frame_plus] * 20,
+            boxes_seq=[
+                [_box("超时前", 1120, 260)],
+                [],
+                [_box("超时后", 1120, 260)],
+                [],
+                [_box("超时上", 1120, 260)],
+                [],
+                [_box("战斗开始", 918, 659)],
+                [_box("超时前", 240, 500), _box("50000/100000", 640, 70)],
+                [_box("超时前", 240, 500), _box("45000/100000", 640, 70)],
+                # 超时后触发 safe_retreat: 战斗中 -> 暂停 -> 放弃战斗 -> 结束
+                [_box("战斗进行中", 640, 360)],
+                [_box("放弃战斗", 639, 274)],
+                [_box("结束", 748, 460)],
+            ],
+            line_map={
+                detail_roi: [""],
+                cp_t2: ["0", "100,000", "100,000", "200,000", "200,000", "300,000", "300,000"],
+            },
+        )
+        runner = ar.AdventRunner(drv, dry_run=False, sleep_fn=_tick, clock_fn=lambda: now[0])
+        res = runner.run_trial_matrix(matrix_cfg, poll_interval_s=15.0)
+        trial = res["trials"][0]
+        self.assertEqual(trial["outcome"], "TIMEOUT")
+        self.assertEqual(trial["wipe_reason"], "timeout")
+        self.assertTrue(trial["retreated_zero_loss"])
+        taps = [xy for xy, _ in drv.taps]
+        self.assertIn((1240, 40), taps)
+        self.assertIn((639, 274), taps)
+        self.assertIn((748, 460), taps)
+
+    def test_advent_standalone_cli_new_flags_dry_run(self) -> None:
+        # 校验 advent_runner.register_subparser 新增 4 个参数且不破坏原参数
+        parser = ar.build_parser()
+        ns = parser.parse_args([
+            "advent",
+            "--diff",
+            "hell",
+            "--dump-guide",
+            "--trial-matrix",
+            "matrix.json",
+            "--max-failures",
+            "2",
+            "--out-report",
+            "report.md",
+            "--dry-run",
+        ])
+        self.assertTrue(ns.dump_guide)
+        self.assertEqual(ns.trial_matrix, "matrix.json")
+        self.assertEqual(ns.max_failures, 2)
+        self.assertEqual(ns.out_report, "report.md")
+
+        script_path = os.path.join(SCRIPT_DIR, "advent_runner.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            matrix_path = os.path.join(tmp, "matrix.json")
+            out_rep = os.path.join(tmp, "out_trial.md")
+            with open(matrix_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "scenario": "cli_smoke",
+                        "diff": "hell",
+                        "target_phase": "P2",
+                        "candidates": [
+                            {"id": "c1", "team": {"front": "英雄甲", "back": "英雄乙", "top": "英雄丙"}},
+                        ],
+                    },
+                    fh,
+                    ensure_ascii=False,
+                )
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    script_path,
+                    "advent",
+                    "--trial-matrix",
+                    matrix_path,
+                    "--max-failures",
+                    "2",
+                    "--out-report",
+                    out_rep,
+                    "--dry-run",
+                    "--json-out",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["mode"], "dry_run")
+            self.assertEqual(payload["actions_executed"], 0)
+            self.assertEqual(payload["max_consecutive_failures"], 2)
+            self.assertTrue(os.path.isfile(out_rep))
+
+            guide_rep = os.path.join(tmp, "out_guide.md")
+            proc_g = subprocess.run(
+                [
+                    sys.executable,
+                    script_path,
+                    "advent",
+                    "--diff",
+                    "hell",
+                    "--dump-guide",
+                    "--out-report",
+                    guide_rep,
+                    "--dry-run",
+                    "--json-out",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                check=False,
+            )
+            self.assertEqual(proc_g.returncode, 0, f"stderr={proc_g.stderr}\nstdout={proc_g.stdout}")
+            payload_g = json.loads(proc_g.stdout)
+            self.assertEqual(payload_g["mode"], "dry_run")
+            self.assertEqual(payload_g["actions_executed"], 0)
+            self.assertTrue(os.path.isfile(guide_rep))
+
+
 class TestAdventCliAndHygiene(unittest.TestCase):
     def test_e7_cli_advent_dry_run_subprocess(self) -> None:
         cli_path = os.path.join(SCRIPT_DIR, "e7_cli.py")
@@ -541,6 +944,7 @@ class TestAdventCliAndHygiene(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")

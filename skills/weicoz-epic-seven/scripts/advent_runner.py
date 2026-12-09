@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -91,6 +92,113 @@ ADVENT_BATTLE_COORDS: dict[str, tuple[int, int]] = {
     "give_up_btn": (639, 274),
     "confirm_end_btn": (748, 460),
 }
+
+# 降临首领攻略弹窗 P1 / P2 / P3 页签标定坐标（优先 OCR 定位页签文字，未命中时回退）
+ADVENT_GUIDE_PHASE_TABS: dict[str, tuple[int, int]] = {
+    "P1": (295, 165),
+    "P2": (455, 165),
+    "P3": (615, 165),
+}
+ADVENT_GUIDE_PHASE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "P1": ("1阶段", "第1阶段", "第一阶段", "Phase1", "P1"),
+    "P2": ("2阶段", "第2阶段", "第二阶段", "Phase2", "P2"),
+    "P3": ("3阶段", "第3阶段", "第三阶段", "Phase3", "P3"),
+}
+GUIDE_UI_NOISE_LINES: tuple[str, ...] = (
+    "点击关闭",
+    "关闭",
+    "攻掠首领",
+    "首领攻略",
+    "1阶段",
+    "2阶段",
+    "3阶段",
+    "第1阶段",
+    "第2阶段",
+    "第3阶段",
+    "P1",
+    "P2",
+    "P3",
+)
+
+BOSS_MECHANIC_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "counter_offturn_punish",
+        "反击/非回合攻击惩罚或增伤",
+        ("反击", "非自己回合", "追加攻击", "夹攻", "额外攻击", "非回合"),
+    ),
+    (
+        "buff_dispel",
+        "驱散/解除强化需求",
+        ("驱散", "解除强化", "强化效果", "免疫", "护盾", "无敌", "无法强化"),
+    ),
+    (
+        "burn_debuff_detonate",
+        "烧伤/弱化引爆与净化需求",
+        ("烧伤", "引爆", "激爆", "弱化效果", "解除弱化", "中毒", "出血", "炸弹"),
+    ),
+    (
+        "crit_vulnerability",
+        "暴击/非暴击与叠加易伤机制",
+        ("暴击", "易伤", "叠加", "伤害增加", "所受伤害", "暴击抵抗"),
+    ),
+    (
+        "element_class_rule",
+        "属性/职业限制或克制机制",
+        ("火焰", "寒气", "自然", "光明", "黑暗", "属性", "精灵师", "骑士", "战士", "射手", "魔导士", "盗贼"),
+    ),
+    (
+        "cr_speed_control",
+        "速攻值/速度与回合拉条机制",
+        ("速攻值", "速度", "追加回合", "行动条", "减速"),
+    ),
+    (
+        "phase_enrage_summon",
+        "阶段转换/狂暴/召唤机制",
+        ("狂暴", "阶段转换", "召唤", "分身", "生命值", "血量低于"),
+    ),
+)
+
+WIPE_REASON_CATEGORIES: tuple[str, ...] = (
+    "dispel_gap",
+    "dps_shortfall",
+    "survivability",
+    "timeout",
+    "unknown",
+)
+GEAR_SWAP_FORBIDDEN_CONFIG_KEYS: tuple[str, ...] = (
+    "allow_gear_swap",
+    "regear",
+    "swap_gear",
+    "equip_change",
+    "auto_regear",
+)
+DISPEL_GAP_LOG_KEYWORDS: tuple[str, ...] = (
+    "未驱散",
+    "驱散失败",
+    "强化效果",
+    "护盾",
+    "免疫",
+    "反击",
+    "无敌",
+    "防爆",
+)
+DPS_SHORTFALL_LOG_KEYWORDS: tuple[str, ...] = (
+    "狂暴",
+    "伤害不足",
+    "输出不足",
+    "回合上限",
+    "破盾失败",
+)
+SURVIVABILITY_LOG_KEYWORDS: tuple[str, ...] = (
+    "烧伤",
+    "引爆",
+    "激爆",
+    "暴毙",
+    "秒杀",
+    "阵亡",
+    "全灭",
+    "眩晕",
+)
 
 ADVENT_SETTLE_COORDS: dict[str, tuple[int, int]] = {
     "leave_btn": (126, 660),
@@ -801,9 +909,17 @@ def verify_coordinate_invariants() -> dict[str, Any]:
         ("ADVENT_PREP_COORDS", ADVENT_PREP_COORDS),
         ("ADVENT_BATTLE_COORDS", ADVENT_BATTLE_COORDS),
         ("ADVENT_SETTLE_COORDS", ADVENT_SETTLE_COORDS),
+        ("ADVENT_GUIDE_PHASE_TABS", ADVENT_GUIDE_PHASE_TABS),
     ):
         for k, xy in tbl.items():
             _check_xy(f"{tbl_name}.{k}", xy)
+
+    if not (
+        ADVENT_GUIDE_PHASE_TABS["P1"][0]
+        < ADVENT_GUIDE_PHASE_TABS["P2"][0]
+        < ADVENT_GUIDE_PHASE_TABS["P3"][0]
+    ):
+        errors.append("首领攻略阶段页签 X 坐标未严格递增")
 
     # 3队×4菱形槽共 12 个
     if len(ADVENT_SLOTS) != 12:
@@ -1138,6 +1254,416 @@ def build_execution_plan(
         "stamina_guard": "HARD_BLOCKED_NO_LEIF_OR_SKYSTONE",
         "allow_auto_stamina_refill": False,
     }
+
+
+# ============================================================================
+# Module 4 纯函数原语：首领情报结构化采录 + 零损耗试阵矩阵分析与对比表
+# ============================================================================
+
+def normalize_phase_label(phase: str) -> str:
+    """规范化降临阶段标签为 P1 / P2 / P3。"""
+    raw = re.sub(r"\s+", "", str(phase or "")).upper()
+    alias = {
+        "1": "P1",
+        "P1": "P1",
+        "PHASE1": "P1",
+        "1阶段": "P1",
+        "第1阶段": "P1",
+        "2": "P2",
+        "P2": "P2",
+        "PHASE2": "P2",
+        "2阶段": "P2",
+        "第2阶段": "P2",
+        "3": "P3",
+        "P3": "P3",
+        "PHASE3": "P3",
+        "3阶段": "P3",
+        "第3阶段": "P3",
+    }
+    if raw in alias:
+        return alias[raw]
+    raise ValueError(f"不支持的降临阶段标识: {phase!r}（可选: P1/P2/P3）")
+
+
+def phase_to_depth(phase: str) -> int:
+    raw = str(phase or "").strip().upper()
+    return {"P1": 1, "P2": 2, "P3": 3}.get(raw, 0)
+
+
+def extract_boss_mechanics(lines: Sequence[str]) -> list[dict[str, Any]]:
+    """从去重后的首领攻略行列表中提取结构化机制词条与证据原文。"""
+    mechanics: list[dict[str, Any]] = []
+    for category, label_zh, keywords in BOSS_MECHANIC_RULES:
+        matched_kws: list[str] = []
+        evidence: list[str] = []
+        for line in lines:
+            clean = re.sub(r"\s+", "", str(line or ""))
+            if not clean:
+                continue
+            hits = [kw for kw in keywords if kw in clean]
+            if hits:
+                for kw in hits:
+                    if kw not in matched_kws:
+                        matched_kws.append(kw)
+                if line not in evidence:
+                    evidence.append(str(line))
+        if matched_kws:
+            mechanics.append({
+                "category": category,
+                "label_zh": label_zh,
+                "matched_keywords": matched_kws,
+                "evidence_lines": evidence,
+            })
+    return mechanics
+
+
+def parse_boss_guide_phase(phase_id: str, raw_pages: Sequence[str]) -> dict[str, Any]:
+    """解析单阶段首领攻略 OCR 多页文本：去重、提标题与结构化机制词条。"""
+    norm_phase = normalize_phase_label(phase_id)
+    noise_set = {re.sub(r"\s+", "", n).lower() for n in GUIDE_UI_NOISE_LINES}
+    dedup_lines: list[str] = []
+    seen_norm: set[str] = set()
+
+    for page in raw_pages:
+        parts = re.split(r"[|\r\n]+", str(page or ""))
+        for part in parts:
+            txt = re.sub(r"\s+", " ", part).strip()
+            if not txt:
+                continue
+            norm = re.sub(r"\s+", "", txt).lower()
+            if norm in noise_set or norm in seen_norm:
+                continue
+            seen_norm.add(norm)
+            dedup_lines.append(txt)
+
+    title = ""
+    for line in dedup_lines:
+        if any(tok in line for tok in ("阶段", "首领", "Boss", "BOSS", "之", "【")) or len(line) <= 24:
+            title = line
+            break
+    if not title and dedup_lines:
+        title = dedup_lines[0]
+    if not title:
+        title = f"{norm_phase} 阶段机制"
+
+    mechanics = extract_boss_mechanics(dedup_lines)
+    tags = [m["label_zh"] for m in mechanics]
+    return {
+        "phase": norm_phase,
+        "title": title,
+        "tags": tags,
+        "mechanics": mechanics,
+        "lines": dedup_lines,
+        "page_count": len(raw_pages),
+    }
+
+
+def render_boss_guide_markdown(guide: dict[str, Any]) -> str:
+    """将结构化首领情报 JSON 渲染为可直接归档的 Markdown 机制档案。"""
+    phases = list(guide.get("phases") or [])
+    diff_val = str(guide.get("diff") or "-")
+    scenario = str(guide.get("scenario") or "generic_advent")
+    trigger = guide.get("trigger_xy") or []
+    lines = [
+        f"# 降临首领机制档案：{scenario}",
+        "",
+        f"- **难度**：`{diff_val}`",
+        f"- **采集入口**：`{'战斗中 ?' if guide.get('in_battle') else '备战页攻掠首领'}` `{trigger}`",
+        f"- **模式**：`{guide.get('mode', 'execute')}`",
+        "",
+        "## 阶段机制总览",
+        "",
+        "| 阶段 | 阶段标题 | 命中机制标签 | 条目数 |",
+        "| --- | --- | --- | --- |",
+    ]
+    for ph in phases:
+        tag_str = " / ".join(ph.get("tags") or []) or "无显著机制词条"
+        lines.append(
+            f"| {ph.get('phase', '-')} | {ph.get('title', '-')} | {tag_str} | {len(ph.get('lines') or [])} |"
+        )
+
+    for ph in phases:
+        lines.extend([
+            "",
+            f"## {ph.get('phase', '?')} — {ph.get('title', '')}",
+            "",
+        ])
+        mechs = ph.get("mechanics") or []
+        if mechs:
+            lines.append("### 识别机制词条")
+            for m in mechs:
+                kws = ", ".join(m.get("matched_keywords") or [])
+                lines.append(f"- **{m['label_zh']}**（关键词：`{kws}`）")
+            lines.append("")
+        lines.append("### 去重 OCR 原文")
+        raw_lines = ph.get("lines") or []
+        if raw_lines:
+            for item in raw_lines:
+                lines.append(f"- {item}")
+        else:
+            lines.append("- （无有效文本）")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_report_pair(out_report: str, payload: dict[str, Any], markdown: str) -> dict[str, str]:
+    """根据 --out-report 路径同时落盘 JSON 与 Markdown 报告文件。"""
+    if not out_report:
+        return {}
+    abs_path = os.path.abspath(out_report)
+    root, ext = os.path.splitext(abs_path)
+    if ext.lower() == ".md":
+        md_path = abs_path
+        json_path = f"{root}.json"
+    elif ext.lower() == ".json":
+        json_path = abs_path
+        md_path = f"{root}.md"
+    else:
+        json_path = f"{abs_path}.json"
+        md_path = f"{abs_path}.md"
+    parent = os.path.dirname(json_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(json_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    with open(md_path, "w", encoding="utf-8") as fh:
+        fh.write(markdown)
+    return {"json_path": json_path, "md_path": md_path}
+
+
+def assert_zero_gear_swap(config: dict[str, Any]) -> None:
+    """硬守卫：试阵矩阵严禁拆穿或改动任何英雄装备（零拆装断言）。"""
+    if not isinstance(config, dict):
+        return
+    if config.get("zero_gear_swap") is False:
+        raise AdventSafetyError(
+            "GEAR_SWAP_FORBIDDEN",
+            "试阵矩阵强制零拆装（zero_gear_swap 不得设为 False）",
+        )
+    for key in GEAR_SWAP_FORBIDDEN_CONFIG_KEYS:
+        if config.get(key):
+            raise AdventSafetyError(
+                "GEAR_SWAP_FORBIDDEN",
+                f"试阵矩阵禁止配置 {key}={config.get(key)!r}：严禁拆穿或修改英雄装备",
+                {"forbidden_key": key},
+            )
+
+
+def parse_boss_hp_pct(boxes: Sequence[dict[str, Any]], texts: str = "") -> float | None:
+    """从战斗帧 OCR 提取 Boss 血量百分比（支持 '25000/100000' 分数或 '38.5%' 百分比）。"""
+    best_pct: float | None = None
+    candidates: list[str] = [str(b.get("text") or "") for b in boxes or ()]
+    if texts:
+        candidates.append(str(texts))
+
+    for raw in candidates:
+        for m_ratio in re.finditer(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)", raw):
+            cur = int(m_ratio.group(1).replace(",", ""))
+            tot = int(m_ratio.group(2).replace(",", ""))
+            if tot >= 1000 and 0 <= cur <= tot:
+                pct = round(cur * 100.0 / tot, 2)
+                if best_pct is None or pct < best_pct:
+                    best_pct = pct
+        for m_pct in re.finditer(r"(?:HP|血量|首领)?\s*(\d{1,3}(?:\.\d+)?)\s*%", raw, re.IGNORECASE):
+            val = float(m_pct.group(1))
+            if 0.0 <= val <= 100.0:
+                pct = round(val, 2)
+                if best_pct is None or pct < best_pct:
+                    best_pct = pct
+    return best_pct
+
+
+def classify_wipe_reason(
+    outcome: str,
+    *,
+    reached_phase: str,
+    target_phase: str,
+    min_boss_hp_pct: float | None,
+    elapsed_s: int,
+    battle_logs: Sequence[str] = (),
+) -> str:
+    """团灭原因分类：dispel_gap / dps_shortfall / survivability / timeout / unknown（通关返回 none）。"""
+    out = str(outcome or "").upper()
+    if out in ("VICTORY", "TARGET_PHASE_CLEARED"):
+        return "none"
+    if out == "TIMEOUT":
+        return "timeout"
+
+    joined = re.sub(r"\s+", "", " ".join(str(x) for x in battle_logs))
+    if any(kw in joined for kw in DISPEL_GAP_LOG_KEYWORDS):
+        return "dispel_gap"
+    if any(kw in joined for kw in DPS_SHORTFALL_LOG_KEYWORDS):
+        return "dps_shortfall"
+    if any(kw in joined for kw in SURVIVABILITY_LOG_KEYWORDS):
+        return "survivability"
+
+    target_d = phase_to_depth(target_phase)
+    reached_d = phase_to_depth(reached_phase)
+    if target_d > 0 and 0 < reached_d < target_d:
+        return "survivability"
+    if int(elapsed_s) > 0 and int(elapsed_s) < 60:
+        return "survivability"
+    if min_boss_hp_pct is not None and float(min_boss_hp_pct) >= 30.0 and int(elapsed_s) >= 60:
+        return "dps_shortfall"
+    if min_boss_hp_pct is not None and float(min_boss_hp_pct) < 30.0 and int(elapsed_s) >= 60:
+        return "survivability"
+    return "unknown"
+
+
+def _merge_candidate_teams(
+    base_teams: dict[str, Any] | None,
+    cand: dict[str, Any],
+    target_phase: str,
+) -> Any:
+    if cand.get("teams") is not None:
+        if isinstance(base_teams, dict) and isinstance(cand["teams"], dict):
+            merged = dict(base_teams)
+            merged.update(cand["teams"])
+            return merged
+        return cand["teams"]
+    if cand.get("team") is not None:
+        team_id = str(phase_to_depth(target_phase) or 1)
+        merged = dict(base_teams) if isinstance(base_teams, dict) else {}
+        merged[team_id] = cand["team"]
+        return merged
+    raise ValueError(f"候选方案 {cand.get('id') or cand.get('name')!r} 缺少 teams 或 team 字段")
+
+
+def validate_trial_matrix(
+    raw_matrix: dict[str, Any],
+    *,
+    max_failures_override: int | None = None,
+) -> dict[str, Any]:
+    """校验并规范化降临零损耗试阵矩阵 JSON（零拆装断言 + 禁买体力硬守卫 + 每套阵容 4选3 校验）。"""
+    if not isinstance(raw_matrix, dict):
+        raise ValueError("试阵矩阵 JSON 顶层必须为对象")
+    assert_no_auto_stamina_refill(raw_matrix)
+    assert_zero_gear_swap(raw_matrix)
+
+    scenario = str(raw_matrix.get("scenario") or raw_matrix.get("name") or "advent_trial_matrix").strip()
+    diff = normalize_diff(str(raw_matrix.get("diff") or "hell"))
+    target_phase = normalize_phase_label(str(raw_matrix.get("target_phase") or "P2"))
+    per_trial_timeout_s = int(raw_matrix.get("per_trial_timeout_s") or raw_matrix.get("max_seconds") or 240)
+    if per_trial_timeout_s <= 0:
+        raise ValueError(f"per_trial_timeout_s 必须大于 0: {per_trial_timeout_s}")
+
+    raw_max_fail = (
+        max_failures_override
+        if max_failures_override is not None
+        else raw_matrix.get("max_consecutive_failures", 3)
+    )
+    max_consecutive_failures = int(raw_max_fail)
+    if max_consecutive_failures <= 0:
+        raise ValueError(f"max_consecutive_failures 必须大于 0: {max_consecutive_failures}")
+
+    retreat_on_target_clear = bool(raw_matrix.get("retreat_on_target_phase_clear", False))
+    base_teams = raw_matrix.get("base_teams") if isinstance(raw_matrix.get("base_teams"), dict) else None
+    raw_cands = raw_matrix.get("candidates")
+    if not isinstance(raw_cands, list) or not raw_cands:
+        raise ValueError("试阵矩阵必须包含非空 candidates 列表")
+
+    validated_candidates: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, cand in enumerate(raw_cands, start=1):
+        if not isinstance(cand, dict):
+            raise ValueError(f"candidates[{idx - 1}] 必须为对象")
+        assert_no_auto_stamina_refill(cand)
+        assert_zero_gear_swap(cand)
+        cid = str(cand.get("id") or f"cand_{idx}").strip()
+        if cid in seen_ids:
+            raise ValueError(f"候选方案 id 重复: {cid!r}")
+        seen_ids.add(cid)
+        cname = str(cand.get("name") or cid).strip()
+        merged_teams = _merge_candidate_teams(base_teams, cand, target_phase)
+        cand_plan = validate_advent_plan({
+            "scenario": f"{scenario}:{cid}",
+            "diff": diff,
+            "teams": merged_teams,
+            "current_teams": cand.get("current_teams") or raw_matrix.get("current_teams"),
+        })
+        validated_candidates.append({
+            "id": cid,
+            "name": cname,
+            "notes": str(cand.get("notes") or "").strip(),
+            "plan": cand_plan,
+        })
+
+    return {
+        "schema_version": ADVENT_SCHEMA_VERSION,
+        "scenario": scenario,
+        "diff": diff,
+        "diff_zh": ADVENT_DIFF_ZH[diff],
+        "target_phase": target_phase,
+        "per_trial_timeout_s": per_trial_timeout_s,
+        "max_consecutive_failures": max_consecutive_failures,
+        "retreat_on_target_phase_clear": retreat_on_target_clear,
+        "zero_gear_swap_asserted": True,
+        "zero_stamina_loss_guard": True,
+        "stamina_guard": "HARD_BLOCKED_NO_LEIF_OR_SKYSTONE",
+        "candidate_count": len(validated_candidates),
+        "candidates": validated_candidates,
+    }
+
+
+def rank_trial_results(trials: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按通关状态、推进阶段深度、Boss 最低血量%（越低越好）与存活时长（越长越好）排序。"""
+
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, float, int]:
+        cleared = 1 if item.get("cleared") else 0
+        depth = int(item.get("phase_depth") or phase_to_depth(str(item.get("reached_phase") or "")))
+        hp = item.get("min_boss_hp_pct")
+        hp_val = float(hp) if hp is not None else 101.0
+        surv = int(item.get("survival_s") or 0)
+        return (-cleared, -depth, hp_val, -surv)
+
+    ordered = sorted((dict(t) for t in trials), key=_sort_key)
+    for idx, entry in enumerate(ordered, start=1):
+        entry["rank"] = idx
+    return ordered
+
+
+def render_trial_matrix_markdown(report: dict[str, Any]) -> str:
+    """生成试阵矩阵横向对比 Markdown 报告（含熔断摘要与排名表）。"""
+    ranked = list(report.get("ranked_trials") or [])
+    skipped = list(report.get("skipped_candidates") or [])
+    guard_val = report.get("stamina_guard", "HARD_BLOCKED_NO_LEIF_OR_SKYSTONE")
+    breaker_zh = "已触发" if report.get("circuit_breaker_triggered") else "未触发"
+    consec = report.get("consecutive_failures", 0)
+    max_fail = report.get("max_consecutive_failures", 3)
+    lines = [
+        f"# 降临零损耗试阵矩阵对比报告：{report.get('scenario', 'advent_trial_matrix')}",
+        "",
+        f"- **难度**：`{report.get('diff', '-')}`（{report.get('diff_zh', '-')}） | **目标阶段**：`{report.get('target_phase', '-')}`",
+        (
+            f"- **执行模式**：`{report.get('mode', 'execute')}` | "
+            f"**零拆装断言**：`{report.get('zero_gear_swap_asserted', True)}` | "
+            f"**零买体力守卫**：`{guard_val}`"
+        ),
+        f"- **连败熔断**：`{breaker_zh}`（连败 `{consec}/{max_fail}`）",
+        "",
+        "## 候选阵容横向对比（按推进深度与存活时长排序）",
+        "",
+        "| 排名 | 候选方案 | 目标阶段 | 进入阶段 | Boss 最低血量% | 存活时长(s) | 是否通关 | 团灭原因 | 结果状态 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in ranked:
+        hp_str = f"{row['min_boss_hp_pct']:.1f}%" if row.get("min_boss_hp_pct") is not None else "-"
+        cleared_str = "是" if row.get("cleared") else "否"
+        lines.append(
+            f"| {row.get('rank', '-')} | {row.get('name', row.get('candidate_id', '-'))} | "
+            f"{row.get('target_phase', '-')} | {row.get('reached_phase') or '-'} | "
+            f"{hp_str} | {row.get('survival_s', 0)} | {cleared_str} | "
+            f"{row.get('wipe_reason', 'unknown')} | {row.get('outcome', '-')} |"
+        )
+    if skipped:
+        lines.extend([
+            "",
+            "## 熔断跳过方案",
+            "",
+            ", ".join(f"`{cid}`" for cid in skipped),
+        ])
+    lines.append("")
+    return "\n".join(lines)
 
 
 # ============================================================================
@@ -1708,8 +2234,10 @@ class AdventRunner:
         phase_roster: dict[int, Sequence[str]] | None = None,
         auto_settle: str = "leave",
         start_from_prep: bool = True,
+        stop_after_phase: str = "",
     ) -> dict[str, Any]:
         norm_diff = normalize_diff(diff)
+        stop_depth = phase_to_depth(normalize_phase_label(stop_after_phase)) if stop_after_phase else 0
         if start_from_prep:
             _, boxes, texts = self._scan_screen()
             refill = self._abort_if_stamina_popup(texts, boxes, f"pre_start_{norm_diff}")
@@ -1724,12 +2252,20 @@ class AdventRunner:
         outcome = "TIMEOUT"
         last_phase = ""
         phase_events: list[dict[str, Any]] = []
+        battle_logs: list[str] = []
+        min_boss_hp_pct: float | None = None
         last_hb = -heartbeat_interval_s
         settle_res: dict[str, Any] | None = None
 
         while (self._clock_fn() - t0) < float(max_seconds):
             _, boxes, texts = self._scan_screen()
             elapsed = int(max(0.0, self._clock_fn() - t0))
+            if texts:
+                battle_logs.append(texts)
+            hp_pct = parse_boss_hp_pct(boxes, texts)
+            if hp_pct is not None and (min_boss_hp_pct is None or hp_pct < min_boss_hp_pct):
+                min_boss_hp_pct = hp_pct
+
             verdict = classify_battle_screen(texts, boxes, phase_roster=phase_roster)
             state = verdict["state"]
 
@@ -1744,6 +2280,7 @@ class AdventRunner:
 
             if state == "VICTORY":
                 outcome = "VICTORY"
+                min_boss_hp_pct = 0.0
                 self._emit(f"[{elapsed}s] 降临[{ADVENT_DIFF_ZH[norm_diff]}] 胜利 CLEAR")
                 settle_res = self.settle_battle_result(action=auto_settle)
                 break
@@ -1760,6 +2297,10 @@ class AdventRunner:
                 last_phase = phase
                 phase_events.append({"phase": phase, "elapsed_s": elapsed})
                 self._emit(f"[{elapsed}s] 降临[{ADVENT_DIFF_ZH[norm_diff]}] 进入 {phase}")
+                if stop_depth > 0 and phase_to_depth(phase) > stop_depth:
+                    outcome = "TARGET_PHASE_CLEARED"
+                    settle_res = self.safe_retreat()
+                    break
 
             if (elapsed - last_hb) >= heartbeat_interval_s:
                 last_hb = float(elapsed)
@@ -1772,14 +2313,330 @@ class AdventRunner:
 
         elapsed_total = int(max(0.0, self._clock_fn() - t0))
         return {
-            "ok": outcome == "VICTORY",
+            "ok": outcome in ("VICTORY", "TARGET_PHASE_CLEARED"),
             "diff": norm_diff,
             "outcome": outcome,
             "last_phase": last_phase,
             "phase_events": phase_events,
+            "min_boss_hp_pct": min_boss_hp_pct,
+            "battle_logs": battle_logs,
             "elapsed_s": elapsed_total,
             "settle": settle_res,
         }
+
+    # --- Module 4-1: 首领情报三阶段自动采录（--dump-guide） ---
+    def dump_boss_guide(
+        self,
+        *,
+        in_battle: bool = True,
+        scroll_pages: int = 1,
+        phases: Sequence[str] = ("P1", "P2", "P3"),
+        diff: str = "",
+        scenario: str = "generic_advent",
+        out_report: str = "",
+        phase_tab_coords: dict[str, tuple[int, int]] | None = None,
+    ) -> dict[str, Any]:
+        """点击首领攻略 ?(1004,40) 或备战入口，依次切换读取 P1/P2/P3 页签并输出 JSON+Markdown 机制档案。"""
+        norm_phases = [normalize_phase_label(p) for p in phases]
+        tab_coords = dict(ADVENT_GUIDE_PHASE_TABS)
+        if phase_tab_coords:
+            for k, xy in phase_tab_coords.items():
+                tab_coords[normalize_phase_label(k)] = (int(xy[0]), int(xy[1]))
+        trigger_xy = (
+            ADVENT_BATTLE_COORDS["battle_help_icon"]
+            if in_battle
+            else ADVENT_PREP_COORDS["boss_guide"]
+        )
+
+        if self.dry_run:
+            dry_payload = {
+                "schema_version": ADVENT_SCHEMA_VERSION,
+                "mode": "dry_run",
+                "ok": True,
+                "scenario": scenario,
+                "diff": diff or "unknown",
+                "in_battle": bool(in_battle),
+                "trigger_xy": list(trigger_xy),
+                "phase_tabs": {p: list(tab_coords[p]) for p in norm_phases},
+                "scroll_pages": int(scroll_pages),
+                "phases": [
+                    {"phase": p, "title": f"{p}（dry-run 待采录）", "tags": [], "mechanics": [], "lines": []}
+                    for p in norm_phases
+                ],
+                "actions_executed": 0,
+            }
+            md = render_boss_guide_markdown(dry_payload)
+            dry_payload["markdown"] = md
+            dry_payload["report_files"] = write_report_pair(out_report, dry_payload, md)
+            return dry_payload
+
+        drv = self._require_live("dump_boss_guide")
+        env_info = drv.verify_env()
+        self._safe_tap(trigger_xy, wait_s=1.2, label="dump_guide_open_help" if in_battle else "dump_guide_open_prep")
+
+        captured_phases: list[dict[str, Any]] = []
+        for idx_p, ph in enumerate(norm_phases):
+            _, tab_boxes, tab_texts = self._scan_screen()
+            refill = self._abort_if_stamina_popup(tab_texts, tab_boxes, f"dump_guide_{ph}")
+            if refill["detected"]:
+                return {
+                    "schema_version": ADVENT_SCHEMA_VERSION,
+                    "mode": "execute",
+                    "ok": False,
+                    "status": "STAMINA_EXHAUSTED_ABORT",
+                    "phases": captured_phases,
+                    "actions_executed": len(self.action_log),
+                }
+            hit_tab = find_box(tab_boxes, ADVENT_GUIDE_PHASE_KEYWORDS[ph])
+            tab_xy = (int(hit_tab["cx"]), int(hit_tab["cy"])) if hit_tab is not None else tab_coords[ph]
+            if idx_p > 0 or hit_tab is not None:
+                self._safe_tap(tab_xy, wait_s=0.7, label=f"dump_guide_tab_{ph}")
+
+            raw_pages: list[str] = []
+            for s_idx in range(max(1, int(scroll_pages) + 1)):
+                _, _, page_txt = self._scan_screen()
+                raw_pages.append(page_txt)
+                if s_idx < int(scroll_pages):
+                    self._safe_swipe(
+                        ADVENT_PREP_COORDS["guide_scroll_start"],
+                        ADVENT_PREP_COORDS["guide_scroll_end"],
+                        duration_ms=320,
+                        wait_s=0.6,
+                        label=f"dump_guide_scroll_{ph}_{s_idx + 1}",
+                    )
+            captured_phases.append(parse_boss_guide_phase(ph, raw_pages))
+
+        _, close_boxes, _ = self._scan_screen()
+        close_btn = find_box(close_boxes, ("点击关闭", "关闭"))
+        if close_btn is not None:
+            self._safe_tap((int(close_btn["cx"]), int(close_btn["cy"])), wait_s=0.7, label="dump_guide_close")
+        else:
+            self._safe_back(wait_s=0.7, label="dump_guide_close_back")
+
+        payload = {
+            "schema_version": ADVENT_SCHEMA_VERSION,
+            "mode": "execute",
+            "ok": True,
+            "scenario": scenario,
+            "diff": diff or "unknown",
+            "in_battle": bool(in_battle),
+            "trigger_xy": list(trigger_xy),
+            "env": env_info,
+            "phases": captured_phases,
+            "actions_executed": len(self.action_log),
+            "action_log": list(self.action_log),
+        }
+        md = render_boss_guide_markdown(payload)
+        payload["markdown"] = md
+        payload["report_files"] = write_report_pair(out_report, payload, md)
+        return payload
+
+    # --- Module 4-2: 零损耗试阵矩阵运行器（--trial-matrix） ---
+    def run_trial_matrix(
+        self,
+        matrix_cfg: dict[str, Any],
+        *,
+        max_failures: int | None = None,
+        poll_interval_s: float = 3.5,
+        out_report: str = "",
+    ) -> dict[str, Any]:
+        """按声明式候选阵容矩阵自动换队试打、记录指标、零损耗撤退、连败熔断并输出对比表。"""
+        validated = validate_trial_matrix(matrix_cfg, max_failures_override=max_failures)
+
+        if self.dry_run:
+            dry_trials = [
+                {
+                    "rank": idx,
+                    "candidate_id": c["id"],
+                    "name": c["name"],
+                    "target_phase": validated["target_phase"],
+                    "reached_phase": "",
+                    "phase_depth": 0,
+                    "min_boss_hp_pct": None,
+                    "survival_s": 0,
+                    "cleared": False,
+                    "wipe_reason": "unknown",
+                    "outcome": "DRY_RUN_PLANNED",
+                }
+                for idx, c in enumerate(validated["candidates"], start=1)
+            ]
+            dry_report = {
+                "schema_version": ADVENT_SCHEMA_VERSION,
+                "mode": "dry_run",
+                "ok": True,
+                "scenario": validated["scenario"],
+                "diff": validated["diff"],
+                "diff_zh": validated["diff_zh"],
+                "target_phase": validated["target_phase"],
+                "per_trial_timeout_s": validated["per_trial_timeout_s"],
+                "max_consecutive_failures": validated["max_consecutive_failures"],
+                "consecutive_failures": 0,
+                "circuit_breaker_triggered": False,
+                "zero_gear_swap_asserted": True,
+                "zero_stamina_loss_guard": True,
+                "stamina_guard": "HARD_BLOCKED_NO_LEIF_OR_SKYSTONE",
+                "candidates": validated["candidates"],
+                "trials": dry_trials,
+                "ranked_trials": dry_trials,
+                "skipped_candidates": [],
+                "actions_executed": 0,
+            }
+            md = render_trial_matrix_markdown(dry_report)
+            dry_report["markdown"] = md
+            dry_report["report_files"] = write_report_pair(out_report, dry_report, md)
+            return dry_report
+
+        drv = self._require_live("run_trial_matrix")
+        env_info = drv.verify_env()
+        trials: list[dict[str, Any]] = []
+        skipped_candidates: list[str] = []
+        consecutive_failures = 0
+        circuit_breaker_triggered = False
+        stamina_aborted = False
+        max_fail_limit = int(validated["max_consecutive_failures"])
+        target_phase = validated["target_phase"]
+        stop_phase = target_phase if validated["retreat_on_target_phase_clear"] else ""
+
+        for idx_c, cand in enumerate(validated["candidates"]):
+            if consecutive_failures >= max_fail_limit:
+                circuit_breaker_triggered = True
+                skipped_candidates = [c["id"] for c in validated["candidates"][idx_c:]]
+                self._emit(
+                    f"[CIRCUIT_BREAKER] 连续失败达到 {consecutive_failures}/{max_fail_limit}，熔断跳过 {skipped_candidates}"
+                )
+                break
+
+            cand_plan = cand["plan"]
+            self.open_team_manage()
+            placed_ok = True
+            failed_slots: list[dict[str, Any]] = []
+            for slot in cand_plan["slots"]:
+                s_res = self.place_hero_spec(slot)
+                if not s_res.get("ok"):
+                    placed_ok = False
+                    failed_slots.append(s_res)
+            team_cps = self.read_team_cps()
+            self._safe_tap(ADVENT_NAV_COORDS["back_top_left"], wait_s=1.0, label=f"trial_exit_manage_{cand['id']}")
+
+            if not placed_ok:
+                consecutive_failures += 1
+                trials.append({
+                    "candidate_id": cand["id"],
+                    "name": cand["name"],
+                    "diff": validated["diff"],
+                    "target_phase": target_phase,
+                    "reached_phase": "",
+                    "phase_depth": 0,
+                    "min_boss_hp_pct": None,
+                    "survival_s": 0,
+                    "cleared": False,
+                    "outcome": "TEAM_SETUP_FAILED",
+                    "wipe_reason": "unknown",
+                    "retreated_zero_loss": True,
+                    "team_cps": team_cps,
+                    "failed_slots": failed_slots,
+                })
+                continue
+
+            battle_res = self.monitor_battle(
+                validated["diff"],
+                max_seconds=validated["per_trial_timeout_s"],
+                poll_interval_s=poll_interval_s,
+                phase_roster=cand_plan["phase_roster"],
+                auto_settle="leave",
+                start_from_prep=True,
+                stop_after_phase=stop_phase,
+            )
+            outcome = str(battle_res.get("outcome") or "UNKNOWN")
+            retreated_zero_loss = False
+            if outcome == "STAMINA_EXHAUSTED_ABORT":
+                stamina_aborted = True
+                trials.append({
+                    "candidate_id": cand["id"],
+                    "name": cand["name"],
+                    "diff": validated["diff"],
+                    "target_phase": target_phase,
+                    "reached_phase": str(battle_res.get("last_phase") or ""),
+                    "phase_depth": phase_to_depth(str(battle_res.get("last_phase") or "")),
+                    "min_boss_hp_pct": battle_res.get("min_boss_hp_pct"),
+                    "survival_s": int(battle_res.get("elapsed_s") or 0),
+                    "cleared": False,
+                    "outcome": outcome,
+                    "wipe_reason": "unknown",
+                    "retreated_zero_loss": True,
+                    "team_cps": team_cps,
+                })
+                skipped_candidates = [c["id"] for c in validated["candidates"][idx_c + 1:]]
+                break
+
+            if outcome == "TIMEOUT":
+                ret_res = self.safe_retreat()
+                retreated_zero_loss = bool(ret_res.get("ok"))
+            elif outcome in ("DEFEAT", "TARGET_PHASE_CLEARED"):
+                retreated_zero_loss = True
+
+            reached_phase = str(battle_res.get("last_phase") or "")
+            cleared = outcome in ("VICTORY", "TARGET_PHASE_CLEARED")
+            wipe_reason = classify_wipe_reason(
+                outcome,
+                reached_phase=reached_phase,
+                target_phase=target_phase,
+                min_boss_hp_pct=battle_res.get("min_boss_hp_pct"),
+                elapsed_s=int(battle_res.get("elapsed_s") or 0),
+                battle_logs=battle_res.get("battle_logs") or (),
+            )
+
+            if cleared:
+                consecutive_failures = 0
+            else:
+                consecutive_failures += 1
+
+            trials.append({
+                "candidate_id": cand["id"],
+                "name": cand["name"],
+                "diff": validated["diff"],
+                "target_phase": target_phase,
+                "reached_phase": reached_phase,
+                "phase_depth": phase_to_depth(reached_phase),
+                "min_boss_hp_pct": battle_res.get("min_boss_hp_pct"),
+                "survival_s": int(battle_res.get("elapsed_s") or 0),
+                "cleared": cleared,
+                "outcome": outcome,
+                "wipe_reason": wipe_reason,
+                "retreated_zero_loss": retreated_zero_loss,
+                "phase_events": battle_res.get("phase_events") or [],
+                "team_cps": team_cps,
+            })
+
+        ranked = rank_trial_results(trials)
+        any_cleared = any(t.get("cleared") for t in trials)
+        report = {
+            "schema_version": ADVENT_SCHEMA_VERSION,
+            "mode": "execute",
+            "ok": (not stamina_aborted) and (any_cleared or not circuit_breaker_triggered),
+            "scenario": validated["scenario"],
+            "diff": validated["diff"],
+            "diff_zh": validated["diff_zh"],
+            "target_phase": target_phase,
+            "per_trial_timeout_s": validated["per_trial_timeout_s"],
+            "max_consecutive_failures": max_fail_limit,
+            "consecutive_failures": consecutive_failures,
+            "circuit_breaker_triggered": circuit_breaker_triggered,
+            "stamina_aborted": stamina_aborted,
+            "zero_gear_swap_asserted": True,
+            "zero_stamina_loss_guard": True,
+            "stamina_guard": "HARD_BLOCKED_NO_LEIF_OR_SKYSTONE",
+            "env": env_info,
+            "trials": trials,
+            "ranked_trials": ranked,
+            "skipped_candidates": skipped_candidates,
+            "actions_executed": len(self.action_log),
+            "action_log": list(self.action_log),
+        }
+        md = render_trial_matrix_markdown(report)
+        report["markdown"] = md
+        report["report_files"] = write_report_pair(out_report, report, md)
+        return report
 
     # --- Layer B: 编排执行入口 ---
     def execute_plan(
@@ -1911,9 +2768,89 @@ def _write_audit(path: str, payload: dict[str, Any]) -> None:
         json.dump(payload, fh, ensure_ascii=False, indent=2)
 
 
+def dump_boss_guide(
+    driver: AdventDriverProtocol | None = None,
+    *,
+    dry_run: bool = True,
+    in_battle: bool = True,
+    scroll_pages: int = 1,
+    phases: Sequence[str] = ("P1", "P2", "P3"),
+    diff: str = "",
+    scenario: str = "generic_advent",
+    out_report: str = "",
+) -> dict[str, Any]:
+    """模块级快捷入口：自动采录降临首领 P1/P2/P3 机制情报并输出 JSON + Markdown。"""
+    runner = AdventRunner(driver, dry_run=dry_run)
+    return runner.dump_boss_guide(
+        in_battle=in_battle,
+        scroll_pages=scroll_pages,
+        phases=phases,
+        diff=diff,
+        scenario=scenario,
+        out_report=out_report,
+    )
+
+
+def run_trial_matrix(
+    matrix_cfg: dict[str, Any],
+    *,
+    driver: AdventDriverProtocol | None = None,
+    dry_run: bool = True,
+    max_failures: int | None = None,
+    poll_interval_s: float = 3.5,
+    out_report: str = "",
+) -> dict[str, Any]:
+    """模块级快捷入口：执行降临零损耗试阵矩阵与连败熔断对比分析。"""
+    runner = AdventRunner(driver, dry_run=dry_run)
+    return runner.run_trial_matrix(
+        matrix_cfg,
+        max_failures=max_failures,
+        poll_interval_s=poll_interval_s,
+        out_report=out_report,
+    )
+
+
+def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
+    """向 e7_cli.py 注册完整 `advent` 子命令（含 --dump-guide / --trial-matrix / --max-failures / --out-report）。"""
+    padv = subparsers.add_parser(
+        "advent",
+        help="降临本 3队×4选3 编队/导航/宠物托管/战斗监控/首领情报采录与零损耗试阵矩阵（默认 --dry-run）",
+    )
+    padv.add_argument("--plan", default="", help="声明式降临策略 JSON 文件路径（含难度与 3队×3人阵容）")
+    padv.add_argument("--diff", choices=["hard", "hell", "epic_hell"], default="", help="目标难度（hard/hell/epic_hell）")
+    padv.add_argument("--team1", default="", help="快捷覆盖 1 队阵容（如 'front:英雄A:ice:knight,back:英雄B'）")
+    padv.add_argument("--team2", default="", help="快捷覆盖 2 队阵容")
+    padv.add_argument("--team3", default="", help="快捷覆盖 3 队阵容")
+    padv.add_argument("--navigate", action="store_true", help="从大厅清弹窗并导航至战斗->赛季->降临")
+    padv.add_argument("--pet", action="store_true", help="配置宠物同行（88,639 -> 482,616）")
+    padv.add_argument("--delegated", action="store_true", help="配置宠物同行后打开托管战斗（224,679）")
+    padv.add_argument("--team-setup", action="store_true", help="执行 3队×4选3 编队与战力 OCR 增量核验")
+    padv.add_argument("--boss-guide", action="store_true", help="读取攻掠首领机制说明")
+    padv.add_argument("--dump-guide", action="store_true", help="自动切换采录首领 P1/P2/P3 机制并输出 JSON+Markdown 档案")
+    padv.add_argument("--trial-matrix", default="", help="零损耗试阵矩阵 JSON 配置文件路径")
+    padv.add_argument("--max-failures", type=int, default=None, help="试阵矩阵最大连败熔断次数（覆盖矩阵 JSON）")
+    padv.add_argument("--out-report", default="", help="首领情报或试阵矩阵报告输出路径（自动同步生成 .json 与 .md）")
+    padv.add_argument("--battle", action="store_true", help="启动战斗并监控至 CLEAR/FAILED（严禁自动买体力）")
+    padv.add_argument("--settle", choices=["leave", "next_diff", "none"], default="leave", help="战后结算动作")
+    padv.add_argument("--max-seconds", type=int, default=720, help="单场战斗监控超时秒数（默认 720）")
+    padv.add_argument("--retreat", action="store_true", help="战斗中零损耗安全撤退（暂停->放弃战斗->结束）")
+    for flag in ("--adb", "--serial", "--nemu-folder", "--nemu-instance-id", "--out-dir", "--audit-log"):
+        padv.add_argument(flag, default="")
+    padv.add_argument("--dry-run", action="store_true")
+    padv.add_argument("--execute", action="store_true")
+    padv.add_argument("--json-out", action="store_true")
+    return padv
+
+
 def run_advent_cli(args: Any) -> int:
     """e7_cli.py advent 子命令入口（默认 --dry-run，显式 --execute 才实机操作）。"""
     plan_path = str(getattr(args, "plan", "") or "").strip()
+    trial_matrix_path = str(getattr(args, "trial_matrix", "") or "").strip()
+    dump_guide_flag = bool(getattr(args, "dump_guide", False))
+    max_failures_raw = getattr(args, "max_failures", None)
+    max_failures = int(max_failures_raw) if max_failures_raw is not None else None
+    out_report = str(getattr(args, "out_report", "") or "").strip()
+
     plan_cfg: dict[str, Any] = _load_plan_file(plan_path) if plan_path else {}
 
     diff_arg = str(getattr(args, "diff", "") or "").strip()
@@ -1964,6 +2901,43 @@ def run_advent_cli(args: Any) -> int:
         progress_cb=lambda msg: print(msg, flush=True),
     )
     try:
+        if trial_matrix_path:
+            matrix_cfg = _load_plan_file(trial_matrix_path)
+            if diff_arg:
+                matrix_cfg["diff"] = diff_arg
+            res = runner.run_trial_matrix(
+                matrix_cfg,
+                max_failures=max_failures,
+                out_report=out_report,
+            )
+            _write_audit(audit_log, res)
+            if getattr(args, "json_out", False):
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"[advent:trial-matrix] mode={res['mode']} ok={res['ok']} diff={res['diff']} "
+                    f"target={res['target_phase']} trials={len(res.get('trials') or [])} "
+                    f"breaker={res.get('circuit_breaker_triggered')}"
+                )
+            return 0 if res.get("ok") else 1
+
+        if dump_guide_flag:
+            res = runner.dump_boss_guide(
+                in_battle=not navigate,
+                diff=str(plan_cfg.get("diff") or ""),
+                scenario=str(plan_cfg.get("scenario") or "generic_advent"),
+                out_report=out_report,
+            )
+            _write_audit(audit_log, res)
+            if getattr(args, "json_out", False):
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"[advent:dump-guide] mode={res['mode']} ok={res['ok']} "
+                    f"phases={len(res.get('phases') or [])} actions={res.get('actions_executed', 0)}"
+                )
+            return 0 if res.get("ok") else 1
+
         res = runner.execute_plan(
             plan_cfg,
             navigate=navigate,
@@ -2009,3 +2983,30 @@ def run_advent_cli(args: Any) -> int:
     finally:
         if driver is not None:
             driver.close()
+
+
+run_cli = run_advent_cli
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="《第七史诗》降临本自动化与零损耗试阵 CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    register_subparser(sub)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv or (raw_argv[0] != "advent" and raw_argv[0] not in ("-h", "--help")):
+        raw_argv = ["advent", *raw_argv]
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+    return run_advent_cli(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
