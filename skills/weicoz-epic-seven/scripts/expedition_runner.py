@@ -292,6 +292,7 @@ EXP_PIXEL_ROIS: dict[str, Any] = {
     "row_lit_x": (1120, 1250),
     "row_lit_dy": (-45, 35),
     "map_green_roi": (1030, 645, 1240, 690),
+    "map_btn_roi": (1065, 648, 1215, 682),
     "battle_hp_green_roi": (280, 35, 750, 52),
     "recruit_empty_roi": (805, 395, 1025, 440),
     "recruit_tab_gold_rois": {
@@ -793,6 +794,7 @@ def verify_expedition_coordinate_invariants(
 
     for rkey in (
         "map_green_roi",
+        "map_btn_roi",
         "battle_hp_green_roi",
         "recruit_empty_roi",
         "settle_list_roi",
@@ -1597,13 +1599,17 @@ def classify_screen_pixels(
     if hp_green >= PIXEL_BATTLE_HP_GREEN_MIN_PX:
         state_hint = "BATTLE"
     elif (
+        map_green >= PIXEL_MAP_GREEN_MIN_PX
+        and frame_mean >= PIXEL_MAP_MIN_FRAME_MEAN
+        and slot_blue < PIXEL_PREP_SLOT_BLUE_MIN_PX
+    ):
+        state_hint = "MAP"
+    elif (
         leaf_green >= PIXEL_LEAF_GREEN_HINT_MIN_PX
-        and not (map_green >= PIXEL_MAP_GREEN_MIN_PX and frame_mean >= PIXEL_MAP_MIN_FRAME_MEAN)
+        and map_green < PIXEL_MAP_GREEN_MIN_PX
         and slot_blue < PIXEL_PREP_SLOT_BLUE_MIN_PX
     ):
         state_hint = "STAMINA_POPUP"
-    elif map_green >= PIXEL_MAP_GREEN_MIN_PX and frame_mean >= PIXEL_MAP_MIN_FRAME_MEAN:
-        state_hint = "MAP"
     elif slot_blue >= PIXEL_PREP_SLOT_BLUE_MIN_PX:
         state_hint = "PREP"
     elif active_tab is not None:
@@ -2630,37 +2636,48 @@ class ExpeditionRunner:
         ).strip()
         return ("远征队列表" in txt) or ("战斗结果" in txt)
 
+    def _verify_map_bottom_right_micro_ocr(self) -> bool:
+        """13ms 微裁核验右下角按钮 (1065,648,1215,682)：确认主地图「通缉/传单」，严拒「准备战斗/战斗开始/确认」。"""
+        if self.driver is None or self._last_frame is None:
+            return True
+        txt = str(
+            self.driver.ocr_line(tuple(EXP_PIXEL_ROIS["map_btn_roi"]), img=self._last_frame) or ""
+        ).strip()
+        if any(k in txt for k in ("准备战斗", "战斗开始", "确认")):
+            return False
+        if any(k in txt for k in ("通缉", "传单")):
+            return True
+        if not txt and not self._has_settle_list_micro_hint():
+            return True
+        return False
+
     def _is_on_map_page_fast(self) -> bool:
-        """优先凭 0.57ms 像素特征判定远征主地图（排除暗底结算页右下绿确认键碰撞与他页排他像素）。"""
+        """优先凭 0.57ms 像素 + 13ms 右下微裁判定远征主地图（兼容背景森林绿与暖色山丘，排他结算/房间/准备）。"""
         if self._last_frame is not None:
             px = classify_screen_pixels(self._last_frame, self.coords)
             self._last_pixel_info = px
             if (
-                px["active_tab"] is not None
-                or px["slot_blue"] >= PIXEL_PREP_SLOT_BLUE_MIN_PX
+                px["slot_blue"] >= PIXEL_PREP_SLOT_BLUE_MIN_PX
                 or px["hp_green"] >= PIXEL_BATTLE_HP_GREEN_MIN_PX
-                or px["leaf_green"] >= PIXEL_LEAF_GREEN_HINT_MIN_PX
             ):
                 return False
             if px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX:
                 if px["frame_mean"] < PIXEL_MAP_MIN_FRAME_MEAN:
                     return False
-                if self._has_settle_list_micro_hint():
-                    return False
+                if self.driver is not None:
+                    return self._verify_map_bottom_right_micro_ocr()
                 return True
+            if px["active_tab"] is not None or px["leaf_green"] >= PIXEL_LEAF_GREEN_HINT_MIN_PX:
+                return False
         return self._is_on_map_page()
 
     def _is_on_recruit_page_fast(self) -> bool:
-        """优先凭 0.57ms 顶栏页签暖金像素判定招募列表页（命中他页排他像素直接返回 False）。"""
+        """优先凭 0.57ms 顶栏页签暖金像素判定招募列表页（严格要求 map_green < 1000 且排除他页）。"""
         if self._last_frame is not None:
             px = classify_screen_pixels(self._last_frame, self.coords)
             self._last_pixel_info = px
-            is_bright_map = (
-                px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
-                and px["frame_mean"] >= PIXEL_MAP_MIN_FRAME_MEAN
-            )
             if (
-                is_bright_map
+                px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
                 or px["slot_blue"] >= PIXEL_PREP_SLOT_BLUE_MIN_PX
                 or px["hp_green"] >= PIXEL_BATTLE_HP_GREEN_MIN_PX
                 or px["leaf_green"] >= PIXEL_LEAF_GREEN_HINT_MIN_PX
@@ -3931,13 +3948,15 @@ class ExpeditionRunner:
             def _settle_advanced() -> bool:
                 px = self._last_pixel_info
                 if px.get("available"):
-                    is_bright_map = (
+                    if px["map_green"] < PIXEL_MAP_GREEN_MIN_PX and px["active_tab"] is not None:
+                        return True
+                    if (
                         px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
                         and px["frame_mean"] >= PIXEL_MAP_MIN_FRAME_MEAN
-                    )
-                    if px["active_tab"] is not None and not is_bright_map:
-                        return True
-                    if is_bright_map and px["active_tab"] is None and not self._has_settle_list_micro_hint():
+                        and px["slot_blue"] < PIXEL_PREP_SLOT_BLUE_MIN_PX
+                        and px["hp_green"] < PIXEL_BATTLE_HP_GREEN_MIN_PX
+                        and self._verify_map_bottom_right_micro_ocr()
+                    ):
                         return True
                 if self.driver is not None and self._last_frame is not None:
                     self._last_boxes = self.driver.ocr_boxes(self._last_frame)
@@ -3982,12 +4001,12 @@ class ExpeditionRunner:
                 if (
                     px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
                     and px["frame_mean"] >= PIXEL_MAP_MIN_FRAME_MEAN
-                    and px["active_tab"] is None
-                    and px["leaf_green"] < PIXEL_LEAF_GREEN_HINT_MIN_PX
-                    and not self._has_settle_list_micro_hint()
+                    and px["slot_blue"] < PIXEL_PREP_SLOT_BLUE_MIN_PX
+                    and px["hp_green"] < PIXEL_BATTLE_HP_GREEN_MIN_PX
+                    and self._verify_map_bottom_right_micro_ocr()
                 ):
                     return True
-                if px["active_tab"] is not None:
+                if px["map_green"] < PIXEL_MAP_GREEN_MIN_PX and px["active_tab"] is not None:
                     return False
             if self.driver is not None and self._last_frame is not None:
                 self._last_boxes = self.driver.ocr_boxes(self._last_frame)
@@ -4006,13 +4025,12 @@ class ExpeditionRunner:
         def _arrived_recruit() -> bool:
             px = self._last_pixel_info
             if px.get("available"):
-                is_bright_map = (
+                if px["map_green"] < PIXEL_MAP_GREEN_MIN_PX and px["active_tab"] is not None:
+                    return True
+                if (
                     px["map_green"] >= PIXEL_MAP_GREEN_MIN_PX
                     and px["frame_mean"] >= PIXEL_MAP_MIN_FRAME_MEAN
-                )
-                if px["active_tab"] is not None and not is_bright_map:
-                    return True
-                if is_bright_map:
+                ):
                     return False
             if self.driver is not None and self._last_frame is not None:
                 self._last_boxes = self.driver.ocr_boxes(self._last_frame)

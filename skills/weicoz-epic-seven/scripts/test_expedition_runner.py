@@ -2778,6 +2778,95 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
         self.assertTrue(runner._is_on_recruit_page_fast())
         self.assertEqual(runner._last_pixel_info["active_tab"], "public")
 
+    def test_real_map_with_forest_leaf_green_and_warm_hill_gold_recognized_and_exit_settle_ok(self) -> None:
+        # 还原实机 NOW_PX 主地图背景干扰：森林绿 leaf_green > 1000、暖色山丘 active_tab == 'private'、
+        # map_green > 5000、frame_mean >= 85，右下角 (1065,648,1215,682) 微裁「我的通缉传单」
+        f_real_map = self._make_pixel_frame(
+            bg=(88, 89, 89),
+            map_green=True,
+            leaf_green=True,
+            active_tab="private",
+        )
+        f_dark_settle = self._make_pixel_frame(bg=(48, 49, 51), map_green=True)
+
+        px_map = er.classify_screen_pixels(f_real_map)
+        self.assertGreater(px_map["map_green"], 5000)
+        self.assertGreater(px_map["leaf_green"], 1000)
+        self.assertEqual(px_map["active_tab"], "private")
+        self.assertGreaterEqual(px_map["frame_mean"], 85.0)
+        self.assertEqual(px_map["state_hint"], "MAP")
+
+        class RealMapAfterSettleDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.in_settle = True
+                self.ocr_box_calls = 0
+                self.map_btn_text = "我的通缉传单"
+
+            def snap(self) -> Any:
+                return f_dark_settle if self.in_settle else f_real_map
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                _ = wait_s
+                self.taps.append((xy, label))
+                if abs(xy[0] - 129) <= 20 and abs(xy[1] - 660) <= 20:
+                    self.in_settle = False
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                self.ocr_box_calls += 1
+                return []
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = img
+                if self.in_settle:
+                    if roi == tuple(er.EXP_PIXEL_ROIS["settle_list_roi"]):
+                        return "远征队列表"
+                    if roi == tuple(er.EXP_PIXEL_ROIS["map_btn_roi"]):
+                        return "确认"
+                    return ""
+                if roi == tuple(er.EXP_PIXEL_ROIS["map_btn_roi"]):
+                    return self.map_btn_text
+                return ""
+
+        drv = RealMapAfterSettleDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+
+        # 直接在真实带森林绿/暖山丘的主地图帧校验：主地图 True，招募抽屉 False
+        drv.in_settle = False
+        runner._last_frame = f_real_map
+        runner._last_boxes = []
+        self.assertTrue(runner._is_on_map_page_fast())
+        self.assertFalse(runner._is_on_recruit_page_fast())
+
+        # 右下角微裁命中「准备战斗/战斗开始/确认」一律拒判主地图
+        for non_map_txt in ("准备战斗", "战斗开始", "确认"):
+            drv.map_btn_text = non_map_txt
+            self.assertFalse(runner._is_on_map_page_fast())
+        drv.map_btn_text = "我的通缉传单"
+
+        # 从结算页点击 (129, 660) 回到带森林绿/暖山丘的真实主地图后，_exit_settlement() 立即正常返回（0 全屏 OCR）
+        drv.in_settle = True
+        runner._last_frame = f_dark_settle
+        runner._last_pixel_info = er.classify_screen_pixels(f_dark_settle)
+        runner._last_boxes = [
+            _box("Result", 640, 188),
+            _box("395,114", 640, 385),
+            _box("远征队列表", 129, 660),
+            _box("确认", 1168, 660),
+        ]
+        runner._exit_settlement()
+        self.assertEqual(drv.ocr_box_calls, 0)
+        self.assertEqual([pt for pt, _ in drv.taps], [(129, 660)])
+        self.assertTrue(runner._is_on_map_page_fast())
+        self.assertFalse(runner._is_on_recruit_page_fast())
+
 
 if __name__ == "__main__":
     unittest.main()
