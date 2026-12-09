@@ -42,11 +42,17 @@ VALID_TARGETS: tuple[str, ...] = ("lobby", "battle", "season", "expedition_map",
 
 _ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 _NETWORK_CODE_RE = re.compile(r"(?i)code\s*[:：]\s*(\d+)")
-# 货币价签正则（排除顶栏体力/资源比值如 "$50/360"、"$21/360" 等图标误识为 $ 的分数计数，防止误判为促销弹窗）
+# 货币价签正则：
+# - 仅对无 US/NT/HK 前缀的裸 [¥￥$€] + 纯整数排除裸体力分数（如 "$50/360"、"$1250/360"、"$50 / 360"、"￥50/360"、"€50/360"）；
+# - 对周期/限购价签（"$4.99/30天"、"￥30/30天"、"30元/30天"、"US$4.99/30天"、"NT$150/30日"、"USD 4.99/30 days"、"CNY 30/30天"、"￥68/1次"、"68元特权"）必须全量命中。
 _CURRENCY_PRICE_RE = re.compile(
-    r"(?i)(?:(?:us|nt|hk)?[¥￥$]\s*\d+(?:[.,]\d+)*(?!\d|[.,]\d|\s*/\s*\d)|"
-    r"\b(?:cny|usd|krw|jpy|twd|hkd)\s*[:：]?\s*\d+(?:[.,]\d+)*(?!\d|[.,]\d|\s*/\s*\d)|"
-    r"\d+(?:[.,]\d+)*\s*(?:元|cny|usd|krw)\b(?!\s*/\s*\d))"
+    r"(?i)(?:"
+    r"(?:us|nt|hk)[¥￥$€]\s*\d+(?:[.,]\d+)*|"
+    r"[¥￥$€]\s*\d+(?:,\d+)*\.\d+|"
+    r"[¥￥$€]\s*\d+(?:,\d+)*(?!\d|[.,]\d|\s*/\s*\d+(?!\d|\s*(?:天|日|月|周|年|次|个|days?|months?|weeks?)))|"
+    r"\b(?:cny|usd|krw|jpy|twd|hkd)\s*[:：]?\s*\d+(?:[.,]\d+)*|"
+    r"\d+(?:[.,]\d+)*\s*(?:元|(?:cny|usd|krw|jpy|twd|hkd)\b)"
+    r")"
 )
 
 # 强促销/购买弹窗关键词（无条件压过大厅与骑士团大厅锚点，强制拦截为消费弹窗）
@@ -178,7 +184,8 @@ SOFT_POPUP_KEYWORDS: tuple[str, ...] = (
 LOBBY_KEYWORDS: tuple[str, ...] = ("秘密商店", "圣域", "光辉里程碑", "战斗", "史诗通行券", "竞技场", "支线故事")
 BATTLE_MENU_KEYWORDS: tuple[str, ...] = ("赛季", "一般", "-般", "—般", "讨伐", "深渊", "精灵祭坛", "迷宫", "考验殿堂", "欧多马顿塔", "裂痕")
 SEASON_LOBBY_KEYWORDS: tuple[str, ...] = ("暗影商会", "暗影情报商人委托", "持有的暗影硬币", "星座考验", "远征队", "降临")
-EXPEDITION_MAP_KEYWORDS: tuple[str, ...] = ("我的通缉传单", "远征队期限", "我的传单扫荡", "同伴传单扫荡", "首领攻略")
+EXPEDITION_MAP_KEYWORDS: tuple[str, ...] = ("我的通缉传单", "远征队期限", "我的传单扫荡", "同伴传单扫荡")
+EXPEDITION_GUIDE_CO_KEYWORDS: tuple[str, ...] = ("远征队", "通缉传单", "传单扫荡")
 EXPEDITION_RECRUIT_KEYWORDS: tuple[str, ...] = ("非公开招募", "公开招募")
 EXPEDITION_SETTLE_KEYWORDS: tuple[str, ...] = ("远征队列表", "战斗结果")
 GUILD_WAR_KEYWORDS: tuple[str, ...] = ("要塞", "战争准备", "敌方骑士团")
@@ -619,14 +626,21 @@ def classify_recovery_screen(
         return base
 
     # 预先评估大厅/骑士团大厅及各真实主导航页锚点与弹窗/消费信号（强促销与强弹窗判定严格高于 TITLE_SCREEN）
+    # 注意：「秘密商店」不得作为大厅单关键词锚点，避免在秘密商店内页（秘密商店+天空石+立即更新）误判为 LOBBY 绕过防误点拦截
     lobby_hits = [kw for kw in LOBBY_KEYWORDS if kw in joined]
-    is_lobby_anchored = len(lobby_hits) >= 2 or any(kw in joined for kw in ("圣域", "光辉里程碑", "秘密商店"))
+    is_lobby_anchored = len(lobby_hits) >= 2 or any(kw in joined for kw in ("圣域", "光辉里程碑"))
     guild_lobby_hits = [kw for kw in GUILD_LOBBY_KEYWORDS if kw in joined]
     is_guild_anchored = bool(guild_lobby_hits)
 
     recruit_hits = [kw for kw in EXPEDITION_RECRUIT_KEYWORDS if kw in joined]
     settle_hits = [kw for kw in EXPEDITION_SETTLE_KEYWORDS if kw in joined]
     exp_map_hits = [kw for kw in EXPEDITION_MAP_KEYWORDS if kw in joined]
+    if (
+        not exp_map_hits
+        and "首领攻略" in joined
+        and any(kw in joined for kw in EXPEDITION_GUIDE_CO_KEYWORDS)
+    ):
+        exp_map_hits = ["首领攻略", *[kw for kw in EXPEDITION_GUIDE_CO_KEYWORDS if kw in joined]]
     season_hits = [kw for kw in SEASON_LOBBY_KEYWORDS if kw in joined]
     is_season_anchored = (
         any(kw in joined for kw in ("暗影商会", "暗影情报商人委托", "持有的暗影硬币"))
@@ -795,7 +809,7 @@ def classify_recovery_screen(
         return base
 
     # 13. LOBBY（大厅）
-    if is_lobby_anchored or ("秘密商店" in joined):
+    if is_lobby_anchored:
         base.update(
             {
                 "state": "LOBBY",

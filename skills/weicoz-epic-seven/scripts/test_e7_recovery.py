@@ -1134,6 +1134,90 @@ class TestE7Recovery(unittest.TestCase):
         self.assertEqual([e for e in res_strong["action_log"] if e["action"] == "wait_transition"], [])
         self.assertEqual(drv_strong.backs, ["popup_keyevent_back"])
 
+    def test_redteam_p1_periodic_price_tags_blocked_while_stamina_ratios_exempted(self) -> None:
+        """红队 P1-1 回归：周期/限购价签全量拦截（含 check_tap_safety），顶栏体力分数噪声全量豁免。"""
+        periodic_prices = [
+            "$4.99/30天",
+            "￥30/30天",
+            "30元/30天",
+            "US$4.99/30天",
+            "NT$150/30日",
+            "USD 4.99/30 days",
+            "CNY 30/30天",
+            "￥68/1次",
+            "68元特权",
+        ]
+        exp_anchors = [_box("我的通缉传单", 1115, 665), _box("远征队期限", 1000, 80)]
+        for tag in periodic_prices:
+            self.assertIn("CURRENCY_PRICE", rec.find_strong_commerce_keywords(tag), f"strong miss: {tag!r}")
+            self.assertIn("CURRENCY_PRICE", rec.find_forbidden_keywords(tag), f"forbidden miss: {tag!r}")
+            cls = rec.classify_recovery_screen(exp_anchors + [_box(tag, 640, 480)])
+            self.assertEqual(cls["state"], "LOGIN_POPUP", f"tag={tag!r} got={cls['state']}")
+            self.assertTrue(cls["forbidden_popup"], f"tag={tag!r} forbidden_popup=False")
+            self.assertTrue(cls["strong_popup"], f"tag={tag!r} strong_popup=False")
+            ok_tap, hits = rec.check_tap_safety([_box(tag, 640, 480)], (640, 480), label="btn", current_state="LOGIN_POPUP")
+            self.assertFalse(ok_tap, f"check_tap_safety must block {tag!r}")
+            self.assertIn("CURRENCY_PRICE", hits, f"check_tap_safety hits missing CURRENCY_PRICE for {tag!r}")
+
+        stamina_noises = [
+            "$50/360",
+            "$78/360",
+            "$120/360",
+            "$50 / 360",
+            "￥50/360",
+            "€50/360",
+            "$360/360",
+            "$1250/360",
+        ]
+        for noise in stamina_noises:
+            self.assertEqual(rec.find_strong_commerce_keywords(f"战斗 | {noise} | 21,612"), [], f"false positive: {noise!r}")
+            cls = rec.classify_recovery_screen(exp_anchors + [_box(noise, 520, 34)])
+            self.assertEqual(cls["state"], "EXPEDITION_MAP", f"noise={noise!r} got={cls['state']}")
+            self.assertFalse(cls["forbidden_popup"], f"noise={noise!r} forbidden_popup=True")
+
+    def test_redteam_p1_secret_shop_interior_blocked_and_exited_via_back(self) -> None:
+        """红队 P1-2 回归：秘密商店内页（秘密商店+天空石+立即更新，无购买词）必须判 LOGIN_POPUP(forbidden_popup=True) 并按 BACK 退出。"""
+        secret_shop_interior = [
+            _box("秘密商店", 180, 40),
+            _box("天空石", 850, 620),
+            _box("立即更新", 220, 620),
+        ]
+        cls = rec.classify_recovery_screen(secret_shop_interior)
+        self.assertEqual(cls["state"], "LOGIN_POPUP")
+        self.assertTrue(cls["forbidden_popup"])
+        self.assertIsNone(cls["close_xy"])
+
+        real_lobby = [
+            _box("秘密商店", 55, 220),
+            _box("圣域", 380, 120),
+            _box("光辉里程碑", 55, 160),
+            _box("战斗", 1212, 326),
+        ]
+        drv = FakeRecoveryDriver([secret_shop_interior, real_lobby])
+        res = self._make_runner(drv).recover(target="lobby")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["final_state"], "LOBBY")
+        self.assertEqual(drv.taps, [])
+        self.assertEqual(drv.backs, ["popup_keyevent_back"])
+
+    def test_redteam_p2_boss_guide_requires_expedition_co_keyword(self) -> None:
+        """红队 P2-1 回归：降临首领攻略页仅含「首领攻略」不得误判为 EXPEDITION_MAP，与远征专属词共现才判 EXPEDITION_MAP。"""
+        advent_boss_guide = [
+            _box("降临", 120, 40),
+            _box("首领攻略", 640, 80),
+            _box("1阶段", 300, 200),
+            _box("免疫信息", 900, 400),
+        ]
+        cls_advent = rec.classify_recovery_screen(advent_boss_guide)
+        self.assertNotEqual(cls_advent["state"], "EXPEDITION_MAP")
+
+        expedition_boss_guide = [
+            _box("远征队", 180, 40),
+            _box("首领攻略", 1115, 595),
+        ]
+        cls_exp = rec.classify_recovery_screen(expedition_boss_guide)
+        self.assertEqual(cls_exp["state"], "EXPEDITION_MAP")
+
 
 if __name__ == "__main__":
     unittest.main()

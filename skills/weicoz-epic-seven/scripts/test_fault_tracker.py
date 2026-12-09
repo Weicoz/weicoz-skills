@@ -601,6 +601,97 @@ class TestFaultTracker(unittest.TestCase):
         self.assertIn(rec["fault_id"], txt_out)
         self.assertIn("秘密\u2027狡免窟", txt_out)
 
+    def test_redteam_p2_stdio_reconfigure_and_lying_stream_atomic_fallbacks(self) -> None:
+        """红队 P2-2 回归：reconfigure 抛 TypeError/NotImplementedError 不崩、虚报 utf-8 流不二次抛错、JSON 永不拼接双 JSON。"""
+        # 1) configure_utf8_stdio 捕获 TypeError 与 NotImplementedError
+        class BadReconfigStream:
+            def __init__(self, exc: Exception) -> None:
+                self._exc = exc
+
+            def reconfigure(self, **_kwargs) -> None:
+                raise self._exc
+
+        with (
+            mock.patch.object(sys, "stdout", BadReconfigStream(TypeError("bad kwargs"))),
+            mock.patch.object(sys, "stderr", BadReconfigStream(NotImplementedError("unsupported"))),
+        ):
+            ft.configure_utf8_stdio()
+
+        # 2) 虚报 encoding="utf-8" 却拒绝非 ASCII 的流：safe_print_text 强制 ASCII 降级不二次抛错
+        class LyingUtf8Stream:
+            encoding = "utf-8"
+
+            def __init__(self) -> None:
+                self.chunks: list[str] = []
+
+            def write(self, s: str) -> int:
+                s.encode("ascii")
+                self.chunks.append(s)
+                return len(s)
+
+            def flush(self) -> None:
+                pass
+
+        lying_txt = LyingUtf8Stream()
+        ft.safe_print_text("超时 秘密\u2027狡免窟 ★", stream=lying_txt)
+        rendered_txt = "".join(lying_txt.chunks)
+        self.assertTrue(rendered_txt.isascii())
+        self.assertIn("?", rendered_txt)
+
+        # 3) 可 seek 的虚报 utf-8 流在半截写入后抛 UnicodeEncodeError：safe_print_json 必须回滚且仅输出单份合法 JSON
+        class PartialLyingSeekableStream:
+            encoding = "utf-8"
+
+            def __init__(self) -> None:
+                self._buf = io.StringIO()
+
+            def tell(self) -> int:
+                return self._buf.tell()
+
+            def seek(self, pos: int) -> int:
+                return self._buf.seek(pos)
+
+            def truncate(self, pos: int | None = None) -> int:
+                return self._buf.truncate(pos)
+
+            def flush(self) -> None:
+                self._buf.flush()
+
+            def write(self, s: str) -> int:
+                for ch in s:
+                    if ord(ch) > 127:
+                        raise UnicodeEncodeError("ascii", s, s.index(ch), s.index(ch) + 1, "lying utf8")
+                    self._buf.write(ch)
+                return len(s)
+
+            def getvalue(self) -> str:
+                return self._buf.getvalue()
+
+        partial_stream = PartialLyingSeekableStream()
+        payload = {"ok": True, "ocr": "秘密\u2027狡免窟 ★", "pad": "X" * 200}
+        ft.safe_print_json(payload, stream=partial_stream)
+        raw_out = partial_stream.getvalue()
+        parsed = json.loads(raw_out)
+        self.assertEqual(parsed, payload)
+
+        # 4) 无 encoding 属性的非 StringIO 未知流：safe_print_json 首次即用 ensure_ascii=True，单次写入无二次重试
+        class UnknownNoEncodingStream:
+            def __init__(self) -> None:
+                self.writes: list[str] = []
+
+            def write(self, s: str) -> int:
+                s.encode("ascii")
+                self.writes.append(s)
+                return len(s)
+
+            def flush(self) -> None:
+                pass
+
+        unknown_stream = UnknownNoEncodingStream()
+        ft.safe_print_json(payload, stream=unknown_stream)
+        self.assertEqual(len(unknown_stream.writes), 1)
+        self.assertEqual(json.loads(unknown_stream.writes[0]), payload)
+
 
 if __name__ == "__main__":
     unittest.main()

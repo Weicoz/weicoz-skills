@@ -18,6 +18,7 @@ import argparse
 import contextlib
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 import re
@@ -747,14 +748,27 @@ def configure_utf8_stdio() -> None:
         if stream is not None and hasattr(stream, "reconfigure"):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")
-            except (AttributeError, ValueError, OSError):
+            except (AttributeError, ValueError, OSError, TypeError, NotImplementedError):
                 pass
 
 
-def _can_encode_for_stream(text: str, target: Any) -> bool:
+def _resolve_stream_encoding(target: Any) -> str | None:
     enc = getattr(target, "encoding", None)
+    if enc:
+        return str(enc)
+    for attr in ("stream", "_stream"):
+        inner = getattr(target, attr, None)
+        if inner is not None:
+            inner_enc = getattr(inner, "encoding", None)
+            if inner_enc:
+                return str(inner_enc)
+    return None
+
+
+def _can_encode_for_stream(text: str, target: Any) -> bool:
+    enc = _resolve_stream_encoding(target)
     if not enc:
-        return True
+        return isinstance(target, io.StringIO)
     try:
         text.encode(enc)
         return True
@@ -763,11 +777,11 @@ def _can_encode_for_stream(text: str, target: Any) -> bool:
 
 
 def safe_print_text(text: Any, *, stream: Any = None, flush: bool = False) -> None:
-    """向任意编码流安全输出文本：先内存预检编码，避免窄编码器（GBK/cp936）中途报错或半截输出。"""
+    """向任意编码流安全输出文本：先内存预检编码，避免窄编码器（GBK/cp936）或虚报编码流二次抛错。"""
     target = sys.stdout if stream is None else stream
     s = str(text)
     if not _can_encode_for_stream(s, target):
-        enc = getattr(target, "encoding", None) or "utf-8"
+        enc = _resolve_stream_encoding(target) or "ascii"
         try:
             s = s.encode(enc, errors="replace").decode(enc, errors="replace")
         except LookupError:
@@ -775,21 +789,45 @@ def safe_print_text(text: Any, *, stream: Any = None, flush: bool = False) -> No
     try:
         print(s, file=target, flush=flush)
     except UnicodeEncodeError:
-        enc = getattr(target, "encoding", None) or "ascii"
-        safe_s = s.encode(enc, errors="replace").decode(enc, errors="replace")
+        safe_s = s.encode("ascii", errors="replace").decode("ascii")
         print(safe_s, file=target, flush=flush)
 
 
 def safe_print_json(payload: Any, *, stream: Any = None, indent: int = 2, flush: bool = False) -> None:
-    """向任意编码流安全输出合法 JSON：优先 ensure_ascii=False，不可编码时原子降级 ensure_ascii=True（无损可解析）。"""
+    """向任意编码流原子输出单份合法 JSON：优先 ensure_ascii=False，不可编码时降级 ensure_ascii=True 且绝不拼接双 JSON。"""
     target = sys.stdout if stream is None else stream
     rendered = json.dumps(payload, ensure_ascii=False, indent=indent)
+    used_ascii = False
     if not _can_encode_for_stream(rendered, target):
         rendered = json.dumps(payload, ensure_ascii=True, indent=indent)
+        used_ascii = True
+
+    start_pos: int | None = None
     try:
-        print(rendered, file=target, flush=flush)
+        if hasattr(target, "flush"):
+            target.flush()
+        if hasattr(target, "tell") and hasattr(target, "seek") and hasattr(target, "truncate"):
+            start_pos = target.tell()
+    except (AttributeError, OSError, TypeError, ValueError, io.UnsupportedOperation):
+        start_pos = None
+
+    try:
+        target.write(rendered + "\n")
+        if flush and hasattr(target, "flush"):
+            target.flush()
     except UnicodeEncodeError:
-        print(json.dumps(payload, ensure_ascii=True, indent=indent), file=target, flush=flush)
+        if used_ascii:
+            raise
+        if start_pos is not None:
+            try:
+                target.seek(start_pos)
+                target.truncate(start_pos)
+            except (AttributeError, OSError, TypeError, ValueError, io.UnsupportedOperation):
+                pass
+        ascii_rendered = json.dumps(payload, ensure_ascii=True, indent=indent)
+        target.write(ascii_rendered + "\n")
+        if flush and hasattr(target, "flush"):
+            target.flush()
 
 
 def run_cli(args: Any) -> int:
