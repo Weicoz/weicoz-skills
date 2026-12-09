@@ -1231,6 +1231,206 @@ class TestExpeditionFlowRecoveryBattleAndAudit(unittest.TestCase):
         confirm_pts = [pt for pt, lbl in sim.taps if lbl == "room_sweep_confirm"]
         self.assertEqual(confirm_pts, [(748, 460)])
 
+    def test_slow_ocr_exceeding_timeout_still_runs_min_two_polls(self) -> None:
+        self.assertEqual(er.DEFAULT_TAP_WAIT_S, 0.9)
+        self.assertEqual(er.DEFAULT_TRANSITION_TIMEOUT_S, 12.0)
+        self.assertGreaterEqual(er.DEFAULT_BATTLE_LOAD_TIMEOUT_S, 15.0)
+
+        now = [0.0]
+        calls = [0]
+
+        class SlowOcrDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                calls[0] += 1
+                now[0] += 4.2  # 模拟单次全屏 CPU OCR 耗时 4.2s > timeout_s=3.5s
+                if calls[0] == 1:
+                    return [_box("我的通缉传单", 1115, 665)]  # 第 0 次抓到旧画面
+                return [_box("非公开招募", 712, 102), _box("重新整理", 1177, 156)]
+
+        drv = SlowOcrDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            transition_timeout_s=3.5,
+            transition_poll_s=0.08,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: now[0],
+        )
+        ok = runner._tap_and_wait_arrival(
+            (450, 225),
+            "map_open_moroi",
+            runner._is_on_recruit_page,
+            timeout_s=3.5,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(runner.lag_retries, 0)
+        self.assertEqual(len(drv.taps), 1)
+
+    def test_tap_and_wait_arrival_rechecks_pred_before_retry_no_double_tap(self) -> None:
+        calls = [0]
+
+        class DelayedOpenDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                calls[0] += 1
+                # max_polls=2 前 2 次仍是旧图；进入 retry1 前复检刷新时抽屉已完全打开
+                if calls[0] <= 2:
+                    return [_box("我的通缉传单", 1115, 665)]
+                return [_box("非公开招募", 712, 102), _box("重新整理", 1177, 156)]
+
+        drv = DelayedOpenDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        ok = runner._tap_and_wait_arrival(
+            (450, 225),
+            "map_open_moroi",
+            runner._is_on_recruit_page,
+            max_polls=2,
+            max_retries=2,
+        )
+        self.assertTrue(ok)
+        # 严禁发第 2 次点击把已打开的抽屉点关
+        self.assertEqual([lbl for _, lbl in drv.taps], ["map_open_moroi"])
+        self.assertEqual(runner.lag_retries, 0)
+
+    def test_scan_map_aggregates_multiline_last_boxes_with_zero_ocr_line(self) -> None:
+        ocr_line_calls = [0]
+
+        class GuardedMapDriver(FakeExpeditionSimulator):
+            def ocr_line(self, box: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = (box, img)
+                ocr_line_calls[0] += 1
+                return "乱码"
+
+        drv = GuardedMapDriver()
+        runner = er.ExpeditionRunner(drv, dry_run=False, sleep_fn=lambda _: None)
+        runner._last_frame = _blank_frame()
+        runner._last_boxes = [
+            _box("我的通缉传单", 1115, 665),
+            _box("痛苦的追随者", 485, 180),
+            _box("莫落伊", 485, 208),
+            _box("完成:1", 485, 265),
+            _box("绝望的", 980, 180),
+            _box("史托玛库斯", 980, 208),
+            _box("完成：0", 980, 265),
+            _box("破灭的互灵", 830, 495),
+            _box("完成：0", 830, 565),
+        ]
+        detected = runner.scan_expedition_map()
+        self.assertEqual(ocr_line_calls[0], 0)
+        self.assertEqual(set(detected.keys()), {"moroi", "symaqus", "gigantes"})
+        self.assertEqual(detected["moroi"]["slot"], "slot_tl")
+        self.assertFalse(detected["moroi"]["is_maxed"])
+        self.assertEqual(detected["moroi"]["count_info"]["poster_count"], 1)
+        self.assertEqual(detected["symaqus"]["slot"], "slot_tr")
+        self.assertFalse(detected["symaqus"]["is_maxed"])
+        self.assertEqual(detected["gigantes"]["slot"], "slot_bm")
+        self.assertFalse(detected["gigantes"]["is_maxed"])
+
+    def test_scan_recruit_rows_from_last_boxes_live_coords(self) -> None:
+        ocr_line_calls = [0]
+
+        class GuardedRecruitDriver(FakeExpeditionSimulator):
+            def ocr_line(self, box: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = (box, img)
+                ocr_line_calls[0] += 1
+                return ""
+
+        drv = GuardedRecruitDriver()
+        runner = er.ExpeditionRunner(drv, dry_run=False, sleep_fn=lambda _: None)
+        runner._last_frame = _blank_frame()
+        runner._last_boxes = [
+            _box("非公开招募", 712, 102),
+            _box("重新整理", 1177, 156),
+            # Row 0（真实实机金丝雀 OCR 坐标与文本）
+            _box("发现者", 696, 232),
+            _box("epic7#mhc6xe", 738, 254),
+            _box("阶段：3", 892, 223),
+            _box("剩余时间：9小时27分", 932, 246),
+            _box("i (1/8)", 1187, 230),
+            _box("入场", 1186, 258),
+            # Row 1（满房 8/8 -> 跳过）
+            _box("阶段：2", 892, 340),
+            _box("(8/8)", 1187, 345),
+            _box("入场", 1186, 373),
+            # Row 2（已参加 -> 跳过）
+            _box("阶段：1", 892, 455),
+            _box("(2/8)", 1187, 460),
+            _box("已参加", 1186, 488),
+        ]
+        rows = runner.scan_recruit_rows(page_index=0)
+        self.assertEqual(ocr_line_calls[0], 0)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["level"], 3)
+        self.assertEqual(rows[0]["members_current"], 1)
+        self.assertEqual(rows[0]["members_max"], 8)
+        self.assertEqual(rows[0]["discoverer"], "epic7#mhc6xe")
+        self.assertFalse(rows[0]["unavailable"])
+        self.assertEqual(rows[0]["enter_xy"], (1186, 258))
+        self.assertTrue(rows[1]["unavailable"])
+        self.assertTrue(rows[2]["unavailable"])
+
+    def test_holding_exactly_60_leifs_not_misclassified_as_skystone_60(self) -> None:
+        frame = _make_stamina_modal_frame(selected_side="left", draw_leaf_icon=True)
+        boxes = [
+            _box("行动力不足", 640, 160),
+            _box("1", 495, 340),
+            _box("80", 545, 370),
+            _box("持有：60", 495, 415),
+            _box("30", 785, 340),
+            _box("60", 835, 370),
+            _box("持有：21547", 785, 415),
+            _box("取消", 530, 550),
+            _box("购买", 745, 550),
+        ]
+        info = er.classify_stamina_popup(boxes, frame=frame)
+        self.assertEqual(info["leif_held"], 60)
+        self.assertTrue(info["left_has_80"])
+        self.assertFalse(info["left_has_60_mismatch"])
+        self.assertTrue(info["visual"]["ok"])
+
+    def test_exit_settlement_waits_for_screen_change_before_next_step(self) -> None:
+        polls = [0]
+
+        class StickySettleDriver(FakeExpeditionSimulator):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                polls[0] += 1
+                # 点击「离开」后前 2 次 poll 仍停留在原结算页，第 3 次切回招募页
+                if polls[0] <= 2:
+                    return [
+                        _box("战斗结果", 640, 140),
+                        _box("伤害量 1,250,000", 640, 340),
+                        _box("离开", 126, 665),
+                    ]
+                return [_box("非公开招募", 712, 102), _box("重新整理", 1177, 156)]
+
+        drv = StickySettleDriver()
+        runner = er.ExpeditionRunner(
+            drv,
+            dry_run=False,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        runner._last_boxes = [
+            _box("战斗结果", 640, 140),
+            _box("伤害量 1,250,000", 640, 340),
+            _box("离开", 126, 665),
+        ]
+        runner._exit_settlement()
+        # 仅点击 1 次「离开」即等到画面切离，绝不在原画面空耗 max_steps
+        self.assertEqual(len(drv.taps), 1)
+        self.assertEqual(drv.taps[0][1], "settle_exit_step_1")
+
     def test_code_quality_hygiene_and_no_dead_constants(self) -> None:
         forbidden_path_re = re.compile(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/")
         private_ip_re = re.compile(r"\b(?:10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|43\.\d+\.\d+\.\d+)\b")

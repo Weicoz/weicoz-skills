@@ -56,8 +56,10 @@ DEFAULT_CLAIM_INTERVAL: int = 3
 DEFAULT_BATTLE_TIMEOUT_S: float = 480.0
 DEFAULT_BATTLE_POLL_INTERVAL_S: float = 3.0
 DEFAULT_BATTLE_LOAD_TIMEOUT_S: float = 15.0
-DEFAULT_TRANSITION_TIMEOUT_S: float = 3.5
+DEFAULT_TRANSITION_TIMEOUT_S: float = 12.0
 DEFAULT_TRANSITION_POLL_S: float = 0.08
+DEFAULT_TAP_WAIT_S: float = 0.9
+DEFAULT_MIN_WAIT_POLLS: int = 2
 DEFAULT_MAX_LAG_RETRIES: int = 2
 DEFAULT_MAX_UNAVAILABLE_RETRIES: int = 5
 
@@ -1357,8 +1359,10 @@ def classify_stamina_popup(
     leif_held = _parse_held_count_from_boxes(left_boxes)
     skystone_held = _parse_held_count_from_boxes(right_boxes)
 
-    left_has_80 = bool(re.search(r"(?<!\d)80(?!\d)", left_text))
-    left_has_60_mismatch = bool(re.search(r"(?<!\d)60(?!\d)", left_text))
+    # 先剥离「持有：N」子串再校验 80/60，避免恰好持有 60 片生命之叶时误触发错位拦截
+    left_card_body = re.sub(r"持有\s*[：:]?\s*[\d,]+", "", left_text)
+    left_has_80 = bool(re.search(r"(?<!\d)80(?!\d)", left_card_body))
+    left_has_60_mismatch = bool(re.search(r"(?<!\d)60(?!\d)", left_card_body))
     left_forbidden_hits = [fk for fk in SKYSTONE_FORBIDDEN_BUTTON_KEYWORDS if fk in left_text]
 
     cancel_box = find_box_by_keywords(
@@ -1773,7 +1777,7 @@ class ExpeditionRunner:
         transition_poll_s: float = DEFAULT_TRANSITION_POLL_S,
         max_lag_retries: int = DEFAULT_MAX_LAG_RETRIES,
         max_unavailable_retries: int = DEFAULT_MAX_UNAVAILABLE_RETRIES,
-        tap_wait_s: float = 0.25,
+        tap_wait_s: float = DEFAULT_TAP_WAIT_S,
         coord_overrides: dict[str, Any] | None = None,
         raw_config: dict[str, Any] | None = None,
         checkpoint_path: str = "",
@@ -1915,29 +1919,50 @@ class ExpeditionRunner:
         timeout_s: float | None = None,
         interval_s: float | None = None,
         max_polls: int = 20,
+        min_polls: int = DEFAULT_MIN_WAIT_POLLS,
     ) -> bool:
+        """轮询等待目标条件成立（保证真实时钟下即使单次 OCR 超 timeout 也至少完整轮询 min_polls 次）。"""
         eff_timeout = self.transition_timeout_s if timeout_s is None else float(timeout_s)
         eff_interval = self.transition_poll_s if interval_s is None else float(interval_s)
+        eff_min_polls = min(max(1, int(min_polls)), max(1, int(max_polls)))
+        polls_done = 0
+
+        def _counted_refresh() -> tuple[Any, list[dict[str, Any]]]:
+            nonlocal polls_done
+            polls_done += 1
+            return self._refresh_screen()
+
         if eff_interval > 0:
             eff_polls = max(max_polls, int(eff_timeout / max(eff_interval, 0.02)) + 10)
-            return fd.wait_until(
+            ok = fd.wait_until(
                 pred,
                 timeout=eff_timeout,
                 interval=eff_interval,
-                on_poll=self._refresh_screen,
+                on_poll=_counted_refresh,
                 max_polls=eff_polls,
                 sleep_fn=self._sleep_fn,
                 clock_fn=self._clock_fn,
             )
-        return fd.wait_until(
-            pred,
-            timeout=max(eff_timeout, 1.0),
-            interval=0.001,
-            on_poll=self._refresh_screen,
-            max_polls=max_polls,
-            sleep_fn=lambda _: None,
-            clock_fn=self._clock_fn,
-        )
+        else:
+            ok = fd.wait_until(
+                pred,
+                timeout=max(eff_timeout, 1.0),
+                interval=0.001,
+                on_poll=_counted_refresh,
+                max_polls=max_polls,
+                sleep_fn=lambda _: None,
+                clock_fn=self._clock_fn,
+            )
+
+        if ok:
+            return True
+        while polls_done < eff_min_polls:
+            if eff_interval > 0:
+                self._sleep_fn(eff_interval)
+            _counted_refresh()
+            if pred():
+                return True
+        return False
 
     def _tap_and_wait_arrival(
         self,
@@ -1951,12 +1976,17 @@ class ExpeditionRunner:
         fail_code: str = "PAGE_TRANSITION_TIMEOUT",
         fail_message: str = "",
     ) -> bool:
-        """统一防卡顿页面到达轮询器：被卡顿吞点时最多安全重试 max_retries 次，彻底超时 Fail-Closed。"""
+        """统一防卡顿页面到达轮询器：重试前先复查 pred 防止把已打开页面点关，彻底超时 Fail-Closed。"""
         eff_retries = self.max_lag_retries if max_retries is None else max(0, int(max_retries))
         attempts = 1 + eff_retries
         retries_used = 0
         for attempt in range(attempts):
             if attempt > 0:
+                if pred():
+                    return True
+                self._refresh_screen()
+                if pred():
+                    return True
                 retries_used += 1
                 self.lag_retries += 1
             tap_label = label if attempt == 0 else f"{label}_retry{attempt}"
@@ -2050,20 +2080,58 @@ class ExpeditionRunner:
             )
 
     def scan_expedition_map(self) -> dict[str, dict[str, Any]]:
-        """在远征主地图动态 OCR 识别 3 张首领通缉卡，返回 {boss_id: slot_info}。"""
+        """在远征主地图动态识别 3 张首领通缉卡（优先复用 _last_boxes 多行聚合，0 额外 OCR；无框再回退 ocr_line）。"""
         assert self.driver is not None
-        frame = self.driver.snap()
+        frame = self._last_frame if self._last_frame is not None else self.driver.snap()
         self._last_frame = frame
         slots_cfg = self.coords["map"]["slots"]
         detected: dict[str, dict[str, Any]] = {}
+        cached_boxes = list(self._last_boxes)
+
         for slot_name in MAP_SLOT_ORDER:
             sc = slots_cfg[slot_name]
-            name_raw = self.driver.ocr_line(tuple(sc["name_roi"]), img=frame)
-            count_raw = self.driver.ocr_line(tuple(sc["count_roi"]), img=frame)
-            boss_id = normalize_boss_id(name_raw)
-            if not boss_id:
-                sub_boxes = self.driver.ocr_boxes(frame, crop=tuple(sc["name_roi"]))
-                boss_id = normalize_boss_id(join_boxes_text(sub_boxes))
+            name_roi = tuple(sc["name_roi"])
+            count_roi = tuple(sc["count_roi"])
+            card_roi = (
+                max(0, min(int(name_roi[0]), int(count_roi[0])) - 25),
+                max(0, int(name_roi[1]) - 20),
+                min(EXPECTED_RESOLUTION[0], max(int(name_roi[2]), int(count_roi[2])) + 25),
+                min(EXPECTED_RESOLUTION[1], int(count_roi[3]) + 20),
+            )
+            card_boxes = [
+                b for b in cached_boxes if _point_in_roi(int(b.get("cx", 0)), int(b.get("cy", 0)), card_roi)
+            ]
+
+            name_raw = ""
+            count_raw = ""
+            boss_id = ""
+            if card_boxes:
+                split_y = int(count_roi[1])
+                name_parts: list[str] = []
+                count_parts: list[str] = []
+                for b in card_boxes:
+                    txt = str(b.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    cy = int(b.get("cy", 0))
+                    is_count_like = ("完成" in txt) or bool(re.search(r"\d+\s*/\s*\d+", txt)) or txt.isdigit()
+                    if is_count_like or cy >= split_y + 10:
+                        count_parts.append(txt)
+                    else:
+                        name_parts.append(txt)
+                name_raw = "".join(name_parts).strip()
+                count_raw = " ".join(count_parts).strip()
+                boss_id = normalize_boss_id(name_raw)
+                if not boss_id:
+                    boss_id = normalize_boss_id("".join(str(b.get("text") or "") for b in card_boxes))
+            else:
+                name_raw = self.driver.ocr_line(name_roi, img=frame)
+                count_raw = self.driver.ocr_line(count_roi, img=frame)
+                boss_id = normalize_boss_id(name_raw)
+                if not boss_id:
+                    sub_boxes = self.driver.ocr_boxes(frame, crop=name_roi)
+                    boss_id = normalize_boss_id(join_boxes_text(sub_boxes))
+
             if not boss_id:
                 continue
             count_info = parse_map_count_text(count_raw)
@@ -2095,15 +2163,92 @@ class ExpeditionRunner:
             queue.append(info)
         return queue
 
-    def _scan_recruit_page_rows(self, *, page_index: int) -> list[dict[str, Any]]:
-        """扫描当前招募列表可见的最多 4 行条目。"""
+    def scan_recruit_rows(self, *, page_index: int = 0) -> list[dict[str, Any]]:
+        """解析当前招募列表可见最多 4 行（优先直接复用 _last_boxes 按 Y 带分区，无候选框时回退 ocr_line）。"""
         assert self.driver is not None
+        rc = self.coords["recruit"]
+        row_ys = [int(y) for y in rc["row_ys"]]
+        y_min = row_ys[0] - 60
+        y_max = row_ys[-1] + 55
+
+        row_zone_boxes = [
+            b
+            for b in self._last_boxes
+            if 640 <= int(b.get("cx", 0)) <= 1265
+            and y_min <= int(b.get("cy", 0)) < y_max
+            and not any(ek in str(b.get("text") or "") for ek in RECRUIT_EMPTY_KEYWORDS)
+        ]
+
+        rows: list[dict[str, Any]] = []
+        if row_zone_boxes:
+            for idx, y_int in enumerate(row_ys):
+                band_y1 = y_int - 60
+                band_y2 = y_int + 55
+                band_boxes = [b for b in row_zone_boxes if band_y1 <= int(b.get("cy", 0)) < band_y2]
+                if not band_boxes:
+                    continue
+                info_boxes = [b for b in band_boxes if 640 <= int(b.get("cx", 0)) < 1080]
+                btn_boxes = [b for b in band_boxes if 1080 <= int(b.get("cx", 0)) <= 1265]
+
+                lv_txt = ""
+                level: int | None = None
+                discoverer = ""
+                for b in info_boxes:
+                    txt = str(b.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    if level is None:
+                        parsed_lv = parse_recruit_level(txt)
+                        if parsed_lv is not None:
+                            level = parsed_lv
+                            lv_txt = txt
+                            continue
+                    if int(b.get("cx", 0)) < 835 and "发现者" not in txt and not discoverer:
+                        discoverer = txt
+
+                mb_txt = ""
+                members: tuple[int, int] | None = None
+                en_parts: list[str] = []
+                enter_xy = (int(rc["enter_btn_x"]), y_int)
+                for b in btn_boxes:
+                    txt = str(b.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    parsed_mb = parse_recruit_members(txt)
+                    if parsed_mb is not None and members is None:
+                        members = parsed_mb
+                        mb_txt = txt
+                        continue
+                    en_parts.append(txt)
+                    if any(w in txt for w in ROW_ENTERABLE_WHITELIST) and not any(
+                        bk in txt for bk in ROW_UNAVAILABLE_KEYWORDS
+                    ):
+                        enter_xy = (int(b.get("cx", rc["enter_btn_x"])), int(b.get("cy", y_int)))
+
+                en_txt = " ".join(en_parts).strip()
+                if level is None and members is None and not en_txt:
+                    continue
+                unavail = is_row_unavailable(lv_txt, mb_txt, en_txt)
+                rows.append({
+                    "page": page_index,
+                    "row_index": idx,
+                    "y": y_int,
+                    "level": level,
+                    "level_raw": lv_txt,
+                    "discoverer": discoverer,
+                    "members_current": members[0] if members else None,
+                    "members_max": members[1] if members else None,
+                    "members_raw": mb_txt,
+                    "enter_raw": en_txt,
+                    "unavailable": unavail,
+                    "enter_xy": enter_xy,
+                })
+            return rows
+
+        # 降级回退路径：当 _last_boxes 行区无框（例如仅 stub ocr_line 的单测）时逐行调用 ocr_line
         frame = self.driver.snap()
         self._last_frame = frame
-        rc = self.coords["recruit"]
-        rows: list[dict[str, Any]] = []
-        for idx, y in enumerate(rc["row_ys"]):
-            y_int = int(y)
+        for idx, y_int in enumerate(row_ys):
             lv_roi = build_recruit_row_level_roi(y_int, rc)
             mb_roi = build_recruit_row_members_roi(y_int, rc)
             en_roi = build_recruit_row_enter_roi(y_int, rc)
@@ -2121,6 +2266,7 @@ class ExpeditionRunner:
                 "y": y_int,
                 "level": level,
                 "level_raw": lv_txt,
+                "discoverer": "",
                 "members_current": members[0] if members else None,
                 "members_max": members[1] if members else None,
                 "members_raw": mb_txt,
@@ -2129,6 +2275,8 @@ class ExpeditionRunner:
                 "enter_xy": (int(rc["enter_btn_x"]), y_int),
             })
         return rows
+
+    _scan_recruit_page_rows = scan_recruit_rows
 
     def _ensure_on_recruit_page_for_boss(self, boss_info: dict[str, Any]) -> None:
         """确保当前真实处于招募列表页（若因异常退回准备页/房间页/地图页，自动安全恢复）。"""
@@ -2213,7 +2361,8 @@ class ExpeditionRunner:
             tuple(rc["list_scroll_end"]),
             f"recruit_scroll_p2_{tab_name}",
         )
-        page2_rows = self._scan_recruit_page_rows(page_index=1)
+        self._refresh_screen()
+        page2_rows = self.scan_recruit_rows(page_index=1)
         best_p2 = select_best_recruit_candidate(
             page2_rows,
             allowed_levels=self.allowed_levels,
@@ -2718,13 +2867,14 @@ class ExpeditionRunner:
             else:
                 tap_xy = tuple(self.coords["settle"]["center_tap"])
                 tap_label = f"settle_advance_center_{step + 1}"
+            prev_sig = join_boxes_text(self._last_boxes)
             self._safe_tap(tap_xy, tap_label)
             self._wait_until(
                 lambda: (
                     self._is_on_recruit_page()
                     or self._is_on_map_page()
                     or self._is_on_room_page()
-                    or detect_settlement_state(self._last_boxes)["action_box"] is not None
+                    or (join_boxes_text(self._last_boxes) != prev_sig)
                 ),
                 max_polls=4,
             )
