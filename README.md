@@ -186,7 +186,6 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | --- | --- | --- |
 | [`weicoz-ego-browser-reddit`](skills/weicoz-ego-browser-reddit/) | 1.0.0 | 用 ego-browser 查 Reddit、抓评论并落盘归档 |
 | [`weicoz-ego-browser-x`](skills/weicoz-ego-browser-x/) | 1.0.0 | 用 ego-browser 查 x.com、抓线程并落盘归档 |
-| [`weicoz-jev-ultrafast`](skills/weicoz-jev-ultrafast/) | 1.0.0 | 用本机 jev-ultrafast 驱动真实浏览器完成任务与链路体检 |
 | [`weicoz-last30days-cn-bridge`](skills/weicoz-last30days-cn-bridge/) | 1.0.0 | last30days-cn 的本地修复封装，保留官方 skill 可升级 |
 
 #### 本机环境与运维
