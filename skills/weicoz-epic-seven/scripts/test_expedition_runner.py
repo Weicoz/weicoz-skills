@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""skills/weicoz-epic-seven/scripts/expedition_runner.py v1.15.0 完整离线单元测试（镜像实机 1280x720 UI）。"""
+"""skills/weicoz-epic-seven/scripts/expedition_runner.py v1.16.0 完整离线单元测试（镜像实机 1280x720 UI）。"""
 from __future__ import annotations
 
 import argparse
@@ -2549,7 +2549,7 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
             rc_def = er.run_cli(args_default)
         self.assertEqual(rc_def, 0)
         out_def = json.loads(buf_default.getvalue())
-        self.assertEqual(out_def["schema_version"], "1.15.0")
+        self.assertEqual(out_def["schema_version"], "1.16.0")
         self.assertEqual(out_def["actions_executed"], 0)
         self.assertTrue(out_def["strategy"]["fast_rotate"])
         self.assertTrue(out_def["strategy"]["prefer_high_level"])
@@ -2559,6 +2559,7 @@ class TestExpeditionPixelFastEngineV114(unittest.TestCase):
         self.assertTrue(out_def["strategy"]["record_faults"])
         self.assertFalse(out_def["strategy"]["auto_recover"])
         self.assertEqual(out_def["strategy"]["max_net_recoveries"], 0)
+        self.assertFalse(out_def["strategy"]["wait_reconnect"])
         self.assertFalse(out_def["safety"]["allow_skystone"])
         self.assertEqual(out_def["safety"]["max_leifs"], 0)
 
@@ -3889,6 +3890,430 @@ class TestExpeditionV115FaultsAndAutoRecovery(unittest.TestCase):
         self.assertEqual(res_zero["runs_completed"], 1)
         self.assertEqual(res_zero["claim_all_count"], 0)
         self.assertNotIn("map_claim_all_results", [lbl for _, lbl in sim_zero.taps])
+
+    # ------------------------------------------------------------------
+    # v1.16.0: 任务中断线每 3 分钟自动连线检测 + 连通秒冷重启重登续跑单测
+    # ------------------------------------------------------------------
+
+    def test_wait_reconnect_passthrough_to_recovery_runner_and_auto_promotes_budget(self) -> None:
+        """开启 --wait-reconnect 自动提升默认网络恢复预算并完整透传全部探针参数给 E7RecoveryRunner。"""
+
+        class NetErrOnceDriver(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__(
+                    recruit_script={
+                        "moroi": [{"private_p1": [{"level": "阶段:3", "members": "(2/8)", "enter": "入场"}], "public_p1": []}]
+                    }
+                )
+                self.injected = False
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                if "start_battle" in label and not self.injected:
+                    self.injected = True
+                    self.state = "net_err_popup"
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                if self.state == "net_err_popup":
+                    return [_box("网络连接异常", 640, 320), _box("点击重试", 640, 480)]
+                return super().ocr_boxes(img, crop)
+
+        sim = NetErrOnceDriver()
+        captured_kwargs: list[dict[str, Any]] = []
+        custom_probe = lambda: {"online": True, "status_code": 200, "error": ""}
+
+        class CaptureRecoverRunner:
+            def __init__(self, **kw: Any) -> None:
+                captured_kwargs.append(dict(kw))
+
+            def recover(self, *, target: str = "lobby") -> dict[str, Any]:
+                assert target == "expedition_map"
+                sim.state = "map"
+                return {
+                    "ok": True,
+                    "status": "RECOVERED",
+                    "final_state": "EXPEDITION_MAP",
+                    "actions_executed": 3,
+                    "cold_restarts_used": 2,
+                    "reconnect_probes_total": 2,
+                    "reconnect_wait_elapsed_s": 360.0,
+                    "online_relogin_cycles_used": 1,
+                    "reconnect_probe_log": [
+                        {"attempt": 1, "online": False, "status_code": None, "error": "TimeoutError", "timestamp": "t1"},
+                        {"attempt": 2, "online": True, "status_code": 200, "error": "", "timestamp": "t2"},
+                    ],
+                }
+
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=False,
+            record_faults=False,
+            bosses="moroi",
+            max_runs=1,
+            wait_reconnect=True,
+            reconnect_interval_s=180.0,
+            max_reconnect_wait_s=1800.0,
+            max_reconnect_probes=10,
+            probe_url="https://example.test/check",
+            proxy_url="http://proxy.example.test:8080",
+            probe_fn=custom_probe,
+            refresh_wait_s=0.0,
+            battle_poll_interval_s=0.0,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+            recovery_runner_factory=lambda **kw: CaptureRecoverRunner(**kw),
+        )
+        # 未显式传 --auto-recover / --max-net-recoveries 时，--wait-reconnect 自动安全提升为 2（不绕过 4 大红线）
+        self.assertTrue(runner.auto_recover)
+        self.assertEqual(runner.max_net_recoveries, 2)
+        self.assertFalse(runner.safety["allow_skystone"])
+        self.assertTrue(runner.once_per_room)
+
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["runs_completed"], 1)
+        self.assertEqual(len(captured_kwargs), 1)
+        kw = captured_kwargs[0]
+        self.assertTrue(kw["wait_reconnect"])
+        self.assertEqual(kw["reconnect_interval_s"], 180.0)
+        self.assertEqual(kw["max_reconnect_wait_s"], 1800.0)
+        self.assertEqual(kw["max_reconnect_probes"], 10)
+        self.assertEqual(kw["probe_url"], "https://example.test/check")
+        self.assertEqual(kw["proxy_url"], "http://proxy.example.test:8080")
+        self.assertIs(kw["probe_fn"], custom_probe)
+        self.assertEqual(res["reconnect_probes_total"], 2)
+        self.assertEqual(res["reconnect_wait_elapsed_s"], 360.0)
+        self.assertEqual(res["net_recovery_log"][0]["reconnect_probes_total"], 2)
+
+    def test_battle_disconnect_recovers_after_3min_probes_and_preserves_state_for_remaining_runs(self) -> None:
+        """战斗中断线 -> 真实 E7RecoveryRunner 每 180s 探测 3 次报通即冷重启回地图 -> 保留已跑/用叶/天空石/房间去重跑完剩余场次。"""
+        now = [0.0]
+        sleeps: list[float] = []
+
+        def _fake_sleep(dt: float) -> None:
+            sleeps.append(float(dt))
+            now[0] += float(dt)
+
+        class MidBattleDisconnectSim(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__(
+                    recruit_script={
+                        "moroi": [
+                            {
+                                "private_p1": [
+                                    {"level": "阶段:3", "members": "(2/8)", "enter": "入场", "discoverer": "玩家甲"},
+                                    {"level": "阶段:3", "members": "(3/8)", "enter": "入场", "discoverer": "玩家乙"},
+                                ],
+                                "public_p1": [],
+                            },
+                            {
+                                "private_p1": [
+                                    {"level": "阶段:3", "members": "(2/8)", "enter": "入场", "discoverer": "玩家甲"},
+                                    {"level": "阶段:3", "members": "(3/8)", "enter": "入场", "discoverer": "玩家乙"},
+                                ],
+                                "public_p1": [],
+                            },
+                        ]
+                    },
+                    stamina_triggers=[
+                        {
+                            "on_attempt": 1,
+                            "kind": "live_dual_card",
+                            "initial_side": "left",
+                            "after_left_tap_side": "left",
+                        }
+                    ],
+                    leifs=5,
+                    skystones=4321,
+                    battle_polls_before_settle=3,
+                )
+                self.disconnect_triggered = False
+                self.recovery_phase = ""
+                self.force_stops: list[str] = []
+                self.launches: list[str] = []
+
+            def snap(self) -> Any:
+                if self.recovery_phase:
+                    return _blank_frame(fill=(40, 40, 40))
+                return super().snap()
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.0, label: str = "") -> None:
+                if self.recovery_phase == "title" and "title" in label:
+                    self.taps.append((xy, label))
+                    self.recovery_phase = "lobby"
+                    return
+                if self.recovery_phase == "lobby" and "battle" in label:
+                    self.taps.append((xy, label))
+                    self.recovery_phase = "battle_menu"
+                    return
+                if self.recovery_phase == "battle_menu" and "season" in label:
+                    self.taps.append((xy, label))
+                    self.recovery_phase = "season_lobby"
+                    return
+                if self.recovery_phase == "season_lobby" and "expedition" in label:
+                    self.taps.append((xy, label))
+                    self.recovery_phase = ""
+                    self.state = "map"
+                    return
+                if self.recovery_phase == "battle_disconnect":
+                    self.taps.append((xy, label))
+                    return
+                super().tap(xy, wait_s=wait_s, label=label)
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                if self.state == "recruit" and not self.recovery_phase:
+                    box = tuple(int(v) for v in roi)
+                    rows = self._get_current_rows()
+                    for idx, ry in enumerate(er.EXP_RECRUIT_COORDS["row_ys"]):
+                        if idx < len(rows) and box == er.build_fast_recruit_discoverer_roi(ry):
+                            return rows[idx].get("discoverer", "")
+                return super().ocr_line(roi, img=img)
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                if self.recovery_phase == "battle_disconnect":
+                    return [_box("无法连接至版本服务器", 640, 320), _box("与服务器的连接已中断", 640, 400)]
+                if self.recovery_phase == "title":
+                    return [_box("轻触屏幕开始", 640, 620)]
+                if self.recovery_phase == "lobby":
+                    return [_box("圣域", 380, 120), _box("战斗", 1210, 324)]
+                if self.recovery_phase == "battle_menu":
+                    return [_box("赛季", 308, 120), _box("一般", 126, 120)]
+                if self.recovery_phase == "season_lobby":
+                    return [_box("暗影商会", 1120, 620), _box("远征队", 708, 201)]
+                # 第 2 场战斗中注入持续断线弹窗（前 1 场已正常消耗 1 叶子结算）
+                if self.state == "battle" and self.completed_battles >= 1 and not self.disconnect_triggered:
+                    self.disconnect_triggered = True
+                    self.recovery_phase = "battle_disconnect"
+                    return [_box("无法连接至版本服务器", 640, 320), _box("与服务器的连接已中断", 640, 400)]
+                boxes = super().ocr_boxes(img, crop)
+                if self.state == "recruit":
+                    rows = self._get_current_rows()
+                    for idx, ry in enumerate(er.EXP_RECRUIT_COORDS["row_ys"]):
+                        if idx < len(rows):
+                            r_item = rows[idx]
+                            if r_item.get("discoverer"):
+                                boxes.append(_box(r_item["discoverer"], 740, ry))
+                            if r_item.get("level"):
+                                boxes.append(_box(r_item["level"], 960, ry))
+                            if r_item.get("members"):
+                                boxes.append(_box(r_item["members"], 1150, ry - 18))
+                            if r_item.get("enter"):
+                                boxes.append(_box(r_item["enter"], int(er.EXP_RECRUIT_COORDS["enter_btn_x"]), ry))
+                return boxes
+
+            def force_stop(self, package: str) -> str:
+                self.force_stops.append(package)
+                return "ok"
+
+            def launch_app(self, package: str) -> str:
+                self.launches.append(package)
+                # 第 1 次冷重启后仍无法连版本服；第 2 次（3 次探针报通后）正常进入标题页
+                if len(self.launches) == 1:
+                    self.recovery_phase = "battle_disconnect"
+                else:
+                    self.recovery_phase = "title"
+                return "ok"
+
+        probe_seq = [
+            {"online": False, "status_code": None, "error": "SSLError: handshake failed"},
+            {"online": False, "status_code": 503, "error": "HTTP 503"},
+            {"online": True, "status_code": 200, "error": ""},
+        ]
+        probe_idx = [0]
+
+        def _probe() -> dict[str, Any]:
+            i = probe_idx[0]
+            probe_idx[0] += 1
+            return probe_seq[min(i, len(probe_seq) - 1)]
+
+        sim = MidBattleDisconnectSim()
+        with tempfile.TemporaryDirectory() as tmp:
+            fault_dir = os.path.join(tmp, "faults")
+            runner = er.ExpeditionRunner(
+                sim,
+                dry_run=False,
+                bosses="moroi",
+                max_runs=2,
+                max_leifs=2,
+                confirm_max_leifs=2,
+                claim_interval=0,
+                wait_reconnect=True,
+                reconnect_interval_s=180.0,
+                max_reconnect_wait_s=3600.0,
+                max_reconnect_probes=10,
+                probe_fn=_probe,
+                fault_dir=fault_dir,
+                refresh_wait_s=0.0,
+                battle_poll_interval_s=0.0,
+                transition_poll_s=0.0,
+                tap_wait_s=0.0,
+                sleep_fn=_fake_sleep,
+                clock_fn=lambda: now[0],
+            )
+            res = runner.run()
+            self.assertTrue(res["ok"], f"expected ok, got {res}")
+            self.assertEqual(res["runs_completed"], 2)
+            self.assertEqual(res["leifs_used"], 1)
+            self.assertEqual(res["skystones_before"], 4321)
+            self.assertEqual(res["skystones_after"], 4321)
+            # 第 1 场「玩家甲」保留在 completed_room_keys，恢复后自动跳过改打「玩家乙」
+            self.assertEqual([r["discoverer"] for r in res["runs"]], ["玩家甲", "玩家乙"])
+            self.assertEqual(len(runner.completed_room_keys), 2)
+            self.assertEqual(res["net_recoveries_used"], 1)
+            self.assertEqual(res["reconnect_probes_total"], 3)
+            self.assertEqual(res["reconnect_wait_elapsed_s"], 540.0)
+            self.assertEqual(sleeps.count(180.0), 3)
+            self.assertEqual(len(sim.force_stops), 2)
+            self.assertEqual(len(sim.launches), 2)
+            self.assertFalse(os.path.exists(fault_dir))
+            md = er.render_expedition_markdown_report(res)
+            self.assertIn("断线连线探针次数", md)
+            self.assertIn("网络自愈与连线检测记录", md)
+
+    def test_dry_run_wait_reconnect_zero_probes_zero_clicks_and_redlines_intact(self) -> None:
+        """dry-run 开启 --wait-reconnect 严格 0 探测、0 点击、0 写单，且绝不绕过天空石/叶子双确认/单房红线。"""
+        probe_calls: list[int] = []
+        sleep_calls: list[float] = []
+        sim = FakeExpeditionSimulator()
+
+        runner = er.ExpeditionRunner(
+            sim,
+            dry_run=True,
+            wait_reconnect=True,
+            reconnect_interval_s=180.0,
+            max_reconnect_wait_s=3600.0,
+            max_reconnect_probes=20,
+            probe_fn=lambda: probe_calls.append(1) or {"online": True},
+            sleep_fn=lambda dt: sleep_calls.append(dt),
+        )
+        res = runner.run()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "dry_run")
+        self.assertEqual(res["actions_executed"], 0)
+        self.assertEqual(res["reconnect_probes_total"], 0)
+        self.assertEqual(probe_calls, [])
+        self.assertEqual(sleep_calls, [])
+        self.assertEqual(sim.taps, [])
+        self.assertTrue(res["strategy"]["wait_reconnect"])
+        self.assertTrue(res["strategy"]["auto_recover"])
+        self.assertEqual(res["strategy"]["max_net_recoveries"], 2)
+        self.assertTrue(res["strategy"]["once_per_room"])
+        self.assertFalse(res["safety"]["allow_skystone"])
+
+        # CLI dry-run + 四大红线仍严格拦截
+        parser = er.build_parser()
+        args_ok = parser.parse_args(["expedition", "--dry-run", "--wait-reconnect", "--json-out"])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = er.run_cli(args_ok)
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["strategy"]["wait_reconnect"])
+        self.assertFalse(out["safety"]["allow_skystone"])
+
+        # 缺 --confirm-max-leifs 仍拒
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx_leif:
+            er.ExpeditionRunner(dry_run=True, wait_reconnect=True, max_leifs=2)
+        self.assertEqual(ctx_leif.exception.code, "LEIF_SECOND_CHECK_REQUIRED")
+
+        # allow_skystone=True 仍拒
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx_sky:
+            er.ExpeditionRunner(dry_run=True, wait_reconnect=True, allow_skystone=True)
+        self.assertEqual(ctx_sky.exception.code, "SKYSTONE_FORBIDDEN")
+
+        # bool / 负数连线参数仍拒
+        with self.assertRaises(ValueError):
+            er.ExpeditionRunner(dry_run=True, wait_reconnect=True, reconnect_interval_s=True)
+        with self.assertRaises(ValueError):
+            er.ExpeditionRunner(dry_run=True, wait_reconnect=True, max_reconnect_probes=0)
+
+    def test_wait_reconnect_probe_timeout_records_fault_and_preserves_audit_history(self) -> None:
+        """连线探针全部超时后 Fail-Closed 写 RECONNECT_WATCH_TIMEOUT 故障单，并完整保留已完成场次/用叶/天空石历史审计。"""
+        now = [0.0]
+
+        def _fake_sleep(dt: float) -> None:
+            now[0] += float(dt)
+
+        class AlwaysOfflineSim(FakeExpeditionSimulator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.state = "ver_err"
+                self.force_stops: list[str] = []
+                self.launches: list[str] = []
+
+            def snap(self) -> Any:
+                return _blank_frame(fill=(30, 30, 30))
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                return [_box("无法连接至版本服务器", 640, 320), _box("网络连接失败", 640, 400)]
+
+            def force_stop(self, package: str) -> str:
+                self.force_stops.append(package)
+                return "ok"
+
+            def launch_app(self, package: str) -> str:
+                self.launches.append(package)
+                return "ok"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fault_dir = os.path.join(tmp, "faults")
+            ckpt_path = os.path.join(tmp, "ckpt.json")
+            er.save_checkpoint(
+                ckpt_path,
+                {
+                    "schema_version": er.EXPEDITION_SCHEMA_VERSION,
+                    "runs_completed": 1,
+                    "leifs_used": 1,
+                    "skystones_before": 9876,
+                    "skystones_after": 9876,
+                    "claim_all_count": 1,
+                    "runs": [{"run_index": 1, "boss_id": "moroi", "boss_zh": "痛苦的追随者莫洛伊", "level": 3}],
+                },
+            )
+            sim = AlwaysOfflineSim()
+            runner = er.ExpeditionRunner(
+                sim,
+                dry_run=False,
+                bosses="moroi",
+                max_runs=3,
+                max_leifs=2,
+                confirm_max_leifs=2,
+                wait_reconnect=True,
+                reconnect_interval_s=180.0,
+                max_reconnect_wait_s=3600.0,
+                max_reconnect_probes=2,
+                probe_fn=lambda: {"online": False, "status_code": 502, "error": "HTTP 502 Bad Gateway"},
+                checkpoint_path=ckpt_path,
+                fault_dir=fault_dir,
+                sleep_fn=_fake_sleep,
+                clock_fn=lambda: now[0],
+            )
+            with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+                runner.run()
+            self.assertEqual(ctx.exception.code, "RECONNECT_WATCH_TIMEOUT")
+
+            rep = runner.build_error_report(ctx.exception)
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["code"], "RECONNECT_WATCH_TIMEOUT")
+            self.assertEqual(rep["runs_completed"], 1)
+            self.assertEqual(rep["leifs_used"], 1)
+            self.assertEqual(rep["skystones_before"], 9876)
+            self.assertEqual(rep["skystones_after"], 9876)
+            self.assertEqual(rep["net_recoveries_used"], 1)
+            self.assertEqual(rep["reconnect_probes_total"], 2)
+            self.assertEqual(rep["reconnect_wait_elapsed_s"], 360.0)
+            self.assertEqual(len(rep["net_recovery_log"]), 1)
+            self.assertEqual(rep["net_recovery_log"][0]["error_code"], "RECONNECT_WATCH_TIMEOUT")
+            self.assertIn("fault_ticket", rep)
+
+            faults = ft.list_faults(status="OPEN", fault_dir=fault_dir)
+            self.assertEqual(len(faults), 1)
+            self.assertEqual(faults[0]["error_code"], "RECONNECT_WATCH_TIMEOUT")
+            tail_txt = json.dumps(faults[0]["tap_log_tail"], ensure_ascii=False)
+            self.assertIn("reconnect_probe_log", tail_txt)
 
 
 if __name__ == "__main__":

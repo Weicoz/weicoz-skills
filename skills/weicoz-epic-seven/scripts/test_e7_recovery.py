@@ -6,9 +6,11 @@ import argparse
 import io
 import json
 import os
+import ssl
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from typing import Any
 from unittest import mock
@@ -1217,6 +1219,490 @@ class TestE7Recovery(unittest.TestCase):
         ]
         cls_exp = rec.classify_recovery_screen(expedition_boss_guide)
         self.assertEqual(cls_exp["state"], "EXPEDITION_MAP")
+
+    # ------------------------------------------------------------------
+    # v1.16.0: 轻量连通性探针 & 3 分钟断线守候 + 连通秒冷重启重登单测
+    # ------------------------------------------------------------------
+
+    def test_probe_connectivity_success_and_405_fallback_to_get(self) -> None:
+        """探针收到 200/302/403 均判定 online=True；HEAD 返回 405 时自动回退极小字节 GET。"""
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes = b"ok") -> None:
+                self.status = status
+                self._body = body
+                self.read_sizes: list[int] = []
+                self.closed = False
+
+            def getcode(self) -> int:
+                return self.status
+
+            def read(self, n: int = -1) -> bytes:
+                self.read_sizes.append(n)
+                return self._body[:n] if n >= 0 else self._body
+
+            def close(self) -> None:
+                self.closed = True
+
+        # 1) 200 / 302 / 403 全部 online=True
+        for code in (200, 302, 403):
+            seen_methods: list[str] = []
+
+            class _StatusOpener:
+                def __init__(self, st: int) -> None:
+                    self._st = st
+
+                def open(self, req: Any, timeout: float = 0.0) -> Any:
+                    seen_methods.append(req.get_method())
+                    self.timeout = timeout
+                    if self._st >= 300:
+                        raise urllib.error.HTTPError(req.full_url, self._st, "status", {}, None)
+                    return _FakeResp(self._st)
+
+            with mock.patch.dict(os.environ, {}, clear=True):
+                res = rec.probe_connectivity(
+                    probe_url="https://example.test/ping",
+                    probe_timeout_s=5.0,
+                    opener_factory=lambda _p, _ctx, st=code: _StatusOpener(st),
+                )
+            self.assertTrue(res["online"], f"code={code} should be online: {res}")
+            self.assertEqual(res["status_code"], code)
+            self.assertEqual(res["method"], "HEAD")
+            self.assertEqual(res["error"], "")
+            self.assertEqual(seen_methods, ["HEAD"])
+
+        # 2) HEAD 返回 405 -> 自动回退 GET + Range 读取 <= 64 字节
+        get_resp = _FakeResp(200, b"x" * 128)
+        calls: list[tuple[str, str]] = []
+
+        class _Fallback405Opener:
+            def open(self, req: Any, timeout: float = 0.0) -> Any:
+                _ = timeout
+                calls.append((req.get_method(), req.get_header("Range") or ""))
+                if req.get_method() == "HEAD":
+                    raise urllib.error.HTTPError(req.full_url, 405, "Method Not Allowed", {}, None)
+                return get_resp
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            res_405 = rec.probe_connectivity(
+                probe_url="https://example.test/no-head",
+                opener_factory=lambda _p, _ctx: _Fallback405Opener(),
+            )
+        self.assertTrue(res_405["online"])
+        self.assertEqual(res_405["method"], "GET")
+        self.assertEqual(res_405["status_code"], 200)
+        self.assertEqual(calls, [("HEAD", ""), ("GET", "bytes=0-63")])
+        self.assertEqual(get_resp.read_sizes, [64])
+        self.assertTrue(get_resp.closed)
+
+    def test_probe_connectivity_failures_ssl_timeout_5xx_sanitized(self) -> None:
+        """SSLError / TimeoutError / URLError / 5xx 均判定 online=False 且错误摘要自动脱敏。"""
+        fake_prefixed_key = "sk-" + "testsecretkey1234567890"
+        cases: list[tuple[str, Exception, int | None]] = [
+            ("ssl", ssl.SSLError("EOF occurred in violation of protocol token=secret_abc_123456"), None),
+            ("timeout", TimeoutError("timed out connecting via https://alice:topsecret@proxy.example.test:8080"), None),
+            ("urlerr", urllib.error.URLError(f"connection refused api_key={fake_prefixed_key}"), None),
+            ("http502", urllib.error.HTTPError("https://example.test/", 502, "Bad Gateway", {}, None), 502),
+            ("http503", urllib.error.HTTPError("https://example.test/", 503, "Service Unavailable", {}, None), 503),
+        ]
+        for label, exc_obj, expected_code in cases:
+            with self.subTest(case=label):
+                class _ErrOpener:
+                    def __init__(self, err: Exception) -> None:
+                        self._err = err
+
+                    def open(self, req: Any, timeout: float = 0.0) -> Any:
+                        _ = (req, timeout)
+                        raise self._err
+
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    res = rec.probe_connectivity(
+                        probe_url="https://example.test/",
+                        opener_factory=lambda _p, _ctx, e=exc_obj: _ErrOpener(e),
+                    )
+                self.assertFalse(res["online"])
+                self.assertEqual(res["status_code"], expected_code)
+                self.assertTrue(bool(res["error"]))
+                self.assertNotIn("secret_abc_123456", res["error"])
+                self.assertNotIn("topsecret", res["error"])
+                self.assertNotIn(fake_prefixed_key, res["error"])
+
+    def test_probe_connectivity_rejects_invalid_scheme_and_resolves_proxy_priority(self) -> None:
+        """非法 URL scheme 必须拒绝；代理优先级严格遵循 proxy_url > E7_PROXY_URL > HTTPS_PROXY/HTTP_PROXY > 直连。"""
+        for bad_url in (
+            "file:///etc/passwd",
+            "ftp://example.test/resource",
+            "javascript:alert(1)",
+            "https://",
+            "not-a-url",
+        ):
+            with self.assertRaises(ValueError, msg=f"must reject {bad_url!r}"):
+                rec.probe_connectivity(probe_url=bad_url)
+            with mock.patch.dict(os.environ, {"E7_CONNECTIVITY_PROBE_URL": bad_url}, clear=True):
+                with self.assertRaises(ValueError, msg=f"must reject env URL {bad_url!r}"):
+                    rec.resolve_probe_url(None)
+
+        with self.assertRaises(ValueError):
+            rec.resolve_proxy_url("file:///tmp/proxy")
+
+        captured_proxies: list[dict[str, str]] = []
+
+        class _OkResp:
+            status = 200
+
+            def getcode(self) -> int:
+                return 200
+
+            def close(self) -> None:
+                pass
+
+        class _CaptureOpener:
+            def open(self, req: Any, timeout: float = 0.0) -> Any:
+                _ = (req, timeout)
+                return _OkResp()
+
+        def _factory(proxies: dict[str, str], _ctx: Any) -> Any:
+            captured_proxies.append(dict(proxies))
+            return _CaptureOpener()
+
+        # 1) 无任何代理变量 -> 直连 ({})
+        with mock.patch.dict(os.environ, {}, clear=True):
+            res_direct = rec.probe_connectivity(opener_factory=_factory)
+        self.assertTrue(res_direct["online"])
+        self.assertFalse(res_direct["proxy_used"])
+        self.assertEqual(res_direct["url"], rec.DEFAULT_CONNECTIVITY_PROBE_URL)
+        self.assertEqual(captured_proxies[-1], {})
+
+        # 2) 仅设 HTTPS_PROXY -> 走 HTTPS_PROXY
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://https-proxy.example.test:8080"}, clear=True):
+            res_https_env = rec.probe_connectivity(opener_factory=_factory)
+        self.assertTrue(res_https_env["proxy_used"])
+        self.assertEqual(
+            captured_proxies[-1],
+            {
+                "http": "http://https-proxy.example.test:8080",
+                "https": "http://https-proxy.example.test:8080",
+            },
+        )
+
+        # 3) E7_PROXY_URL 覆盖 HTTPS_PROXY
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HTTPS_PROXY": "http://https-proxy.example.test:8080",
+                "E7_PROXY_URL": "http://e7-proxy.example.test:8888",
+            },
+            clear=True,
+        ):
+            res_e7_env = rec.probe_connectivity(opener_factory=_factory)
+        self.assertTrue(res_e7_env["proxy_used"])
+        self.assertEqual(captured_proxies[-1]["https"], "http://e7-proxy.example.test:8888")
+
+        # 4) 显式 proxy_url 参数覆盖 E7_PROXY_URL
+        with mock.patch.dict(
+            os.environ,
+            {"E7_PROXY_URL": "http://e7-proxy.example.test:8888"},
+            clear=True,
+        ):
+            res_arg = rec.probe_connectivity(
+                proxy_url="http://arg-proxy.example.test:9090",
+                opener_factory=_factory,
+            )
+        self.assertTrue(res_arg["proxy_used"])
+        self.assertEqual(captured_proxies[-1]["https"], "http://arg-proxy.example.test:9090")
+
+    def test_dry_run_wait_reconnect_zero_sleep_zero_probe_zero_side_effects(self) -> None:
+        """dry-run 开启 --wait-reconnect 时严格 0 sleep、0 联网探测、0 点击/冷重启，仅在策略与计划中声明。"""
+        drv = FakeRecoveryDriver([[_box("无法连接至版本服务器")]])
+        sleep_calls: list[float] = []
+        probe_calls: list[int] = []
+
+        def _forbid_probe() -> dict[str, Any]:
+            probe_calls.append(1)
+            raise AssertionError("dry-run must never invoke probe_fn")
+
+        runner = rec.E7RecoveryRunner(
+            drv,
+            dry_run=True,
+            wait_reconnect=True,
+            reconnect_interval_s=180.0,
+            max_reconnect_wait_s=3600.0,
+            max_reconnect_probes=20,
+            probe_url="https://example.test/health",
+            proxy_url="http://user:pass@proxy.example.test:8080",
+            probe_fn=_forbid_probe,
+            sleep_fn=lambda dt: sleep_calls.append(dt),
+            fault_dir=self.fault_dir,
+        )
+        res = runner.recover(target="expedition_map")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "dry_run")
+        self.assertEqual(sleep_calls, [])
+        self.assertEqual(probe_calls, [])
+        self.assertEqual(drv.snaps, 0)
+        self.assertEqual(drv.taps, [])
+        self.assertEqual(drv.force_stops, [])
+        self.assertEqual(drv.launches, [])
+        self.assertEqual(res["reconnect_probes_total"], 0)
+        self.assertTrue(res["safety_policy"]["wait_reconnect"])
+        self.assertTrue(res["safety_policy"]["zero_network_probe_in_dry_run"])
+        self.assertEqual(res["safety_policy"]["reconnect_interval_s"], 180.0)
+        self.assertEqual(res["safety_policy"]["max_reconnect_wait_s"], 3600.0)
+        self.assertEqual(res["safety_policy"]["max_reconnect_probes"], 20)
+        self.assertTrue(res["safety_policy"]["proxy_configured"])
+        self.assertNotIn("user:pass", json.dumps(res, ensure_ascii=False))
+        self.assertIn("180s", res["plan"]["step_4"])
+
+    def test_wait_reconnect_third_180s_probe_online_immediately_cold_restarts_and_reaches_target(self) -> None:
+        """冷重启后仍断联 -> 每 180s 探测一次 -> 第 3 次报通立刻冷重启上线直达 expedition_map 且 0 故障单。"""
+        now = [0.0]
+        sleeps: list[float] = []
+
+        def _fake_sleep(dt: float) -> None:
+            sleeps.append(float(dt))
+            now[0] += float(dt)
+
+        probe_seq = [
+            {"online": False, "status_code": None, "error": "SSLError: EOF"},
+            {"online": False, "status_code": 502, "error": "HTTP 502: Bad Gateway"},
+            {"online": True, "status_code": 200, "error": ""},
+        ]
+        probe_idx = [0]
+
+        def _fake_probe() -> dict[str, Any]:
+            i = probe_idx[0]
+            probe_idx[0] += 1
+            return probe_seq[min(i, len(probe_seq) - 1)]
+
+        ver_err = [_box("无法连接至版本服务器"), _box("网络连接失败")]
+        title = [_box("轻触屏幕开始")]
+        lobby = [_box("圣域", 380, 120), _box("战斗", 1210, 324)]
+        battle = [_box("赛季", 308, 120), _box("一般", 126, 120)]
+        season = [_box("暗影商会", 1120, 620), _box("远征队", 708, 201)]
+        exp_map = [_box("我的通缉传单", 1115, 665), _box("远征队期限", 1000, 80)]
+
+        # Step 1: ver_err -> 冷重启 #1
+        # Step 2: 仍 ver_err -> 进入 180s 连线检测 -> 第 3 次报通 -> 立刻冷重启 #2
+        # Step 3..7: title -> lobby -> battle -> season -> exp_map
+        drv = FakeRecoveryDriver([ver_err, ver_err, title, lobby, battle, season, exp_map])
+        progress_lines: list[str] = []
+        runner = rec.E7RecoveryRunner(
+            drv,
+            dry_run=False,
+            max_cold_restarts=1,
+            cold_restart_wait_s=0.0,
+            post_launch_wait_s=0.0,
+            step_wait_s=0.0,
+            wait_reconnect=True,
+            reconnect_interval_s=180.0,
+            max_reconnect_wait_s=3600.0,
+            max_reconnect_probes=20,
+            probe_fn=_fake_probe,
+            sleep_fn=_fake_sleep,
+            clock_fn=lambda: now[0],
+            progress_cb=progress_lines.append,
+            fault_dir=self.fault_dir,
+        )
+        res = runner.recover(target="expedition_map")
+        self.assertTrue(res["ok"], f"expected ok, got {res}")
+        self.assertEqual(res["status"], "RECOVERED")
+        self.assertEqual(res["final_state"], "EXPEDITION_MAP")
+        self.assertEqual(sleeps, [180.0, 180.0, 180.0])
+        self.assertEqual(res["reconnect_probes_total"], 3)
+        self.assertEqual(res["reconnect_wait_elapsed_s"], 540.0)
+        self.assertEqual(res["online_relogin_cycles_used"], 1)
+        self.assertEqual(len(res["reconnect_probe_log"]), 3)
+        self.assertFalse(res["reconnect_probe_log"][0]["online"])
+        self.assertFalse(res["reconnect_probe_log"][1]["online"])
+        self.assertTrue(res["reconnect_probe_log"][2]["online"])
+        self.assertEqual(res["reconnect_probe_log"][2]["status_code"], 200)
+        self.assertEqual(len(drv.force_stops), 2)
+        self.assertEqual(len(drv.launches), 2)
+        self.assertEqual(res["cold_restarts_used"], 2)
+        self.assertIsNone(res["fault_record"])
+        self.assertEqual(ft.list_faults(fault_dir=self.fault_dir), [])
+        self.assertTrue(any("已连通" in line for line in progress_lines))
+        self.assertIn("连线探针轨迹", res["audit_markdown"])
+
+    def test_wait_reconnect_max_probes_timeout_fails_closed_and_records_fault(self) -> None:
+        """超过 max_reconnect_probes 上限立刻 Fail-Closed 返回 RECONNECT_WATCH_TIMEOUT 并写脱敏故障单。"""
+        now = [0.0]
+        sleeps: list[float] = []
+
+        def _fake_sleep(dt: float) -> None:
+            sleeps.append(float(dt))
+            now[0] += float(dt)
+
+        ver_err = [_box("无法连接至版本服务器"), _box("网络连接失败")]
+        drv = FakeRecoveryDriver([ver_err, ver_err])
+        runner = rec.E7RecoveryRunner(
+            drv,
+            dry_run=False,
+            max_cold_restarts=1,
+            cold_restart_wait_s=0.0,
+            post_launch_wait_s=0.0,
+            step_wait_s=0.0,
+            wait_reconnect=True,
+            reconnect_interval_s=180.0,
+            max_reconnect_wait_s=3600.0,
+            max_reconnect_probes=3,
+            probe_fn=lambda: {
+                "online": False,
+                "status_code": None,
+                "error": "TimeoutError: proxy https://u:mysecret@proxy.example.test:8080 failed token=abc123456789",
+            },
+            sleep_fn=_fake_sleep,
+            clock_fn=lambda: now[0],
+            fault_dir=self.fault_dir,
+        )
+        res = runner.recover(target="lobby")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "RECONNECT_WATCH_TIMEOUT")
+        self.assertEqual(res["reconnect_probes_total"], 3)
+        self.assertEqual(sleeps, [180.0, 180.0, 180.0])
+        self.assertEqual(len(drv.force_stops), 1)
+        self.assertIsNotNone(res["fault_record"])
+        assert res["fault_record"] is not None
+        self.assertEqual(res["fault_record"]["error_code"], "RECONNECT_WATCH_TIMEOUT")
+
+        faults = ft.list_faults(status="OPEN", fault_dir=self.fault_dir)
+        self.assertEqual(len(faults), 1)
+        fault_rec = faults[0]
+        self.assertEqual(fault_rec["error_code"], "RECONNECT_WATCH_TIMEOUT")
+        tail_json = json.dumps(fault_rec["tap_log_tail"], ensure_ascii=False)
+        self.assertIn("reconnect_probe_log", tail_json)
+        self.assertNotIn("mysecret", tail_json)
+        self.assertNotIn("abc123456789", tail_json)
+        probe_entries = [x for x in fault_rec["tap_log_tail"] if isinstance(x, dict) and x.get("action") == "reconnect_probe_log"]
+        self.assertEqual(len(probe_entries), 1)
+        self.assertEqual(len(probe_entries[0]["probes"]), 3)
+
+    def test_wait_reconnect_max_wait_s_and_online_relogin_cycle_cap_prevent_infinite_loop(self) -> None:
+        """双重防死循环上限：(1) max_reconnect_wait_s 总时长上限；(2) 探针报通后重登连续失败 max_online_relogin_cycles=2 熔断。"""
+        # 子例 A：总守候时长上限 300s（180s + 120s = 300s 立即熔断）
+        now_a = [0.0]
+        sleeps_a: list[float] = []
+
+        def _sleep_a(dt: float) -> None:
+            sleeps_a.append(float(dt))
+            now_a[0] += float(dt)
+
+        watch = rec.wait_for_connectivity(
+            reconnect_interval_s=180.0,
+            max_reconnect_wait_s=300.0,
+            max_reconnect_probes=20,
+            probe_fn=lambda: {"online": False, "status_code": 503, "error": "HTTP 503"},
+            sleep_fn=_sleep_a,
+            clock_fn=lambda: now_a[0],
+        )
+        self.assertFalse(watch["online"])
+        self.assertEqual(watch["reason"], "MAX_RECONNECT_WAIT_EXCEEDED")
+        self.assertEqual(watch["probes_run"], 2)
+        self.assertEqual(sleeps_a, [180.0, 120.0])
+
+        # 子例 B：探针每次都报通，但游戏冷重启后仍持续 code:301 -> 达 max_online_relogin_cycles=2 立即熔断写单
+        now_b = [0.0]
+
+        def _sleep_b(dt: float) -> None:
+            now_b[0] += float(dt)
+
+        ver_err = [_box("无法连接至版本服务器"), _box("code : 301")]
+        drv_b = FakeRecoveryDriver([ver_err] * 10)
+        runner_b = rec.E7RecoveryRunner(
+            drv_b,
+            dry_run=False,
+            max_cold_restarts=1,
+            cold_restart_wait_s=0.0,
+            post_launch_wait_s=0.0,
+            step_wait_s=0.0,
+            wait_reconnect=True,
+            reconnect_interval_s=180.0,
+            max_reconnect_wait_s=3600.0,
+            max_reconnect_probes=20,
+            max_online_relogin_cycles=2,
+            probe_fn=lambda: {"online": True, "status_code": 200, "error": ""},
+            sleep_fn=_sleep_b,
+            clock_fn=lambda: now_b[0],
+            fault_dir=self.fault_dir,
+        )
+        res_b = runner_b.recover(target="expedition_map")
+        self.assertFalse(res_b["ok"])
+        self.assertEqual(res_b["error_code"], "RECONNECT_WATCH_TIMEOUT")
+        self.assertEqual(res_b["online_relogin_cycles_used"], 2)
+        # 1 次初始冷重启 + 2 次连通后立即冷重启 = 3 次，随后第 3 轮触发上限立即停手
+        self.assertEqual(len(drv_b.force_stops), 3)
+        self.assertEqual(res_b["cold_restarts_used"], 3)
+        self.assertEqual(res_b["reconnect_probes_total"], 2)
+        self.assertIsNotNone(res_b["fault_record"])
+
+    def test_wait_reconnect_rejects_bool_and_negative_parameters(self) -> None:
+        """严拒 bool、负数、0 探针次数与 NaN/Inf 等非法连线守候参数。"""
+        bad_kwargs_list: list[dict[str, Any]] = [
+            {"reconnect_interval_s": True},
+            {"reconnect_interval_s": False},
+            {"reconnect_interval_s": -1.0},
+            {"reconnect_interval_s": float("nan")},
+            {"max_reconnect_wait_s": True},
+            {"max_reconnect_wait_s": -10.0},
+            {"max_reconnect_wait_s": float("inf")},
+            {"max_reconnect_probes": True},
+            {"max_reconnect_probes": False},
+            {"max_reconnect_probes": 0},
+            {"max_reconnect_probes": -3},
+            {"max_reconnect_probes": 2.5},
+            {"probe_timeout_s": True},
+            {"probe_timeout_s": 0.0},
+            {"probe_timeout_s": -1.0},
+            {"max_online_relogin_cycles": True},
+            {"max_online_relogin_cycles": 0},
+        ]
+        for kw in bad_kwargs_list:
+            with self.subTest(kw=kw):
+                with self.assertRaises(ValueError):
+                    rec.E7RecoveryRunner(dry_run=True, wait_reconnect=True, **kw)
+
+        with self.assertRaises(ValueError):
+            rec.wait_for_connectivity(reconnect_interval_s=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            rec.wait_for_connectivity(max_reconnect_probes=0)
+
+    def test_cli_recover_wait_reconnect_dry_run_flags_and_no_proxy_leak(self) -> None:
+        """recover CLI 正确解析全部 --wait-reconnect 新参数并支持 --dry-run --json-out 零副作用冒烟。"""
+        parser = rec.build_parser()
+        args = parser.parse_args(
+            [
+                "recover",
+                "--target",
+                "expedition_map",
+                "--dry-run",
+                "--wait-reconnect",
+                "--reconnect-interval-s",
+                "120",
+                "--max-reconnect-wait-s",
+                "1800",
+                "--max-reconnect-probes",
+                "10",
+                "--probe-url",
+                "https://example.test/status",
+                "--proxy-url",
+                "http://secret_user:secret_pwd@proxy.example.test:8080",
+                "--json-out",
+            ]
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = rec.run_cli(args)
+        self.assertEqual(rc, 0)
+        raw_out = buf.getvalue()
+        self.assertNotIn("secret_pwd", raw_out)
+        data = json.loads(raw_out)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["mode"], "dry_run")
+        self.assertTrue(data["safety_policy"]["wait_reconnect"])
+        self.assertEqual(data["safety_policy"]["reconnect_interval_s"], 120.0)
+        self.assertEqual(data["safety_policy"]["max_reconnect_wait_s"], 1800.0)
+        self.assertEqual(data["safety_policy"]["max_reconnect_probes"], 10)
+        self.assertTrue(data["safety_policy"]["proxy_configured"])
 
 
 if __name__ == "__main__":
