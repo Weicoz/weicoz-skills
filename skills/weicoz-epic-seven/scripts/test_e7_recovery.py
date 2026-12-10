@@ -1928,6 +1928,160 @@ class TestE7Recovery(unittest.TestCase):
         self.assertIsNone(rec_out)
         self.assertFalse(os.path.exists(self.fault_dir))
 
+    # =========================================================================
+    # v1.17.0: 可选 weicoz-local-ai-suite 失败现场只读视觉诊断附注回归单测
+    # =========================================================================
+
+    def test_local_ai_diag_disabled_by_default_zero_calls_on_failure(self) -> None:
+        """默认关闭 local_ai_diag 时，即使有现场截图且触发 UNKNOWN_SCREEN_TIMEOUT 也严格 0 调用。"""
+        shot = os.path.join(self._tmp.name, "unknown_scene.png")
+        with open(shot, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+        class _ShotDriver(FakeRecoveryDriver):
+            def snap(self) -> Any:
+                base = super().snap()
+                base["image_path"] = shot
+                return base
+
+        called: list[Any] = []
+        drv = _ShotDriver([[]] * 6)
+        runner = self._make_runner(
+            drv,
+            max_unknown_streak=3,
+            max_steps=6,
+            diagnose_fn=lambda *a, **kw: called.append((a, kw)) or {"ok": True},
+        )
+        res = runner.recover(target="lobby")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "UNKNOWN_SCREEN_TIMEOUT")
+        self.assertEqual(called, [])
+        self.assertIsNotNone(res["fault_record"])
+        self.assertNotIn("local_ai_diag", res["fault_record"])
+
+    def test_local_ai_diag_dry_run_flag_zero_calls_and_policy_visible(self) -> None:
+        """--dry-run --local-ai-diag 严格 0 调用且在 safety_policy 中明示仅附注参考。"""
+        called: list[int] = []
+        parser = rec.build_parser()
+        args = parser.parse_args(["recover", "--target", "expedition_map", "--dry-run", "--local-ai-diag", "--json-out"])
+        buf = io.StringIO()
+        with mock.patch("local_ai_diag.diagnose_unknown_screen", side_effect=lambda *a, **kw: called.append(1)):
+            with redirect_stdout(buf):
+                rc = rec.run_cli(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(called, [])
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mode"], "dry_run")
+        self.assertTrue(payload["safety_policy"]["local_ai_diag"])
+        self.assertTrue(payload["safety_policy"]["local_ai_diag_advisory_only"])
+        self.assertTrue(payload["safety_policy"]["zero_local_ai_call_in_dry_run"])
+
+    def test_local_ai_diag_enabled_writes_sanitized_annotation_without_driving_clicks(self) -> None:
+        """开启 --local-ai-diag 在 UNKNOWN_SCREEN_TIMEOUT 失败写单时写入控件/坐标与归因附注，绝不驱动点击。"""
+        shot = os.path.join(self._tmp.name, "unknown_popup.png")
+        with open(shot, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+        class _ShotDriver(FakeRecoveryDriver):
+            def snap(self) -> Any:
+                base = super().snap()
+                base["image_path"] = shot
+                return base
+
+        priv_ip = ".".join(["192", "168", "10", "55"])
+        diag_calls: list[dict[str, Any]] = []
+
+        def _fake_diag(image_path: str, context_hint: str, enabled: bool = False, timeout_s: float = 8.0) -> dict[str, Any]:
+            diag_calls.append(
+                {"image_path": image_path, "context_hint": context_hint, "enabled": enabled, "timeout_s": timeout_s}
+            )
+            return {
+                "schema_version": "1.0.0",
+                "ok": True,
+                "status": "ok",
+                "called": True,
+                "advisory_only": True,
+                "transport": "cli",
+                "elements_total": 1,
+                "elements": [{"id": 0, "type": "button", "content": f"关闭 {priv_ip}", "center": [1120, 88]}],
+                "locate": {"target": "关闭", "center": [1120, 88]},
+                "attribution": {"category": "popup_overlay", "confidence": 0.94, "model": "d3-mini"},
+            }
+
+        drv = _ShotDriver([[]] * 6)
+        runner = self._make_runner(
+            drv,
+            max_unknown_streak=3,
+            max_steps=6,
+            local_ai_diag=True,
+            local_ai_timeout_s=5.0,
+            diagnose_fn=_fake_diag,
+        )
+        res = runner.recover(target="expedition_map")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "UNKNOWN_SCREEN_TIMEOUT")
+        self.assertEqual(len(diag_calls), 1)
+        self.assertEqual(diag_calls[0]["image_path"], shot)
+        self.assertTrue(diag_calls[0]["enabled"])
+        self.assertEqual(diag_calls[0]["timeout_s"], 5.0)
+        # 绝不把小模型坐标用于实机点击
+        self.assertEqual(drv.taps, [])
+        self.assertEqual(res["actions_executed"], 0)
+
+        fault = res["fault_record"]
+        self.assertIsNotNone(fault)
+        self.assertIn("local_ai_diag", fault)
+        self.assertEqual(fault["local_ai_diag"]["attribution"]["category"], "popup_overlay")
+        self.assertEqual(fault["local_ai_diag"]["elements"][0]["center"], [1120, 88])
+        self.assertNotIn(priv_ip, json.dumps(fault, ensure_ascii=False))
+        self.assertIn("--local-ai-diag", fault["repro_cmd"])
+        self.assertIn("可选本地视觉诊断附注", res["audit_markdown"])
+        self.assertIn("category=popup_overlay", res["audit_markdown"])
+
+    def test_local_ai_diag_max_steps_degraded_or_hook_error_never_blocks_fault_write(self) -> None:
+        """步数耗尽时即使本地诊断抛异常或退出码 3 降级，仍正常 Fail-Closed 写单且不崩溃；成功路径 0 调用。"""
+        shot = os.path.join(self._tmp.name, "max_steps.png")
+        with open(shot, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+        class _ShotDriver(FakeRecoveryDriver):
+            def snap(self) -> Any:
+                base = super().snap()
+                base["image_path"] = shot
+                return base
+
+        # 1) MAX_STEPS_EXCEEDED 且诊断钩子异常 -> 优雅降级仍写单
+        lobby_boxes = [_box("圣域", 380, 120), _box("战斗", 1210, 324)]
+        drv_fail = _ShotDriver([lobby_boxes] * 4)
+
+        def _boom(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("simulated local gateway boom")
+
+        runner_fail = self._make_runner(
+            drv_fail,
+            max_steps=2,
+            local_ai_diag=True,
+            diagnose_fn=_boom,
+        )
+        res_fail = runner_fail.recover(target="expedition_map")
+        self.assertFalse(res_fail["ok"])
+        self.assertEqual(res_fail["error_code"], "MAX_STEPS_EXCEEDED")
+        self.assertIsNotNone(res_fail["fault_record"])
+        self.assertEqual(res_fail["fault_record"]["local_ai_diag"]["status"], "degraded")
+
+        # 2) 成功恢复路径：即使开启 local_ai_diag 也严格 0 调用
+        ok_calls: list[int] = []
+        drv_ok = _ShotDriver([lobby_boxes])
+        runner_ok = self._make_runner(
+            drv_ok,
+            local_ai_diag=True,
+            diagnose_fn=lambda *a, **kw: ok_calls.append(1) or {"ok": True},
+        )
+        res_ok = runner_ok.recover(target="lobby")
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(ok_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

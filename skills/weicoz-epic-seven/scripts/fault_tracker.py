@@ -33,6 +33,7 @@ VALID_STATUSES: tuple[str, ...] = ("OPEN", "FIXED", "IGNORED")
 VALID_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2")
 SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 MAX_TAP_LOG_TAIL: int = 20
+MAX_LOCAL_AI_DIAG_BYTES: int = 4096
 INDEX_FILENAME: str = "index.json"
 OPEN_MD_FILENAME: str = "OPEN_FAULTS.md"
 LOCK_FILENAME: str = ".faults.lock"
@@ -419,6 +420,20 @@ def _render_open_faults_markdown(records: list[dict[str, Any]], *, updated_at: s
             lines.append(f"- OCR: `{rec['ocr_snippet']}`")
         if rec.get("snapshot_path"):
             lines.append(f"- Snapshot: `{rec['snapshot_path']}`")
+        diag = rec.get("local_ai_diag")
+        if isinstance(diag, dict):
+            d_status = str(diag.get("status", "") or "").replace("\n", " ").strip()
+            attr = diag.get("attribution") if isinstance(diag.get("attribution"), dict) else {}
+            d_cat = str(attr.get("category", "") or "").replace("\n", " ").strip()
+            d_elems = len(diag.get("elements")) if isinstance(diag.get("elements"), list) else 0
+            d_parts = [f"status={d_status or 'unknown'}"]
+            if d_cat:
+                d_parts.append(f"category={d_cat}")
+            d_parts.append(f"elements={d_elems}")
+            if diag.get("reason"):
+                d_reason = str(diag.get("reason", "")).replace("\n", " ").strip()[:80]
+                d_parts.append(f"reason={d_reason}")
+            lines.append(f"- Local AI Diag (advisory): `{' | '.join(d_parts)}`")
         lines.append("")
     return "\n".join(lines)
 
@@ -472,6 +487,54 @@ def _clean_tap_log_tail(tap_log: Any) -> list[Any]:
     return sanitize_payload(tail)
 
 
+def _clean_local_ai_diag(local_ai_diag: Any) -> dict[str, Any] | None:
+    """清洗、递归脱敏并限制 local_ai_diag 附注体积，确保永不泄漏隐私或撑爆故障单。"""
+    if local_ai_diag is None:
+        return None
+    raw_obj: dict[str, Any]
+    if isinstance(local_ai_diag, dict):
+        raw_obj = dict(local_ai_diag)
+    else:
+        raw_obj = {"raw": sanitize_text(local_ai_diag)[:300]}
+
+    cleaned: dict[str, Any] = sanitize_payload(raw_obj)
+    cleaned.setdefault("advisory_only", True)
+
+    def _size_bytes(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    if _size_bytes(cleaned) <= MAX_LOCAL_AI_DIAG_BYTES:
+        return cleaned
+
+    cleaned["truncated"] = True
+    elements = cleaned.get("elements")
+    if isinstance(elements, list):
+        while elements and _size_bytes(cleaned) > MAX_LOCAL_AI_DIAG_BYTES:
+            elements.pop()
+    for key in list(cleaned.keys()):
+        if _size_bytes(cleaned) <= MAX_LOCAL_AI_DIAG_BYTES:
+            break
+        val = cleaned.get(key)
+        if isinstance(val, str) and len(val) > 160:
+            cleaned[key] = val[:157] + "..."
+    if _size_bytes(cleaned) > MAX_LOCAL_AI_DIAG_BYTES:
+        summary: dict[str, Any] = {
+            "schema_version": str(cleaned.get("schema_version", "1.0.0")),
+            "ok": bool(cleaned.get("ok", False)),
+            "status": str(cleaned.get("status", "degraded"))[:32],
+            "advisory_only": True,
+            "truncated": True,
+            "reason": str(cleaned.get("reason", "size_truncated"))[:160],
+        }
+        if isinstance(cleaned.get("attribution"), dict):
+            summary["attribution"] = {
+                "category": str(cleaned["attribution"].get("category", "unknown"))[:32],
+                "confidence": cleaned["attribution"].get("confidence"),
+            }
+        return summary
+    return cleaned
+
+
 def record_fault(
     script: str,
     error_code: str,
@@ -484,6 +547,7 @@ def record_fault(
     snapshot_path: str = "",
     severity: str = "P1",
     fault_dir: str | None = None,
+    local_ai_diag: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """记录或去重合并一条异常反馈单，并原子更新单文件、index.json 与 OPEN_FAULTS.md。"""
     clean_script = str(script or "").strip()
@@ -500,6 +564,7 @@ def record_fault(
     clean_repro = sanitize_text(repro_cmd).strip()
     clean_snap = sanitize_text(snapshot_path).strip()
     clean_tail = _clean_tap_log_tail(tap_log)
+    clean_diag = _clean_local_ai_diag(local_ai_diag)
 
     fp = compute_fingerprint(clean_script, clean_code, clean_page, clean_msg)
     fault_id = f"FLT-{fp}"
@@ -526,6 +591,8 @@ def record_fault(
             new_status = "OPEN" if prev_status == "FIXED" else prev_status
             prev_tail = existing.get("tap_log_tail") if isinstance(existing.get("tap_log_tail"), list) else []
             merged_tail = (prev_tail + clean_tail)[-MAX_TAP_LOG_TAIL:] if clean_tail else prev_tail[-MAX_TAP_LOG_TAIL:]
+            prev_diag = existing.get("local_ai_diag") if isinstance(existing.get("local_ai_diag"), dict) else None
+            merged_diag = clean_diag if clean_diag is not None else prev_diag
 
             record: dict[str, Any] = {
                 "schema_version": FAULT_SCHEMA_VERSION,
@@ -547,6 +614,8 @@ def record_fault(
                 "resolution_note": "" if new_status == "OPEN" else str(existing.get("resolution_note", "")),
                 "resolved_commit": "" if new_status == "OPEN" else str(existing.get("resolved_commit", "")),
             }
+            if merged_diag is not None:
+                record["local_ai_diag"] = merged_diag
         else:
             record = {
                 "schema_version": FAULT_SCHEMA_VERSION,
@@ -568,6 +637,8 @@ def record_fault(
                 "resolution_note": "",
                 "resolved_commit": "",
             }
+            if clean_diag is not None:
+                record["local_ai_diag"] = clean_diag
 
         _atomic_write_json(rec_path, record)
         _rebuild_index_and_markdown(base_dir)

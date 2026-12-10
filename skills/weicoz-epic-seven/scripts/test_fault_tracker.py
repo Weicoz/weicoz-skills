@@ -692,6 +692,74 @@ class TestFaultTracker(unittest.TestCase):
         self.assertEqual(len(unknown_stream.writes), 1)
         self.assertEqual(json.loads(unknown_stream.writes[0]), payload)
 
+    def test_record_fault_local_ai_diag_optional_backward_compat_and_sanitization(self) -> None:
+        """回归 v1.17.0：local_ai_diag 默认 None 完全向后兼容；传入时脱敏、限容、不改指纹且写入 OPEN_FAULTS.md。"""
+        base_rec = ft.record_fault(
+            script="e7_recovery",
+            error_code="UNKNOWN_SCREEN_TIMEOUT",
+            message="连续 4 步处于未知界面",
+            page_state="UNKNOWN",
+            fault_dir=self.fault_dir,
+        )
+        self.assertNotIn("local_ai_diag", base_rec)
+
+        priv_ip = ".".join(["10", "88", "0", "7"])
+        fake_sk = "sk-" + "FaultDiagSecret1234567890"
+        win_path = "C:" + "\\" + "Users" + "\\" + "tester01" + "\\shot.png"
+        diag_payload = {
+            "schema_version": "1.0.0",
+            "ok": True,
+            "status": "ok",
+            "advisory_only": True,
+            "token": fake_sk,
+            "context_hint": f"from {priv_ip} file={win_path}",
+            "elements": [
+                {"id": i, "type": "button", "content": f"关闭 {priv_ip} " + ("X" * 60), "center": [640, 480]}
+                for i in range(40)
+            ],
+            "attribution": {"category": "popup_overlay", "confidence": 0.91, "model": "d3-mini"},
+        }
+        merged = ft.record_fault(
+            script="e7_recovery",
+            error_code="UNKNOWN_SCREEN_TIMEOUT",
+            message="连续 4 步处于未知界面",
+            page_state="UNKNOWN",
+            fault_dir=self.fault_dir,
+            local_ai_diag=diag_payload,
+        )
+        # 指纹去重保持一致，count 累加
+        self.assertEqual(merged["fingerprint"], base_rec["fingerprint"])
+        self.assertEqual(merged["count"], 2)
+        self.assertIn("local_ai_diag", merged)
+        self.assertTrue(merged["local_ai_diag"]["advisory_only"])
+        self.assertEqual(merged["local_ai_diag"]["token"], "[REDACTED]")
+
+        # 全量脱敏与字节体积上限校验
+        serialized = json.dumps(merged, ensure_ascii=False)
+        self.assertNotIn(priv_ip, serialized)
+        self.assertNotIn(fake_sk, serialized)
+        self.assertNotIn("tester01", serialized)
+        diag_bytes = len(json.dumps(merged["local_ai_diag"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLessEqual(diag_bytes, ft.MAX_LOCAL_AI_DIAG_BYTES)
+
+        # 后续复现未传 local_ai_diag 时保留已有诊断附注
+        merged_again = ft.record_fault(
+            script="e7_recovery",
+            error_code="UNKNOWN_SCREEN_TIMEOUT",
+            message="连续 4 步处于未知界面",
+            page_state="UNKNOWN",
+            fault_dir=self.fault_dir,
+        )
+        self.assertEqual(merged_again["count"], 3)
+        self.assertIn("local_ai_diag", merged_again)
+
+        # OPEN_FAULTS.md 包含脱敏后的可读摘要
+        with open(os.path.join(self.fault_dir, "OPEN_FAULTS.md"), "r", encoding="utf-8") as fh:
+            md_text = fh.read()
+        self.assertIn("Local AI Diag (advisory)", md_text)
+        self.assertIn("category=popup_overlay", md_text)
+        self.assertNotIn(priv_ip, md_text)
+
 
 if __name__ == "__main__":
     unittest.main()
