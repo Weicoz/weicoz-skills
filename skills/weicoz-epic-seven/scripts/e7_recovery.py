@@ -1,31 +1,42 @@
 #!/usr/bin/env python3
-"""《第七史诗》重登/异常自愈状态机（v1.0.0，开源零硬编码）。
+"""《第七史诗》重登/异常自愈状态机（v1.1.0，开源零硬编码）。
 
 全面复用 e7_fast_driver.py（通过可注入 RecoveryDriverProtocol 支持 100% 离线单测，
 本模块内零 mock）与 fault_tracker.py，提供：
 1. 13 态画面分类器 classify_recovery_screen(boxes, frame_info=None)：精准识别
    版本服失败、code:301/302、网络重试弹窗、标题页、登录公告/签到/消费弹窗、
    大厅、战斗菜单、赛季大厅、远征地图/招募/结算、骑士团大厅/团战与未知过渡页。
-2. 分级自愈状态机 E7RecoveryRunner：
-   - 默认 dry_run=True（严格 0 点击、0 am force-stop、0 外部副作用）；
+2. 纯标准库轻量 HTTPS/TLS 连通性探针 probe_connectivity() 与有界 3 分钟连线守候
+   wait_for_connectivity()：默认探测公开官方页，支持 E7_CONNECTIVITY_PROBE_URL /
+   E7_PROXY_URL / HTTPS_PROXY / HTTP_PROXY（零硬编码私有端口），一旦报通立即触发
+   冷重启重登上线；受 max_reconnect_probes / max_reconnect_wait_s /
+   max_online_relogin_cycles 三重上限保护，超时即 Fail-Closed（RECONNECT_WATCH_TIMEOUT）写故障单。
+3. 分级自愈状态机 E7RecoveryRunner：
+   - 默认 dry_run=True（严格 0 点击、0 am force-stop、0 sleep、0 联网探测、0 外部副作用）；
    - 永久硬禁点击商店/礼包/天空石/召唤/充值/购买按钮（SKYSTONE_FORBIDDEN_KEYWORDS）；
    - 遇普通断线重试弹窗先点重试（max_tap_retries=2）；
    - 遇连续 2 次 code:301/302 或重试耗尽/无法连接版本服时执行冷重启（严格受 max_cold_restarts=1 限制）；
-   - 冷重启后仍持续报 VERSION_SERVER_ERROR / NETWORK_CODE_ERROR 立即 Fail-Closed
-     （NETWORK_UNREACHABLE_AFTER_RESTART）并自动调用 fault_tracker.record_fault() 留证，绝不死循环；
+   - 冷重启后仍持续断联：默认立即 Fail-Closed（NETWORK_UNREACHABLE_AFTER_RESTART）写单；
+     显式开启 --wait-reconnect 后进入每 180s 自动连线巡检，连通即秒冷重启重登并导航至目标页；
    - 成功进游戏后安全清弹窗并按目标导航至 lobby / battle / season / expedition_map / guild_war。
-3. 标准 CLI 挂钩（register_subparser / run_cli / main），注册 `recover` 子命令。
+4. 标准 CLI 挂钩（register_subparser / run_cli / main），注册 `recover` 子命令。
 """
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
+import http.client
 import json
+import math
 import os
 import re
+import ssl
 import sys
 import time
 from typing import Any, Callable, Protocol, Sequence
+import urllib.error
+import urllib.parse
+import urllib.request
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
@@ -34,10 +45,19 @@ if _SCRIPT_DIR not in sys.path:
 import e7_fast_driver as fd  # noqa: E402
 import fault_tracker as ft  # noqa: E402
 
-RECOVERY_SCHEMA_VERSION: str = "1.0.0"
+RECOVERY_SCHEMA_VERSION: str = "1.1.0"
 EXPECTED_RESOLUTION: tuple[int, int] = (1280, 720)
 ENV_ANDROID_PACKAGE: str = "E7_ANDROID_PACKAGE"
 DEFAULT_ANDROID_PACKAGE: str = "com.stove.epic7.google"
+ENV_CONNECTIVITY_PROBE_URL: str = "E7_CONNECTIVITY_PROBE_URL"
+DEFAULT_CONNECTIVITY_PROBE_URL: str = "https://page.onstove.com/"
+ENV_PROXY_URL: str = "E7_PROXY_URL"
+DEFAULT_RECONNECT_INTERVAL_S: float = 180.0
+DEFAULT_MAX_RECONNECT_WAIT_S: float = 3600.0
+DEFAULT_MAX_RECONNECT_PROBES: int = 20
+DEFAULT_PROBE_TIMEOUT_S: float = 8.0
+DEFAULT_MAX_ONLINE_RELOGIN_CYCLES: int = 2
+_ALLOWED_URL_SCHEMES: tuple[str, ...] = ("http", "https")
 VALID_TARGETS: tuple[str, ...] = ("lobby", "battle", "season", "expedition_map", "guild_war")
 
 _ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
@@ -274,6 +294,403 @@ def resolve_android_package(package: str = "") -> str:
             {"package": pkg},
         )
     return pkg
+
+
+def _parse_strict_int(value: Any, name: str, *, min_value: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} 必须为整数（拒绝 bool/float），收到: {value!r}")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} 必须 >= {min_value}，收到: {value}")
+    return int(value)
+
+
+def _parse_strict_float(
+    value: Any,
+    name: str,
+    *,
+    min_value: float | None = None,
+    allow_zero: bool = True,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 必须为数值（拒绝 bool），收到: {value!r}")
+    fval = float(value)
+    if math.isnan(fval) or math.isinf(fval):
+        raise ValueError(f"{name} 必须为有限数值，收到: {value!r}")
+    if min_value is not None:
+        if allow_zero:
+            if fval < min_value:
+                raise ValueError(f"{name} 必须 >= {min_value}，收到: {fval}")
+        else:
+            if fval <= min_value:
+                raise ValueError(f"{name} 必须 > {min_value}，收到: {fval}")
+    return fval
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s]+)@")
+_SCHEMELESS_PROXY_CRED_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9._%+-])([^\s/@:'\"<>]+:[^\s/'\"<>]+)@([A-Za-z0-9.\[\]-]+(?::\d+)?)"
+)
+_DISALLOWED_COLON_PREFIX_RE = re.compile(
+    r"(?i)^(?:file|javascript|ftp|ftps|socks(?:4a?|5h?)?|data|mailto|wss?|gopher|ldap|https?):"
+)
+
+
+def _sanitize_probe_text(text: Any, *, max_chars: int = 240) -> str:
+    raw = str(text or "")
+    raw = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", raw)
+    raw = _SCHEMELESS_PROXY_CRED_RE.sub(r"[REDACTED]@\2", raw)
+    clean = ft.sanitize_text(raw).strip()
+    if len(clean) > max_chars:
+        return clean[: max_chars - 3] + "..."
+    return clean
+
+
+def _has_url_control_or_whitespace(url: str) -> bool:
+    return any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url)
+
+
+def _has_raw_control_chars(raw: str) -> bool:
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw)
+
+
+def _validate_parsed_port(url: str, parsed: urllib.parse.SplitResult, kind: str) -> None:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"非法{kind}端口: {_sanitize_probe_text(url)!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"非法{kind}端口（须在 1..65535）: {_sanitize_probe_text(url)!r}")
+
+
+def resolve_probe_url(probe_url: str | None = None) -> str:
+    """解析探针 URL：probe_url > E7_CONNECTIVITY_PROBE_URL > 默认公开页面，仅允许 http/https 且严校端口与控制符。"""
+    raw_in = str(probe_url if probe_url is not None else "")
+    if raw_in:
+        if _has_raw_control_chars(raw_in):
+            raise ValueError(f"非法探针 URL（禁止包含控制字符/CRLF）: {_sanitize_probe_text(raw_in)!r}")
+        raw = raw_in.strip()
+    else:
+        env_raw = str(os.environ.get(ENV_CONNECTIVITY_PROBE_URL, "") or "")
+        if _has_raw_control_chars(env_raw):
+            raise ValueError(f"非法探针 URL（禁止包含控制字符/CRLF）: {_sanitize_probe_text(env_raw)!r}")
+        raw = env_raw.strip()
+    if not raw:
+        raw = DEFAULT_CONNECTIVITY_PROBE_URL
+    if _has_url_control_or_whitespace(raw):
+        raise ValueError(f"非法探针 URL（禁止包含空白或控制字符）: {_sanitize_probe_text(raw)!r}")
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _ALLOWED_URL_SCHEMES or not parsed.netloc or not parsed.hostname:
+        raise ValueError(
+            f"非法探针 URL（仅允许 http:// 或 https:// 且须包含主机名）: {_sanitize_probe_text(raw)!r}"
+        )
+    _validate_parsed_port(raw, parsed, "探针 URL ")
+    return raw
+
+
+def resolve_proxy_url(proxy_url: str | None = None, *, target_scheme: str = "https") -> str:
+    """解析代理地址：proxy_url > E7_PROXY_URL > HTTPS_PROXY/HTTP_PROXY > 直连（严禁硬编码私有端口）。"""
+    raw_explicit = str(proxy_url if proxy_url is not None else "")
+    if raw_explicit and _has_raw_control_chars(raw_explicit):
+        raise ValueError(f"非法代理 URL（禁止包含控制字符/CRLF）: {_sanitize_probe_text(raw_explicit)!r}")
+    explicit = raw_explicit.strip()
+    raw_env_e7 = str(os.environ.get(ENV_PROXY_URL, "") or "") if not explicit else ""
+    if raw_env_e7 and _has_raw_control_chars(raw_env_e7):
+        raise ValueError(f"非法代理 URL（禁止包含控制字符/CRLF）: {_sanitize_probe_text(raw_env_e7)!r}")
+    env_e7 = raw_env_e7.strip()
+    chosen = explicit or env_e7
+    strict = bool(chosen)
+    if not chosen:
+        env_keys = (
+            ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+            if target_scheme.lower() == "https"
+            else ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")
+        )
+        for key in env_keys:
+            raw_val = str(os.environ.get(key, "") or "")
+            if raw_val and _has_raw_control_chars(raw_val):
+                raise ValueError(f"非法代理 URL（禁止包含控制字符/CRLF）: {_sanitize_probe_text(raw_val)!r}")
+            val = raw_val.strip()
+            if val:
+                chosen = val
+                break
+    if not chosen:
+        return ""
+    if _has_url_control_or_whitespace(chosen):
+        raise ValueError(f"非法代理 URL（禁止包含空白或控制字符）: {_sanitize_probe_text(chosen)!r}")
+
+    # 在 urlsplit 之前处理无 :// 的代理写法（修复 HTTPS_PROXY=proxy.example.test:8080 被误拆为 scheme）
+    if "://" not in chosen:
+        if strict or _DISALLOWED_COLON_PREFIX_RE.match(chosen) or "/" in chosen:
+            raise ValueError(
+                f"非法代理 URL（仅允许 http:// 或 https:// 且须包含主机名）: {_sanitize_probe_text(chosen)!r}"
+            )
+        chosen = f"http://{chosen}"
+
+    parsed = urllib.parse.urlsplit(chosen)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in _ALLOWED_URL_SCHEMES or not parsed.netloc or not parsed.hostname:
+        raise ValueError(
+            f"非法代理 URL（仅允许 http:// 或 https:// 且须包含主机名）: {_sanitize_probe_text(chosen)!r}"
+        )
+    _validate_parsed_port(chosen, parsed, "代理 URL ")
+    return chosen
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止自动跟踪重定向：收到 301/302 即已证明 TLS 握手与服务端响应畅通。"""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        _ = (req, fp, code, msg, headers, newurl)
+        return None
+
+
+def probe_connectivity(
+    *,
+    probe_url: str | None = None,
+    proxy_url: str | None = None,
+    probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+    clock_fn: Callable[[], float] = time.monotonic,
+    opener_factory: Callable[[dict[str, str], ssl.SSLContext], Any] | None = None,
+) -> dict[str, Any]:
+    """轻量 HTTPS/TLS 连通性探针（纯标准库，HEAD，405 回退极小 GET）。
+
+    - TLS 握手成功且收到任意非 5xx HTTP 状态码（如 200/301/302/403）判定 online=True；
+    - SSLError / URLError / ConnectionError / TimeoutError / HTTPException / 5xx 判定 online=False 并脱敏错误摘要。
+    """
+    resolved_url = resolve_probe_url(probe_url)
+    timeout_val = _parse_strict_float(probe_timeout_s, "probe_timeout_s", min_value=0.0, allow_zero=False)
+    target_scheme = urllib.parse.urlsplit(resolved_url).scheme.lower()
+    resolved_proxy = resolve_proxy_url(proxy_url, target_scheme=target_scheme)
+    proxies = {"http": resolved_proxy, "https": resolved_proxy} if resolved_proxy else {}
+    ssl_ctx = ssl.create_default_context()
+
+    if opener_factory is not None:
+        opener = opener_factory(proxies, ssl_ctx)
+    else:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(proxies),
+            urllib.request.HTTPSHandler(context=ssl_ctx),
+            _NoRedirectHandler(),
+        )
+
+    t0 = clock_fn()
+    method_used = "HEAD"
+    status_code: int | None = None
+    online = False
+    error_summary = ""
+
+    def _do_request(method: str) -> int:
+        headers = {"User-Agent": "weicoz-epic-seven/1.16.0"}
+        if method == "GET":
+            headers["Range"] = "bytes=0-63"
+        req = urllib.request.Request(resolved_url, method=method, headers=headers)
+        resp = opener.open(req, timeout=timeout_val)
+        try:
+            code = int(getattr(resp, "status", None) or resp.getcode() or 200)
+            if method == "GET" and hasattr(resp, "read"):
+                resp.read(64)
+            return code
+        finally:
+            if hasattr(resp, "close"):
+                resp.close()
+
+    try:
+        try:
+            code = _do_request("HEAD")
+            if code == 405:
+                method_used = "GET"
+                code = _do_request("GET")
+            status_code = code
+        except urllib.error.HTTPError as http_exc:
+            try:
+                code = int(getattr(http_exc, "code", 0) or 0)
+                reason = str(getattr(http_exc, "reason", "") or "")
+            finally:
+                if hasattr(http_exc, "close"):
+                    http_exc.close()
+            if code == 405:
+                method_used = "GET"
+                try:
+                    status_code = _do_request("GET")
+                except urllib.error.HTTPError as get_exc:
+                    try:
+                        status_code = int(getattr(get_exc, "code", 0) or 0)
+                        get_reason = str(getattr(get_exc, "reason", "") or "")
+                    finally:
+                        if hasattr(get_exc, "close"):
+                            get_exc.close()
+                    if status_code >= 500 or status_code in (407, 408):
+                        error_summary = _sanitize_probe_text(f"HTTP {status_code}: {get_reason}")
+            else:
+                status_code = code
+                if status_code >= 500 or status_code in (407, 408):
+                    error_summary = _sanitize_probe_text(f"HTTP {status_code}: {reason}")
+
+        if status_code is not None and 100 <= status_code < 500 and status_code not in (407, 408):
+            online = True
+            error_summary = ""
+        elif status_code in (407, 408):
+            online = False
+            if not error_summary:
+                error_summary = _sanitize_probe_text(f"HTTP {status_code} proxy/request failure")
+        elif status_code is not None and status_code >= 500:
+            online = False
+            if not error_summary:
+                error_summary = _sanitize_probe_text(f"HTTP {status_code} server error")
+        else:
+            online = False
+            if not error_summary:
+                error_summary = "invalid HTTP status"
+    except (
+        ssl.SSLError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        ConnectionError,
+        OSError,
+    ) as exc:
+        online = False
+        status_code = None
+        error_summary = _sanitize_probe_text(f"{type(exc).__name__}: {exc}")
+
+    latency_ms = round(max(0.0, (clock_fn() - t0) * 1000.0), 2)
+    return {
+        "online": online,
+        "status_code": status_code,
+        "method": method_used,
+        "url": _sanitize_probe_text(resolved_url),
+        "proxy_used": bool(resolved_proxy),
+        "latency_ms": latency_ms,
+        "error": error_summary,
+        "timestamp": _utc_now_iso(),
+    }
+
+
+def wait_for_connectivity(
+    *,
+    reconnect_interval_s: float = DEFAULT_RECONNECT_INTERVAL_S,
+    max_reconnect_wait_s: float = DEFAULT_MAX_RECONNECT_WAIT_S,
+    max_reconnect_probes: int = DEFAULT_MAX_RECONNECT_PROBES,
+    probe_url: str | None = None,
+    proxy_url: str | None = None,
+    probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+    probe_fn: Callable[[], dict[str, Any]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+    progress_cb: Callable[[str], None] | None = None,
+    attempt_offset: int = 0,
+) -> dict[str, Any]:
+    """有界 3 分钟连线巡检循环：每轮等待 reconnect_interval_s 后探测一次，一旦连通立即返回。"""
+    interval_s = _parse_strict_float(reconnect_interval_s, "reconnect_interval_s", min_value=0.0, allow_zero=True)
+    max_wait_s = _parse_strict_float(max_reconnect_wait_s, "max_reconnect_wait_s", min_value=0.0, allow_zero=True)
+    max_probes = _parse_strict_int(max_reconnect_probes, "max_reconnect_probes", min_value=1)
+    timeout_s = _parse_strict_float(probe_timeout_s, "probe_timeout_s", min_value=0.0, allow_zero=False)
+    offset = _parse_strict_int(attempt_offset, "attempt_offset", min_value=0)
+
+    if probe_fn is None:
+        resolved_url = resolve_probe_url(probe_url)
+        target_scheme = urllib.parse.urlsplit(resolved_url).scheme.lower()
+        resolved_proxy = resolve_proxy_url(proxy_url, target_scheme=target_scheme)
+
+        def _default_probe() -> dict[str, Any]:
+            return probe_connectivity(
+                probe_url=resolved_url,
+                proxy_url=resolved_proxy or None,
+                probe_timeout_s=timeout_s,
+                clock_fn=clock_fn,
+            )
+
+        eff_probe_fn = _default_probe
+    else:
+        eff_probe_fn = probe_fn
+
+    t0 = clock_fn()
+    probe_log: list[dict[str, Any]] = []
+    timeout_reason = "MAX_RECONNECT_PROBES_EXCEEDED"
+
+    for _ in range(max_probes):
+        elapsed = max(0.0, clock_fn() - t0)
+        remaining = max_wait_s - elapsed
+        if interval_s > 0:
+            if remaining <= 0:
+                timeout_reason = "MAX_RECONNECT_WAIT_EXCEEDED"
+                break
+            wait_s = min(interval_s, remaining)
+            next_attempt = offset + len(probe_log) + 1
+            if progress_cb is not None:
+                progress_cb(
+                    f"[recover:reconnect] 网络未通，守候 {wait_s:.0f}s 后执行第 "
+                    f"{next_attempt}/{offset + max_probes} 次连线检测（已等 {elapsed:.0f}s / 上限 {max_wait_s:.0f}s）..."
+                )
+            sleep_fn(wait_s)
+        else:
+            if remaining < 0 or (max_wait_s == 0.0 and len(probe_log) >= 1):
+                timeout_reason = "MAX_RECONNECT_WAIT_EXCEEDED"
+                break
+
+        attempt_no = offset + len(probe_log) + 1
+        raw_res = eff_probe_fn()
+        if isinstance(raw_res, dict):
+            is_online = bool(raw_res.get("online"))
+            raw_code = raw_res.get("status_code")
+            status_code = int(raw_code) if isinstance(raw_code, int) and not isinstance(raw_code, bool) else None
+            err_txt = "" if is_online else _sanitize_probe_text(raw_res.get("error", ""))
+            ts = str(raw_res.get("timestamp") or _utc_now_iso())
+        else:
+            is_online = bool(raw_res)
+            status_code = None
+            err_txt = "" if is_online else "probe_returned_false"
+            ts = _utc_now_iso()
+
+        entry: dict[str, Any] = {
+            "attempt": attempt_no,
+            "online": is_online,
+            "status_code": status_code,
+            "error": err_txt,
+            "timestamp": ts,
+        }
+        probe_log.append(entry)
+
+        if progress_cb is not None:
+            if is_online:
+                progress_cb(
+                    f"[recover:reconnect] 第 {attempt_no} 次连线检测已连通"
+                    f"（HTTP {status_code if status_code is not None else 'OK'}），立即触发冷重启重登上线！"
+                )
+            else:
+                progress_cb(
+                    f"[recover:reconnect] 第 {attempt_no} 次连线检测未通"
+                    f"（status={status_code}, error={err_txt or 'unreachable'}）"
+                )
+
+        if is_online:
+            return {
+                "online": True,
+                "probes_run": len(probe_log),
+                "elapsed_s": round(max(0.0, clock_fn() - t0), 4),
+                "reason": "ONLINE",
+                "probe_log": probe_log,
+            }
+
+        elapsed_after = max(0.0, clock_fn() - t0)
+        if elapsed_after >= max_wait_s and (max_wait_s > 0 or interval_s > 0):
+            timeout_reason = "MAX_RECONNECT_WAIT_EXCEEDED"
+            break
+    else:
+        timeout_reason = "MAX_RECONNECT_PROBES_EXCEEDED"
+
+    return {
+        "online": False,
+        "probes_run": len(probe_log),
+        "elapsed_s": round(max(0.0, clock_fn() - t0), 4),
+        "reason": timeout_reason,
+        "probe_log": probe_log,
+    }
 
 
 class LiveRecoveryDriver:
@@ -835,6 +1252,8 @@ def format_recovery_markdown(result: dict[str, Any]) -> str:
         (
             f"- Stats: steps={result.get('steps_taken', 0)}, actions={result.get('actions_executed', 0)}, "
             f"tap_retries={result.get('tap_retries_used', 0)}, cold_restarts={result.get('cold_restarts_used', 0)}, "
+            f"reconnect_probes={result.get('reconnect_probes_total', 0)}, "
+            f"reconnect_wait={float(result.get('reconnect_wait_elapsed_s', 0.0)):.1f}s, "
             f"elapsed={result.get('elapsed_s', 0.0):.3f}s"
         ),
         "",
@@ -845,6 +1264,24 @@ def format_recovery_markdown(result: dict[str, Any]) -> str:
             f"> 已自动写入故障反馈单：`{fault_rec['fault_id']}` "
             f"(`{fault_rec.get('error_code', '')}`, count={fault_rec.get('count', 1)})"
         )
+        lines.append("")
+
+    probe_log = result.get("reconnect_probe_log") or []
+    if probe_log:
+        lines.extend(
+            [
+                "## 连线探针轨迹（Reconnect Probe Log）",
+                "",
+                "| Attempt | Online | Status | Error | Timestamp |",
+                "| ---: | :---: | :---: | :--- | :--- |",
+            ]
+        )
+        for p_entry in probe_log:
+            p_err = str(p_entry.get("error", "")).replace("|", "\\|").replace("\n", " ")
+            lines.append(
+                f"| {p_entry.get('attempt', 0)} | `{p_entry.get('online', False)}` | "
+                f"`{p_entry.get('status_code')}` | {p_err or '-'} | `{p_entry.get('timestamp', '')}` |"
+            )
         lines.append("")
 
     action_log = result.get("action_log") or []
@@ -893,37 +1330,80 @@ class E7RecoveryRunner:
         cold_restart_wait_s: float = 2.0,
         post_launch_wait_s: float = 8.0,
         step_wait_s: float = 0.8,
+        wait_reconnect: bool = False,
+        reconnect_interval_s: float = DEFAULT_RECONNECT_INTERVAL_S,
+        max_reconnect_wait_s: float = DEFAULT_MAX_RECONNECT_WAIT_S,
+        max_reconnect_probes: int = DEFAULT_MAX_RECONNECT_PROBES,
+        probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+        max_online_relogin_cycles: int = DEFAULT_MAX_ONLINE_RELOGIN_CYCLES,
+        probe_url: str | None = None,
+        proxy_url: str | None = None,
+        probe_fn: Callable[[], dict[str, Any]] | None = None,
         coord_overrides: dict[str, Sequence[int]] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         progress_cb: Callable[[str], None] | None = None,
     ) -> None:
-        if max_tap_retries < 0:
-            raise ValueError("max_tap_retries 不得为负数")
-        if max_cold_restarts < 0:
-            raise ValueError("max_cold_restarts 不得为负数")
-        if max_steps < 1:
-            raise ValueError("max_steps 必须 >= 1")
-        if max_unknown_streak < 1:
-            raise ValueError("max_unknown_streak 必须 >= 1")
-        if boot_unknown_streak < 1:
-            raise ValueError("boot_unknown_streak 必须 >= 1")
-        if post_launch_wait_s < 0:
-            raise ValueError("post_launch_wait_s 不得为负数")
+        parsed_tap_retries = _parse_strict_int(max_tap_retries, "max_tap_retries", min_value=0)
+        parsed_cold_restarts = _parse_strict_int(max_cold_restarts, "max_cold_restarts", min_value=0)
+        parsed_max_steps = _parse_strict_int(max_steps, "max_steps", min_value=1)
+        parsed_unknown_streak = _parse_strict_int(max_unknown_streak, "max_unknown_streak", min_value=1)
+        parsed_boot_unknown = _parse_strict_int(boot_unknown_streak, "boot_unknown_streak", min_value=1)
+        parsed_cold_wait = _parse_strict_float(cold_restart_wait_s, "cold_restart_wait_s", min_value=0.0)
+        parsed_post_launch = _parse_strict_float(post_launch_wait_s, "post_launch_wait_s", min_value=0.0)
+        parsed_step_wait = _parse_strict_float(step_wait_s, "step_wait_s", min_value=0.0)
+        parsed_reconnect_interval = _parse_strict_float(
+            reconnect_interval_s, "reconnect_interval_s", min_value=0.0
+        )
+        parsed_max_reconnect_wait = _parse_strict_float(
+            max_reconnect_wait_s, "max_reconnect_wait_s", min_value=0.0
+        )
+        parsed_max_reconnect_probes = _parse_strict_int(
+            max_reconnect_probes, "max_reconnect_probes", min_value=1
+        )
+        parsed_probe_timeout = _parse_strict_float(
+            probe_timeout_s, "probe_timeout_s", min_value=0.0, allow_zero=False
+        )
+        parsed_online_relogin_cycles = _parse_strict_int(
+            max_online_relogin_cycles, "max_online_relogin_cycles", min_value=1
+        )
+
+        self.wait_reconnect = bool(wait_reconnect)
+        self.probe_url = str(probe_url).strip() if probe_url is not None and str(probe_url).strip() else None
+        self.proxy_url = str(proxy_url).strip() if proxy_url is not None and str(proxy_url).strip() else None
+        self.probe_fn = probe_fn
+
+        # 若开启断线守候或显式传入 probe_url / proxy_url，提前做 scheme 校验（即使 dry-run 也快速拦截非法 URL）
+        self.resolved_probe_url = (
+            resolve_probe_url(self.probe_url)
+            if (self.wait_reconnect or self.probe_url is not None)
+            else DEFAULT_CONNECTIVITY_PROBE_URL
+        )
+        target_scheme = urllib.parse.urlsplit(self.resolved_probe_url).scheme.lower()
+        self.resolved_proxy_url = (
+            resolve_proxy_url(self.proxy_url, target_scheme=target_scheme)
+            if (self.wait_reconnect or self.proxy_url is not None)
+            else ""
+        )
 
         self.driver = driver
         self.dry_run = bool(dry_run)
-        self.max_tap_retries = int(max_tap_retries)
-        self.max_cold_restarts = int(max_cold_restarts)
-        self.max_steps = int(max_steps)
-        self.max_unknown_streak = int(max_unknown_streak)
-        self.boot_unknown_streak = int(boot_unknown_streak)
+        self.max_tap_retries = parsed_tap_retries
+        self.max_cold_restarts = parsed_cold_restarts
+        self.max_steps = parsed_max_steps
+        self.max_unknown_streak = parsed_unknown_streak
+        self.boot_unknown_streak = parsed_boot_unknown
         self.record_faults = bool(record_faults)
         self.fault_dir = fault_dir
         self.package = resolve_android_package(package)
-        self.cold_restart_wait_s = float(cold_restart_wait_s)
-        self.post_launch_wait_s = float(post_launch_wait_s)
-        self.step_wait_s = float(step_wait_s)
+        self.cold_restart_wait_s = parsed_cold_wait
+        self.post_launch_wait_s = parsed_post_launch
+        self.step_wait_s = parsed_step_wait
+        self.reconnect_interval_s = parsed_reconnect_interval
+        self.max_reconnect_wait_s = parsed_max_reconnect_wait
+        self.max_reconnect_probes = parsed_max_reconnect_probes
+        self.probe_timeout_s = parsed_probe_timeout
+        self.max_online_relogin_cycles = parsed_online_relogin_cycles
         self.sleep_fn = sleep_fn
         self.clock_fn = clock_fn
         self.progress_cb = progress_cb
@@ -988,20 +1468,43 @@ class E7RecoveryRunner:
         action_log: list[dict[str, Any]],
         target: str,
         severity: str = "P0",
+        reconnect_probe_log: list[dict[str, Any]] | None = None,
+        reconnect_wait_elapsed_s: float = 0.0,
     ) -> dict[str, Any] | None:
-        if not self.record_faults:
+        if self.dry_run or not self.record_faults:
             return None
-        repro = (
-            f"python e7_recovery.py recover --target {target} --execute "
-            f"--max-tap-retries {self.max_tap_retries} --max-cold-restarts {self.max_cold_restarts}"
-        )
+        repro_parts = [
+            f"python e7_recovery.py recover --target {target} --execute",
+            f"--max-tap-retries {self.max_tap_retries}",
+            f"--max-cold-restarts {self.max_cold_restarts}",
+        ]
+        if self.wait_reconnect:
+            repro_parts.extend(
+                [
+                    "--wait-reconnect",
+                    f"--reconnect-interval-s {self.reconnect_interval_s:g}",
+                    f"--max-reconnect-wait-s {self.max_reconnect_wait_s:g}",
+                    f"--max-reconnect-probes {self.max_reconnect_probes}",
+                ]
+            )
+        repro = " ".join(repro_parts)
+        tap_log_payload: list[Any] = list(action_log)
+        if reconnect_probe_log:
+            tap_log_payload.append(
+                {
+                    "action": "reconnect_probe_log",
+                    "probes_total": len(reconnect_probe_log),
+                    "wait_elapsed_s": round(float(reconnect_wait_elapsed_s), 4),
+                    "probes": list(reconnect_probe_log),
+                }
+            )
         return ft.record_fault(
             script="e7_recovery",
             error_code=error_code,
             message=message,
             page_state=page_state,
             ocr_snippet=ocr_snippet,
-            tap_log=action_log,
+            tap_log=tap_log_payload,
             repro_cmd=repro,
             severity=severity,
             fault_dir=self.fault_dir,
@@ -1021,6 +1524,13 @@ class E7RecoveryRunner:
         return self.coords[fallback_key]
 
     def _build_dry_run_plan(self, target: str, t0: float) -> dict[str, Any]:
+        step_4_desc = (
+            f"冷重启后仍断线时进入有界连线守候：每 {self.reconnect_interval_s:g}s 自动探针检测"
+            f"（上限 {self.max_reconnect_probes} 次 / {self.max_reconnect_wait_s:g}s / 连通重登 {self.max_online_relogin_cycles} 轮），"
+            "连通即立刻冷重启重登上线，超限 Fail-Closed（RECONNECT_WATCH_TIMEOUT）并写 fault_tracker 反馈单"
+            if self.wait_reconnect
+            else "冷重启后仍断线/版本服报错立即 Fail-Closed（NETWORK_UNREACHABLE_AFTER_RESTART）并写 fault_tracker 反馈单"
+        )
         result: dict[str, Any] = {
             "schema_version": RECOVERY_SCHEMA_VERSION,
             "ok": True,
@@ -1030,18 +1540,23 @@ class E7RecoveryRunner:
             "target_state": TARGET_STATE_MAP[target],
             "final_state": "DRY_RUN_NOT_EXECUTED",
             "error_code": "",
-            "message": "dry-run 演练完成：严格 0 点击、0 am force-stop、0 外部副作用；传 --execute 可启动实机自愈。",
+            "message": "dry-run 演练完成：严格 0 点击、0 am force-stop、0 sleep、0 联网探测、0 外部副作用；传 --execute 可启动实机自愈。",
             "package": self.package,
             "steps_taken": 0,
             "actions_executed": 0,
             "tap_retries_used": 0,
             "cold_restarts_used": 0,
+            "reconnect_probes_total": 0,
+            "reconnect_wait_elapsed_s": 0.0,
+            "online_relogin_cycles_used": 0,
+            "reconnect_probe_log": [],
             "elapsed_s": round(max(0.0, self.clock_fn() - t0), 4),
             "action_log": [],
             "fault_record": None,
             "safety_policy": {
                 "dry_run_default": True,
                 "zero_side_effects_in_dry_run": True,
+                "zero_network_probe_in_dry_run": True,
                 "max_tap_retries": self.max_tap_retries,
                 "max_cold_restarts": self.max_cold_restarts,
                 "max_steps": self.max_steps,
@@ -1049,12 +1564,20 @@ class E7RecoveryRunner:
                 "skystone_and_shop_hard_locked": True,
                 "lobby_avatar_guard_enabled": True,
                 "fail_closed_on_post_restart_network_error": True,
+                "wait_reconnect": self.wait_reconnect,
+                "reconnect_interval_s": self.reconnect_interval_s,
+                "max_reconnect_wait_s": self.max_reconnect_wait_s,
+                "max_reconnect_probes": self.max_reconnect_probes,
+                "max_online_relogin_cycles": self.max_online_relogin_cycles,
+                "probe_timeout_s": self.probe_timeout_s,
+                "probe_url": _sanitize_probe_text(self.resolved_probe_url),
+                "proxy_configured": bool(self.resolved_proxy_url),
             },
             "plan": {
                 "step_1": "识别当前画面状态（13 态分类器）",
                 "step_2": f"普通断线弹窗点击重试（上限 {self.max_tap_retries} 次）",
                 "step_3": f"连续 2 次 code:301/302、重试耗尽或版本服报错时冷重启 {self.package}（上限 {self.max_cold_restarts} 次）",
-                "step_4": "冷重启后仍断线/版本服报错立即 Fail-Closed（NETWORK_UNREACHABLE_AFTER_RESTART）并写 fault_tracker 反馈单",
+                "step_4": step_4_desc,
                 "step_5": f"安全关闭登录公告/签到弹窗（严禁误点商店/礼包/天空石），导航至目标 {target} ({TARGET_STATE_MAP[target]})",
             },
         }
@@ -1157,8 +1680,12 @@ class E7RecoveryRunner:
         goal_state = TARGET_STATE_MAP[clean_target]
 
         action_log: list[dict[str, Any]] = []
+        reconnect_probe_log: list[dict[str, Any]] = []
+        reconnect_wait_elapsed_s = 0.0
+        online_relogin_cycles = 0
         tap_retries_used = 0
         cold_restarts_used = 0
+        cycle_cold_restarts_used = 0
         actions_executed = 0
         consecutive_code_errors = 0
         restarted_for_network = False
@@ -1169,6 +1696,13 @@ class E7RecoveryRunner:
         popup_streak = 0
         last_state = "UNKNOWN"
         last_snippet = ""
+        max_total_steps = (
+            self.max_steps * (1 + self.max_online_relogin_cycles)
+            if self.wait_reconnect
+            else self.max_steps
+        )
+        cycle_steps = 0
+        total_steps = 0
 
         def _finalize(
             *,
@@ -1194,6 +1728,10 @@ class E7RecoveryRunner:
                 "actions_executed": actions_executed,
                 "tap_retries_used": tap_retries_used,
                 "cold_restarts_used": cold_restarts_used,
+                "reconnect_probes_total": len(reconnect_probe_log),
+                "reconnect_wait_elapsed_s": round(reconnect_wait_elapsed_s, 4),
+                "online_relogin_cycles_used": online_relogin_cycles,
+                "reconnect_probe_log": list(reconnect_probe_log),
                 "elapsed_s": round(max(0.0, self.clock_fn() - t0), 4),
                 "action_log": action_log,
                 "fault_record": fault_record,
@@ -1203,12 +1741,232 @@ class E7RecoveryRunner:
                     "max_tap_retries": self.max_tap_retries,
                     "max_cold_restarts": self.max_cold_restarts,
                     "max_steps": self.max_steps,
+                    "wait_reconnect": self.wait_reconnect,
+                    "reconnect_interval_s": self.reconnect_interval_s,
+                    "max_reconnect_wait_s": self.max_reconnect_wait_s,
+                    "max_reconnect_probes": self.max_reconnect_probes,
+                    "max_online_relogin_cycles": self.max_online_relogin_cycles,
                 },
             }
             res["audit_markdown"] = format_recovery_markdown(res)
             return res
 
-        for step in range(1, self.max_steps + 1):
+        def _fail_or_wait_reconnect(
+            *,
+            step_no: int,
+            state_name: str,
+            default_err_code: str,
+            default_msg: str,
+            detail_tag: str = "",
+        ) -> dict[str, Any] | None:
+            """遇到网络断联上限时：未开启 wait_reconnect 立即 Fail-Closed；开启后进入有界 3 分钟连线守候。"""
+            nonlocal reconnect_wait_elapsed_s, online_relogin_cycles
+            nonlocal tap_retries_used, cold_restarts_used, cycle_cold_restarts_used
+            nonlocal actions_executed, consecutive_code_errors, restarted_for_network
+            nonlocal in_cold_boot_phase, pending_nav_transition, title_tap_streak, unknown_streak, popup_streak
+            nonlocal cycle_steps
+
+            if not (self.wait_reconnect and default_err_code == "NETWORK_UNREACHABLE_AFTER_RESTART"):
+                action_log.append(
+                    {
+                        "step": step_no,
+                        "state": state_name,
+                        "action": "fail_closed",
+                        "detail": detail_tag or default_err_code,
+                    }
+                )
+                fault = self._record_failure_fault(
+                    error_code=default_err_code,
+                    message=default_msg,
+                    page_state=state_name,
+                    ocr_snippet=last_snippet,
+                    action_log=action_log,
+                    target=clean_target,
+                    severity="P0",
+                    reconnect_probe_log=reconnect_probe_log,
+                    reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                )
+                return _finalize(
+                    ok=False,
+                    status="FAILED",
+                    error_code=default_err_code,
+                    message=default_msg,
+                    steps_taken=step_no,
+                    fault_record=fault,
+                )
+
+            # 防死循环上限 1：连通后重登上线连续失败上限
+            if online_relogin_cycles >= self.max_online_relogin_cycles:
+                err_code = "RECONNECT_WATCH_TIMEOUT"
+                msg = (
+                    f"连通性探针报通后重登上线连续失败达到上限 "
+                    f"({online_relogin_cycles}/{self.max_online_relogin_cycles} 轮)，"
+                    f"累计探针 {len(reconnect_probe_log)} 次，已 Fail-Closed 终止。"
+                )
+                action_log.append(
+                    {
+                        "step": step_no,
+                        "state": state_name,
+                        "action": "reconnect_watch_timeout",
+                        "detail": (
+                            f"MAX_ONLINE_RELOGIN_CYCLES_EXCEEDED "
+                            f"({online_relogin_cycles}/{self.max_online_relogin_cycles})"
+                        ),
+                    }
+                )
+                fault = self._record_failure_fault(
+                    error_code=err_code,
+                    message=msg,
+                    page_state=state_name,
+                    ocr_snippet=last_snippet,
+                    action_log=action_log,
+                    target=clean_target,
+                    severity="P0",
+                    reconnect_probe_log=reconnect_probe_log,
+                    reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                )
+                return _finalize(
+                    ok=False,
+                    status="FAILED",
+                    error_code=err_code,
+                    message=msg,
+                    steps_taken=step_no,
+                    fault_record=fault,
+                )
+
+            # 防死循环上限 2：剩余探针次数 / 剩余守候总时长
+            remaining_probes = self.max_reconnect_probes - len(reconnect_probe_log)
+            remaining_wait_s = max(0.0, self.max_reconnect_wait_s - reconnect_wait_elapsed_s)
+            if remaining_probes <= 0 or (
+                (self.reconnect_interval_s > 0 or self.max_reconnect_wait_s > 0) and remaining_wait_s <= 0.0
+            ):
+                reason_code = (
+                    "MAX_RECONNECT_PROBES_EXCEEDED"
+                    if remaining_probes <= 0
+                    else "MAX_RECONNECT_WAIT_EXCEEDED"
+                )
+                err_code = "RECONNECT_WATCH_TIMEOUT"
+                msg = (
+                    f"断线连线守候达到上限（{reason_code}，"
+                    f"probes={len(reconnect_probe_log)}/{self.max_reconnect_probes}，"
+                    f"wait={reconnect_wait_elapsed_s:.1f}s/{self.max_reconnect_wait_s:.1f}s），已 Fail-Closed 终止。"
+                )
+                action_log.append(
+                    {
+                        "step": step_no,
+                        "state": state_name,
+                        "action": "reconnect_watch_timeout",
+                        "detail": reason_code,
+                    }
+                )
+                fault = self._record_failure_fault(
+                    error_code=err_code,
+                    message=msg,
+                    page_state=state_name,
+                    ocr_snippet=last_snippet,
+                    action_log=action_log,
+                    target=clean_target,
+                    severity="P0",
+                    reconnect_probe_log=reconnect_probe_log,
+                    reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                )
+                return _finalize(
+                    ok=False,
+                    status="FAILED",
+                    error_code=err_code,
+                    message=msg,
+                    steps_taken=step_no,
+                    fault_record=fault,
+                )
+
+            watch_res = wait_for_connectivity(
+                reconnect_interval_s=self.reconnect_interval_s,
+                max_reconnect_wait_s=remaining_wait_s,
+                max_reconnect_probes=remaining_probes,
+                probe_url=self.probe_url,
+                proxy_url=self.proxy_url,
+                probe_timeout_s=self.probe_timeout_s,
+                probe_fn=self.probe_fn,
+                sleep_fn=self.sleep_fn,
+                clock_fn=self.clock_fn,
+                progress_cb=self.progress_cb,
+                attempt_offset=len(reconnect_probe_log),
+            )
+            reconnect_probe_log.extend(watch_res["probe_log"])
+            reconnect_wait_elapsed_s += float(watch_res["elapsed_s"])
+
+            if not watch_res["online"]:
+                err_code = "RECONNECT_WATCH_TIMEOUT"
+                reason_code = str(watch_res.get("reason") or "RECONNECT_WATCH_TIMEOUT")
+                msg = (
+                    f"断线连线守候超时仍未连通（{reason_code}，"
+                    f"probes={len(reconnect_probe_log)}/{self.max_reconnect_probes}，"
+                    f"wait={reconnect_wait_elapsed_s:.1f}s/{self.max_reconnect_wait_s:.1f}s），已 Fail-Closed 终止。"
+                )
+                action_log.append(
+                    {
+                        "step": step_no,
+                        "state": state_name,
+                        "action": "reconnect_watch_timeout",
+                        "detail": f"{reason_code} (probes={len(reconnect_probe_log)})",
+                    }
+                )
+                fault = self._record_failure_fault(
+                    error_code=err_code,
+                    message=msg,
+                    page_state=state_name,
+                    ocr_snippet=last_snippet,
+                    action_log=action_log,
+                    target=clean_target,
+                    severity="P0",
+                    reconnect_probe_log=reconnect_probe_log,
+                    reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                )
+                return _finalize(
+                    ok=False,
+                    status="FAILED",
+                    error_code=err_code,
+                    message=msg,
+                    steps_taken=step_no,
+                    fault_record=fault,
+                )
+
+            # 一旦连通：立即重置本轮步数与网络重试/冷重启计数并立刻冷重启重登上线
+            online_relogin_cycles += 1
+            cycle_steps = 0
+            tap_retries_used = 0
+            consecutive_code_errors = 0
+            cycle_cold_restarts_used = 0
+            pending_nav_transition = False
+            title_tap_streak = 0
+            unknown_streak = 0
+            popup_streak = 0
+
+            self._perform_cold_restart()
+            cold_restarts_used += 1
+            cycle_cold_restarts_used = 1
+            actions_executed += 1
+            restarted_for_network = True
+            in_cold_boot_phase = True
+            last_probe = reconnect_probe_log[-1] if reconnect_probe_log else {}
+            action_log.append(
+                {
+                    "step": step_no,
+                    "state": state_name,
+                    "action": "reconnect_online_cold_restart",
+                    "detail": (
+                        f"probe #{last_probe.get('attempt', len(reconnect_probe_log))} online "
+                        f"(HTTP {last_probe.get('status_code')}), cycle {online_relogin_cycles}/{self.max_online_relogin_cycles}, "
+                        f"force-stop & launch {self.package}"
+                    ),
+                }
+            )
+            return None
+
+        while cycle_steps < self.max_steps and total_steps < max_total_steps:
+            total_steps += 1
+            cycle_steps += 1
+            step = total_steps
             frame = drv.snap()
             raw_boxes = drv.ocr_boxes(frame)
             norm_boxes = _normalize_boxes(raw_boxes)
@@ -1217,7 +1975,13 @@ class E7RecoveryRunner:
             last_state = state
             last_snippet = cls["ocr_snippet"]
 
-            self._emit(f"[recover] step={step}/{self.max_steps} state={state} code={cls['error_code']}")
+            if self.wait_reconnect:
+                self._emit(
+                    f"[recover] cycle_step={cycle_steps}/{self.max_steps} "
+                    f"total={total_steps}/{max_total_steps} state={state} code={cls['error_code']}"
+                )
+            else:
+                self._emit(f"[recover] step={step}/{self.max_steps} state={state} code={cls['error_code']}")
 
             if state == goal_state:
                 action_log.append(
@@ -1243,7 +2007,7 @@ class E7RecoveryRunner:
                 title_tap_streak = 0
                 unknown_streak = 0
                 popup_streak = 0
-                if cold_restarts_used >= self.max_cold_restarts:
+                if cycle_cold_restarts_used >= self.max_cold_restarts:
                     err_code = (
                         "NETWORK_UNREACHABLE_AFTER_RESTART"
                         if cold_restarts_used > 0
@@ -1253,27 +2017,19 @@ class E7RecoveryRunner:
                         f"冷重启后仍无法连接至版本服务器（{cls['ocr_snippet'] or state}），"
                         "确认为网络/代理节点或官方维护故障，已 Fail-Closed 终止。"
                     )
-                    action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": err_code})
-                    fault = self._record_failure_fault(
-                        error_code=err_code,
-                        message=msg,
-                        page_state=state,
-                        ocr_snippet=last_snippet,
-                        action_log=action_log,
-                        target=clean_target,
-                        severity="P0",
+                    terminal = _fail_or_wait_reconnect(
+                        step_no=step,
+                        state_name=state,
+                        default_err_code=err_code,
+                        default_msg=msg,
                     )
-                    return _finalize(
-                        ok=False,
-                        status="FAILED",
-                        error_code=err_code,
-                        message=msg,
-                        steps_taken=step,
-                        fault_record=fault,
-                    )
+                    if terminal is not None:
+                        return terminal
+                    continue
 
                 self._perform_cold_restart()
                 cold_restarts_used += 1
+                cycle_cold_restarts_used += 1
                 actions_executed += 1
                 restarted_for_network = True
                 in_cold_boot_phase = True
@@ -1284,7 +2040,7 @@ class E7RecoveryRunner:
                         "step": step,
                         "state": state,
                         "action": "cold_restart",
-                        "detail": f"force-stop & launch {self.package} ({cold_restarts_used}/{self.max_cold_restarts})",
+                        "detail": f"force-stop & launch {self.package} ({cycle_cold_restarts_used}/{self.max_cold_restarts})",
                     }
                 )
                 continue
@@ -1299,36 +2055,29 @@ class E7RecoveryRunner:
                 consecutive_code_errors += 1
                 code_tag = cls.get("error_code") or "unknown"
 
-                if restarted_for_network and cold_restarts_used >= self.max_cold_restarts:
+                if restarted_for_network and cycle_cold_restarts_used >= self.max_cold_restarts:
                     err_code = "NETWORK_UNREACHABLE_AFTER_RESTART"
                     msg = (
                         f"冷重启后仍持续返回网络错误 code:{code_tag}，"
                         "确认为网络/代理节点或官方维护故障，已 Fail-Closed 终止。"
                     )
-                    action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": f"{err_code} (code:{code_tag})"})
-                    fault = self._record_failure_fault(
-                        error_code=err_code,
-                        message=msg,
-                        page_state=state,
-                        ocr_snippet=last_snippet,
-                        action_log=action_log,
-                        target=clean_target,
-                        severity="P0",
+                    terminal = _fail_or_wait_reconnect(
+                        step_no=step,
+                        state_name=state,
+                        default_err_code=err_code,
+                        default_msg=msg,
+                        detail_tag=f"{err_code} (code:{code_tag})",
                     )
-                    return _finalize(
-                        ok=False,
-                        status="FAILED",
-                        error_code=err_code,
-                        message=msg,
-                        steps_taken=step,
-                        fault_record=fault,
-                    )
+                    if terminal is not None:
+                        return terminal
+                    continue
 
                 need_restart = consecutive_code_errors >= 2 or tap_retries_used >= self.max_tap_retries
                 if need_restart:
-                    if cold_restarts_used < self.max_cold_restarts:
+                    if cycle_cold_restarts_used < self.max_cold_restarts:
                         self._perform_cold_restart()
                         cold_restarts_used += 1
+                        cycle_cold_restarts_used += 1
                         actions_executed += 1
                         restarted_for_network = True
                         in_cold_boot_phase = True
@@ -1339,7 +2088,7 @@ class E7RecoveryRunner:
                                 "step": step,
                                 "state": state,
                                 "action": "cold_restart",
-                                "detail": f"code:{code_tag} 连续触发冷重启 ({cold_restarts_used}/{self.max_cold_restarts})",
+                                "detail": f"code:{code_tag} 连续触发冷重启 ({cycle_cold_restarts_used}/{self.max_cold_restarts})",
                             }
                         )
                         continue
@@ -1349,24 +2098,15 @@ class E7RecoveryRunner:
                         else "COLD_RESTART_BUDGET_EXHAUSTED"
                     )
                     msg = f"code:{code_tag} 重试与冷重启预算耗尽（max_cold_restarts={self.max_cold_restarts}）"
-                    action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": err_code})
-                    fault = self._record_failure_fault(
-                        error_code=err_code,
-                        message=msg,
-                        page_state=state,
-                        ocr_snippet=last_snippet,
-                        action_log=action_log,
-                        target=clean_target,
-                        severity="P0",
+                    terminal = _fail_or_wait_reconnect(
+                        step_no=step,
+                        state_name=state,
+                        default_err_code=err_code,
+                        default_msg=msg,
                     )
-                    return _finalize(
-                        ok=False,
-                        status="FAILED",
-                        error_code=err_code,
-                        message=msg,
-                        steps_taken=step,
-                        fault_record=fault,
-                    )
+                    if terminal is not None:
+                        return terminal
+                    continue
 
                 # 首次遇 code:301/302 且有 tap 重试额度：尝试 1 次点击重试，若复现立即升级冷重启
                 retry_xy = cls["retry_xy"] or self.coords["retry_default"]
@@ -1406,9 +2146,10 @@ class E7RecoveryRunner:
                     )
                     continue
 
-                if cold_restarts_used < self.max_cold_restarts:
+                if cycle_cold_restarts_used < self.max_cold_restarts:
                     self._perform_cold_restart()
                     cold_restarts_used += 1
+                    cycle_cold_restarts_used += 1
                     actions_executed += 1
                     restarted_for_network = True
                     in_cold_boot_phase = True
@@ -1418,35 +2159,26 @@ class E7RecoveryRunner:
                             "step": step,
                             "state": state,
                             "action": "cold_restart",
-                            "detail": f"重试耗尽升级冷重启 {self.package} ({cold_restarts_used}/{self.max_cold_restarts})",
+                            "detail": f"重试耗尽升级冷重启 {self.package} ({cycle_cold_restarts_used}/{self.max_cold_restarts})",
                         }
                     )
                     continue
 
                 err_code = (
                     "NETWORK_UNREACHABLE_AFTER_RESTART"
-                    if restarted_for_network
+                    if (restarted_for_network or cold_restarts_used > 0)
                     else "NETWORK_RETRY_EXHAUSTED"
                 )
                 msg = f"网络重试与冷重启均耗尽仍断线（tap_retries={tap_retries_used}, cold_restarts={cold_restarts_used}）"
-                action_log.append({"step": step, "state": state, "action": "fail_closed", "detail": err_code})
-                fault = self._record_failure_fault(
-                    error_code=err_code,
-                    message=msg,
-                    page_state=state,
-                    ocr_snippet=last_snippet,
-                    action_log=action_log,
-                    target=clean_target,
-                    severity="P0",
+                terminal = _fail_or_wait_reconnect(
+                    step_no=step,
+                    state_name=state,
+                    default_err_code=err_code,
+                    default_msg=msg,
                 )
-                return _finalize(
-                    ok=False,
-                    status="FAILED",
-                    error_code=err_code,
-                    message=msg,
-                    steps_taken=step,
-                    fault_record=fault,
-                )
+                if terminal is not None:
+                    return terminal
+                continue
 
             # ---- D. 标题页（轻触进入；点后进入大厅加载黑屏同样享有 boot_unknown_streak 宽容窗口）----
             if state == "TITLE_SCREEN":
@@ -1601,10 +2333,13 @@ class E7RecoveryRunner:
             actions_executed += 1
             action_log.append({"step": step, "state": state, "action": act_name, "detail": detail})
 
-        # 超出 max_steps 熔断
+        # 超出步数上限熔断（单轮 cycle_steps 或总步数 max_total_steps）
         err_code = "MAX_STEPS_EXCEEDED"
-        msg = f"超过最大恢复步数上限 max_steps={self.max_steps}，最终停留在 {last_state}，未到达 {goal_state}。"
-        action_log.append({"step": self.max_steps, "state": last_state, "action": "fail_closed", "detail": err_code})
+        msg = (
+            f"超过最大恢复步数上限（cycle_steps={cycle_steps}/{self.max_steps}, "
+            f"total_steps={total_steps}/{max_total_steps}），最终停留在 {last_state}，未到达 {goal_state}。"
+        )
+        action_log.append({"step": total_steps, "state": last_state, "action": "fail_closed", "detail": err_code})
         fault = self._record_failure_fault(
             error_code=err_code,
             message=msg,
@@ -1613,13 +2348,15 @@ class E7RecoveryRunner:
             action_log=action_log,
             target=clean_target,
             severity="P1",
+            reconnect_probe_log=reconnect_probe_log,
+            reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
         )
         return _finalize(
             ok=False,
             status="FAILED",
             error_code=err_code,
             message=msg,
-            steps_taken=self.max_steps,
+            steps_taken=total_steps,
             fault_record=fault,
         )
 
@@ -1654,6 +2391,39 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--max-steps", type=int, default=25, help="最大状态机步数熔断上限（默认 25）")
     p.add_argument("--post-launch-wait", type=float, default=8.0, help="冷重启 launch_app 后的启动等待秒数（默认 8.0）")
     p.add_argument("--boot-unknown-streak", type=int, default=20, help="冷重启启动阶段宽容未知/黑屏步数上限（默认 20）")
+    p.add_argument(
+        "--wait-reconnect",
+        action="store_true",
+        help="冷重启后仍断线时开启每 3 分钟自动连线检测，连通即立刻冷重启重登上线（默认关闭保持 Fail-Closed）",
+    )
+    p.add_argument(
+        "--reconnect-interval-s",
+        type=float,
+        default=DEFAULT_RECONNECT_INTERVAL_S,
+        help=f"断线连线探针轮询间隔秒数（默认 {int(DEFAULT_RECONNECT_INTERVAL_S)}，即 3 分钟）",
+    )
+    p.add_argument(
+        "--max-reconnect-wait-s",
+        type=float,
+        default=DEFAULT_MAX_RECONNECT_WAIT_S,
+        help=f"断线连线守候总时长硬上限秒数（默认 {int(DEFAULT_MAX_RECONNECT_WAIT_S)}，即 60 分钟）",
+    )
+    p.add_argument(
+        "--max-reconnect-probes",
+        type=int,
+        default=DEFAULT_MAX_RECONNECT_PROBES,
+        help=f"断线连线探针最大次数硬上限（默认 {DEFAULT_MAX_RECONNECT_PROBES}）",
+    )
+    p.add_argument(
+        "--probe-url",
+        default=None,
+        help=f"覆盖连通性探针 URL（默认读 {ENV_CONNECTIVITY_PROBE_URL} 或 {DEFAULT_CONNECTIVITY_PROBE_URL}，仅允许 http/https）",
+    )
+    p.add_argument(
+        "--proxy-url",
+        default=None,
+        help=f"覆盖探针代理 URL（默认读 {ENV_PROXY_URL} > HTTPS_PROXY/HTTP_PROXY > 直连，严禁硬编码私有端口）",
+    )
     p.add_argument(
         "--record-faults",
         action=argparse.BooleanOptionalAction,
@@ -1699,11 +2469,17 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
         runner = E7RecoveryRunner(
             eff_driver,
             dry_run=not is_execute,
-            max_tap_retries=int(getattr(args, "max_tap_retries", 2)),
-            max_cold_restarts=int(getattr(args, "max_cold_restarts", 1)),
-            max_steps=int(getattr(args, "max_steps", 25)),
-            boot_unknown_streak=int(getattr(args, "boot_unknown_streak", 20)),
-            post_launch_wait_s=float(getattr(args, "post_launch_wait", 8.0)),
+            max_tap_retries=getattr(args, "max_tap_retries", 2),
+            max_cold_restarts=getattr(args, "max_cold_restarts", 1),
+            max_steps=getattr(args, "max_steps", 25),
+            boot_unknown_streak=getattr(args, "boot_unknown_streak", 20),
+            post_launch_wait_s=getattr(args, "post_launch_wait", 8.0),
+            wait_reconnect=bool(getattr(args, "wait_reconnect", False)),
+            reconnect_interval_s=getattr(args, "reconnect_interval_s", DEFAULT_RECONNECT_INTERVAL_S),
+            max_reconnect_wait_s=getattr(args, "max_reconnect_wait_s", DEFAULT_MAX_RECONNECT_WAIT_S),
+            max_reconnect_probes=getattr(args, "max_reconnect_probes", DEFAULT_MAX_RECONNECT_PROBES),
+            probe_url=getattr(args, "probe_url", None),
+            proxy_url=getattr(args, "proxy_url", None),
             record_faults=bool(getattr(args, "record_faults", True)),
             fault_dir=getattr(args, "fault_dir", None),
             package=str(getattr(args, "package", "") or ""),
@@ -1722,10 +2498,11 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
             ft.safe_print_text(
                 f"[recover] mode={res['mode']} target={res['target']} ok={res['ok']} "
                 f"status={res['status']} final={res['final_state']} actions={res['actions_executed']} "
-                f"restarts={res['cold_restarts_used']}"
+                f"restarts={res['cold_restarts_used']} probes={res.get('reconnect_probes_total', 0)}"
             )
         return 0 if res.get("ok") else 1
     except (RecoverySafetyError, ValueError, TypeError, OSError) as exc:
+        safe_err = ft.sanitize_text(str(exc))
         err = {
             "schema_version": RECOVERY_SCHEMA_VERSION,
             "mode": "execute" if is_execute else "dry_run",
@@ -1733,14 +2510,14 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
             "ok": False,
             "status": "ERROR",
             "error_code": getattr(exc, "code", "INVALID_CONFIG"),
-            "error": str(exc),
+            "error": safe_err,
         }
         if audit_log:
             _write_text_file(audit_log, json.dumps(err, ensure_ascii=False, indent=2) + "\n")
         if json_out:
             ft.safe_print_json(err)
         else:
-            ft.safe_print_text(f"[recover] 中止: {exc}", stream=sys.stderr)
+            ft.safe_print_text(f"[recover] 中止: {safe_err}", stream=sys.stderr)
         return 1
     finally:
         if owns_driver and eff_driver is not None:

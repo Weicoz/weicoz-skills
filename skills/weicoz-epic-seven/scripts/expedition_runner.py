@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""《第七史诗》1280x720 国际服简中远征队像素极速轮转与安全补体模块（v1.15.0，开源零硬编码）。
+"""《第七史诗》1280x720 国际服简中远征队像素极速轮转与安全补体模块（v1.16.0，开源零硬编码）。
 
 全面复用 scripts/e7_fast_driver.py（E7FastDriver / FastScreenCapture / PersistentAdbShell /
 FastOcrEngine / wait_until）、scripts/fault_tracker.py 与 scripts/e7_recovery.py，实现 0.57ms 像素门禁 + 13ms 微裁 OCR 的极速远征闭环：
@@ -10,10 +10,11 @@ FastOcrEngine / wait_until）、scripts/fault_tracker.py 与 scripts/e7_recovery
 3. 光/暗/水 3 远征 × 阶段 3/2/1 全难度时间优先极速轮转（默认 --fast-rotate）：
    地图私邀优先 -> 同页 3>2>1 全收不跳过 -> 空首领刷新冷却 0 等待直切下只 -> 跨首领多轮循环（--max-empty-cycles 6）。
 4. 战斗监控零全屏 OCR + 进战加载网络异常快检：首领绿血条在屏期间 0 次全屏 ocr_boxes() + 0.35s 双帧纯像素 AUTO 校验，
-   血条消失时微裁秒识结算直点「远征队列表 (129,660)」；进战加载轮询检出持续网络弹窗立即返回 NETWORK_ERROR_POPUP。
-5. 统一异常自动记单与可选网络断线自愈：实机执行期捕获 ExpeditionSafetyError 自动写 fault_tracker 单（--dry-run 严格 0 写）；
-   默认 Fail-Closed 不自动重登（--max-net-recoveries 0），显式开启 --auto-recover --max-net-recoveries N
-   仅对纯网络类 NETWORK_ERROR_POPUP 触发 e7_recovery 回到远征主地图续刷。
+   血条消失时微裁秒识结算直点「远征队列表 (129,660)」；进战加载轮询与战斗监控检出持续网络弹窗立即返回 NETWORK_ERROR_POPUP。
+5. 统一异常自动记单与可选断线 3 分钟自动连线守候自愈：实机执行期捕获 ExpeditionSafetyError 自动写 fault_tracker 单（--dry-run 严格 0 写）；
+   默认 Fail-Closed 不自动重登（--max-net-recoveries 0），显式开启 --auto-recover / --wait-reconnect 时
+   仅对纯网络类 NETWORK_ERROR_POPUP 触发 e7_recovery（支持每 180s 自动连线检测、连通即秒冷重启重登）回到远征主地图续刷，
+   完整保留已跑场次、用叶、天空石基线与已打房间去重状态。
 6. 完整保留全部硬安全红线：0 大模型读图、天空石永久硬禁（SKYSTONE_DECREASED_ABORT + 顶栏复核）、
    生命之叶双标确认 + 3 重视觉硬锁、once_per_room=True 四重硬锁、被抢杀弹窗、灰态扫荡回退与 --dry-run 严格 0 点击。
 """
@@ -26,6 +27,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 from datetime import datetime
 from typing import Any, Callable, Protocol, Sequence
 
@@ -43,7 +45,7 @@ except ImportError:
     np = None  # type: ignore
 
 
-EXPEDITION_SCHEMA_VERSION: str = "1.15.0"
+EXPEDITION_SCHEMA_VERSION: str = "1.16.0"
 EXPECTED_RESOLUTION: tuple[int, int] = fd.EXPECTED_RESOLUTION
 ALLOW_SKYSTONE_HARD_LOCK: bool = False
 
@@ -2249,6 +2251,10 @@ def render_expedition_markdown_report(report: dict[str, Any]) -> str:
         f"- 查看全部结果次数：`{report.get('claim_all_count', 0)}`",
         f"- 防卡顿重试次数：`{report.get('lag_retries', 0)}`",
         f"- 网络自愈次数：`{report.get('net_recoveries_used', 0)}`",
+        (
+            f"- 断线连线探针次数：`{report.get('reconnect_probes_total', 0)}`"
+            f"（累计守候 `{float(report.get('reconnect_wait_elapsed_s', 0.0)):.1f}s`）"
+        ),
         "",
         "## 首领与队伍映射",
         "",
@@ -2280,8 +2286,29 @@ def render_expedition_markdown_report(report: dict[str, Any]) -> str:
                 f"{r.get('duration_s', 0.0):.1f} | {dmg_txt} | {r.get('outcome', 'UNKNOWN')} |"
             )
 
+    net_log = report.get("net_recovery_log") or []
+    if net_log:
+        lines.extend(
+            [
+                "",
+                "## 网络自愈与连线检测记录",
+                "",
+                "| # | 触发码 | 成功 | 状态/错误码 | 冷重启 | 连线探针 | 守候耗时(s) |",
+                "| :---: | --- | :---: | --- | :---: | :---: | :---: |",
+            ]
+        )
+        for entry in net_log:
+            st_label = str(entry.get("error_code") or entry.get("status") or "-")
+            lines.append(
+                f"| {entry.get('attempt', 0)} | `{entry.get('trigger_code', '')}` | "
+                f"`{bool(entry.get('ok'))}` | `{st_label}` | "
+                f"{int(entry.get('cold_restarts_used', 0))} | "
+                f"{int(entry.get('reconnect_probes_total', 0))} | "
+                f"{float(entry.get('reconnect_wait_elapsed_s', 0.0)):.1f} |"
+            )
+
     if report.get("error"):
-        lines.extend(["", "## 中止/告警信息", "", f"- `{report.get('code', 'ERROR')}`: {report.get('error')}"])
+        lines.extend(["", "## 中止/告警信息", "", f"- `{report.get('code', 'ERROR')}`: {ft.sanitize_text(report.get('error'))}"])
         ticket = report.get("fault_ticket")
         if isinstance(ticket, dict) and ticket.get("fault_id"):
             lines.append(
@@ -2384,7 +2411,14 @@ class ExpeditionRunner:
         record_faults: bool = True,
         fault_dir: str | None = None,
         auto_recover: bool = False,
-        max_net_recoveries: Any = 0,
+        max_net_recoveries: Any = None,
+        wait_reconnect: bool = False,
+        reconnect_interval_s: Any = er_rec.DEFAULT_RECONNECT_INTERVAL_S,
+        max_reconnect_wait_s: Any = er_rec.DEFAULT_MAX_RECONNECT_WAIT_S,
+        max_reconnect_probes: Any = er_rec.DEFAULT_MAX_RECONNECT_PROBES,
+        probe_url: str | None = None,
+        proxy_url: str | None = None,
+        probe_fn: Callable[[], dict[str, Any]] | None = None,
         android_package: str = "",
         recovery_runner_factory: Callable[..., Any] | None = None,
         progress_cb: Callable[[str], None] | None = None,
@@ -2417,7 +2451,12 @@ class ExpeditionRunner:
         parsed_refreshes = _parse_strict_int(raw_refreshes, "max_refreshes")
         parsed_claim = _parse_strict_int(claim_interval, "claim_interval")
         parsed_empty_cycles = _parse_strict_int(raw_empty_cycles, "max_empty_cycles")
-        parsed_net_recoveries = _parse_strict_int(max_net_recoveries, "max_net_recoveries")
+        net_recoveries_explicit = max_net_recoveries is not None
+        parsed_net_recoveries = (
+            _parse_strict_int(max_net_recoveries, "max_net_recoveries")
+            if net_recoveries_explicit
+            else 0
+        )
         assert (
             parsed_runs is not None
             and parsed_refreshes is not None
@@ -2441,6 +2480,38 @@ class ExpeditionRunner:
             raise ValueError(f"recruit_ready_timeout_s 必须 >= 0，收到: {recruit_ready_timeout_s}")
         if parsed_claim < 0:
             raise ValueError(f"claim_interval 必须 >= 0，收到: {parsed_claim}")
+
+        parsed_reconnect_interval = er_rec._parse_strict_float(
+            reconnect_interval_s, "reconnect_interval_s", min_value=0.0
+        )
+        parsed_max_reconnect_wait = er_rec._parse_strict_float(
+            max_reconnect_wait_s, "max_reconnect_wait_s", min_value=0.0
+        )
+        parsed_max_reconnect_probes = er_rec._parse_strict_int(
+            max_reconnect_probes, "max_reconnect_probes", min_value=1
+        )
+        eff_wait_reconnect = bool(wait_reconnect)
+        clean_probe_url = str(probe_url).strip() if probe_url is not None and str(probe_url).strip() else None
+        clean_proxy_url = str(proxy_url).strip() if proxy_url is not None and str(proxy_url).strip() else None
+        resolved_probe_url = (
+            er_rec.resolve_probe_url(clean_probe_url)
+            if (eff_wait_reconnect or clean_probe_url is not None)
+            else er_rec.DEFAULT_CONNECTIVITY_PROBE_URL
+        )
+        resolved_proxy_url = (
+            er_rec.resolve_proxy_url(
+                clean_proxy_url,
+                target_scheme=urllib.parse.urlsplit(resolved_probe_url).scheme.lower(),
+            )
+            if (eff_wait_reconnect or clean_proxy_url is not None)
+            else ""
+        )
+        eff_auto_recover = bool(auto_recover) or eff_wait_reconnect
+        eff_max_net_recoveries = parsed_net_recoveries
+        auto_promoted_net_recoveries = False
+        if eff_wait_reconnect and (not net_recoveries_explicit) and eff_max_net_recoveries == 0:
+            eff_max_net_recoveries = 2
+            auto_promoted_net_recoveries = True
 
         self.driver = driver
         self.dry_run = bool(dry_run)
@@ -2473,8 +2544,18 @@ class ExpeditionRunner:
         self.checkpoint_path = str(checkpoint_path or "").strip()
         self.record_faults = bool(record_faults)
         self.fault_dir = str(fault_dir).strip() if fault_dir is not None and str(fault_dir).strip() else None
-        self.auto_recover = bool(auto_recover)
-        self.max_net_recoveries = parsed_net_recoveries
+        self.auto_recover = eff_auto_recover
+        self.max_net_recoveries = eff_max_net_recoveries
+        self.wait_reconnect = eff_wait_reconnect
+        self._auto_promoted_net_recoveries = auto_promoted_net_recoveries
+        self.reconnect_interval_s = parsed_reconnect_interval
+        self.max_reconnect_wait_s = parsed_max_reconnect_wait
+        self.max_reconnect_probes = parsed_max_reconnect_probes
+        self.probe_url = clean_probe_url
+        self.proxy_url = clean_proxy_url
+        self.resolved_probe_url = resolved_probe_url
+        self.resolved_proxy_url = resolved_proxy_url
+        self._probe_fn = probe_fn
         self.android_package = str(android_package or "").strip()
         self._recovery_runner_factory = recovery_runner_factory
         self._progress_cb = progress_cb
@@ -2486,6 +2567,8 @@ class ExpeditionRunner:
         self.lag_retries: int = 0
         self.net_recoveries_used: int = 0
         self.net_recovery_log: list[dict[str, Any]] = []
+        self.reconnect_probes_total: int = 0
+        self.reconnect_wait_elapsed_s: float = 0.0
         self.last_fault_ticket: dict[str, Any] | None = None
         self.leifs_used: int = 0
         self.leif_refill_log: list[dict[str, Any]] = []
@@ -2509,6 +2592,17 @@ class ExpeditionRunner:
                 self.skystones_before = int(ckpt["skystones_before"])
             if ckpt.get("skystones_after") is not None:
                 self.skystones_after = int(ckpt["skystones_after"])
+            if ckpt.get("reconnect_probes_total") is not None:
+                self.reconnect_probes_total = max(0, int(ckpt["reconnect_probes_total"]))
+            if ckpt.get("reconnect_wait_elapsed_s") is not None:
+                self.reconnect_wait_elapsed_s = max(0.0, float(ckpt["reconnect_wait_elapsed_s"]))
+            prev_room_keys = ckpt.get("completed_room_keys")
+            if isinstance(prev_room_keys, list):
+                for item in prev_room_keys:
+                    if isinstance(item, (list, tuple)) and len(item) == 3:
+                        dedup_key = make_room_dedup_key(str(item[0]), item[1], str(item[2]))
+                        if dedup_key is not None:
+                            self.completed_room_keys.add(dedup_key)
             prev_runs = ckpt.get("runs")
             if isinstance(prev_runs, list):
                 self.runs = list(prev_runs)
@@ -2666,6 +2760,15 @@ class ExpeditionRunner:
             if self._wait_until(pred, timeout_s=timeout_s, max_polls=max_polls, use_ocr=use_ocr):
                 return True
         if fail_code:
+            if self.driver is not None:
+                self._refresh_screen()
+                if self._has_network_error_popup():
+                    ocr_txt = join_boxes_text(self._last_boxes)
+                    raise ExpeditionSafetyError(
+                        "NETWORK_ERROR_POPUP",
+                        f"页面切换等待期间检测到网络异常弹窗（{label}）: {ocr_txt}",
+                        {"label": label, "ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                    )
             raise ExpeditionSafetyError(
                 fail_code,
                 fail_message or f"页面切换到达确认超时（已重试 {retries_used} 次）: {label}",
@@ -2850,6 +2953,12 @@ class ExpeditionRunner:
             parts.append("--no-fast-rotate")
         if self.auto_recover and self.max_net_recoveries > 0:
             parts.append(f"--auto-recover --max-net-recoveries {self.max_net_recoveries}")
+        if self.wait_reconnect:
+            parts.append(
+                f"--wait-reconnect --reconnect-interval-s {self.reconnect_interval_s:g} "
+                f"--max-reconnect-wait-s {self.max_reconnect_wait_s:g} "
+                f"--max-reconnect-probes {self.max_reconnect_probes}"
+            )
         parts.append("--execute")
         return " ".join(parts)
 
@@ -2877,7 +2986,23 @@ class ExpeditionRunner:
         ).strip()
         if len(ocr_snippet) > 400:
             ocr_snippet = ocr_snippet[:400]
-        eff_sev = "P0" if exc.code in ("SKYSTONE_DECREASED_ABORT", "SKYSTONE_FORBIDDEN", "DRY_RUN_VIOLATION") else severity
+        eff_sev = (
+            "P0"
+            if exc.code in ("SKYSTONE_DECREASED_ABORT", "SKYSTONE_FORBIDDEN", "DRY_RUN_VIOLATION", "RECONNECT_WATCH_TIMEOUT")
+            else severity
+        )
+        tap_log_payload: list[Any] = list(self.tap_log)
+        if self.net_recovery_log:
+            last_rec = self.net_recovery_log[-1]
+            if last_rec.get("reconnect_probe_log"):
+                tap_log_payload.append(
+                    {
+                        "type": "reconnect_probe_log",
+                        "reconnect_probes_total": self.reconnect_probes_total,
+                        "reconnect_wait_elapsed_s": round(self.reconnect_wait_elapsed_s, 4),
+                        "probes": list(last_rec.get("reconnect_probe_log") or []),
+                    }
+                )
         try:
             rec = ft.record_fault(
                 script="expedition_runner",
@@ -2885,7 +3010,7 @@ class ExpeditionRunner:
                 message=str(exc),
                 page_state=page_state,
                 ocr_snippet=ocr_snippet,
-                tap_log=list(self.tap_log),
+                tap_log=tap_log_payload,
                 repro_cmd=self._build_repro_cmd(),
                 severity=eff_sev,
                 fault_dir=self.fault_dir,
@@ -2933,33 +3058,38 @@ class ExpeditionRunner:
             return False, None
 
         attempt_no = self.net_recoveries_used + 1
+        watch_note = (
+            f"（wait_reconnect=True, interval={self.reconnect_interval_s:g}s, "
+            f"max_probes={self.max_reconnect_probes}, max_wait={self.max_reconnect_wait_s:g}s"
+            f"{', auto_promoted_max_net_recoveries=2' if self._auto_promoted_net_recoveries else ''}）"
+            if self.wait_reconnect
+            else ""
+        )
         self._emit(
             f"[expedition] 检测到纯网络异常 {exc.code}，启动第 {attempt_no}/{self.max_net_recoveries} 次 "
-            f"e7_recovery 自动恢复并导航回远征主地图..."
+            f"e7_recovery 自动恢复并导航回远征主地图{watch_note}..."
         )
+        rec_kwargs: dict[str, Any] = {
+            "dry_run": False,
+            "record_faults": False,
+            "fault_dir": self.fault_dir,
+            "package": self.android_package,
+            "wait_reconnect": self.wait_reconnect,
+            "reconnect_interval_s": self.reconnect_interval_s,
+            "max_reconnect_wait_s": self.max_reconnect_wait_s,
+            "max_reconnect_probes": self.max_reconnect_probes,
+            "probe_url": self.probe_url,
+            "proxy_url": self.proxy_url,
+            "probe_fn": self._probe_fn,
+            "sleep_fn": self._sleep_fn,
+            "clock_fn": self._clock_fn,
+            "progress_cb": self._progress_cb,
+        }
         try:
             if self._recovery_runner_factory is not None:
-                rec_runner = self._recovery_runner_factory(
-                    driver=rec_driver,
-                    dry_run=False,
-                    record_faults=False,
-                    fault_dir=self.fault_dir,
-                    package=self.android_package,
-                    sleep_fn=self._sleep_fn,
-                    clock_fn=self._clock_fn,
-                    progress_cb=self._progress_cb,
-                )
+                rec_runner = self._recovery_runner_factory(driver=rec_driver, **rec_kwargs)
             else:
-                rec_runner = er_rec.E7RecoveryRunner(
-                    rec_driver,
-                    dry_run=False,
-                    record_faults=False,
-                    fault_dir=self.fault_dir,
-                    package=self.android_package,
-                    sleep_fn=self._sleep_fn,
-                    clock_fn=self._clock_fn,
-                    progress_cb=self._progress_cb,
-                )
+                rec_runner = er_rec.E7RecoveryRunner(rec_driver, **rec_kwargs)
             rec_res = rec_runner.recover(target="expedition_map")
         except er_rec.RecoverySafetyError as r_exc:
             self.net_recoveries_used += 1
@@ -2974,6 +3104,10 @@ class ExpeditionRunner:
                     "error_code": wrapped_code,
                     "actions_executed": 0,
                     "cold_restarts_used": 0,
+                    "reconnect_probes_total": 0,
+                    "reconnect_wait_elapsed_s": 0.0,
+                    "online_relogin_cycles_used": 0,
+                    "reconnect_probe_log": [],
                 }
             )
             raise ExpeditionSafetyError(
@@ -2988,6 +3122,12 @@ class ExpeditionRunner:
                 },
             ) from r_exc
         self.net_recoveries_used += 1
+        probes_used = int(rec_res.get("reconnect_probes_total", 0) or 0)
+        wait_elapsed = round(float(rec_res.get("reconnect_wait_elapsed_s", 0.0) or 0.0), 4)
+        probe_log = list(rec_res.get("reconnect_probe_log") or [])
+        online_cycles = int(rec_res.get("online_relogin_cycles_used", 0) or 0)
+        self.reconnect_probes_total += probes_used
+        self.reconnect_wait_elapsed_s = round(self.reconnect_wait_elapsed_s + wait_elapsed, 4)
         summary = {
             "attempt": attempt_no,
             "trigger_code": exc.code,
@@ -2997,10 +3137,33 @@ class ExpeditionRunner:
             "error_code": str(rec_res.get("error_code", "")),
             "actions_executed": int(rec_res.get("actions_executed", 0)),
             "cold_restarts_used": int(rec_res.get("cold_restarts_used", 0)),
+            "reconnect_probes_total": probes_used,
+            "reconnect_wait_elapsed_s": wait_elapsed,
+            "online_relogin_cycles_used": online_cycles,
+            "reconnect_probe_log": probe_log,
         }
         self.net_recovery_log.append(summary)
 
         if not summary["ok"]:
+            if summary["error_code"] == "RECONNECT_WATCH_TIMEOUT":
+                raise ExpeditionSafetyError(
+                    "RECONNECT_WATCH_TIMEOUT",
+                    str(rec_res.get("message") or "断线连线检测超时，已 Fail-Closed 中止"),
+                    {
+                        "trigger_code": exc.code,
+                        "recovery": {
+                            "ok": False,
+                            "status": summary["status"],
+                            "final_state": summary["final_state"],
+                            "error_code": summary["error_code"],
+                            "cold_restarts_used": summary["cold_restarts_used"],
+                            "reconnect_probes_total": probes_used,
+                            "reconnect_wait_elapsed_s": wait_elapsed,
+                        },
+                        "ocr_text": join_boxes_text(self._last_boxes),
+                        "page_state": summary["final_state"] or "NETWORK_ERROR",
+                    },
+                )
             return False, rec_res
 
         # 回读核实已回到远征主地图，杜绝假成功盲刷
@@ -3011,7 +3174,8 @@ class ExpeditionRunner:
             return False, rec_res
         self._emit(
             f"[expedition] 第 {attempt_no}/{self.max_net_recoveries} 次网络自愈成功"
-            f"（actions={summary['actions_executed']} restarts={summary['cold_restarts_used']}），已回到远征主地图继续刷本"
+            f"（actions={summary['actions_executed']} restarts={summary['cold_restarts_used']} "
+            f"probes={probes_used} wait={wait_elapsed:.1f}s），已回到远征主地图继续刷本"
         )
         return True, rec_res
 
@@ -4156,6 +4320,8 @@ class ExpeditionRunner:
         }
         pixel_battle_seen = False
         low_hp_streak = 0
+        mid_hp_streak = 0
+        ocr_net_err_streak = 0
         if self._last_frame is None and not self._last_boxes and self.driver is not None:
             self._refresh_frame_only()
 
@@ -4177,10 +4343,12 @@ class ExpeditionRunner:
             if px["available"] and px["hp_green"] >= PIXEL_BATTLE_HP_GREEN_MIN_PX:
                 pixel_battle_seen = True
                 low_hp_streak = 0
+                mid_hp_streak = 0
                 use_pixel_only_refresh = True
                 self._ensure_auto_battle_enabled_pixels(auto_state)
             elif pixel_battle_seen and px["available"] and px["hp_green"] < PIXEL_BATTLE_HP_GREEN_LOW_PX:
                 use_pixel_only_refresh = True
+                mid_hp_streak = 0
                 low_hp_streak += 1
                 fast_settle = self._detect_settlement_fast_micro_ocr(allow_title_only=(low_hp_streak >= 2))
                 if fast_settle is not None:
@@ -4212,11 +4380,40 @@ class ExpeditionRunner:
                     low_hp_streak = 0
             elif pixel_battle_seen and px["available"]:
                 use_pixel_only_refresh = True
+                mid_hp_streak += 1
+                if mid_hp_streak >= 3:
+                    self._refresh_screen()
+                    if self._has_network_error_popup():
+                        ocr_txt = join_boxes_text(self._last_boxes)
+                        self._emit(
+                            f"[expedition] 战斗监控中段血条复查检测到网络断线/重连弹窗，已中止: {ocr_txt}"
+                        )
+                        raise ExpeditionSafetyError(
+                            "NETWORK_ERROR_POPUP",
+                            f"战斗监控中段血条复查检测到网络断线/重连弹窗，已 Fail-Closed 中止: {ocr_txt}",
+                            {"ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                        )
+                    mid_settle = detect_settlement_state(self._last_boxes)
+                    if mid_settle["settled"]:
+                        return mid_settle
+                    mid_hp_streak = 0
             elif self._last_boxes:
                 settle = detect_settlement_state(self._last_boxes)
                 if settle["settled"]:
                     return settle
-                if not settle.get("network_error"):
+                if settle.get("network_error"):
+                    ocr_net_err_streak += 1
+                    if ocr_net_err_streak >= 2:
+                        self._emit(
+                            f"[expedition] 战斗监控连续检测到网络断线/重连弹窗，已中止: {settle['full_text']}"
+                        )
+                        raise ExpeditionSafetyError(
+                            "NETWORK_ERROR_POPUP",
+                            f"战斗监控检测到网络断线/重连弹窗，已 Fail-Closed 中止: {settle['full_text']}",
+                            {"last_ocr": settle["full_text"]},
+                        )
+                else:
+                    ocr_net_err_streak = 0
                     self._ensure_auto_battle_enabled(auto_state)
 
             if self.battle_poll_interval_s > 0:
@@ -4230,6 +4427,15 @@ class ExpeditionRunner:
             else:
                 self._refresh_screen()
 
+        if self.driver is not None:
+            self._refresh_screen()
+            if self._has_network_error_popup():
+                ocr_txt = join_boxes_text(self._last_boxes)
+                raise ExpeditionSafetyError(
+                    "NETWORK_ERROR_POPUP",
+                    f"战斗监控超时复查检测到网络断线/重连弹窗，已中止: {ocr_txt}",
+                    {"ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                )
         raise ExpeditionSafetyError(
             "BATTLE_MONITOR_TIMEOUT",
             f"远征战斗监控超过 {self.battle_timeout_s:.1f}s 未检测到结算页",
@@ -4330,6 +4536,15 @@ class ExpeditionRunner:
                 fail_message="结算后从房间页退回招募页超时",
             )
             return
+        if self.driver is not None:
+            self._refresh_screen()
+            if self._has_network_error_popup():
+                ocr_txt = join_boxes_text(self._last_boxes)
+                raise ExpeditionSafetyError(
+                    "NETWORK_ERROR_POPUP",
+                    f"结算退回超时复查检测到网络断线/重连弹窗，已中止: {ocr_txt}",
+                    {"ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                )
         raise ExpeditionSafetyError(
             "SETTLE_EXIT_TIMEOUT",
             f"连续 {max_steps} 步结算点击后仍未返回招募页或远征地图",
@@ -4530,6 +4745,12 @@ class ExpeditionRunner:
                 "skystones_after": self.skystones_after,
                 "claim_all_count": self.claim_all_count,
                 "lag_retries": self.lag_retries,
+                "net_recoveries_used": self.net_recoveries_used,
+                "reconnect_probes_total": self.reconnect_probes_total,
+                "reconnect_wait_elapsed_s": round(self.reconnect_wait_elapsed_s, 4),
+                "completed_room_keys": [
+                    [boss_id, int(lv), disc] for boss_id, lv, disc in sorted(self.completed_room_keys)
+                ],
                 "runs": self.runs,
             },
         )
@@ -4551,6 +4772,9 @@ class ExpeditionRunner:
             "skystones_after": self.skystones_after,
             "claim_all_count": self.claim_all_count,
             "lag_retries": 0,
+            "net_recoveries_used": 0,
+            "reconnect_probes_total": 0,
+            "reconnect_wait_elapsed_s": 0.0,
             "strategy": {
                 "boss_filter": self.boss_filter if self.boss_filter else ["all"],
                 "allowed_levels": list(self.allowed_levels),
@@ -4570,6 +4794,17 @@ class ExpeditionRunner:
                 "record_faults": self.record_faults,
                 "auto_recover": self.auto_recover,
                 "max_net_recoveries": self.max_net_recoveries,
+                "wait_reconnect": self.wait_reconnect,
+                "wait_reconnect_auto_promoted_net_recoveries": self._auto_promoted_net_recoveries,
+                "reconnect_interval_s": self.reconnect_interval_s,
+                "max_reconnect_wait_s": self.max_reconnect_wait_s,
+                "max_reconnect_probes": self.max_reconnect_probes,
+                "probe_url": (
+                    er_rec._sanitize_probe_text(self.resolved_probe_url)
+                    if (self.wait_reconnect or self.probe_url is not None)
+                    else ""
+                ),
+                "proxy_configured": bool(self.resolved_proxy_url),
             },
             "team_map": dict(self.team_map),
             "team_names": dict(self.team_names),
@@ -4596,7 +4831,7 @@ class ExpeditionRunner:
         report = self._build_final_report(ok=False, stop_reason=str(code), env_info=self.env_info)
         report["mode"] = "dry_run" if self.dry_run else "execute"
         report["code"] = str(code)
-        report["error"] = str(exc)
+        report["error"] = ft.sanitize_text(str(exc))
         if ticket is not None:
             report["fault_ticket"] = {
                 "fault_id": ticket["fault_id"],
@@ -4616,6 +4851,7 @@ class ExpeditionRunner:
         try:
             return self._run_execute_loop()
         except ExpeditionSafetyError as exc:
+            self._persist_checkpoint(exc.code)
             self.record_safety_fault(exc)
             raise
 
@@ -4851,6 +5087,10 @@ class ExpeditionRunner:
                         "final_state": str(rec_res.get("final_state", "")),
                         "error_code": str(rec_res.get("error_code", "")),
                         "cold_restarts_used": int(rec_res.get("cold_restarts_used", 0)),
+                        "reconnect_probes_total": int(rec_res.get("reconnect_probes_total", 0) or 0),
+                        "reconnect_wait_elapsed_s": round(
+                            float(rec_res.get("reconnect_wait_elapsed_s", 0.0) or 0.0), 4
+                        ),
                     }
                 raise
 
@@ -4879,6 +5119,8 @@ class ExpeditionRunner:
             "claim_all_count": self.claim_all_count,
             "lag_retries": self.lag_retries,
             "net_recoveries_used": self.net_recoveries_used,
+            "reconnect_probes_total": self.reconnect_probes_total,
+            "reconnect_wait_elapsed_s": round(self.reconnect_wait_elapsed_s, 4),
             "net_recovery_log": list(self.net_recovery_log),
             "team_map": dict(self.team_map),
             "detected_bosses": self.detected_bosses,
@@ -4893,6 +5135,17 @@ class ExpeditionRunner:
                 "record_faults": self.record_faults,
                 "auto_recover": self.auto_recover,
                 "max_net_recoveries": self.max_net_recoveries,
+                "wait_reconnect": self.wait_reconnect,
+                "wait_reconnect_auto_promoted_net_recoveries": self._auto_promoted_net_recoveries,
+                "reconnect_interval_s": self.reconnect_interval_s,
+                "max_reconnect_wait_s": self.max_reconnect_wait_s,
+                "max_reconnect_probes": self.max_reconnect_probes,
+                "probe_url": (
+                    er_rec._sanitize_probe_text(self.resolved_probe_url)
+                    if (self.wait_reconnect or self.probe_url is not None)
+                    else ""
+                ),
+                "proxy_configured": bool(self.resolved_proxy_url),
             },
             "runs": list(self.runs),
             "tap_log": list(self.tap_log[-60:]),
@@ -5011,7 +5264,41 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
         "--max-net-recoveries",
         type=int,
         default=None,
-        help="允许网络异常自动重登恢复的最大次数（默认 0，即 Fail-Closed 不自动重登；须配合 --auto-recover 使用）",
+        help="允许网络异常自动重登恢复的最大次数（默认 0 即 Fail-Closed；开启 --wait-reconnect 且未显式传此参数时自动补为 2，显式传 0 则尊重 0 不自动重登）",
+    )
+    p.add_argument(
+        "--wait-reconnect",
+        action="store_true",
+        default=None,
+        help="开启断线后每 3 分钟自动连线检测，连通立即冷重启重登回远征主地图续刷（默认关闭；严禁绕过干跑/天空石/叶子/单房红线）",
+    )
+    p.add_argument(
+        "--reconnect-interval-s",
+        type=float,
+        default=None,
+        help=f"断线连线探针轮询间隔秒数（默认 {int(er_rec.DEFAULT_RECONNECT_INTERVAL_S)}，即 3 分钟）",
+    )
+    p.add_argument(
+        "--max-reconnect-wait-s",
+        type=float,
+        default=None,
+        help=f"断线连线守候总时长硬上限秒数（默认 {int(er_rec.DEFAULT_MAX_RECONNECT_WAIT_S)}，即 60 分钟）",
+    )
+    p.add_argument(
+        "--max-reconnect-probes",
+        type=int,
+        default=None,
+        help=f"断线连线探针最大次数硬上限（默认 {er_rec.DEFAULT_MAX_RECONNECT_PROBES}）",
+    )
+    p.add_argument(
+        "--probe-url",
+        default=None,
+        help=f"覆盖连通性探针 URL（默认读 {er_rec.ENV_CONNECTIVITY_PROBE_URL} 或 {er_rec.DEFAULT_CONNECTIVITY_PROBE_URL}）",
+    )
+    p.add_argument(
+        "--proxy-url",
+        default=None,
+        help=f"覆盖探针代理 URL（默认读 {er_rec.ENV_PROXY_URL} > HTTPS_PROXY/HTTP_PROXY > 直连）",
     )
     p.add_argument("--package", default="", help="可选 Android 游戏包名（供 --auto-recover 使用，留空读 E7_ANDROID_PACKAGE）")
     p.add_argument("--config", default="", help="可选 JSON 配置文件（支持 coord_overrides 坐标覆写）")
@@ -5098,8 +5385,29 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
         fault_dir = _pick_cli_or_cfg(getattr(args, "fault_dir", None), raw_cfg, "fault_dir", None)
         auto_recover = bool(_pick_cli_or_cfg(getattr(args, "auto_recover", None), raw_cfg, "auto_recover", False))
         raw_max_net_recoveries = _pick_cli_or_cfg(
-            getattr(args, "max_net_recoveries", None), raw_cfg, "max_net_recoveries", 0
+            getattr(args, "max_net_recoveries", None), raw_cfg, "max_net_recoveries", None
         )
+        wait_reconnect = bool(_pick_cli_or_cfg(getattr(args, "wait_reconnect", None), raw_cfg, "wait_reconnect", False))
+        raw_reconnect_interval_s = _pick_cli_or_cfg(
+            getattr(args, "reconnect_interval_s", None),
+            raw_cfg,
+            "reconnect_interval_s",
+            er_rec.DEFAULT_RECONNECT_INTERVAL_S,
+        )
+        raw_max_reconnect_wait_s = _pick_cli_or_cfg(
+            getattr(args, "max_reconnect_wait_s", None),
+            raw_cfg,
+            "max_reconnect_wait_s",
+            er_rec.DEFAULT_MAX_RECONNECT_WAIT_S,
+        )
+        raw_max_reconnect_probes = _pick_cli_or_cfg(
+            getattr(args, "max_reconnect_probes", None),
+            raw_cfg,
+            "max_reconnect_probes",
+            er_rec.DEFAULT_MAX_RECONNECT_PROBES,
+        )
+        probe_url = _pick_cli_or_cfg(getattr(args, "probe_url", None), raw_cfg, "probe_url", None)
+        proxy_url = _pick_cli_or_cfg(getattr(args, "proxy_url", None), raw_cfg, "proxy_url", None)
         android_package = str(
             _pick_cli_or_cfg(
                 getattr(args, "package", None) or None,
@@ -5149,6 +5457,12 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
             fault_dir=fault_dir,
             auto_recover=auto_recover,
             max_net_recoveries=raw_max_net_recoveries,
+            wait_reconnect=wait_reconnect,
+            reconnect_interval_s=raw_reconnect_interval_s,
+            max_reconnect_wait_s=raw_max_reconnect_wait_s,
+            max_reconnect_probes=raw_max_reconnect_probes,
+            probe_url=probe_url,
+            proxy_url=proxy_url,
             android_package=android_package,
             progress_cb=(None if getattr(args, "json_out", False) else (lambda msg: print(msg, flush=True))),
         )
@@ -5164,11 +5478,13 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
                 f"[expedition] mode={res['mode']} ok={res['ok']} stop={res['stop_reason']} "
                 f"runs={res['runs_completed']}/{res['max_runs']} "
                 f"leifs={res['leifs_used']}/{res['safety']['max_leifs']} "
-                f"claims={res['claim_all_count']} actions={res['actions_executed']}",
+                f"claims={res['claim_all_count']} actions={res['actions_executed']} "
+                f"net_rec={res.get('net_recoveries_used', 0)} probes={res.get('reconnect_probes_total', 0)}",
                 flush=True,
             )
         return 0 if res.get("ok") else 1
     except (ExpeditionSafetyError, ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
+        safe_err = ft.sanitize_text(str(exc))
         if runner is not None:
             runner._persist_checkpoint(str(getattr(exc, "code", "RUNTIME_ERROR")))
             err = runner.build_error_report(exc)
@@ -5179,7 +5495,7 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
                 "ok": False,
                 "stop_reason": getattr(exc, "code", "INVALID_CONFIG"),
                 "code": getattr(exc, "code", "INVALID_CONFIG"),
-                "error": str(exc),
+                "error": safe_err,
                 "generated_at": datetime.now().isoformat(timespec="seconds"),
                 "actions_executed": 0,
                 "runs_completed": 0,
@@ -5189,6 +5505,9 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
                 "skystones_after": None,
                 "claim_all_count": 0,
                 "lag_retries": 0,
+                "net_recoveries_used": 0,
+                "reconnect_probes_total": 0,
+                "reconnect_wait_elapsed_s": 0.0,
                 "safety": {"allow_skystone": False, "max_leifs": 0},
                 "runs": [],
             }
@@ -5199,7 +5518,7 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
         if getattr(args, "json_out", False):
             print(json.dumps(err, ensure_ascii=False, indent=2))
         else:
-            print(f"[expedition] 中止: {exc}", file=sys.stderr, flush=True)
+            print(f"[expedition] 中止: {safe_err}", file=sys.stderr, flush=True)
         return 1
     finally:
         if owns_driver and eff_driver is not None:
