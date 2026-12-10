@@ -183,8 +183,33 @@ MISSING_SET_WEAPON = """
 """
 
 
+TOGGLE_WHITE_PX = (240, 240, 240)
+TOGGLE_DARK_PX = (18, 22, 28)
+
+DROPPED_PERCENT_GOD_EPIC_WEAPON = """
+传说 武器 Lv.85
+攻击力 100
+攻击力 8
+生命值 8
+防御力 8
+暴击伤害 7
+速度套装
+"""
+
+EXTRA_STAT_EPIC_WEAPON = """
+传说 武器 Lv.85
+攻击力 100
+攻击力 35
+生命值 150
+防御力 25
+效果命中 4%
+速度 5
+命中套装
+"""
+
+
 class FakeCraftDriver:
-    """可控离线敲铁/炼金 Mock 驱动（支持 Origin 8.8 双区标题、跨日弹窗、实屏成本与 OCR 置信度）。"""
+    """可控离线敲铁/炼金 Mock 驱动（完整仿真 Origin 8.8 双区标题、1/10白底像素切换、二次确认弹窗、4+4+2结果页与关闭白名单）。"""
 
     def __init__(
         self,
@@ -199,6 +224,13 @@ class FakeCraftDriver:
         forge_gold_cost_texts: list[str] | None = None,
         forge_cards: list[str] | None = None,
         forge_card_confidences: list[float | None] | None = None,
+        forge_grid_cards: list[dict[str, Any]] | None = None,
+        initial_toggle_state: str = "1",
+        flip_on_count_tap: bool = True,
+        slot_deselected_before_batches: set[int] | None = None,
+        forge_confirm_popup: str | None = None,
+        forge_result_title: str = "制作完毕",
+        forge_result_confirm_btn: str = "确认",
         gem_texts: list[str] | None = None,
         conversion_preview: str = "穿透套装 鞋子 速度 传说 70/70 品质 100%",
         conversion_confirm_popup: str = "确认装备炼制\n确定",
@@ -225,6 +257,18 @@ class FakeCraftDriver:
         self._forge_cards = list(forge_cards) if forge_cards is not None else [JUNK_EPIC_FLAT_WEAPON]
         self._forge_card_idx = 0
         self._forge_card_confs = list(forge_card_confidences) if forge_card_confidences is not None else []
+        self._forge_grid_cards = list(forge_grid_cards) if forge_grid_cards is not None else None
+        self._toggle_state = initial_toggle_state
+        self._flip_on_count_tap = flip_on_count_tap
+        self._slot_deselected_batches = set(slot_deselected_before_batches or ())
+        self._forge_batch_seen = 0
+        self._forge_confirm_popup_override = forge_confirm_popup
+        self._forge_confirm_popup_active = ""
+        self._forge_result_title = forge_result_title
+        self._forge_result_active = False
+        self._forge_result_confirm_btn = forge_result_confirm_btn
+        self._last_mat_cost_read: int | None = None
+        self._last_gold_cost_read: int | None = None
         self._gem_texts = list(gem_texts if gem_texts is not None else ["6 / 1"])
         self._gem_idx = 0
         self.conversion_preview = conversion_preview
@@ -246,11 +290,44 @@ class FakeCraftDriver:
 
     def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
         self.taps.append((xy, label))
-        if xy in (cr.FORGE_COORDS["result_lock_btn"], cr.CONVERSION_COORDS["result_lock_btn"]):
+        if xy == cr.CONVERSION_COORDS["result_lock_btn"]:
             if self._flip_on_lock_tap:
                 self._locked_current = True
-        elif label.startswith(("forge_res_", "forge_craft_", "conversion_confirm:")):
+        elif label.startswith("conversion_confirm:"):
             self._locked_current = False
+        elif xy == cr.FORGE_COORDS["craft_count_10_btn"]:
+            if self._flip_on_count_tap:
+                self._toggle_state = "10"
+        elif xy == cr.FORGE_COORDS["craft_count_1_btn"]:
+            if self._flip_on_count_tap:
+                self._toggle_state = "1"
+        elif label.startswith("slot_reselect:"):
+            if self._toggle_state == "unknown":
+                self._toggle_state = "1"
+        elif label.startswith("forge_craft_"):
+            if self._forge_confirm_popup_override is not None:
+                self._forge_confirm_popup_active = self._forge_confirm_popup_override
+            else:
+                cnt_s = "10" if label.startswith("forge_craft_10:") else "1"
+                mc = self._last_mat_cost_read or (400 if cnt_s == "10" else 40)
+                gc = self._last_gold_cost_read or (210_000 if cnt_s == "10" else 21_000)
+                if cnt_s == "10":
+                    self._forge_confirm_popup_active = (
+                        f"制作装备10次\n要消耗下列制作材料，制作装备10次吗？\n{mc} 制作10次\n取消 {gc:,} 制作"
+                    )
+                else:
+                    self._forge_confirm_popup_active = (
+                        f"制作装备\n要消耗下列制作材料，制作装备吗？\n{mc}\n取消 {gc:,} 制作"
+                    )
+            self._forge_result_active = False
+        elif label.startswith("forge_confirm_"):
+            self._forge_confirm_popup_active = ""
+            self._forge_result_active = True
+        elif label.startswith("forge_close_"):
+            self._forge_result_active = False
+            self._forge_batch_seen += 1
+            if (self._forge_batch_seen + 1) in self._slot_deselected_batches:
+                self._toggle_state = "unknown"
 
     def read_header_text(self, mode: str) -> str:
         return self.forge_header if mode == "forge" else self.conversion_header
@@ -262,6 +339,13 @@ class FakeCraftDriver:
     def read_popup_guard_text(self, mode: str) -> str:
         return self.popup_guard_text
 
+    def read_forge_count_toggle_crops(self) -> tuple[Any, Any]:
+        if self._toggle_state == "1":
+            return _make_bgr_crop(TOGGLE_WHITE_PX), _make_bgr_crop(TOGGLE_DARK_PX)
+        if self._toggle_state == "10":
+            return _make_bgr_crop(TOGGLE_DARK_PX), _make_bgr_crop(TOGGLE_WHITE_PX)
+        return _make_bgr_crop(TOGGLE_DARK_PX), _make_bgr_crop(TOGGLE_DARK_PX)
+
     def read_gold_text(self, mode: str) -> str:
         idx = min(self._gold_idx, len(self._gold_texts) - 1)
         self._gold_idx += 1
@@ -270,14 +354,29 @@ class FakeCraftDriver:
     def read_forge_mat_text(self) -> str:
         idx = min(self._mat_idx, len(self._mat_texts) - 1)
         self._mat_idx += 1
-        return self._mat_texts[idx]
+        txt = self._mat_texts[idx]
+        _, cost = cr.parse_resource_ratio(txt)
+        self._last_mat_cost_read = cost
+        return txt
 
     def read_forge_gold_cost_text(self) -> str:
         if not self._forge_gold_cost_texts:
+            self._last_gold_cost_read = None
             return ""
         idx = min(self._forge_gold_cost_idx, len(self._forge_gold_cost_texts) - 1)
         self._forge_gold_cost_idx += 1
-        return self._forge_gold_cost_texts[idx]
+        txt = self._forge_gold_cost_texts[idx]
+        self._last_gold_cost_read = cr.parse_resource_amount(txt)
+        return txt
+
+    def read_forge_confirm_popup_text(self) -> str:
+        return self._forge_confirm_popup_active
+
+    def read_forge_result_title_text(self) -> str:
+        return self._forge_result_title if self._forge_result_active else ""
+
+    def read_forge_result_confirm_btn_text(self) -> str:
+        return self._forge_result_confirm_btn
 
     def read_forge_result_card_text(self) -> str:
         idx = min(self._forge_card_idx, len(self._forge_cards) - 1)
@@ -314,6 +413,14 @@ class FakeCraftDriver:
         txt = self.read_conversion_result_text()
         conf = self._conv_res_confs[min(raw_idx, len(self._conv_res_confs) - 1)] if self._conv_res_confs else None
         return txt, conf
+
+
+class FakeGridForgeDriver(FakeCraftDriver):
+    """提供 8.8 4+4+2 网格结构化卡片读取接口的 Mock 驱动。"""
+
+    def read_forge_grid_cards(self, count: int) -> list[dict[str, Any]]:
+        assert self._forge_grid_cards is not None
+        return list(self._forge_grid_cards[:count])
 
 
 class TestCraftRunner(unittest.TestCase):
@@ -450,15 +557,15 @@ class TestCraftRunner(unittest.TestCase):
             sm.run()
         self.assertEqual(ctx.exception.code, "RESOURCE_READ_FAILED")
 
-    def test_09_forge_batch_10_locks_good_and_never_deletes_junk(self) -> None:
+    def test_09_forge_batch_10_records_needs_lock_and_never_deletes_or_blind_locks(self) -> None:
         cards = [
-            GOOD_EPIC_SPEED_WEAPON,   # 绿灯+赌速 -> 自动锁
-            GOOD_HEROIC_3SPD_WEAPON,  # 紫武 3 速赌速 -> 自动锁
+            GOOD_EPIC_SPEED_WEAPON,   # 绿灯+赌速 -> needs_lock_followup
+            GOOD_HEROIC_3SPD_WEAPON,  # 紫武 3 速赌速 -> needs_lock_followup
             *[JUNK_EPIC_FLAT_WEAPON for _ in range(8)],  # 8 件废胚 -> 严禁删装仅记审计
         ]
         drv = FakeCraftDriver(
             gold_texts=["90,000,000"],
-            mat_texts=["8,000 / 420"],
+            mat_texts=["8,000 / 400"],
             forge_cards=cards,
         )
         progress: list[dict[str, Any]] = []
@@ -482,82 +589,110 @@ class TestCraftRunner(unittest.TestCase):
             self.assertEqual(rep["batches_executed"], 1)
             self.assertEqual(rep["crafted_count"], 10)
             self.assertEqual(rep["locked_good_count"], 2)
+            self.assertEqual(rep["needs_lock_count"], 2)
             self.assertEqual(rep["junk_audit_count"], 8)
+            self.assertEqual(rep["followup_workflow"], "capture -> lock --auto-i8 -> clean-bag")
             self.assertFalse(rep["auto_delete_junk"])
-            for g in rep["locked_good_items"]:
-                self.assertTrue(g["locked_confirmed"])
-                self.assertEqual(g["disposition"], "auto_locked")
+            for g in rep["needs_lock_items"]:
+                self.assertFalse(g["locked_confirmed"])
+                self.assertTrue(g["needs_lock"])
+                self.assertEqual(g["disposition"], "needs_lock_followup")
             for j in rep["junk_audit_items"]:
                 self.assertFalse(j["locked_confirmed"])
                 self.assertEqual(j["disposition"], "audit_only_no_delete")
-            # 恰好只点了 2 次上锁按钮
-            lock_taps = [t for t in drv.taps if t[0] == cr.FORGE_COORDS["result_lock_btn"]]
-            self.assertEqual(len(lock_taps), 2)
-            # 确认审计 JSON 完整落盘
+            # 8.8 10 连结果页不支持单格上锁 -> 绝不点击旧猜测锁坐标 (356,168) / 整理 (1101,572) / 重新制作 (750,654) / 旧关闭 (1140,660)
+            forbidden_xy = {(356, 168), (1101, 572), (750, 654), (1140, 660)}
+            for xy, _ in drv.taps:
+                self.assertNotIn(xy, forbidden_xy)
+            self.assertIn(((484, 654), "forge_close_b1"), drv.taps)
+            # 确认审计 JSON + MD 完整落盘且含后续锁定指引
             with open(os.path.join(td, "craft_audit.json"), encoding="utf-8") as fh:
                 saved = json.load(fh)
             self.assertEqual(saved["junk_audit_count"], 8)
+            self.assertEqual(saved["needs_lock_count"], 2)
+            with open(os.path.join(td, "craft_audit.md"), encoding="utf-8") as fh:
+                md_txt = fh.read()
+            self.assertIn("capture -> lock --auto-i8 -> clean-bag", md_txt)
             self.assertEqual(len(progress), 1)
             self.assertEqual(progress[0]["event"], "batch_completed")
 
-    def test_10_coords_contain_no_sell_or_extract_buttons(self) -> None:
+    def test_10_coords_contain_no_sell_extract_organize_recraft_or_forge_lock_buttons(self) -> None:
         for table in (cr.FORGE_COORDS, cr.CONVERSION_COORDS):
             for key in table:
                 low = key.lower()
                 self.assertNotIn("sell", low)
                 self.assertNotIn("extract", low)
                 self.assertNotIn("delete", low)
+                self.assertNotIn("organize", low)
+                self.assertNotIn("recraft", low)
+        # 8.8 敲铁结果页不再保留任何猜测锁按钮坐标
+        self.assertNotIn("result_lock_btn", cr.FORGE_COORDS)
+        self.assertNotIn("result_lock_icon_roi", cr.FORGE_COORDS)
 
-    def test_11_forge_auto_lock_unknown_pixel_fails_closed(self) -> None:
+    def test_11_conversion_auto_lock_unknown_pixel_fails_closed_and_persists_audit(self) -> None:
         drv = FakeCraftDriver(
+            gem_texts=["6 / 1"],
             gold_texts=["90,000,000"],
-            mat_texts=["8,000 / 420"],
-            forge_cards=[GOOD_EPIC_SPEED_WEAPON],
+            conversion_results=[GOOD_CONVERSION_SPEED_BOOTS],
             lock_crop_before=_make_bgr_crop(DARK_PX),
         )
-        sm = cr.CraftStateMachine(
-            mode="forge",
-            driver=drv,
-            dry_run=False,
-            hunt="wyvern",
-            slot="weapon",
-            batch_10=False,
-            max_crafts=1,
-            auto_lock_good=True,
-        )
-        with self.assertRaises(cr.CraftSafetyError) as ctx:
-            sm.run()
-        self.assertEqual(ctx.exception.code, "LOCK_STATE_UNKNOWN")
-        self.assertEqual(len([t for t in drv.taps if t[0] == cr.FORGE_COORDS["result_lock_btn"]]), 0)
+        with tempfile.TemporaryDirectory() as td:
+            sm = cr.CraftStateMachine(
+                mode="conversion",
+                driver=drv,
+                dry_run=False,
+                set_name="PenetrationSet",
+                slot="boots",
+                main_stat="Speed",
+                max_count=1,
+                auto_lock_good=True,
+                out_dir=td,
+            )
+            with self.assertRaises(cr.CraftSafetyError) as ctx:
+                sm.run()
+            self.assertEqual(ctx.exception.code, "LOCK_STATE_UNKNOWN")
+            self.assertEqual(len([t for t in drv.taps if t[0] == cr.CONVERSION_COORDS["result_lock_btn"]]), 0)
+            # P1-4：上锁异常前当格审计记录已写入并落盘
+            with open(os.path.join(td, "craft_audit.json"), encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(saved["crafted_count"], 1)
+            self.assertEqual(saved["needs_lock_count"], 1)
+            self.assertEqual(saved["crafted_items"][0]["disposition"], "lock_failed_needs_manual_lock")
 
-    def test_12_forge_auto_lock_poll_failure_fails_closed(self) -> None:
+    def test_12_conversion_auto_lock_poll_failure_fails_closed_and_persists_audit(self) -> None:
         drv = FakeCraftDriver(
+            gem_texts=["6 / 1"],
             gold_texts=["90,000,000"],
-            mat_texts=["8,000 / 420"],
-            forge_cards=[GOOD_EPIC_SPEED_WEAPON],
+            conversion_results=[GOOD_CONVERSION_SPEED_BOOTS],
             flip_on_lock_tap=False,
         )
-        sm = cr.CraftStateMachine(
-            mode="forge",
-            driver=drv,
-            dry_run=False,
-            hunt="wyvern",
-            slot="weapon",
-            batch_10=False,
-            max_crafts=1,
-            auto_lock_good=True,
-            poll_interval_s=0.0,
-            max_verify_polls=3,
-        )
-        with self.assertRaises(cr.CraftSafetyError) as ctx:
-            sm.run()
-        self.assertEqual(ctx.exception.code, "LOCK_VERIFY_FAILED")
+        with tempfile.TemporaryDirectory() as td:
+            sm = cr.CraftStateMachine(
+                mode="conversion",
+                driver=drv,
+                dry_run=False,
+                set_name="PenetrationSet",
+                slot="boots",
+                main_stat="Speed",
+                max_count=1,
+                auto_lock_good=True,
+                out_dir=td,
+                poll_interval_s=0.0,
+                max_verify_polls=3,
+            )
+            with self.assertRaises(cr.CraftSafetyError) as ctx:
+                sm.run()
+            self.assertEqual(ctx.exception.code, "LOCK_VERIFY_FAILED")
+            with open(os.path.join(td, "craft_audit.json"), encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(saved["crafted_count"], 1)
+            self.assertEqual(saved["needs_lock_count"], 1)
 
     def test_13_forge_max_crafts_mixed_batch_cap(self) -> None:
-        # max_crafts=12, batch_10=True -> 1 次 10 连 + 2 次单敲 = 精确 12 件
+        # max_crafts=12, batch_10=True -> 1 次 10 连(分母 400) + 2 次单敲(分母 40) = 精确 12 件
         drv = FakeCraftDriver(
             gold_texts=["100,000,000"],
-            mat_texts=["10,000 / 420"],
+            mat_texts=["10,000 / 400", "9,600 / 40", "9,560 / 40"],
             forge_cards=[JUNK_EPIC_FLAT_WEAPON],
         )
         sm = cr.CraftStateMachine(
@@ -568,6 +703,8 @@ class TestCraftRunner(unittest.TestCase):
             slot="weapon",
             batch_10=True,
             max_crafts=12,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
         )
         rep = sm.run()
         self.assertEqual(rep["status"], "completed")
@@ -577,7 +714,7 @@ class TestCraftRunner(unittest.TestCase):
     def test_14_forge_auto_lock_disabled(self) -> None:
         drv = FakeCraftDriver(
             gold_texts=["100,000,000"],
-            mat_texts=["10,000 / 420"],
+            mat_texts=["10,000 / 40"],
             forge_cards=[GOOD_EPIC_SPEED_WEAPON],
         )
         sm = cr.CraftStateMachine(
@@ -589,12 +726,14 @@ class TestCraftRunner(unittest.TestCase):
             batch_10=False,
             max_crafts=1,
             auto_lock_good=False,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
         )
         rep = sm.run()
         self.assertEqual(rep["locked_good_count"], 1)
+        self.assertEqual(rep["needs_lock_count"], 1)
         self.assertFalse(rep["locked_good_items"][0]["locked_confirmed"])
         self.assertEqual(rep["locked_good_items"][0]["disposition"], "good_lock_disabled")
-        self.assertEqual(len([t for t in drv.taps if t[0] == cr.FORGE_COORDS["result_lock_btn"]]), 0)
 
     def test_15_conversion_gem_reserve_hard_stop(self) -> None:
         # 转换石余额=2，min_gem_reserve=2 -> 炼制 1 次后会低于预留底线，立即停机 0 点击
@@ -925,7 +1064,7 @@ class TestCraftRunner(unittest.TestCase):
         for left_slot in ("Weapon", "Helmet", "Armor"):
             self.assertEqual(cr.FORGE_UNIT_COST[left_slot], {"mat": 40, "gold": 21_000})
 
-        # 验证执行时先切讨伐 -> 选部位 -> 选制作次数(10) -> 点绿色制作按钮(1167,670)
+        # 验证执行时先切讨伐 -> 选部位 -> 选制作次数(10) -> 点绿色制作(1167,670) -> 点二次确认制作(780,532) -> 点结果页确认(484,654)
         drv = FakeCraftDriver(
             gold_texts=["632,429,481"],
             mat_texts=["143,390/400"],
@@ -940,6 +1079,8 @@ class TestCraftRunner(unittest.TestCase):
             slot="weapon",
             batch_10=True,
             max_crafts=10,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
         )
         rep = sm.run()
         self.assertEqual(rep["status"], "completed")
@@ -947,6 +1088,8 @@ class TestCraftRunner(unittest.TestCase):
         self.assertEqual(drv.taps[1], (cr.FORGE_COORDS["slot_tabs"]["Weapon"], "slot:Weapon"))
         self.assertEqual(drv.taps[2], (cr.FORGE_COORDS["craft_count_10_btn"], "forge_count_10:b1"))
         self.assertEqual(drv.taps[3], ((1167, 670), "forge_craft_10:b1"))
+        self.assertEqual(drv.taps[4], ((780, 532), "forge_confirm_10:b1"))
+        self.assertEqual(drv.taps[5], ((484, 654), "forge_close_b1"))
 
     def test_28_mat_ratio_parse_and_live_ocr_cost_override(self) -> None:
         # 材料比值解析（含千分位逗号、半角/全角斜杠）
@@ -956,13 +1099,13 @@ class TestCraftRunner(unittest.TestCase):
         self.assertEqual(cr.parse_resource_ratio("5,000"), (5000, None))
         self.assertEqual(cr.parse_resource_ratio("---"), (None, None))
 
-        # 实屏 OCR 成本覆盖：10 连时读到单次分母 143,390/40 须自动按 10x 放缩防低估
-        eff_m1, eff_g1 = cr.resolve_live_batch_cost(
+        # 实屏 OCR 成本覆盖：10 连读到合理 10x 分母与金币（如 400 / 210,000）直接使用
+        eff_m1, eff_g1 = cr.validate_and_resolve_batch_cost(
             batch_count=10,
             default_unit_mat=40,
             default_unit_gold=21_000,
-            ocr_mat_cost=40,
-            ocr_gold_cost=21_000,
+            ocr_mat_cost=400,
+            ocr_gold_cost=210_000,
         )
         self.assertEqual((eff_m1, eff_g1), (400, 210_000))
 
@@ -982,6 +1125,8 @@ class TestCraftRunner(unittest.TestCase):
             max_crafts=10,
             min_gold_reserve=50_000_000,
             min_mat_reserve=2000,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
         )
         rep = sm.run()
         self.assertEqual(rep["status"], "stopped_reserve")
@@ -990,9 +1135,9 @@ class TestCraftRunner(unittest.TestCase):
         self.assertEqual(rep["resource_snapshots"][0]["effective_mat_cost"], 420)
         self.assertEqual(rep["batches_executed"], 0)
 
-    def test_29_fail_closed_batch_10_ocr_errors_always_lock_never_junk(self) -> None:
+    def test_29_fail_closed_batch_10_ocr_errors_always_keep_never_junk(self) -> None:
         # 10 连结果中混入 8 种 OCR 异常件 + 2 件 100% 明确低分无速非稀缺废胚：
-        # 8 件异常件全部 Fail-Closed 强锁保留且不中断扫描，仅 2 件废胚进入 junk_audit_items
+        # 8 件异常件全部 Fail-Closed 写入 needs_lock_items 强保留且不中断扫描，仅 2 件废胚进入 junk_audit_items
         cards = [
             "",                              # 0: OCR 空串 -> ocr_parse_failed
             "乱码 ??? 无法识别",               # 1: 乱码 + 缺品质 -> ocr_parse_failed + low_ocr_confidence
@@ -1028,12 +1173,12 @@ class TestCraftRunner(unittest.TestCase):
         self.assertEqual(rep["status"], "completed")
         self.assertEqual(rep["crafted_count"], 10)
         self.assertEqual(rep["fail_closed_locked_count"], 8)
-        self.assertEqual(rep["total_locked_count"], 8)
+        self.assertEqual(rep["needs_lock_count"], 8)
         self.assertEqual(rep["junk_audit_count"], 2)
         self.assertFalse(rep["auto_delete_junk"])
         for fc in rep["fail_closed_locked_items"]:
-            self.assertTrue(fc["locked_confirmed"])
-            self.assertEqual(fc["disposition"], "auto_locked_fail_closed")
+            self.assertTrue(fc["needs_lock"])
+            self.assertEqual(fc["disposition"], "needs_lock_followup")
             self.assertTrue(len(fc["lock_reasons"]) >= 1)
         self.assertIn("ocr_parse_failed", rep["crafted_items"][0]["lock_reasons"])
         self.assertIn("insufficient_stats", rep["crafted_items"][2]["lock_reasons"])
@@ -1042,21 +1187,18 @@ class TestCraftRunner(unittest.TestCase):
         self.assertIn("low_ocr_confidence", rep["crafted_items"][5]["lock_reasons"])
         self.assertIn("unknown_set", rep["crafted_items"][6]["lock_reasons"])
         self.assertIn("unknown_set", rep["crafted_items"][7]["lock_reasons"])
-        # 仅锁定 8 件，严禁任何出售/萃取
-        lock_taps = [t for t in drv.taps if t[0] == cr.FORGE_COORDS["result_lock_btn"]]
-        self.assertEqual(len(lock_taps), 8)
 
-    def test_30_fail_closed_locks_yellow_3spd_i8_scarce_and_any_speed_sub(self) -> None:
-        # 语义强锁覆盖：黄灯 / 紫红>=3速（即便 gear_eval 判红灯）/ I8 边界件 / 稀缺套 / 2速含速件
+    def test_30_fail_closed_keeps_yellow_3spd_i8_scarce_and_any_speed_sub(self) -> None:
+        # 语义强保留覆盖：黄灯 / 紫红>=3速（即便 gear_eval 判红灯）/ I8 边界件 / 稀缺套 / 2速含速件
         # 仅 100% 明确低分无速非稀缺废胚进入 junk_audit_items
         cards = [
-            GOOD_EPIC_SPEED_WEAPON,          # 0: 绿灯/赌速 -> good + lock
-            YELLOW_WATCHLIST_EPIC_WEAPON,    # 1: 黄灯观望 -> watchlist + lock
-            HEROIC_I8_GREEN_WEAPON,          # 2: 紫+0 I8 边界件 -> good + lock (i8_boundary)
-            ENDGAME_HEROIC_3SPD_ARMOR,       # 3: 大后期紫甲 3 速（gear_eval=❌ 但紫>=3速）-> good + lock
-            EPIC_FLAT_MAIN_3SPD_RING,        # 4: 红固值主属戒 3 速（gear_eval=❌ 但红>=3速）-> good + lock
-            SCARCE_LOW_SCORE_BOOTS,          # 5: 穿透套稀缺低分 -> watchlist + lock (scarce_set_protect)
-            JUNK_WITH_2SPD_WEAPON,           # 6: 2 速低分（含速非无速）-> watchlist + lock (has_speed_substat)
+            GOOD_EPIC_SPEED_WEAPON,          # 0: 绿灯/赌速 -> needs_lock
+            YELLOW_WATCHLIST_EPIC_WEAPON,    # 1: 黄灯观望 -> needs_lock
+            HEROIC_I8_GREEN_WEAPON,          # 2: 紫+0 I8 边界件 -> needs_lock (i8_boundary)
+            ENDGAME_HEROIC_3SPD_ARMOR,       # 3: 大后期紫甲 3 速（gear_eval=❌ 但紫>=3速）-> needs_lock
+            EPIC_FLAT_MAIN_3SPD_RING,        # 4: 红固值主属戒 3 速（gear_eval=❌ 但红>=3速）-> needs_lock
+            SCARCE_LOW_SCORE_BOOTS,          # 5: 穿透套稀缺低分 -> needs_lock (scarce_set_protect)
+            JUNK_WITH_2SPD_WEAPON,           # 6: 2 速低分（含速非无速）-> needs_lock (has_speed_substat)
             JUNK_EPIC_FLAT_WEAPON,           # 7: 100% 低分无速非稀缺 -> junk_audit_items
             JUNK_EPIC_FLAT_WEAPON,           # 8: 100% 低分无速非稀缺 -> junk_audit_items
             JUNK_EPIC_FLAT_WEAPON,           # 9: 100% 低分无速非稀缺 -> junk_audit_items
@@ -1082,11 +1224,11 @@ class TestCraftRunner(unittest.TestCase):
         rep = sm.run()
         self.assertEqual(rep["status"], "completed")
         self.assertEqual(rep["crafted_count"], 10)
-        self.assertEqual(rep["total_locked_count"], 7)
+        self.assertEqual(rep["needs_lock_count"], 7)
         self.assertEqual(rep["junk_audit_count"], 3)
-        # 逐项验证强锁归因
+        # 逐项验证强保留归因
         for idx in range(7):
-            self.assertTrue(rep["crafted_items"][idx]["locked_confirmed"], f"slot {idx} 必须强锁")
+            self.assertTrue(rep["crafted_items"][idx]["needs_lock"], f"slot {idx} 必须强保留")
         self.assertIn("yellow_watchlist", rep["crafted_items"][1]["lock_reasons"])
         self.assertTrue(any(r.startswith("i8_boundary:") for r in rep["crafted_items"][2]["lock_reasons"]))
         self.assertIn("epic_or_heroic_speed_ge_3", rep["crafted_items"][3]["lock_reasons"])
@@ -1170,6 +1312,460 @@ class TestCraftRunner(unittest.TestCase):
         txt, conf = drv.read_forge_result_card_with_confidence()
         self.assertIn("传说 武器 Lv.85", txt)
         self.assertAlmostEqual(conf or 0.0, 0.72, places=3)
+
+    def test_32_p0_1_toggle_idempotency_and_failure_fails_closed(self) -> None:
+        # 1. 白底亮像素幂等检测单元验证（对齐 02_weapon_x1 与 03_weapon_x10 实屏均值）
+        st_1 = cr.detect_craft_count_toggle_state(
+            _make_bgr_crop((245, 245, 245)),
+            _make_bgr_crop((28, 21, 17)),
+        )
+        st_10 = cr.detect_craft_count_toggle_state(
+            _make_bgr_crop((21, 14, 10)),
+            _make_bgr_crop((228, 228, 228)),
+        )
+        st_unk = cr.detect_craft_count_toggle_state(
+            _make_bgr_crop((20, 20, 20)),
+            _make_bgr_crop((20, 20, 20)),
+        )
+        self.assertEqual(st_1["state"], "1")
+        self.assertEqual(st_10["state"], "10")
+        self.assertEqual(st_unk["state"], "unknown")
+
+        # 2. 已处于 10 连白底高亮态时（如 09_after_confirm_close.png）幂等跳过切换，0 次重复点击 [10]
+        drv_idem = FakeCraftDriver(
+            initial_toggle_state="10",
+            gold_texts=["100,000,000"],
+            mat_texts=["142,990/400"],
+            forge_gold_cost_texts=["210,000"],
+            forge_cards=[JUNK_EPIC_FLAT_WEAPON],
+        )
+        sm_idem = cr.CraftStateMachine(
+            mode="forge",
+            driver=drv_idem,
+            dry_run=False,
+            hunt="wyvern",
+            slot="weapon",
+            batch_10=True,
+            max_crafts=10,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep_idem = sm_idem.run()
+        self.assertEqual(rep_idem["status"], "completed")
+        self.assertTrue(rep_idem["resource_snapshots"][0]["toggle_idempotent_skip"])
+        count_taps = [
+            t for t in drv_idem.taps
+            if t[0] in (cr.FORGE_COORDS["craft_count_1_btn"], cr.FORGE_COORDS["craft_count_10_btn"])
+        ]
+        self.assertEqual(len(count_taps), 0)
+
+        # 3. 切换 [10] 后像素未翻转 -> 立即抛 COUNT_TOGGLE_FAILED，0 次点击制作按钮
+        drv_fail = FakeCraftDriver(
+            initial_toggle_state="1",
+            flip_on_count_tap=False,
+            gold_texts=["100,000,000"],
+            mat_texts=["143,390/40"],
+        )
+        sm_fail = cr.CraftStateMachine(
+            mode="forge",
+            driver=drv_fail,
+            dry_run=False,
+            hunt="wyvern",
+            slot="weapon",
+            batch_10=True,
+            max_crafts=10,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        with self.assertRaises(cr.CraftSafetyError) as ctx:
+            sm_fail.run()
+        self.assertEqual(ctx.exception.code, "COUNT_TOGGLE_FAILED")
+        self.assertEqual(len([t for t in drv_fail.taps if t[0] == cr.FORGE_COORDS["craft_btn"]]), 0)
+
+    def test_33_p0_1_p1_1_no_silent_x10_scaling_and_right3_cost_validation(self) -> None:
+        # 彻底废除静默 x10 放缩：10 连时读到 1x 分母 40 必须立即熔断 COST_SCALE_MISMATCH
+        with self.assertRaises(cr.CraftSafetyError) as ctx1:
+            cr.validate_and_resolve_batch_cost(
+                batch_count=10,
+                default_unit_mat=40,
+                default_unit_gold=21_000,
+                ocr_mat_cost=40,
+                ocr_gold_cost=210_000,
+            )
+        self.assertEqual(ctx1.exception.code, "COST_SCALE_MISMATCH")
+
+        # 单敲时读到 10x 分母 400 必须立即熔断 COST_SCALE_MISMATCH
+        with self.assertRaises(cr.CraftSafetyError) as ctx2:
+            cr.validate_and_resolve_batch_cost(
+                batch_count=1,
+                default_unit_mat=40,
+                default_unit_gold=21_000,
+                ocr_mat_cost=400,
+                ocr_gold_cost=21_000,
+            )
+        self.assertEqual(ctx2.exception.code, "COST_SCALE_MISMATCH")
+
+        # 缺少 /分母 必须立即熔断
+        with self.assertRaises(cr.CraftSafetyError) as ctx3:
+            cr.validate_and_resolve_batch_cost(
+                batch_count=10,
+                default_unit_mat=40,
+                default_unit_gold=21_000,
+                ocr_mat_cost=None,
+                ocr_gold_cost=210_000,
+                require_mat_denominator=True,
+            )
+        self.assertEqual(ctx3.exception.code, "COST_SCALE_MISMATCH")
+
+        # 10 连时读到 1x 金币 21,000 必须立即熔断
+        with self.assertRaises(cr.CraftSafetyError) as ctx4:
+            cr.validate_and_resolve_batch_cost(
+                batch_count=10,
+                default_unit_mat=40,
+                default_unit_gold=21_000,
+                ocr_mat_cost=400,
+                ocr_gold_cost=21_000,
+            )
+        self.assertEqual(ctx4.exception.code, "COST_SCALE_MISMATCH")
+
+        # P1-1：右三 10 连（默认 55材料/92,000金币）带工坊折扣实屏 380 材料 / 300,000 金币 -> 直接采用不误 x10 膨胀
+        eff_m, eff_g = cr.validate_and_resolve_batch_cost(
+            batch_count=10,
+            default_unit_mat=55,
+            default_unit_gold=92_000,
+            ocr_mat_cost=380,
+            ocr_gold_cost=300_000,
+        )
+        self.assertEqual((eff_m, eff_g), (380, 300_000))
+
+        # 端到端状态机：10 连实屏材料分母仍停在 143,390/40 -> 立即熔断 COST_SCALE_MISMATCH，0 次点击制作
+        drv = FakeCraftDriver(
+            initial_toggle_state="10",
+            gold_texts=["100,000,000"],
+            mat_texts=["143,390/40"],
+            forge_gold_cost_texts=["210,000"],
+        )
+        sm = cr.CraftStateMachine(
+            mode="forge",
+            driver=drv,
+            dry_run=False,
+            hunt="wyvern",
+            slot="weapon",
+            batch_10=True,
+            max_crafts=10,
+            poll_interval_s=0.0,
+            max_verify_polls=2,
+        )
+        with self.assertRaises(cr.CraftSafetyError) as ctx5:
+            sm.run()
+        self.assertEqual(ctx5.exception.code, "COST_SCALE_MISMATCH")
+        self.assertEqual(len([t for t in drv.taps if t[0] == cr.FORGE_COORDS["craft_btn"]]), 0)
+
+    def test_34_p0_2_confirm_popup_result_poll_and_close_whitelist_guards(self) -> None:
+        # 1. 二次确认弹窗异常（禁词 / 材料数不符 / 缺10次）-> 必点取消(484,532)且绝不点确认制作(780,532)
+        for bad_popup in (
+            "制作装备10次 400 210,000 整理 出售",
+            "制作装备10次 400 210,000 消耗 天空石",
+            "制作装备10次 800 210,000 制作",
+            "制作装备 400 210,000 制作",
+            "",
+        ):
+            drv = FakeCraftDriver(
+                initial_toggle_state="10",
+                gold_texts=["100,000,000"],
+                mat_texts=["143,390/400"],
+                forge_gold_cost_texts=["210,000"],
+                forge_confirm_popup=bad_popup,
+            )
+            sm = cr.CraftStateMachine(
+                mode="forge",
+                driver=drv,
+                dry_run=False,
+                hunt="wyvern",
+                slot="weapon",
+                batch_10=True,
+                max_crafts=10,
+                poll_interval_s=0.0,
+                max_verify_polls=2,
+            )
+            with self.assertRaises(cr.CraftSafetyError) as ctx:
+                sm.run()
+            self.assertEqual(ctx.exception.code, "FORGE_CONFIRM_POPUP_FAILED")
+            self.assertIn(((484, 532), "forge_popup_cancel:b1"), drv.taps)
+            self.assertEqual(
+                len([t for t in drv.taps if t[0] == cr.FORGE_COORDS["confirm_popup_craft_btn"]]),
+                0,
+            )
+
+        # 2. 轮询等待「制作完毕 (640,114)」超时 -> 抛 RESULT_PAGE_TIMEOUT，严禁盲点关闭
+        drv_to = FakeCraftDriver(
+            initial_toggle_state="10",
+            gold_texts=["100,000,000"],
+            mat_texts=["143,390/400"],
+            forge_gold_cost_texts=["210,000"],
+            forge_result_title="加载中...",
+        )
+        sm_to = cr.CraftStateMachine(
+            mode="forge",
+            driver=drv_to,
+            dry_run=False,
+            hunt="wyvern",
+            slot="weapon",
+            batch_10=True,
+            max_crafts=10,
+            poll_interval_s=0.0,
+            max_verify_polls=2,
+        )
+        with self.assertRaises(cr.CraftSafetyError) as ctx_to:
+            sm_to.run()
+        self.assertEqual(ctx_to.exception.code, "RESULT_PAGE_TIMEOUT")
+        self.assertEqual(len([t for t in drv_to.taps if t[0] == cr.FORGE_COORDS["result_confirm_btn"]]), 0)
+
+        # 3. 关闭按钮白名单校验：含「重新制作/整理/出售/萃取」或缺「确认」-> 抛 RESULT_CONFIRM_GUARD_FAILED，0 次点击关闭
+        for bad_btn in ("重新制作", "整理", "确认 整理", "确认 出售", "萃取", ""):
+            drv_btn = FakeCraftDriver(
+                initial_toggle_state="10",
+                gold_texts=["100,000,000"],
+                mat_texts=["143,390/400"],
+                forge_gold_cost_texts=["210,000"],
+                forge_cards=[JUNK_EPIC_FLAT_WEAPON],
+                forge_result_confirm_btn=bad_btn,
+            )
+            sm_btn = cr.CraftStateMachine(
+                mode="forge",
+                driver=drv_btn,
+                dry_run=False,
+                hunt="wyvern",
+                slot="weapon",
+                batch_10=True,
+                max_crafts=10,
+                poll_interval_s=0.0,
+                max_verify_polls=2,
+            )
+            with self.assertRaises(cr.CraftSafetyError) as ctx_btn:
+                sm_btn.run()
+            self.assertEqual(ctx_btn.exception.code, "RESULT_CONFIRM_GUARD_FAILED")
+            self.assertEqual(len([t for t in drv_btn.taps if t[0] == cr.FORGE_COORDS["result_confirm_btn"]]), 0)
+
+    def test_35_p0_2_grid_4x4x2_border_rank_and_union_safety_eval(self) -> None:
+        # 1. 复现 06_actual_10x_result.png 全部 10 格实测 BGR 左边框颜色识别（OpenCV BGR 顺序）
+        real_borders = [
+            ((97, 81, 64), "Rare"),
+            ((86, 54, 118), "Heroic"),
+            ((101, 69, 42), "Rare"),
+            ((40, 50, 88), "Epic"),
+            ((83, 57, 118), "Heroic"),
+            ((90, 57, 29), "Rare"),
+            ((46, 59, 101), "Epic"),
+            ((77, 38, 99), "Heroic"),
+            ((77, 38, 99), "Heroic"),
+            ((100, 67, 39), "Rare"),
+            ((20, 20, 20), "Unknown"),
+        ]
+        for bgr, expected_rank in real_borders:
+            self.assertEqual(cr.detect_card_rank_from_border_crop(_make_bgr_crop(bgr)), expected_rank)
+
+        # 2. 8.8 4+4+2 网格解析（模拟 06_actual_10x_result.png 10 件龙武产出，未知具体套装图标按双足飞龙3套并集最保守评估）
+        grid_cards: list[dict[str, Any]] = [
+            # 0: 蓝武 ES=15 无速 -> junk
+            {"source": "grid_88", "rank": "Rare", "official_es": 15, "main": {"type": "Attack", "value": 100},
+             "substats": [{"type": "CriticalHitChancePercent", "value": 4}, {"type": "EffectResistancePercent", "value": 4}],
+             "set": "", "ocr_confidence": 0.95},
+            # 1: 紫武 ES=19 固血无速 -> junk
+            {"source": "grid_88", "rank": "Heroic", "official_es": 19, "main": {"type": "Attack", "value": 100},
+             "substats": [{"type": "HealthPercent", "value": 4}, {"type": "EffectResistancePercent", "value": 7}, {"type": "Health", "value": 189}],
+             "set": "", "ocr_confidence": 0.95},
+            # 2: 蓝武 ES=16 无速 -> junk
+            {"source": "grid_88", "rank": "Rare", "official_es": 16, "main": {"type": "Attack", "value": 100},
+             "substats": [{"type": "AttackPercent", "value": 5}, {"type": "CriticalHitChancePercent", "value": 4}],
+             "set": "", "ocr_confidence": 0.95},
+            # 3: 红武 ES=28 -> needs_lock
+            {"source": "grid_88", "rank": "Epic", "official_es": 28, "main": {"type": "Attack", "value": 100},
+             "substats": [{"type": "CriticalHitDamagePercent", "value": 6}, {"type": "HealthPercent", "value": 8},
+                          {"type": "Health", "value": 196}, {"type": "CriticalHitChancePercent", "value": 3}],
+             "set": "", "ocr_confidence": 0.95},
+            # 4: 紫武 ES=24 + 3速 -> needs_lock
+            {"source": "grid_88", "rank": "Heroic", "official_es": 24, "main": {"type": "Attack", "value": 100},
+             "substats": [{"type": "EffectResistancePercent", "value": 7}, {"type": "Speed", "value": 3}, {"type": "EffectivenessPercent", "value": 7}],
+             "set": "", "ocr_confidence": 0.95},
+            # 5: 蓝武 ES=18 无速 -> junk
+            {"source": "grid_88", "rank": "Rare", "official_es": 18, "main": {"type": "Attack", "value": 100},
+             "substats": [{"type": "HealthPercent", "value": 7}, {"type": "EffectivenessPercent", "value": 7}],
+             "set": "", "ocr_confidence": 0.95},
+            # 6: 红武 ES=25 -> needs_lock
+            {"source": "grid_88", "rank": "Epic", "official_es": 25, "main": {"type": "Attack", "value": 100},
+             "substats": [{"type": "EffectResistancePercent", "value": 8}, {"type": "CriticalHitChancePercent", "value": 3},
+                          {"type": "Health", "value": 161}, {"type": "CriticalHitDamagePercent", "value": 4}],
+             "set": "", "ocr_confidence": 0.95},
+            # 7: 紫武 ES=18 + 2速 -> needs_lock (has_speed_substat)
+            {"source": "grid_88", "rank": "Heroic", "official_es": 18, "main": {"type": "Attack", "value": 100},
+             "substats": [{"type": "Health", "value": 165}, {"type": "CriticalHitChancePercent", "value": 4}, {"type": "Speed", "value": 2}],
+             "set": "", "ocr_confidence": 0.95},
+            # 8: 紫武 ES=21 -> needs_lock (official_es_ge_21_protect)
+            {"source": "grid_88", "rank": "Heroic", "official_es": 21, "main": {"type": "Attack", "value": 100},
+             "substats": [{"type": "Health", "value": 173}, {"type": "EffectivenessPercent", "value": 7}, {"type": "EffectResistancePercent", "value": 6}],
+             "set": "", "ocr_confidence": 0.95},
+            # 9: 低置信度网格卡 -> needs_lock (low_ocr_confidence)
+            {"source": "grid_88", "rank": "Rare", "official_es": 18, "main": {"type": "Attack", "value": 100},
+             "substats": [{"type": "CriticalHitChancePercent", "value": 5}, {"type": "EffectResistancePercent", "value": 6}],
+             "set": "", "ocr_confidence": 0.50},
+        ]
+        drv = FakeGridForgeDriver(
+            initial_toggle_state="10",
+            gold_texts=["637,289,481"],
+            mat_texts=["143,390/400"],
+            forge_gold_cost_texts=["210,000"],
+            forge_grid_cards=grid_cards,
+        )
+        sm = cr.CraftStateMachine(
+            mode="forge",
+            driver=drv,
+            dry_run=False,
+            hunt="wyvern",
+            slot="weapon",
+            batch_10=True,
+            max_crafts=10,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep = sm.run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(rep["crafted_count"], 10)
+        self.assertEqual(rep["needs_lock_count"], 6)
+        self.assertEqual(rep["junk_audit_count"], 4)
+        self.assertEqual(rep["followup_workflow"], "capture -> lock --auto-i8 -> clean-bag")
+        # 4+4+2 网格直接单帧解析，绝不点网格单格或猜测锁坐标
+        for idx in (3, 4, 6, 7, 8, 9):
+            self.assertTrue(rep["crafted_items"][idx]["needs_lock"], f"grid slot {idx} 必须强保留")
+        self.assertEqual([t[0] for t in drv.taps], [
+            cr.FORGE_COORDS["hunt_tabs"]["wyvern"],
+            cr.FORGE_COORDS["slot_tabs"]["Weapon"],
+            cr.FORGE_COORDS["craft_btn"],
+            cr.FORGE_COORDS["confirm_popup_craft_btn"],
+            cr.FORGE_COORDS["result_confirm_btn"],
+        ])
+
+    def test_36_p0_3_dropped_percent_and_extra_stat_never_junk(self) -> None:
+        # 1. OCR 漏 `%` 的 8%/8%/8% 极品红装 -> 命中固定攻/血/防下限(25/120/20) -> low_ocr_confidence 强保留，绝不落入 junk
+        p_drop = cr.parse_crafted_gear_card_safe(DROPPED_PERCENT_GOD_EPIC_WEAPON, default_slot="Weapon")
+        self.assertFalse(p_drop["ok"])
+        self.assertIn("low_ocr_confidence", p_drop["fail_reasons"])
+
+        # 2. 多余词条（1 主 + 5 副 = 6 条）-> 严禁静默截断末尾速度 5，标 low_ocr_confidence 且完整保留全部 5 条副词条
+        p_extra = cr.parse_crafted_gear_card_safe(EXTRA_STAT_EPIC_WEAPON, default_slot="Weapon")
+        self.assertFalse(p_extra["ok"])
+        self.assertIn("low_ocr_confidence", p_extra["fail_reasons"])
+        self.assertEqual(len(p_extra["piece"]["substats"]), 5)
+        self.assertEqual(p_extra["piece"]["substats"][-1], {"type": "Speed", "value": 5})
+
+        # 3. 百分比下限收紧：攻击力 1% / 暴击率 1% -> low_ocr_confidence
+        low_pct_card = "传说 武器 Lv.85\n攻击力 100\n攻击力 1%\n生命值 6%\n防御力 6%\n暴击率 1%\n速度套装"
+        p_low_pct = cr.parse_crafted_gear_card_safe(low_pct_card, default_slot="Weapon")
+        self.assertFalse(p_low_pct["ok"])
+        self.assertIn("low_ocr_confidence", p_low_pct["fail_reasons"])
+
+        # 4. 端到端 10 连确认：漏 `%` 与多余词条均进入 needs_lock_items，绝不进入 junk_audit_items
+        cards = [
+            DROPPED_PERCENT_GOD_EPIC_WEAPON,
+            EXTRA_STAT_EPIC_WEAPON,
+            *[JUNK_EPIC_FLAT_WEAPON for _ in range(8)],
+        ]
+        drv = FakeCraftDriver(
+            initial_toggle_state="10",
+            gold_texts=["100,000,000"],
+            mat_texts=["143,390/400"],
+            forge_cards=cards,
+        )
+        sm = cr.CraftStateMachine(
+            mode="forge",
+            driver=drv,
+            dry_run=False,
+            hunt="wyvern",
+            slot="weapon",
+            batch_10=True,
+            max_crafts=10,
+            poll_interval_s=0.0,
+            max_verify_polls=2,
+        )
+        rep = sm.run()
+        self.assertEqual(rep["fail_closed_locked_count"], 2)
+        self.assertEqual(rep["needs_lock_count"], 2)
+        self.assertEqual(rep["junk_audit_count"], 8)
+
+    def test_37_p1_2_p1_3_p1_4_keywords_rois_slot_reselect_and_ocr_exception_zero_conf(self) -> None:
+        from unittest.mock import patch
+
+        # P1-2：扩展跨日/背包满/网络异常关键词与 popup_guard_roi 右界 <= 900
+        self.assertLessEqual(cr.FORGE_COORDS["popup_guard_roi"][2], 900)
+        self.assertLessEqual(cr.CONVERSION_COORDS["popup_guard_roi"][2], 900)
+        for kw in ("日期已变更", "已重置", "出席", "签到", "装备背包已满", "背包已满", "持有上限", "空间不足", "网络不稳定", "超时"):
+            ok, missing = cr.verify_forge_page_header("钢铁工坊", "制作装备 【双足飞龙】", popup_text=f"提示：{kw}")
+            self.assertFalse(ok, f"关键词 {kw} 必须触发拦截")
+            self.assertTrue(any("跨日/异常弹窗" in m for m in missing))
+
+        # P1-3：craft_gold_cost_roi 左界 >= 990 且 gold_roi 纯数字区 x=722..850
+        self.assertGreaterEqual(cr.FORGE_COORDS["craft_gold_cost_roi"][0], 990)
+        self.assertGreaterEqual(cr.FORGE_COORDS["gold_roi"][0], 722)
+        self.assertLessEqual(cr.FORGE_COORDS["gold_roi"][2], 850)
+
+        # P1-3：多批循环中第 2 批部位意外失焦（toggle=unknown）-> 自动幂等重选部位并成功完成 20 连
+        drv_re = FakeCraftDriver(
+            initial_toggle_state="10",
+            slot_deselected_before_batches={2},
+            gold_texts=["100,000,000", "99,790,000"],
+            mat_texts=["143,390/400", "142,990/400"],
+            forge_gold_cost_texts=["210,000", "210,000"],
+            forge_cards=[JUNK_EPIC_FLAT_WEAPON],
+        )
+        sm_re = cr.CraftStateMachine(
+            mode="forge",
+            driver=drv_re,
+            dry_run=False,
+            hunt="wyvern",
+            slot="weapon",
+            batch_10=True,
+            max_crafts=20,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep_re = sm_re.run()
+        self.assertEqual(rep_re["status"], "completed")
+        self.assertEqual(rep_re["batches_executed"], 2)
+        self.assertTrue(rep_re["resource_snapshots"][1]["slot_reselected"])
+        self.assertIn((cr.FORGE_COORDS["slot_tabs"]["Weapon"], "slot_reselect:Weapon:b2"), drv_re.taps)
+
+        # P1-4：_ocr_full_with_confidence 捕异常时显式返回 0.0（严禁返回 None 绕过 MIN_CARD_OCR_CONFIDENCE）
+        class _BoomTs:
+            def detect_and_ocr(self, crop: Any) -> list[Any]:
+                raise RuntimeError("onnx runtime boom")
+
+        class _BoomOcrEngine:
+            def _get_ts(self) -> Any:
+                return _BoomTs()
+
+            def ocr_full(self, img: Any, roi: Any) -> str:
+                return JUNK_EPIC_FLAT_WEAPON
+
+        class _FakeCapturer:
+            def snap(self) -> Any:
+                return None
+
+        fake_disc = {
+            "adb_path": "/mock/adb",
+            "nemu_folder": "/mock/mumu",
+            "nemu_dll": "",
+            "serial": "127.0.0.1:16384",
+            "aes_config_json": "",
+            "sources": {},
+        }
+        with patch.object(cr.fd, "discover_adb_and_nemu", return_value=fake_disc):
+            adb_drv = cr.AdbCraftDriver(capturer=_FakeCapturer(), shell=object(), ocr_engine=_BoomOcrEngine())
+        txt, conf = adb_drv.read_forge_result_card_with_confidence()
+        self.assertIn("命中套装", txt)
+        self.assertEqual(conf, 0.0)
+        parsed = cr.parse_crafted_gear_card_safe(txt, default_slot="Weapon", ocr_confidence=conf)
+        self.assertFalse(parsed["ok"])
+        self.assertIn("low_ocr_confidence", parsed["fail_reasons"])
 
 
 if __name__ == "__main__":
