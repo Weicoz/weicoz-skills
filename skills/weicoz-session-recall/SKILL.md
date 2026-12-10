@@ -1,11 +1,11 @@
 ---
 name: weicoz-session-recall
-version: 1.0.0
+version: 1.0.1
 description: 检索本机所有 harness（DSH / Codex / Claude Code / Antigravity / Kimi Code）的历史会话，回答"我以前做过什么"，定位会话窗口、摘要与产出物，并给出打开原会话的方式。当用户问"上次那个 X 怎么做的""我之前搞过 Y""找找处理过 Z 的会话""那时候的交接记录/产出物在哪"，或需要回顾某项目的来龙去脉、接续旧决策时使用。调用时会顺手把新会话补进索引，不需要用户手动维护。
 whenToUse: 用户想找历史会话、回顾之前的工作成果或决策、确认某个需求当时是怎么落地的，或问"索引里还有多少没摘要"。
 ---
 
-# 会话回顾（weicoz-session-recall）v1.0.0
+# 会话回顾（weicoz-session-recall）v1.0.1
 
 把本机所有 harness 里"说过话"的历史会话做成一份可检索的索引：每个会话一段中文摘要 + 关键词 + 状态 + 产出物。底层由开源独立项目 **[agent-recall](https://github.com/Weicoz/agent-recall)**（`harness-recall`）统一驱动，数据在 `~/.local/state/weicoz-session-recall/`（或 `~/.local/state/agent-recall/`），**与当前所在目录、当前用哪个 harness 无关**——在 DSH、Codex、Claude Code、Antigravity 还是 Kimi Code 里调用，看到的都是同一份索引，五个 harness 的会话一起检索。
 
@@ -83,8 +83,13 @@ recall <关键词...> --status=<已完成|进行中|中断|待继续|仅咨询>
 召回候选后，对比各候选事实与用户原始诉求，执行重排与贴合度打分：
 
 - **决策引擎策略（无缝降级，零配置门槛）**：
-  - **若环境配有 Jev（jev / TypeSafe 决策头）**：可调用 jev 决策服务从候选中执行结构化选择与打分；
-  - **若未配置 jev（默认情况）**：**默认由当前 Harness 大模型原生推理直接处理**（零外部配置依赖，不强求独立 Key）。大模型自身基于召回事实进行语义比对与打分。
+  - **若环境已配 `LOCAL_AI_SUITE_URL`（推荐本地 `D3-mini` 极速路径）**：先经 `weicoz-local-ai-suite` 执行本地毫秒级贴合度重排（返回退出码 `0` 直接按 `relevance_score` 倒序呈现；若返回退出码 `2/3` 表示未配置、网关离线或宿主机内存护栏拦截，立即无缝回退下方当前 Harness 大模型原生重排）：
+    ```bash
+    LOCAL_AI_DIR="$(for d in ~/.agents/skill-tiers/library/weicoz-local-ai-suite ~/.agents/skills/weicoz-local-ai-suite; do [ -d "$d/scripts" ] && { readlink -f "$d"; break; }; done)"
+    recall <拆解后的关键词...> --limit=10 [--all] --json | \
+      python3 "$LOCAL_AI_DIR/scripts/local_ai_suite.py" rerank-recall --query '<用户原始诉求>' --top 5
+    ```
+  - **若未配置本地网关或已降级（默认保底）**：**由当前 Harness 大模型原生推理直接处理**（零外部配置依赖，不强求独立 Key）。大模型自身基于召回事实进行语义比对与打分。
 
 - **执行规则（两套引擎保持一致的输出契约）**：
   1. **真实事实对比**：以用户**原始句子中的诉求**为唯一锚点，比对各候选会话的「标题 + 中文摘要 + 产出物 + 状态 + 最后活动时间」；

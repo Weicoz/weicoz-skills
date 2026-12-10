@@ -163,7 +163,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
 | [`weicoz-session-hub`](skills/weicoz-session-hub/) | 2.0.0 | 总控会话协调多个代理会话：默认优先 Orca，不可用时回退 Herdr pane 或 Claude Code 会话消息，派任务、收汇报、验收 |
-| [`weicoz-session-recall`](skills/weicoz-session-recall/) | 1.0.0 | 跨 harness 检索历史会话，回答“我以前做过什么” |
+| [`weicoz-session-recall`](skills/weicoz-session-recall/) | 1.0.1 | 跨 harness 检索历史会话，回答“我以前做过什么”（支持经 `weicoz-local-ai-suite` 阶段 3 本地重排并优雅回退） |
 | [`weicoz-claude-account-ops`](skills/weicoz-claude-account-ops/) | 1.0.0 | Claude Code 多账号切换运维：固定顺序、三项前置检查、槽位凭据修复 |
 | [`weicoz-agent-implement`](skills/weicoz-agent-implement/) | 2.0.0 | 把单张票据委派给编码代理实现（默认经 Orca 派单，备选本机 Codex CLI），派单方监控与验收 |
 | [`weicoz-agent-implement-spec`](skills/weicoz-agent-implement-spec/) | 2.0.0 | 按依赖图编排整份规格，每票经 Orca 派单（默认）并统一合并验收 |
@@ -208,6 +208,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-3a-game-manifest`](skills/weicoz-3a-game-manifest/) | 1.0.0 | 从 3a.lol 提取 Steam 入库清单并归档，附画质帧率预测 |
 | [`weicoz-wsy-ops`](skills/weicoz-wsy-ops/) | 1.0.0 | 经 wsy CLI 排查与升级已部署的 WSY PHP 项目：读文件日志、只读查库，变更走计划并经宿主弹窗批准后执行、可回滚 |
 | [`weicoz-apple-id-signup`](skills/weicoz-apple-id-signup/) | 1.1.0 | 注册任意区域 Apple ID（App Store 外区）：选国家填表、验证人工接管、凭据落盘，并按区域生成账单地址与电话（TR/US/JP/HK/UK 等模板） |
+| [`weicoz-local-ai-suite`](skills/weicoz-local-ai-suite/) | 1.0.0 | 调用内网本地多模态与决策网关（RapidOCR / D3-mini 默认 / D3-flash 独占 / OmniParser v2 / Qwen3-VL-4B / VLX-2B），支持 `session-recall` 重排与 `ego-browser` 本地闭环加速，断连或内存护栏触发时优雅降级 |
 
 #### 视频与视觉
 
