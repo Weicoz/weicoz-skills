@@ -2333,17 +2333,21 @@ class TestE7Recovery(unittest.TestCase):
         self.assertIsNotNone(res_stuck["fault_record"])
         self.assertEqual(res_stuck["fault_record"]["error_code"], "POPUP_DISMISS_STALLED")
 
-        # 2) 连续 5 张不同内容的登录弹窗（均无关闭按钮）-> 每次文本签名变化，必须全部安全按 BACK 消掉并到达大厅
+        # 2) 连续 6 张不同内容的登录弹窗（均无安全关闭/确认按钮，全部走 BACK）-> 必须全部安全按 BACK 消掉并到达大厅，绝不误停
         diff_popups = [
-            [_box(f"限时礼包 #{i}", 640, 360), _box(f"活动说明 {i}", 640, 460)]
-            for i in range(1, 6)
+            [_box("维护公告", 640, 260), _box("服务器将于明日进行定期维护说明", 640, 380), _box("今日不再显示", 220, 650)],
+            [_box("每日签到", 640, 260), _box("累计登录七日解锁丰厚好礼", 640, 380), _box("今日不再显示", 220, 650)],
+            [_box("成长礼包", 640, 260), _box("新手限时特惠组合包上架", 640, 380), _box("立即购买", 640, 520)],
+            [_box("支线故事活动", 640, 260), _box("全新英雄召唤概率提升预告", 640, 380), _box("今日不再显示", 220, 650)],
+            [_box("世界竞技场新赛季", 640, 260), _box("段位结算头像框与皮肤奖励", 640, 380), _box("今日不再显示", 220, 650)],
+            [_box("更新公告", 640, 260), _box("平衡性调整与专属装备说明", 640, 380), _box("今日不再显示", 220, 650)],
         ]
         lobby = [_box("圣域", 380, 120), _box("战斗", 1210, 324)]
         drv_multi = FakeRecoveryDriver(diff_popups + [lobby])
         res_multi = self._make_runner(drv_multi, max_steps=12, max_popup_back_stagnation=4).recover(target="lobby")
         self.assertTrue(res_multi["ok"], f"multi distinct popups should succeed, got {res_multi}")
         self.assertEqual(res_multi["final_state"], "LOBBY")
-        self.assertEqual(len(drv_multi.backs), 5)
+        self.assertEqual(len(drv_multi.backs), 6)
 
     def test_version_server_error_variants_dedup_into_single_fault_ticket(self) -> None:
         """同根因 VERSION_SERVER_ERROR 在不同 OCR 噪点、HK/SG 节点后缀与 target 下必须归并到同一故障单并累加 count。"""
@@ -2409,6 +2413,223 @@ class TestE7Recovery(unittest.TestCase):
         self.assertEqual(rc, 0)
         strict_payload = json.loads(raw_buf.getvalue().decode("gbk"))
         self.assertTrue(strict_payload["ok"])
+
+    # =========================================================================
+    # 红队审查回归：P1-1 / P1-2 / P1-3 / P1-4 / P2-2 全量反例验证
+    # =========================================================================
+
+    def test_redteam_p1_1_launcher_ocr_no_false_positive_and_no_substring_double_count(self) -> None:
+        """红队 P1-1 回归：前台已证实游戏在前台跳过 OCR 桌面兜底；消除 Google Play/Google 子串双计与游戏内强锚点误杀。"""
+        fg_game = {"foreground_package": rec.DEFAULT_ANDROID_PACKAGE, "target_package": rec.DEFAULT_ANDROID_PACKAGE}
+
+        # 1) 红队 3 个实测反例（带 fg=游戏 与 不带 fg 均不得误判为 APP_NOT_IN_FOREGROUND）
+        counterexamples = [
+            ([_box("已登录 Google Play"), _box("轻触屏幕开始")], "TITLE_SCREEN"),
+            ([_box("Google Play"), _box("圣域", 380, 120), _box("战斗", 1210, 324)], "LOBBY"),
+            (
+                [
+                    _box("第七史诗 12/11 维护公告"),
+                    _box("维护结束后请在应用商店更新"),
+                    _box("今日不再显示", 220, 650),
+                    _box("关闭", 1150, 80),
+                ],
+                "LOGIN_POPUP",
+            ),
+        ]
+        for boxes, expected in counterexamples:
+            for finfo in (None, fg_game):
+                with self.subTest(expected=expected, has_fg=finfo is not None, texts=[b["text"] for b in boxes]):
+                    cls = rec.classify_recovery_screen(boxes, frame_info=finfo)
+                    self.assertEqual(cls["state"], expected)
+
+        # 2) 单框 "Google Play" 与 子串双框 ["Google Play", "Google"] 绝不绕过多特征门槛
+        self.assertNotEqual(rec.classify_recovery_screen([_box("Google Play")])["state"], "APP_NOT_IN_FOREGROUND")
+        self.assertNotEqual(
+            rec.classify_recovery_screen([_box("Google Play"), _box("Google")])["state"],
+            "APP_NOT_IN_FOREGROUND",
+        )
+
+        # 3) foreground_package == target_package 已证实在游戏内时，直接跳过纯 OCR 桌面兜底
+        cls_fg_skip = rec.classify_recovery_screen(
+            [_box("Play商店"), _box("游戏中心"), _box("第七史诗")],
+            frame_info=fg_game,
+        )
+        self.assertNotEqual(cls_fg_skip["state"], "APP_NOT_IN_FOREGROUND")
+
+    def test_redteam_p1_2_parse_foreground_package_excludes_systemui_and_multi_stack_priority(self) -> None:
+        """红队 P1-2 回归：永不返回 com.android.systemui，且多栈严格按 topResumedActivity > mFocusedApp > mCurrentFocus > mResumedActivity。"""
+        # 1) 仅剩 systemui 瞬态聚焦 + mFocusedApp=null -> 必须返回 None，绝不触发 APP_NOT_IN_FOREGROUND
+        only_sysui = (
+            "  mCurrentFocus=Window{111 u0 com.android.systemui/com.android.systemui.VolumeDialog}\n"
+            "  mFocusedApp=null\n"
+        )
+        self.assertIsNone(rec.parse_foreground_package(only_sysui))
+
+        # classify_recovery_screen 收到 systemui 也必须忽略，不得误判桌面
+        lobby = [_box("圣域", 380, 120), _box("战斗", 1210, 324)]
+        self.assertEqual(
+            rec.classify_recovery_screen(
+                lobby,
+                frame_info={"foreground_package": "com.android.systemui", "target_package": rec.DEFAULT_ANDROID_PACKAGE},
+            )["state"],
+            "LOBBY",
+        )
+        drv = FakeRecoveryDriver([lobby])
+        res = self._make_runner(drv, foreground_pkg_fn=lambda: "com.android.systemui").recover(target="lobby")
+        self.assertTrue(res["ok"])
+        self.assertEqual(drv.launches, [])
+
+        # 2) Android 12/13 多栈：后台 launcher 的 mResumedActivity 排在 topResumedActivity 之前，仍必须返回 topResumedActivity
+        multi_stack = (
+            "  mResumedActivity: ActivityRecord{aaa u0 com.mumu.launcher/.Launcher t1}\n"
+            "  mCurrentFocus=Window{bbb u0 com.android.vending/com.android.vending.AssetBrowserActivity}\n"
+            "  mFocusedApp=ActivityRecord{ccc u0 com.example.other/.Main t2}\n"
+            "  topResumedActivity=ActivityRecord{ddd u0 com.stove.epic7.google/kr.supercreative.epic7.AppActivity t9}\n"
+        )
+        self.assertEqual(rec.parse_foreground_package(multi_stack), "com.stove.epic7.google")
+
+        # 3) 无 topResumedActivity 时 mFocusedApp 优先于 mCurrentFocus 与 mResumedActivity
+        no_top = (
+            "  mResumedActivity: ActivityRecord{aaa u0 com.mumu.launcher/.Launcher t1}\n"
+            "  mCurrentFocus=Window{bbb u0 com.android.launcher3/.Launcher}\n"
+            "  mFocusedApp=ActivityRecord{ccc u0 com.stove.epic7.google/kr.supercreative.epic7.AppActivity t9}\n"
+        )
+        self.assertEqual(rec.parse_foreground_package(no_top), "com.stove.epic7.google")
+
+        # 4) 无 topResumedActivity & mFocusedApp 时非 systemui 的 mCurrentFocus 优先于 mResumedActivity
+        only_focus_and_resumed = (
+            "  mResumedActivity: ActivityRecord{aaa u0 com.mumu.launcher/.Launcher t1}\n"
+            "  mCurrentFocus=Window{bbb u0 com.stove.epic7.google/kr.supercreative.epic7.AppActivity}\n"
+        )
+        self.assertEqual(rec.parse_foreground_package(only_focus_and_resumed), "com.stove.epic7.google")
+
+    def test_redteam_p1_3_app_update_required_counter_evidence_and_tightened_cues(self) -> None:
+        """红队 P1-3 回归：3 个常规公告/活动反例不得误判 APP_UPDATE_REQUIRED，真实客户端强更弹窗仍 100% 稳定命中。"""
+        counterexamples = [
+            [_box("更新公告"), _box("维护后请前往商店更新最新版本"), _box("今日不再显示", 220, 650), _box("关闭", 1150, 80)],
+            [_box("活动更新通知"), _box("支线奖励已刷新"), _box("点击跳转至商店"), _box("今日不再显示", 220, 650), _box("关闭", 1150, 80)],
+            [_box("Update Event"), _box("New rewards available"), _box("Go to Store"), _box("Close", 1150, 80)],
+        ]
+        for boxes in counterexamples:
+            with self.subTest(counterexample=[b["text"] for b in boxes]):
+                cls = rec.classify_recovery_screen(boxes)
+                self.assertNotEqual(cls["state"], "APP_UPDATE_REQUIRED")
+                self.assertEqual(cls["state"], "LOGIN_POPUP")
+
+        # 真实 FLT-1b3b553d8789 与无反证客户端强更上下文仍稳定命中 APP_UPDATE_REQUIRED
+        positives = [
+            [
+                _box("应用程序更新通知"),
+                _box("有新的应用程序更新,"),
+                _box("点击跳转至商店。"),
+                _box("点击重试", 642, 539),
+                _box("App:1.0.1030 R:0 T:0 M:0'S:0 HK"),
+            ],
+            [_box("客户端有新版本"), _box("请前往商店更新"), _box("点击重试")],
+            [_box("New version available"), _box("Go to Store"), _box("Retry")],
+        ]
+        for boxes in positives:
+            with self.subTest(positive=[b["text"] for b in boxes]):
+                self.assertEqual(rec.classify_recovery_screen(boxes)["state"], "APP_UPDATE_REQUIRED")
+
+    def test_redteam_p1_4_popup_back_stagnation_resists_fps_punctuation_order_and_ocr_jitter(self) -> None:
+        """红队 P1-4 回归：FPS/倒计时/标点/框序/轻度 OCR 抖动下停滞护栏仍准确早停，空与极短集合安全边界成立。"""
+        # 1) 同一停滞弹窗在每帧出现 FPS 跳动、时钟/倒计时变化、标点缺失、框序打乱与 1 字 OCR 抖动
+        jitter_frames = [
+            [_box("58 FPS", 40, 20), _box("21:46", 90, 20), _box("限时特惠礼包！"), _box("立即前往，仅剩 03:12:09"), _box("神秘商店促销活动说明详情")],
+            [_box("神秘商店促销活动说明详情"), _box("限时特惠礼包"), _box("立即前往 仅剩 03:12:05"), _box("59FPS", 40, 20), _box("21:47", 90, 20)],
+            [_box("60 FPS", 40, 20), _box("立即前往 仅剩 11 秒"), _box("神秘商店促销活动说明详清"), _box("限时特惠礼包！"), _box("21:47", 90, 20)],
+            [_box("限时特惠礼包"), _box("58FPS", 40, 20), _box("神秘商店促销活动说明详情"), _box("立即前往，仅剩 9 秒"), _box("21:48", 90, 20)],
+            [_box("神秘商店促销活动说明详情"), _box("60 FPS", 40, 20), _box("限时特惠礼包"), _box("立即前往 仅剩 7 秒"), _box("21:49", 90, 20)],
+            [_box("59 FPS", 40, 20), _box("限时特惠礼包！"), _box("神秘商店促销活动说明详情"), _box("立即前往 仅剩 5 秒")],
+        ]
+        drv = FakeRecoveryDriver(jitter_frames)
+        res = self._make_runner(drv, max_steps=35, max_popup_back_stagnation=4).recover(target="lobby")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "POPUP_DISMISS_STALLED")
+        self.assertEqual(res["steps_taken"], 5)
+        self.assertEqual(len(drv.backs), 4)
+
+        # 2) 空集合与极短集合边界安全
+        self.assertFalse(rec._screen_signatures_similar(frozenset(), frozenset()))
+        self.assertFalse(rec._screen_signatures_similar(frozenset({"通知"}), frozenset({"通知", "商店"})))
+        self.assertTrue(rec._screen_signatures_similar(frozenset({"通知"}), frozenset({"通知"})))
+
+    def test_redteam_p2_2_live_driver_fg_probe_fallback_timeout_and_filtered_commands(self) -> None:
+        """红队 P2-2 回归：前台探针使用短超时轻量过滤命令，单命令异常/超时/仅 systemui 自动回退下一条备选命令。"""
+        import time as _time
+
+        # 1) 桩驱动：第 1 条命令抛异常 -> 第 2 条仅返回 systemui -> 第 3 条返回游戏包名
+        seen_cmds: list[str] = []
+
+        class _FlakyExecFast(_StubFastDriver):
+            def exec(self, cmd: str) -> str:
+                seen_cmds.append(cmd)
+                if len(seen_cmds) == 1:
+                    raise RuntimeError("transient shell error")
+                if len(seen_cmds) == 2:
+                    return "mCurrentFocus=Window{1 u0 com.android.systemui/com.android.systemui.VolumeDialog}\n"
+                return "topResumedActivity=ActivityRecord{9 u0 com.stove.epic7.google/kr.supercreative.epic7.AppActivity t9}\n"
+
+        live_flaky = rec.LiveRecoveryDriver(
+            fast_driver=_FlakyExecFast(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+            fg_probe_timeout_s=0.5,
+        )
+        self.assertEqual(live_flaky.get_foreground_package(), "com.stove.epic7.google")
+        self.assertEqual(len(seen_cmds), 3)
+        self.assertTrue(all("grep -E" in c for c in seen_cmds))
+
+        # 2) 桩驱动超时保护：第 1 条命令阻塞超时 -> 自动继续执行第 2 条命令并返回桌面包名
+        calls_slow = [0]
+
+        class _SlowFirstFast(_StubFastDriver):
+            def exec(self, cmd: str) -> str:
+                calls_slow[0] += 1
+                if calls_slow[0] == 1:
+                    _time.sleep(0.35)
+                    return ""
+                return "mFocusedApp=ActivityRecord{2 u0 com.mumu.launcher/.Launcher t1}\n"
+
+        live_slow = rec.LiveRecoveryDriver(
+            fast_driver=_SlowFirstFast(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+            fg_probe_timeout_s=0.05,
+        )
+        t0 = _time.monotonic()
+        pkg = live_slow.get_foreground_package()
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(pkg, "com.mumu.launcher")
+        self.assertLess(elapsed, 0.30)
+
+        # 3) 带 adb + serial 的驱动走 subprocess.run(timeout=...)，TimeoutExpired 自动回退下一条命令
+        import subprocess
+
+        class _RealLikeFast(_StubFastDriver):
+            adb = "adb"
+            serial = "127.0.0.1:16384"
+
+        sub_calls: list[dict[str, Any]] = []
+
+        def _fake_sub_run(cmd_list: list[str], **kwargs: Any) -> Any:
+            sub_calls.append({"cmd": cmd_list, "timeout": kwargs.get("timeout")})
+            if len(sub_calls) == 1:
+                raise subprocess.TimeoutExpired(cmd=cmd_list, timeout=kwargs.get("timeout", 3.0))
+            return mock.Mock(
+                returncode=0,
+                stdout="mFocusedApp=ActivityRecord{5 u0 com.stove.epic7.google/kr.supercreative.epic7.AppActivity t5}\n",
+            )
+
+        live_sub = rec.LiveRecoveryDriver(
+            fast_driver=_RealLikeFast(),  # type: ignore[arg-type]
+            sleep_fn=lambda _s: None,
+            fg_probe_timeout_s=2.5,
+        )
+        with mock.patch("e7_recovery.subprocess.run", side_effect=_fake_sub_run):
+            self.assertEqual(live_sub.get_foreground_package(), "com.stove.epic7.google")
+        self.assertEqual(len(sub_calls), 2)
+        self.assertEqual(sub_calls[0]["timeout"], 2.5)
+        self.assertIn("grep -E", sub_calls[0]["cmd"][-1])
 
 
 if __name__ == "__main__":

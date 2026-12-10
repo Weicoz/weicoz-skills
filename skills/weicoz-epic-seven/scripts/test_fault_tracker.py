@@ -969,6 +969,46 @@ class TestFaultTracker(unittest.TestCase):
         self.assertTrue(shown["ok"])
         self.assertEqual(shown["fault"]["status"], "FIXED")
 
+    def test_redteam_p2_1_metric_keys_nested_parens_and_consecutive_times(self) -> None:
+        """红队 P2-1 回归：保留指标键名不坍塌、支持全角嵌套半角括号 OCR 折叠、同时覆盖 连续 N 步 与 连续 N 次。"""
+        # 1) 不同指标键名绝不坍塌为同一指纹；相同指标键名不同数值合并
+        self.assertNotEqual(
+            ft.normalize_message("恢复失败 tap_retries=2"),
+            ft.normalize_message("恢复失败 cold_restarts=1"),
+        )
+        self.assertEqual(
+            ft.normalize_message("恢复失败 tap_retries=2"),
+            ft.normalize_message("恢复失败 tap_retries=5"),
+        )
+        self.assertNotEqual(
+            ft.compute_fingerprint("custom_script", "CUSTOM_ERR", "LOBBY", "预算耗尽 tap_retries=2"),
+            ft.compute_fingerprint("custom_script", "CUSTOM_ERR", "LOBBY", "预算耗尽 cold_restarts=1"),
+        )
+
+        # 2) 全角括号内含半角括号（及半角嵌套半角括号）的 OCR 片段正确折叠
+        self.assertEqual(
+            ft.normalize_message("进入失败（无法连接 | 副本(地狱) | SG）"),
+            ft.normalize_message("进入失败（无法连接 | 副本(普通) | HK）"),
+        )
+        self.assertEqual(
+            ft.normalize_message("进入失败(无法连接 | 副本(地狱) | SG)"),
+            ft.normalize_message("进入失败(无法连接 | 副本(普通) | HK)"),
+        )
+
+        # 3) 同时折叠 连续 N 步 与 连续 N 次，且保留 步/次 语义区分
+        self.assertEqual(
+            ft.normalize_message("连续 4 次 BACK 无变化"),
+            ft.normalize_message("连续 15 次 BACK 无变化"),
+        )
+        self.assertEqual(
+            ft.normalize_message("连续 4 步未知画面"),
+            ft.normalize_message("连续 20 步未知画面"),
+        )
+        self.assertNotEqual(
+            ft.normalize_message("连续 4 次"),
+            ft.normalize_message("连续 4 步"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

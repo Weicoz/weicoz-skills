@@ -112,15 +112,18 @@ _APP_VERSION_FOOTER_RE = re.compile(
     r"(?i)\bapp\s*[:：]\s*\d+(?:\.\d+){1,4}(?:\s*['\"]?\s*[rtms]\s*[:：']?\s*\d+['\"]?)*"
     r"(?:\s+(?:hk|sg|kr|jp|eu|gl|tw|cn|us|asia|global))?\b"
 )
-_BRACKETED_OCR_SNIPPET_RE = re.compile(r"[（(][^）()]*\|[^）()]*[）)]")
+_FULLWIDTH_OCR_SNIPPET_RE = re.compile(r"（[^（）]*\|[^（）]*）")
+_HALFWIDTH_OCR_SNIPPET_RE = re.compile(
+    r"\([^()|]*(?:\([^()]*\)[^()|]*)*\|[^()]*(?:\([^()]*\)[^()]*)*\)"
+)
 _CLI_TARGET_ARG_RE = re.compile(r"(?i)(--target(?:\s*=\s*|\s+))[A-Za-z0-9_-]+")
 _DYNAMIC_METRIC_RE = re.compile(
-    r"(?i)\b(?:cycle_steps|total_steps|steps_taken|probes|tap_retries|cold_restarts|"
+    r"(?i)\b(cycle_steps|total_steps|steps_taken|probes|tap_retries|cold_restarts|"
     r"app_launches|max_cold_restarts|max_tap_retries|max_steps|attempt|count)"
     r"\s*=\s*\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?"
 )
 _RATIO_COUNTER_RE = re.compile(r"\b\d+\s*/\s*\d+\b")
-_ZH_STEP_STREAK_RE = re.compile(r"连续\s*\d+\s*步")
+_ZH_STEP_STREAK_RE = re.compile(r"连续\s*\d+\s*([步次])")
 _ZH_PROBE_COUNT_RE = re.compile(r"累计探针\s*\d+\s*次")
 _ZH_LIMIT_RE = re.compile(r"上限\s*\d+")
 _REGION_SUFFIX_RE = re.compile(
@@ -271,11 +274,12 @@ def normalize_message(message: str) -> str:
     s = _DURATION_RE.sub("<DUR>", s)
     s = _HEX_ADDR_RE.sub("<HEX>", s)
     s = _APP_VERSION_FOOTER_RE.sub("<APP_VER>", s)
-    s = _BRACKETED_OCR_SNIPPET_RE.sub("(<OCR>)", s)
+    s = _FULLWIDTH_OCR_SNIPPET_RE.sub("(<OCR>)", s)
+    s = _HALFWIDTH_OCR_SNIPPET_RE.sub("(<OCR>)", s)
     s = _CLI_TARGET_ARG_RE.sub(r"\1<TARGET>", s)
-    s = _DYNAMIC_METRIC_RE.sub("<METRIC>", s)
+    s = _DYNAMIC_METRIC_RE.sub(r"\1=<N>", s)
     s = _RATIO_COUNTER_RE.sub("<N>/<M>", s)
-    s = _ZH_STEP_STREAK_RE.sub("连续 <N> 步", s)
+    s = _ZH_STEP_STREAK_RE.sub(r"连续 <N> \1", s)
     s = _ZH_PROBE_COUNT_RE.sub("累计探针 <N> 次", s)
     s = _ZH_LIMIT_RE.sub("上限 <N>", s)
     s = _REGION_SUFFIX_RE.sub("<REGION>", s)

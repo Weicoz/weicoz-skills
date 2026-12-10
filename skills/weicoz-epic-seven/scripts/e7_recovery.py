@@ -32,7 +32,9 @@ import math
 import os
 import re
 import ssl
+import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Protocol, Sequence
 import urllib.error
@@ -62,13 +64,25 @@ DEFAULT_LOCAL_AI_TIMEOUT_S: float = laid.DEFAULT_DIAG_TIMEOUT_S
 DEFAULT_MAX_ONLINE_RELOGIN_CYCLES: int = 2
 DEFAULT_MAX_APP_LAUNCHES: int = 2
 DEFAULT_MAX_POPUP_BACK_STAGNATION: int = 4
+DEFAULT_FG_PROBE_TIMEOUT_S: float = 3.0
+POPUP_STAGNATION_SIMILARITY_THRESHOLD: float = 0.85
 _ALLOWED_URL_SCHEMES: tuple[str, ...] = ("http", "https")
 VALID_TARGETS: tuple[str, ...] = ("lobby", "battle", "season", "expedition_map", "guild_war")
 
 _ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 _DUMPSYS_PKG_ACT_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/[^\s}]+")
 _DUMPSYS_BRACE_PKG_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\}")
+_IGNORED_SYSTEM_OVERLAY_PACKAGES: frozenset[str] = frozenset({"com.android.systemui"})
+_FOREGROUND_PROBE_COMMANDS: tuple[str, ...] = (
+    "dumpsys window windows | grep -E 'mCurrentFocus|mFocusedApp'",
+    "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+    "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity|mFocusedApp'",
+)
 _CLOCK_TOKEN_RE = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\b")
+_FPS_TOKEN_RE = re.compile(r"(?i)(?:\b\d+(?:\.\d+)?\s*fps\b|\bfps\s*[:：]?\s*\d+(?:\.\d+)?\b)")
+_COUNTDOWN_TOKEN_RE = re.compile(r"(?i)\b\d+(?:\.\d+)?\s*(?:天|日|小时|时|分|秒|hrs?|mins?|secs?|[hms])\b")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_LATIN_WORD_RE = re.compile(r"[a-z]{2,}")
 _NETWORK_CODE_RE = re.compile(r"(?i)code\s*[:：]\s*(\d+)")
 # 货币价签正则：
 # - 仅对无 US/NT/HK 前缀的裸 [¥￥$€] + 纯整数排除裸体力分数（如 "$50/360"、"$1250/360"、"$50 / 360"、"￥50/360"、"€50/360"）；
@@ -150,22 +164,15 @@ SAFE_NON_COMMERCE_ACK_KEYWORDS: tuple[str, ...] = (
     "知道了",
 )
 
-# 客户端强制更新弹窗高置信短语（简中 / 繁中 / 英文，优先级高于网络重试与普通登录弹窗）
+# 客户端强制更新弹窗高置信短语（仅保留无歧义客户端强更措辞，避免误伤常规公告/活动/商店页）
 APP_UPDATE_STRONG_KEYWORDS: tuple[str, ...] = (
     "应用程序更新通知",
     "有新的应用程序更新",
-    "点击跳转至商店",
     "请更新应用程序",
-    "请前往商店更新",
-    "前往商店更新",
-    "跳转至商店更新",
     "需要更新应用程序",
     "應用程式更新通知",
     "有新的應用程式更新",
-    "點擊跳轉至商店",
     "請更新應用程式",
-    "請前往商店更新",
-    "跳轉至商店更新",
     "需要更新應用程式",
     "app update notice",
     "application update notice",
@@ -176,28 +183,60 @@ APP_UPDATE_STRONG_KEYWORDS: tuple[str, ...] = (
     "please update your app",
 )
 
-# 需与更新/版本上下文共同出现、且不含消费促销词才触发的商店跳转线索（防误伤普通公告或促销弹窗）
+# 宽泛商店跳转线索：必须与客户端更新上下文共现、且无常规公告/大厅反证与消费促销词才触发
 APP_UPDATE_STORE_CUES: tuple[str, ...] = (
+    "点击跳转至商店",
+    "點擊跳轉至商店",
+    "请前往商店更新",
+    "前往商店更新",
+    "請前往商店更新",
+    "跳转至商店更新",
+    "跳轉至商店更新",
+    "跳转至商店",
+    "跳轉至商店",
     "go to store",
     "go to the store",
     "move to store",
-    "跳转至商店",
-    "跳轉至商店",
 )
 APP_UPDATE_CONTEXT_CUES: tuple[str, ...] = (
-    "update",
-    "new version",
-    "latest version",
-    "更新",
-    "新版本",
-    "最新版本",
     "应用程序",
     "應用程式",
     "客户端",
     "客戶端",
+    "新版本",
+    "最新版本",
+    "强制更新",
+    "強制更新",
+    "点击重试",
+    "點擊重試",
+    "app:",
+    "app update",
+    "update required",
+    "force update",
+    "new version",
+    "latest version",
+    "version",
+    "client",
+    "retry",
+)
+# 游戏内常规公告/活动/大厅反证词（出现任一即拒绝判为 APP_UPDATE_REQUIRED）
+APP_UPDATE_COUNTER_EVIDENCE_KEYWORDS: tuple[str, ...] = (
+    "本日不再显示",
+    "今日不再显示",
+    "不再显示",
+    "更新公告",
+    "维护公告",
+    "活动更新",
+    "支线",
+    "圣域",
+    "光辉里程碑",
+    "update event",
+    "event notice",
+    "patch notes",
+    "maintenance notice",
 )
 
-# 安卓 / MuMu 桌面（Launcher）高置信系统图标与佐证词（匹配时移除空白并转小写）
+# 安卓 / MuMu 桌面（Launcher）高置信系统图标与佐证词（逐框独立匹配，消除子串双计）
 LAUNCHER_STRONG_KEYWORDS: tuple[str, ...] = (
     "play商店",
     "googleplay",
@@ -218,7 +257,6 @@ LAUNCHER_SUPPORT_KEYWORDS: tuple[str, ...] = (
     "第七史诗",
     "epicseven",
     "chrome",
-    "google",
     "浏览器",
     "相册",
     "图库",
@@ -233,6 +271,40 @@ LAUNCHER_SUPPORT_KEYWORDS: tuple[str, ...] = (
     "taptap",
     "qooapp",
     "设置",
+)
+# 游戏内强锚点（出现任一即禁止纯 OCR 兜底判为桌面 APP_NOT_IN_FOREGROUND）
+INGAME_NON_LAUNCHER_ANCHORS: tuple[str, ...] = (
+    "圣域",
+    "光辉里程碑",
+    "今日不再显示",
+    "本日不再显示",
+    "不再显示",
+    "更新公告",
+    "维护公告",
+    "轻触屏幕",
+    "轻触画面",
+    "tap to start",
+    "touch to start",
+    "修复资源",
+    "无法连接至版本服务器",
+    "网络连接失败",
+    "网络连接异常",
+    "我的通缉传单",
+    "暗影商会",
+    "骑士团大厅",
+    "敌方骑士团",
+)
+_LAUNCHER_NON_ICON_CUES: tuple[str, ...] = (
+    "请",
+    "已登录",
+    "维护",
+    "公告",
+    "更新",
+    "活动",
+    "奖励",
+    "。",
+    "，",
+    "！",
 )
 
 VERSION_SERVER_KEYWORDS: tuple[str, ...] = (
@@ -404,24 +476,39 @@ def _extract_pkg_from_dumpsys_line(line: str) -> str | None:
 
 
 def parse_foreground_package(dumpsys_output: str) -> str | None:
-    """从只读 dumpsys window / dumpsys activity 输出解析当前前台应用包名；无法解析返回 None。"""
+    """从只读 dumpsys window / dumpsys activity 输出按严格优先级解析前台应用包名；永不返回 systemui。
+
+    优先级：topResumedActivity > mFocusedApp > 非 systemui 的 mCurrentFocus > mResumedActivity。
+    """
     if not dumpsys_output:
         return None
-    current_focus_pkg: str | None = None
+    top_resumed_pkg: str | None = None
     focused_app_pkg: str | None = None
+    current_focus_pkg: str | None = None
+    resumed_activity_pkg: str | None = None
+
     for raw_line in str(dumpsys_output).splitlines():
         line = raw_line.strip()
         if not line:
             continue
+        if top_resumed_pkg is None and re.search(r"\btopResumedActivity\b", line):
+            cand = _extract_pkg_from_dumpsys_line(line)
+            if cand and cand.lower() not in _IGNORED_SYSTEM_OVERLAY_PACKAGES:
+                top_resumed_pkg = cand
+        if focused_app_pkg is None and re.search(r"\bmFocusedApp\b", line):
+            cand = _extract_pkg_from_dumpsys_line(line)
+            if cand and cand.lower() not in _IGNORED_SYSTEM_OVERLAY_PACKAGES:
+                focused_app_pkg = cand
         if current_focus_pkg is None and re.search(r"\bmCurrentFocus\b", line):
-            current_focus_pkg = _extract_pkg_from_dumpsys_line(line)
-        if focused_app_pkg is None and re.search(r"\b(?:mFocusedApp|topResumedActivity|mResumedActivity)\b", line):
-            focused_app_pkg = _extract_pkg_from_dumpsys_line(line)
-    if current_focus_pkg and current_focus_pkg.lower() != "com.android.systemui":
-        return current_focus_pkg
-    if focused_app_pkg:
-        return focused_app_pkg
-    return current_focus_pkg
+            cand = _extract_pkg_from_dumpsys_line(line)
+            if cand and cand.lower() not in _IGNORED_SYSTEM_OVERLAY_PACKAGES:
+                current_focus_pkg = cand
+        if resumed_activity_pkg is None and re.search(r"\bmResumedActivity\b", line):
+            cand = _extract_pkg_from_dumpsys_line(line)
+            if cand and cand.lower() not in _IGNORED_SYSTEM_OVERLAY_PACKAGES:
+                resumed_activity_pkg = cand
+
+    return top_resumed_pkg or focused_app_pkg or current_focus_pkg or resumed_activity_pkg
 
 
 def _parse_strict_int(value: Any, name: str, *, min_value: int | None = None) -> int:
@@ -835,6 +922,7 @@ class LiveRecoveryDriver:
         out_dir: str = "",
         fast_driver: fd.E7FastDriver | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        fg_probe_timeout_s: float = DEFAULT_FG_PROBE_TIMEOUT_S,
     ) -> None:
         if fast_driver is not None:
             self.fast = fast_driver
@@ -848,6 +936,9 @@ class LiveRecoveryDriver:
                 out_dir=out_dir,
             )
         self._sleep_fn = sleep_fn
+        self._fg_probe_timeout_s = _parse_strict_float(
+            fg_probe_timeout_s, "fg_probe_timeout_s", min_value=0.0, allow_zero=False
+        )
 
     def snap(self) -> Any:
         return self.fast.snap()
@@ -942,13 +1033,51 @@ class LiveRecoveryDriver:
         pkg = resolve_android_package(package)
         return self.fast.exec(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
 
-    def get_foreground_package(self) -> str | None:
-        """只读查询当前前台焦点应用包名；ADB 异常或离线时安全返回 None，绝不阻断游戏内恢复。"""
-        for cmd in ("dumpsys window", "dumpsys activity activities"):
+    def _run_foreground_probe_cmd(self, cmd: str, timeout_s: float) -> str:
+        """执行单条短超时轻量前台探针：优先独立短超时 adb 子进程（不阻塞持久 shell），桩驱动走守护线程限时调用。"""
+        adb_path = str(getattr(self.fast, "adb", "") or "").strip()
+        serial = str(getattr(self.fast, "serial", "") or "").strip()
+        if adb_path and serial:
+            proc = subprocess.run(
+                [adb_path, "-s", serial, "shell", cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                check=False,
+            )
+            return str(proc.stdout or "")
+
+        result_box: dict[str, Any] = {}
+
+        def _worker() -> None:
             try:
-                out = str(self.fast.exec(cmd) or "")
+                result_box["out"] = str(self.fast.exec(cmd) or "")
+            except Exception as exc:
+                result_box["err"] = exc
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        th.join(timeout=timeout_s)
+        if th.is_alive():
+            raise TimeoutError(f"foreground probe timed out after {timeout_s:g}s: {cmd}")
+        if "err" in result_box:
+            raise result_box["err"]
+        return str(result_box.get("out") or "")
+
+    def get_foreground_package(self, timeout_s: float | None = None) -> str | None:
+        """带短超时与轻量过滤的只读前台包名探针；单命令异常/超时继续尝试备选命令，全失败返回 None 降级 OCR。"""
+        eff_timeout = (
+            self._fg_probe_timeout_s
+            if timeout_s is None
+            else _parse_strict_float(timeout_s, "timeout_s", min_value=0.0, allow_zero=False)
+        )
+        for cmd in _FOREGROUND_PROBE_COMMANDS:
+            try:
+                out = self._run_foreground_probe_cmd(cmd, eff_timeout)
             except Exception:
-                return None
+                continue
             pkg = parse_foreground_package(out)
             if pkg:
                 return pkg
@@ -1180,18 +1309,53 @@ def _build_snippet(boxes: list[dict[str, Any]], max_chars: int = 240) -> str:
     return joined
 
 
-def _screen_text_signature(boxes: list[dict[str, Any]]) -> str:
-    """构建画面文本归一化签名（剥离状态栏时钟分钟跳变与空白），用于检测连续无进展重复动作。"""
-    joined = " | ".join(b["text"] for b in boxes if b.get("text"))
-    if not joined:
-        return ""
-    sig = _CLOCK_TOKEN_RE.sub("<TIME>", joined)
-    return re.sub(r"\s+", " ", sig).strip().lower()
+def _screen_token_set(boxes: list[dict[str, Any]]) -> frozenset[str]:
+    """构建顺序无关的画面归一化词元集合（过滤时钟/FPS/倒计时/纯数字与标点），用于抗噪停滞检测。"""
+    tokens: set[str] = set()
+    for item in boxes:
+        raw = str(item.get("text", "") or "").strip()
+        if not raw:
+            continue
+        cleaned = _CLOCK_TOKEN_RE.sub(" ", raw)
+        cleaned = _FPS_TOKEN_RE.sub(" ", cleaned)
+        cleaned = _COUNTDOWN_TOKEN_RE.sub(" ", cleaned)
+        cleaned_low = cleaned.lower()
+
+        for run in _CJK_RUN_RE.findall(cleaned_low):
+            if len(run) == 1:
+                tokens.add(run)
+            else:
+                for i in range(len(run) - 1):
+                    tokens.add(run[i : i + 2])
+        for word in _LATIN_WORD_RE.findall(cleaned_low):
+            if word != "fps":
+                tokens.add(word)
+    return frozenset(tokens)
+
+
+def _screen_signatures_similar(
+    tokens_a: frozenset[str],
+    tokens_b: frozenset[str],
+    threshold: float = POPUP_STAGNATION_SIMILARITY_THRESHOLD,
+) -> bool:
+    """基于 Dice 系数判断两帧词元集合是否高度相似（兼顾空集合与极短集合安全边界）。"""
+    if not tokens_a or not tokens_b:
+        return False
+    if min(len(tokens_a), len(tokens_b)) <= 2:
+        return tokens_a == tokens_b
+    overlap = len(tokens_a & tokens_b)
+    dice = (2.0 * overlap) / (len(tokens_a) + len(tokens_b))
+    return dice >= threshold
 
 
 def _detect_app_update_required(joined: str, joined_lower: str) -> list[str]:
-    """高置信检测客户端强制更新弹窗（覆盖简中/繁中/英文，避免误伤普通公告、促销礼包或商店页）。"""
+    """高置信检测客户端强制更新弹窗（覆盖简中/繁中/英文，引入常规公告/大厅反证防误伤）。"""
     compact_lower = re.sub(r"\s+", "", joined_lower)
+    for counter_kw in APP_UPDATE_COUNTER_EVIDENCE_KEYWORDS:
+        ck_low = counter_kw.lower()
+        if ck_low in joined_lower or re.sub(r"\s+", "", ck_low) in compact_lower:
+            return []
+
     hits: list[str] = []
     for kw in APP_UPDATE_STRONG_KEYWORDS:
         kw_low = kw.lower()
@@ -1211,20 +1375,68 @@ def _detect_app_update_required(joined: str, joined_lower: str) -> list[str]:
         for kw in APP_UPDATE_CONTEXT_CUES
         if kw.lower() in joined_lower or re.sub(r"\s+", "", kw.lower()) in compact_lower
     ]
-    if store_hits and ctx_hits and not find_strong_commerce_keywords(joined):
+    commerce_check_text = (
+        joined.replace("请前往商店更新", "")
+        .replace("前往商店更新", "")
+        .replace("請前往商店更新", "")
+    )
+    if store_hits and ctx_hits and not find_strong_commerce_keywords(commerce_check_text):
         return list(dict.fromkeys(ctx_hits + store_hits))
     return []
 
 
-def _detect_launcher_ocr(joined_lower: str) -> list[str]:
-    """纯 OCR 兜底识别安卓/MuMu 桌面（需命中多个桌面特征，严防单一游戏内词误判）。"""
-    compact_lower = re.sub(r"\s+", "", joined_lower)
-    strong_hits = [kw for kw in LAUNCHER_STRONG_KEYWORDS if kw in compact_lower]
-    if not strong_hits:
+def _match_launcher_box_keyword(raw_text: str) -> tuple[str, str] | None:
+    """对单个 OCR 框匹配至多一个桌面图标词，返回 (tier, kw) 或 None（屏蔽长句公告与子串双计）。"""
+    compact = re.sub(r"\s+", "", raw_text.lower())
+    if not compact or len(compact) > 18:
+        return None
+    if any(cue in compact for cue in _LAUNCHER_NON_ICON_CUES):
+        return None
+    for kw in LAUNCHER_STRONG_KEYWORDS:
+        if kw in compact:
+            return ("strong", kw)
+    for kw in LAUNCHER_SUPPORT_KEYWORDS:
+        if kw in compact:
+            return ("support", kw)
+    return None
+
+
+def _detect_launcher_ocr(boxes: list[dict[str, Any]], joined_lower: str) -> list[str]:
+    """纯 OCR 兜底识别安卓/MuMu 桌面（遇游戏内强锚点直拒，要求至少 2 个独立框命中非重叠桌面信号）。"""
+    compact_joined = re.sub(r"\s+", "", joined_lower)
+    for anchor in INGAME_NON_LAUNCHER_ANCHORS:
+        a_low = anchor.lower()
+        if a_low in joined_lower or re.sub(r"\s+", "", a_low) in compact_joined:
+            return []
+
+    strong_matches: list[tuple[int, str]] = []
+    support_matches: list[tuple[int, str]] = []
+    for idx, item in enumerate(boxes):
+        matched = _match_launcher_box_keyword(str(item.get("text", "") or ""))
+        if matched is None:
+            continue
+        tier, kw = matched
+        if tier == "strong":
+            strong_matches.append((idx, kw))
+        else:
+            support_matches.append((idx, kw))
+
+    if not strong_matches:
         return []
-    support_hits = [kw for kw in LAUNCHER_SUPPORT_KEYWORDS if kw in compact_lower]
-    if len(strong_hits) >= 2 or (len(strong_hits) >= 1 and len(support_hits) >= 1):
-        return list(dict.fromkeys(strong_hits + support_hits))
+
+    distinct_hits: list[str] = []
+    used_box_indices: set[int] = set()
+    for idx, kw in strong_matches + support_matches:
+        if idx in used_box_indices:
+            continue
+        # 禁止同一词或真子串关系重复计数
+        if any(kw == prev or kw in prev or prev in kw for prev in distinct_hits):
+            continue
+        used_box_indices.add(idx)
+        distinct_hits.append(kw)
+
+    if len(used_box_indices) >= 2 and len(distinct_hits) >= 2:
+        return distinct_hits
     return []
 
 
@@ -1252,10 +1464,15 @@ def classify_recovery_screen(
         "ocr_snippet": snippet,
     }
 
-    # 0. APP_NOT_IN_FOREGROUND（最高优先级：ADB 前台包名探针确认非目标游戏包名）
+    # 0. APP_NOT_IN_FOREGROUND（最高优先级：ADB 前台包名探针确认非目标游戏包名；忽略 systemui 瞬态覆盖）
+    fg_confirmed_in_game = False
     raw_fg_pkg = finfo.get("foreground_package")
     fg_pkg = str(raw_fg_pkg).strip() if isinstance(raw_fg_pkg, str) else ""
-    if fg_pkg and _ANDROID_PACKAGE_RE.fullmatch(fg_pkg):
+    if (
+        fg_pkg
+        and _ANDROID_PACKAGE_RE.fullmatch(fg_pkg)
+        and fg_pkg.lower() not in _IGNORED_SYSTEM_OVERLAY_PACKAGES
+    ):
         raw_target_pkg = finfo.get("target_package")
         target_pkg = str(raw_target_pkg).strip() if isinstance(raw_target_pkg, str) and str(raw_target_pkg).strip() else ""
         if not target_pkg:
@@ -1273,6 +1490,7 @@ def classify_recovery_screen(
                 }
             )
             return base
+        fg_confirmed_in_game = True
 
     if not norm:
         if finfo.get("is_black") or (
@@ -1297,18 +1515,19 @@ def classify_recovery_screen(
         )
         return base
 
-    # 0.6. APP_NOT_IN_FOREGROUND（纯 OCR 安卓/MuMu 桌面兜底，优先级严格高于 LOGIN_POPUP 与 forbidden_popup）
-    launcher_hits = _detect_launcher_ocr(joined_lower)
-    if launcher_hits:
-        base.update(
-            {
-                "state": "APP_NOT_IN_FOREGROUND",
-                "confidence": 0.97,
-                "matched_keywords": launcher_hits,
-                "action_hint": "launch_app",
-            }
-        )
-        return base
+    # 0.6. APP_NOT_IN_FOREGROUND（纯 OCR 安卓/MuMu 桌面兜底；前台包名已证实游戏在前台时直接跳过）
+    if not fg_confirmed_in_game:
+        launcher_hits = _detect_launcher_ocr(norm, joined_lower)
+        if launcher_hits:
+            base.update(
+                {
+                    "state": "APP_NOT_IN_FOREGROUND",
+                    "confidence": 0.97,
+                    "matched_keywords": launcher_hits,
+                    "action_hint": "launch_app",
+                }
+            )
+            return base
 
     # 1. VERSION_SERVER_ERROR（无法连接版本服 / 网络连接失败）
     ver_hits = [kw for kw in VERSION_SERVER_KEYWORDS if kw in joined]
@@ -1828,7 +2047,11 @@ class E7RecoveryRunner:
         if not isinstance(raw, str):
             return None
         pkg = raw.strip()
-        if not pkg or not _ANDROID_PACKAGE_RE.fullmatch(pkg):
+        if (
+            not pkg
+            or not _ANDROID_PACKAGE_RE.fullmatch(pkg)
+            or pkg.lower() in _IGNORED_SYSTEM_OVERLAY_PACKAGES
+        ):
             return None
         return pkg
 
@@ -2178,7 +2401,7 @@ class E7RecoveryRunner:
         unknown_streak = 0
         popup_streak = 0
         popup_back_same_sig_streak = 0
-        last_popup_back_sig = ""
+        last_popup_back_tokens: frozenset[str] = frozenset()
         last_state = "UNKNOWN"
         last_snippet = ""
         last_frame: Any = None
@@ -2258,7 +2481,7 @@ class E7RecoveryRunner:
             nonlocal tap_retries_used, cold_restarts_used, cycle_cold_restarts_used
             nonlocal actions_executed, consecutive_code_errors, restarted_for_network
             nonlocal in_cold_boot_phase, pending_nav_transition, title_tap_streak, unknown_streak, popup_streak
-            nonlocal popup_back_same_sig_streak, last_popup_back_sig
+            nonlocal popup_back_same_sig_streak, last_popup_back_tokens
             nonlocal cycle_steps
 
             if not (self.wait_reconnect and default_err_code == "NETWORK_UNREACHABLE_AFTER_RESTART"):
@@ -2441,7 +2664,7 @@ class E7RecoveryRunner:
             unknown_streak = 0
             popup_streak = 0
             popup_back_same_sig_streak = 0
-            last_popup_back_sig = ""
+            last_popup_back_tokens = frozenset()
 
             self._perform_cold_restart()
             cold_restarts_used += 1
@@ -2490,7 +2713,7 @@ class E7RecoveryRunner:
 
             if state != "LOGIN_POPUP":
                 popup_back_same_sig_streak = 0
-                last_popup_back_sig = ""
+                last_popup_back_tokens = frozenset()
 
             if self.wait_reconnect:
                 self._emit(
@@ -2851,7 +3074,7 @@ class E7RecoveryRunner:
                     safe_ok, hits = check_tap_safety(norm_boxes, close_xy, label="popup_safe_close", current_state=state)
                     if safe_ok:
                         popup_back_same_sig_streak = 0
-                        last_popup_back_sig = ""
+                        last_popup_back_tokens = frozenset()
                         self._safe_tap(norm_boxes, close_xy, label="popup_safe_close", current_state=state)
                         actions_executed += 1
                         action_log.append(
@@ -2872,8 +3095,8 @@ class E7RecoveryRunner:
                         }
                     )
 
-                cur_popup_sig = _screen_text_signature(norm_boxes)
-                if cur_popup_sig and cur_popup_sig == last_popup_back_sig:
+                cur_popup_tokens = _screen_token_set(norm_boxes)
+                if _screen_signatures_similar(cur_popup_tokens, last_popup_back_tokens):
                     popup_back_same_sig_streak += 1
                     if popup_back_same_sig_streak >= self.max_popup_back_stagnation:
                         err_code = "POPUP_DISMISS_STALLED"
@@ -2913,7 +3136,7 @@ class E7RecoveryRunner:
                             fault_record=fault,
                         )
                 else:
-                    last_popup_back_sig = cur_popup_sig
+                    last_popup_back_tokens = cur_popup_tokens
                     popup_back_same_sig_streak = 0
 
                 self._safe_back(label="popup_keyevent_back")
@@ -2978,7 +3201,7 @@ class E7RecoveryRunner:
             unknown_streak = 0
             popup_streak = 0
             popup_back_same_sig_streak = 0
-            last_popup_back_sig = ""
+            last_popup_back_tokens = frozenset()
             consecutive_code_errors = 0
             restarted_for_network = False
             tap_retries_used = 0
