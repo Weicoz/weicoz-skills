@@ -82,14 +82,16 @@ recall <关键词...> --status=<已完成|进行中|中断|待继续|仅咨询>
 ### 阶段 3：贴合度判断与评分倒序呈现（Jev / 大模型决策重排）
 召回候选后，对比各候选事实与用户原始诉求，执行重排与贴合度打分：
 
-- **决策引擎策略（无缝降级，零配置门槛）**：
-  - **若环境已配 `LOCAL_AI_SUITE_URL`（推荐本地 `D3-mini` 极速路径）**：先经 `weicoz-local-ai-suite` 执行本地毫秒级贴合度重排（返回退出码 `0` 直接按 `relevance_score` 倒序呈现；若返回退出码 `2/3` 表示未配置、网关离线或宿主机内存护栏拦截，立即无缝回退下方当前 Harness 大模型原生重排）：
+- **决策引擎策略（强制兜底，无本地 AI 时原流程 100% 可用）**：
+  - **可选加速（仅当已装 `weicoz-local-ai-suite` 且已配 `LOCAL_AI_SUITE_URL` 时启用）**：尝试经本地 `D3-mini` 执行毫秒级贴合度重排；**以下任一情况必须直接回退下方默认保底路径，不得报错阻断或要求安装本地 AI**：(1) 未安装 `weicoz-local-ai-suite`；(2) 未配置 `LOCAL_AI_SUITE_URL`（退出码 `2`）；(3) 网关离线/超时或触发宿主机内存护栏（退出码 `3`）：
     ```bash
     LOCAL_AI_DIR="$(for d in ~/.agents/skill-tiers/library/weicoz-local-ai-suite ~/.agents/skills/weicoz-local-ai-suite; do [ -d "$d/scripts" ] && { readlink -f "$d"; break; }; done)"
-    recall <拆解后的关键词...> --limit=10 [--all] --json | \
-      python3 "$LOCAL_AI_DIR/scripts/local_ai_suite.py" rerank-recall --query '<用户原始诉求>' --top 5
+    if [ -n "${LOCAL_AI_SUITE_URL:-}" ] && [ -n "$LOCAL_AI_DIR" ]; then
+      recall <拆解后的关键词...> --limit=10 [--all] --json | \
+        python3 "$LOCAL_AI_DIR/scripts/local_ai_suite.py" rerank-recall --query '<用户原始诉求>' --top 5
+    fi
     ```
-  - **若未配置本地网关或已降级（默认保底）**：**由当前 Harness 大模型原生推理直接处理**（零外部配置依赖，不强求独立 Key）。大模型自身基于召回事实进行语义比对与打分。
+  - **默认保底（无本地 AI、未配置或任意降级时）**：**直接由当前 Harness 大模型原生推理完成重排与打分**（零外部配置依赖，不依赖本地模型服务或独立 Key）。
 
 - **执行规则（两套引擎保持一致的输出契约）**：
   1. **真实事实对比**：以用户**原始句子中的诉求**为唯一锚点，比对各候选会话的「标题 + 中文摘要 + 产出物 + 状态 + 最后活动时间」；
