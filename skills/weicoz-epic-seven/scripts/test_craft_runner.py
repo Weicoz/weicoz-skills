@@ -1767,6 +1767,174 @@ class TestCraftRunner(unittest.TestCase):
         self.assertFalse(parsed["ok"])
         self.assertIn("low_ocr_confidence", parsed["fail_reasons"])
 
+    def test_38_p0_new_1_real_adb_read_forge_grid_cards_3tuple_and_unknown_guard(self) -> None:
+        from unittest.mock import patch
+
+        # 构造真实 1280x720 合成帧：写入 06_actual_10x_result.png 同款 10 格品质左边框与官方 17x17 图标模板
+        icons = cr.bf.load_stat_icons()
+        self.assertTrue(len(icons) >= 8, "必须加载官方 8 张属性图标模板")
+
+        bg_px = (12, 16, 22)
+        frame = [[bg_px for _ in range(1280)] for _ in range(720)]
+
+        def _paint_rect(x1: int, y1: int, x2: int, y2: int, bgr: tuple[int, int, int]) -> None:
+            for y in range(y1, y2):
+                row = frame[y]
+                for x in range(x1, x2):
+                    row[x] = bgr
+
+        def _paste_icon(x0: int, y0: int, icon_name: str) -> None:
+            tpl = icons[icon_name]
+            rows = tpl.tolist() if hasattr(tpl, "tolist") else tpl
+            for dy, r in enumerate(rows):
+                row = frame[y0 + dy]
+                for dx, v in enumerate(r):
+                    iv = int(v)
+                    row[x0 + dx] = (iv, iv, iv)
+
+        # 10 张卡边框：0 Rare(蓝), 1 Heroic(紫), 2 Rare(蓝), 3 Epic(红), 其余 Rare(蓝)
+        border_bgs = [
+            (97, 81, 64), (86, 54, 118), (101, 69, 42), (40, 50, 88), (83, 57, 118),
+            (90, 57, 29), (46, 59, 101), (77, 38, 99), (77, 38, 99), (100, 67, 39),
+        ]
+        rects = cr.FORGE_COORDS["result_grid_10_rects"]
+        for idx, (cx, cy, _cx2, _cy2) in enumerate(rects):
+            _paint_rect(cx + 2, cy + 6, cx + 10, cy + 76, border_bgs[idx])
+            # 槽位 0..8 贴真实主属性 Attack + 副属性图标；槽位 9 故意留空主/副图标测 UNKNOWN 拦截
+            if idx < 9:
+                _paste_icon(cx + 98, cy + 6, "Attack")
+                _paste_icon(cx + 98, cy + 33, "Health")
+                _paste_icon(cx + 172, cy + 33, "EffectResistance")
+                _paste_icon(cx + 98, cy + 58, "Speed")
+                _paste_icon(cx + 172, cy + 58, "CritChance")
+
+        class _FakeGridOcr:
+            def ocr_line(self, img: Any, roi: tuple[int, int, int, int]) -> str:
+                x1, y1, x2, y2 = roi
+                for cx, cy, cx2, cy2 in rects:
+                    if cx <= x1 <= cx2 and cy <= y1 <= cy2:
+                        if x1 >= cx + 190 and y1 <= cy + 10:
+                            return "18"
+                        if x1 >= cx + 110 and y1 <= cy + 10:
+                            return "100"
+                        if y1 < cy + 50:
+                            return "6%" if x1 < cx + 180 else "7%"
+                        return "3" if x1 < cx + 180 else "4%"
+                return ""
+
+        class _FakeCapturer:
+            def snap(self) -> Any:
+                return frame
+
+        fake_disc = {
+            "adb_path": "/mock/adb",
+            "nemu_folder": "/mock/mumu",
+            "nemu_dll": "",
+            "serial": "127.0.0.1:16384",
+            "aes_config_json": "",
+            "sources": {},
+        }
+        # 直接调用真实 AdbCraftDriver.read_forge_grid_cards(10) 与真实 bf.match_stat_icon（不 monkey-patch）
+        with patch.object(cr.fd, "discover_adb_and_nemu", return_value=fake_disc):
+            adb_drv = cr.AdbCraftDriver(capturer=_FakeCapturer(), shell=object(), ocr_engine=_FakeGridOcr())
+        adb_drv.refresh_frame()
+        cards = adb_drv.read_forge_grid_cards(10, slot="Weapon")
+        self.assertEqual(len(cards), 10)
+        self.assertEqual(cards[0]["rank"], "Rare")
+        self.assertEqual(cards[1]["rank"], "Heroic")
+        self.assertEqual(cards[3]["rank"], "Epic")
+        self.assertEqual(cards[0]["official_es"], 18)
+        self.assertEqual(cards[0]["main"], {"type": "Attack", "value": 100})
+        self.assertEqual(
+            cards[0]["substats"],
+            [{"type": "HealthPercent", "value": 6}, {"type": "EffectResistancePercent", "value": 7}],
+        )
+        self.assertGreaterEqual(cards[0]["ocr_confidence"], 0.90)
+        self.assertEqual(cards[0]["icon_anomalies"], [])
+
+        # 槽位 9 无图标 -> UNKNOWN 必须拦截为 0.0 置信度且严禁把 "UNKNOWN" 写入 substats
+        self.assertEqual(cards[9]["ocr_confidence"], 0.0)
+        self.assertEqual(cards[9]["substats"], [])
+        self.assertTrue(len(cards[9]["icon_anomalies"]) >= 1)
+
+        # 右三部位（Boots）：槽位 9 主属性未匹配必须纳入 icon_scores 记 0.0 并写 main_icon_unmatched
+        cards_boots = adb_drv.read_forge_grid_cards(10, slot="Boots")
+        self.assertEqual(cards_boots[9]["ocr_confidence"], 0.0)
+        self.assertTrue(any(a.startswith("main_icon_unmatched:") for a in cards_boots[9]["icon_anomalies"]))
+
+        # 显式验证 bf.match_stat_icon 返回高 top_score 但低 margin 的 ("UNKNOWN", 0.91, 0.02) 时绝不放行
+        with patch.object(cr.bf, "match_stat_icon", return_value=("UNKNOWN", 0.91, 0.02)):
+            low_margin_cards = adb_drv.read_forge_grid_cards(1, slot="Boots")
+        self.assertEqual(low_margin_cards[0]["ocr_confidence"], 0.0)
+        self.assertEqual(low_margin_cards[0]["substats"], [])
+        self.assertEqual(low_margin_cards[0]["main"]["type"], "Unknown")
+        self.assertTrue(any("main_icon_unmatched:UNKNOWN" in a for a in low_margin_cards[0]["icon_anomalies"]))
+        self.assertTrue(any("sub_0_icon_unmatched:UNKNOWN" in a for a in low_margin_cards[0]["icon_anomalies"]))
+
+    def test_39_p0_new_2_p1_new_1_grid_fail_closed_edge_cases_and_short_grid_padding(self) -> None:
+        # 覆盖 5 类边界用例：1) official_es=None; 2) UNKNOWN 副词条; 3) 右三未知/非法主属性; 4) conf=None; 5) 网格卡片数不足补占位
+        edge_cards_boots: list[dict[str, Any]] = [
+            # 0: official_es=None（缺失官分）-> ocr_parse_failed -> needs_lock
+            {"source": "grid_88", "rank": "Rare", "official_es": None, "main": {"type": "Speed", "value": 9},
+             "substats": [{"type": "HealthPercent", "value": 4}, {"type": "EffectResistancePercent", "value": 4}],
+             "set": "", "ocr_confidence": 0.96},
+            # 1: official_es=0（非法官分）-> ocr_parse_failed -> needs_lock
+            {"source": "grid_88", "rank": "Rare", "official_es": 0, "main": {"type": "Speed", "value": 9},
+             "substats": [{"type": "HealthPercent", "value": 4}, {"type": "EffectResistancePercent", "value": 4}],
+             "set": "", "ocr_confidence": 0.96},
+            # 2: UNKNOWN 副词条 -> ocr_parse_failed -> needs_lock
+            {"source": "grid_88", "rank": "Rare", "official_es": 15, "main": {"type": "Speed", "value": 9},
+             "substats": [{"type": "UNKNOWN", "value": 4}, {"type": "EffectResistancePercent", "value": 4}],
+             "set": "", "ocr_confidence": 0.96},
+            # 3: 右三未知主属性 UNKNOWN -> ocr_parse_failed -> needs_lock
+            {"source": "grid_88", "rank": "Rare", "official_es": 15, "main": {"type": "UNKNOWN", "value": 9},
+             "substats": [{"type": "HealthPercent", "value": 4}, {"type": "EffectResistancePercent", "value": 4}],
+             "set": "", "ocr_confidence": 0.96},
+            # 4: 右三非法主属性（鞋子不合法 CriticalHitDamagePercent）-> ocr_parse_failed -> needs_lock
+            {"source": "grid_88", "rank": "Rare", "official_es": 15, "main": {"type": "CriticalHitDamagePercent", "value": 12},
+             "substats": [{"type": "HealthPercent", "value": 4}, {"type": "EffectResistancePercent", "value": 4}],
+             "set": "", "ocr_confidence": 0.96},
+            # 5: conf=None（缺失置信度）-> low_ocr_confidence -> needs_lock
+            {"source": "grid_88", "rank": "Rare", "official_es": 15, "main": {"type": "Speed", "value": 9},
+             "substats": [{"type": "HealthPercent", "value": 4}, {"type": "EffectResistancePercent", "value": 4}],
+             "set": "", "ocr_confidence": None},
+            # 故意只返回 6 张卡（少于 10 连预期 10 张）-> P1-NEW-1 须对槽位 6..9 补写 fail_closed_locked 占位
+        ]
+        drv = FakeGridForgeDriver(
+            initial_toggle_state="10",
+            gold_texts=["200,000,000"],
+            mat_texts=["143,390/550"],
+            forge_gold_cost_texts=["920,000"],
+            forge_grid_cards=edge_cards_boots,
+        )
+        sm = cr.CraftStateMachine(
+            mode="forge",
+            driver=drv,
+            dry_run=False,
+            hunt="wyvern",
+            slot="boots",
+            batch_10=True,
+            max_crafts=10,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep = sm.run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(rep["crafted_count"], 10)
+        self.assertEqual(rep["junk_audit_count"], 0)
+        self.assertEqual(rep["fail_closed_locked_count"], 10)
+        self.assertEqual(rep["needs_lock_count"], 10)
+        for idx, rec in enumerate(rep["crafted_items"]):
+            self.assertTrue(rec["needs_lock"], f"slot {idx} 必须强保留且不得落入 junk")
+            self.assertEqual(rec["tier"], "fail_closed_locked")
+        self.assertIn("ocr_parse_failed", rep["crafted_items"][0]["lock_reasons"])
+        self.assertIn("ocr_parse_failed", rep["crafted_items"][1]["lock_reasons"])
+        self.assertIn("ocr_parse_failed", rep["crafted_items"][2]["lock_reasons"])
+        self.assertIn("ocr_parse_failed", rep["crafted_items"][3]["lock_reasons"])
+        self.assertIn("ocr_parse_failed", rep["crafted_items"][4]["lock_reasons"])
+        self.assertIn("low_ocr_confidence", rep["crafted_items"][5]["lock_reasons"])
+        self.assertTrue(any("返回数量不足" in w for w in rep["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

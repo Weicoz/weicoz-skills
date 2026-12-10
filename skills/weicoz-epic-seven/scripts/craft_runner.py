@@ -1539,11 +1539,14 @@ class AdbCraftDriver:
             self._stat_icons_cache = icons
         return icons
 
-    def read_forge_grid_cards(self, count: int) -> list[dict[str, Any]]:
+    def read_forge_grid_cards(self, count: int, *, slot: str = "") -> list[dict[str, Any]]:
         """直接从 8.8「制作完毕」4+4+2 结果页单帧解析 N 张卡片（零点击、品质边框 + 官分 + 8 属性图标模板 + 数值 OCR）。"""
         frame = self._frame()
         rects = FORGE_COORDS["result_grid_10_rects"][: max(1, min(int(count), 10))]
         icons = self._get_stat_icons()
+        is_left_fixed_slot = slot in ("Weapon", "Helmet", "Armor")
+        min_icon_score = 0.55
+        min_icon_margin = 0.08
         cards: list[dict[str, Any]] = []
         sub_offsets = (
             ((96, 31, 124, 56), (120, 31, 168, 56)),
@@ -1559,32 +1562,72 @@ class AdbCraftDriver:
             main_val_raw = self.ocr.ocr_line(frame, (cx + 116, cy + 4, cx + 188, cy + 28))
             main_val = parse_resource_amount(main_val_raw) or 0
             main_icon_name = ""
+            icon_scores: list[float] = []
+            anomalies: list[str] = []
+
             if icons:
                 main_icon_crop = fd.crop_roi(frame, (cx + 96, cy + 4, cx + 122, cy + 28))
-                m_base, m_score = bf.match_stat_icon(main_icon_crop, icons, min_score=0.55)
-                if m_base and m_score >= 0.55:
-                    main_icon_name = bf.resolve_stat_type(m_base, main_val_raw)
+                m_base, m_score, m_margin = bf.match_stat_icon(
+                    main_icon_crop,
+                    icons,
+                    min_score=min_icon_score,
+                    min_margin=min_icon_margin,
+                )
+                if m_base in ("", "UNKNOWN") or float(m_score) < min_icon_score or float(m_margin) < min_icon_margin:
+                    m_eff_score = 0.0
+                    if not is_left_fixed_slot:
+                        anomalies.append(f"main_icon_unmatched:{m_base}(score={m_score},margin={m_margin})")
+                else:
+                    resolved_main = bf.resolve_stat_type(m_base, main_val_raw)
+                    if resolved_main in ("", "UNKNOWN"):
+                        m_eff_score = 0.0
+                        if not is_left_fixed_slot:
+                            anomalies.append(f"main_stat_unresolved:{m_base}")
+                    else:
+                        main_icon_name = resolved_main
+                        m_eff_score = float(m_score)
+                if not is_left_fixed_slot:
+                    icon_scores.append(m_eff_score)
+            else:
+                anomalies.append("stat_icons_missing")
+                icon_scores.append(0.0)
 
             substats: list[dict[str, Any]] = []
-            icon_scores: list[float] = []
             expected_subs = 4 if rank == "Epic" else (3 if rank == "Heroic" else (2 if rank == "Rare" else 4))
             for s_idx in range(expected_subs):
                 ioff, voff = sub_offsets[s_idx]
                 icon_crop = fd.crop_roi(frame, (cx + ioff[0], cy + ioff[1], cx + ioff[2], cy + ioff[3]))
                 val_txt = self.ocr.ocr_line(frame, (cx + voff[0], cy + voff[1], cx + voff[2], cy + voff[3]))
                 val_num = parse_resource_amount(val_txt)
-                if not val_txt.strip() or val_num is None:
+                if not str(val_txt or "").strip() or val_num is None:
+                    anomalies.append(f"sub_{s_idx}_value_unreadable:{val_txt!r}")
+                    icon_scores.append(0.0)
                     continue
                 st_type = ""
                 if icons:
-                    s_base, s_score = bf.match_stat_icon(icon_crop, icons, min_score=0.55)
-                    icon_scores.append(float(s_score))
-                    if s_base and s_score >= 0.55:
-                        st_type = bf.resolve_stat_type(s_base, val_txt)
-                if st_type:
+                    s_base, s_score, s_margin = bf.match_stat_icon(
+                        icon_crop,
+                        icons,
+                        min_score=min_icon_score,
+                        min_margin=min_icon_margin,
+                    )
+                    if s_base in ("", "UNKNOWN") or float(s_score) < min_icon_score or float(s_margin) < min_icon_margin:
+                        anomalies.append(f"sub_{s_idx}_icon_unmatched:{s_base}(score={s_score},margin={s_margin})")
+                        icon_scores.append(0.0)
+                    else:
+                        resolved_sub = bf.resolve_stat_type(s_base, val_txt)
+                        if resolved_sub in ("", "UNKNOWN"):
+                            anomalies.append(f"sub_{s_idx}_stat_unresolved:{s_base}")
+                            icon_scores.append(0.0)
+                        else:
+                            st_type = resolved_sub
+                            icon_scores.append(float(s_score))
+                else:
+                    icon_scores.append(0.0)
+                if st_type and st_type != "UNKNOWN":
                     substats.append({"type": st_type, "value": int(val_num)})
 
-            conf = min(icon_scores) if icon_scores else 0.0
+            conf = 0.0 if (not icon_scores or anomalies) else min(icon_scores)
             cards.append({
                 "source": "grid_88",
                 "slot_index": idx,
@@ -1594,6 +1637,7 @@ class AdbCraftDriver:
                 "substats": substats,
                 "set": "",
                 "ocr_confidence": round(float(conf), 4),
+                "icon_anomalies": anomalies,
                 "raw_text": f"grid_88[{idx}] rank={rank} es={official_es} main={main_val_raw!r}",
             })
         return cards
@@ -2055,10 +2099,12 @@ class CraftStateMachine:
         conf = card.get("ocr_confidence")
         substats = list(card.get("substats") or [])
         main_obj = dict(card.get("main") or {"type": "Unknown", "value": 0})
-        if main_obj.get("type") in ("", "Unknown") and default_slot in LEGAL_SLOT_MAINS and len(LEGAL_SLOT_MAINS[default_slot]) == 1:
+        raw_main_type = str(main_obj.get("type") or "").strip()
+        if raw_main_type in ("", "Unknown", "UNKNOWN") and default_slot in LEGAL_SLOT_MAINS and len(LEGAL_SLOT_MAINS[default_slot]) == 1:
             main_obj["type"] = LEGAL_SLOT_MAINS[default_slot][0]
         official_es = card.get("official_es")
         set_key = str(card.get("set") or "").strip()
+        icon_anomalies = list(card.get("icon_anomalies") or [])
 
         fail_reasons: list[str] = []
         details: list[str] = []
@@ -2069,7 +2115,23 @@ class CraftStateMachine:
             if d:
                 details.append(d)
 
-        if conf is not None:
+        # P0-NEW-2(1)：网格卡缺失官分或官分 <= 0 -> 强制 Fail-Closed 强保留
+        parsed_es: int | None = None
+        if official_es is None or isinstance(official_es, bool):
+            _add_fail("ocr_parse_failed", f"网格卡官分缺失或非法: {official_es!r}")
+        else:
+            try:
+                parsed_es = int(official_es)
+            except (TypeError, ValueError):
+                _add_fail("ocr_parse_failed", f"网格卡官分无法解析为整数: {official_es!r}")
+            else:
+                if parsed_es <= 0:
+                    _add_fail("ocr_parse_failed", f"网格卡官分非法 (<=0): {parsed_es}")
+
+        # P0-NEW-2(2)：conf is None 严禁绕过置信度门禁
+        if conf is None or isinstance(conf, bool):
+            _add_fail("low_ocr_confidence", f"网格卡缺失置信度: {conf!r}")
+        else:
             try:
                 cf = float(conf)
             except (TypeError, ValueError):
@@ -2077,6 +2139,22 @@ class CraftStateMachine:
             else:
                 if (not math.isfinite(cf)) or cf < MIN_CARD_OCR_CONFIDENCE:
                     _add_fail("low_ocr_confidence", f"网格卡置信度过低 ({cf:.3f} < {MIN_CARD_OCR_CONFIDENCE:.2f})")
+
+        if icon_anomalies:
+            _add_fail("low_ocr_confidence", f"网格卡图标匹配异常: {icon_anomalies}")
+
+        # P0-NEW-2(4)：主属性类型/合法性/数值强制校验（右三未知主属绝不放行进 junk）
+        final_main_type = str(main_obj.get("type") or "").strip()
+        if final_main_type in ("", "Unknown", "UNKNOWN"):
+            _add_fail("ocr_parse_failed", f"网格卡主属性类型未知: {final_main_type!r}")
+        elif default_slot in LEGAL_SLOT_MAINS and final_main_type not in LEGAL_SLOT_MAINS[default_slot]:
+            _add_fail("ocr_parse_failed", f"网格卡主属性 {final_main_type} 与部位 {default_slot} 不匹配")
+        try:
+            main_val_i = int(main_obj.get("value") or 0)
+        except (TypeError, ValueError):
+            main_val_i = 0
+        if main_val_i <= 0:
+            _add_fail("ocr_parse_failed", f"网格卡主属性数值异常 (<=0): {main_obj.get('value')!r}")
 
         if rank not in ("Epic", "Heroic", "Rare"):
             _add_fail("ocr_parse_failed", f"无法识别网格卡品质边框: {rank!r}")
@@ -2087,15 +2165,18 @@ class CraftStateMachine:
         elif len(substats) > min_subs:
             _add_fail("low_ocr_confidence", f"网格卡检出多余副词条（{rank} 预期 {min_subs} 条，实得 {len(substats)} 条）")
 
-        sub_types = [str(s.get("type") or "") for s in substats]
+        sub_types = [str(s.get("type") or "").strip() for s in substats]
         if len(sub_types) != len(set(sub_types)):
             _add_fail("low_ocr_confidence", f"网格卡检出重复副词条: {sub_types}")
 
+        # P0-NEW-2(3)：任一副词条类型不在 _LV85_PLUS0_SUB_BOUNDS（如 UNKNOWN/空串）一律 Fail-Closed
         for s in substats:
-            st = str(s.get("type") or "")
+            st = str(s.get("type") or "").strip()
             val_i = int(s.get("value") or 0)
             bounds = _LV85_PLUS0_SUB_BOUNDS.get(st)
-            if bounds is not None and not (bounds[0] <= val_i <= bounds[1]):
+            if bounds is None:
+                _add_fail("ocr_parse_failed", f"网格卡副词条类型未知/非法: {st!r}")
+            elif not (bounds[0] <= val_i <= bounds[1]):
                 _add_fail("low_ocr_confidence", f"网格卡 Lv85+0 副词条 {st}={val_i} 超物理值域 {bounds}（疑似漏%或误读）")
 
         if set_key and set_key not in ge.SET_ZH:
@@ -2503,8 +2584,11 @@ class CraftStateMachine:
             batch_records: list[dict[str, Any]] = []
             grid_reader = getattr(self.driver, "read_forge_grid_cards", None)
             if callable(grid_reader):
-                grid_cards = list(grid_reader(batch["count"]) or [])
-                for slot_idx, item in enumerate(grid_cards):
+                try:
+                    grid_cards = list(grid_reader(batch["count"], slot=self.plan["slot"]) or [])
+                except TypeError:
+                    grid_cards = list(grid_reader(batch["count"]) or [])
+                for slot_idx, item in enumerate(grid_cards[: batch["count"]]):
                     if isinstance(item, dict):
                         rec = self._evaluate_and_record_grid_card(
                             item,
@@ -2521,6 +2605,31 @@ class CraftStateMachine:
                             default_slot=self.plan["slot"],
                         )
                     batch_records.append(rec)
+                # P1-NEW-1：若网格返回卡片数不足 batch["count"]，对缺失槽位补写 Fail-Closed 强保留占位并告警
+                if len(grid_cards) < batch["count"]:
+                    self.warnings.append(
+                        f"forge_b{batch['batch_index']}: 8.8 网格卡返回数量不足（预期 {batch['count']}，实得 {len(grid_cards)}），"
+                        f"已对缺失槽位 {len(grid_cards)}..{batch['count'] - 1} 补写 Fail-Closed 强保留占位记录。"
+                    )
+                    for missing_idx in range(len(grid_cards), batch["count"]):
+                        rec_missing = self._evaluate_and_record_grid_card(
+                            {
+                                "source": "grid_88",
+                                "slot_index": missing_idx,
+                                "rank": "Unknown",
+                                "official_es": None,
+                                "main": {"type": "Unknown", "value": 0},
+                                "substats": [],
+                                "set": "",
+                                "ocr_confidence": 0.0,
+                                "icon_anomalies": [f"missing_grid_card:slot_{missing_idx}"],
+                            },
+                            batch_index=batch["batch_index"],
+                            slot_index=missing_idx,
+                            default_slot=self.plan["slot"],
+                            hunt=self.plan["hunt"],
+                        )
+                        batch_records.append(rec_missing)
             else:
                 for slot_idx in range(batch["count"]):
                     card_txt, card_conf = self._read_card_with_confidence("forge")
