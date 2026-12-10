@@ -9,19 +9,26 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import datetime as dt
+import fnmatch
 import glob
 import json
+import math
 import os
 import re
+import secrets as secrets_mod
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlparse
 
 COMMISSION_GROUPS: dict[str, tuple[str, ...]] = {
     "daily_material": (
@@ -65,9 +72,67 @@ GROUP_COSTS: dict[str, int] = {
 # 1920x1080 归一化左侧角色槽位 Y 坐标
 SLOT_Y_POSITIONS: tuple[float, ...] = (0.140, 0.228, 0.318, 0.408)
 
+SKILL_VERSION = "1.2.0"
+DEFAULT_WAIT_MCP_SEC = 90
+MAX_COPYRIGHT_MODAL_RESTARTS = 1
+COPYRIGHT_MODAL_LOG_MARKER = "update success, show copyright"
+
+# 常见安卓模拟器进程名（不含 .exe，大小写不敏感；可经 OK_AP_EMULATOR_PROCESSES 或 --emulator-process 扩展）
+DEFAULT_EMULATOR_PROCESSES: tuple[str, ...] = (
+    "MuMuNxDevice",
+    "MuMuVMMHeadless",
+    "MuMuPlayer",
+    "MuMuManager",
+    "NemuHeadless",
+    "NemuPlayer",
+    "ldvboxheadless",
+    "Ld9BoxHeadless",
+    "dnplayer",
+    "HD-Player",
+    "Bluestacks",
+    "Nox",
+    "NoxVMHandle",
+    "MEmu",
+    "MEmuHeadless",
+)
+
+# scan-xingci 弱加载 OCR 到达守卫常量
+CHAR_PAGE_ARRIVAL_MARKERS: tuple[str, ...] = ("星赐", "DETAILS", "临阶度")
+XINGCI_TAB_READY_MARKERS: tuple[str, ...] = ("临阶度", "未赐予", "可赐予", "已赐予", "前往升级", "全部赐予")
+XINGCI_TAB_FALLBACK_POS: tuple[float, float] = (0.165, 0.955)
+DEFAULT_CHAR_PAGE_TIMEOUT_SEC = 15.0
+DEFAULT_XINGCI_TAB_TIMEOUT_SEC = 8.0
+
 MAX_BIG_MONTH_CARD_RETRIES = 1
 
+LOCAL_AI_EXIT_OK = 0
+LOCAL_AI_EXIT_UNCONFIGURED = 2
+LOCAL_AI_EXIT_FALLBACK = 3
+DEFAULT_LOCAL_AI_TIMEOUT_SEC = 30.0
+PROCESS_QUERY_TIMEOUT_SEC = 15
+INTERACTIVE_TASK_TIMEOUT_SEC = 30
+COPYRIGHT_RECENT_WINDOW_SEC = 300.0
+MIN_LOCATE_CLICK_CONFIDENCE = 0.65
+
+# 允许用于一次性自动点击的安全白名单 ROI (x_min, y_min, x_max, y_max)
+SAFE_CLICK_ROIS: dict[str, tuple[float, float, float, float]] = {
+    "xingci_tab": (0.05, 0.85, 0.45, 0.99),
+    "source_btn": (0.50, 0.55, 0.95, 0.92),
+}
+
+_STARTUP_BOUNDARY_RE = re.compile(
+    r"(?:ok-script\s+init|ok_script\s+init|init\s+ok-script|starting\s+ok-ap|starting\s+app|main\s+window\s+init|init_ok_script)",
+    re.IGNORECASE,
+)
+
 _BEARER_PATTERN = re.compile(r"(Bearer\s+)([^\s\"',;}\]]+)", re.IGNORECASE)
+_NON_LOOPBACK_IP_PATTERN = re.compile(
+    r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?\b"
+)
+_NON_LOOPBACK_IPV6_PATTERN = re.compile(
+    r"\[?(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F:]{1,30})\]?(?::\d{1,5})?"
+)
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1", "::"})
 _SECRET_KEY_NAMES = frozenset({
     "token",
     "bearer_token",
@@ -76,6 +141,20 @@ _SECRET_KEY_NAMES = frozenset({
     "api_key",
     "secret",
 })
+_LOCAL_AI_DIAG_TRIGGERS = (
+    "big_month_card_timeout",
+    "page_big_month_card",
+    "unknown page",
+    "pagenotfounderror",
+    "timeouterror",
+    "timed out",
+    "timeout_waiting",
+    "timeout",
+    "超时",
+    "第九小队",
+    "空编队",
+    "combatteamerror",
+)
 _BIG_MONTH_CARD_MARKERS = (
     "page_big_month_card",
     "big_month_card",
@@ -106,15 +185,59 @@ def make_big_month_card_timeout_warning() -> dict[str, Any]:
     }
 
 
-def redact_secrets(obj: Any, secrets: Iterable[str] = ()) -> Any:
-    """递归脱敏 MCP Bearer Token 与敏感凭据，确保绝不回显或落盘。"""
-    secret_list = [s for s in secrets if isinstance(s, str) and len(s) >= 4]
+def _extract_url_secrets(raw_url: str) -> tuple[str, ...]:
+    """用 urlparse 提取非回环 URL、netloc、hostname（兼容私有域名与 IPv6）及内嵌凭据。"""
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        return ()
+    items: list[str] = []
+    try:
+        parsed = urlparse(cleaned)
+    except Exception:
+        return (cleaned,) if len(cleaned) >= 4 else ()
+
+    host = (parsed.hostname or "").strip()
+    host_low = host.lower()
+    is_loopback = host_low in _LOOPBACK_HOSTS
+    if not is_loopback:
+        for candidate in (cleaned, parsed.netloc, host):
+            if candidate and candidate not in items and len(candidate) >= 4:
+                items.append(candidate)
+    for cred in (parsed.password, parsed.username):
+        if cred and cred not in items and len(cred) >= 4:
+            items.append(cred)
+    return tuple(items)
+
+
+def _scrub_ipv6_match(match: re.Match[str]) -> str:
+    token = match.group(0)
+    bare = token.strip("[]")
+    if bare in ("::1", "::"):
+        return token
+    return "[REDACTED_IP]"
+
+
+def redact_secrets(
+    obj: Any,
+    secrets: Iterable[str] = (),
+    *,
+    redact_ips: bool = False,
+) -> Any:
+    """递归脱敏 MCP Bearer Token、敏感凭据及（可选）非回环 IPv4/IPv6/私有主机名。"""
+    secret_list = sorted(
+        {s for s in secrets if isinstance(s, str) and len(s) >= 4},
+        key=len,
+        reverse=True,
+    )
 
     def _scrub_str(text: str) -> str:
         out = _BEARER_PATTERN.sub(r"\1[REDACTED]", text)
         for secret in secret_list:
             if secret in out:
                 out = out.replace(secret, "[REDACTED]")
+        if redact_ips:
+            out = _NON_LOOPBACK_IP_PATTERN.sub("[REDACTED_IP]", out)
+            out = _NON_LOOPBACK_IPV6_PATTERN.sub(_scrub_ipv6_match, out)
         return out
 
     def _walk(value: Any) -> Any:
@@ -123,8 +246,11 @@ def redact_secrets(obj: Any, secrets: Iterable[str] = ()) -> Any:
         if isinstance(value, dict):
             cleaned: dict[str, Any] = {}
             for k, v in value.items():
-                if str(k).strip().lower() in _SECRET_KEY_NAMES:
+                key_low = str(k).strip().lower()
+                if key_low in _SECRET_KEY_NAMES:
                     cleaned[k] = "[REDACTED]"
+                elif redact_ips and key_low in ("local_ai_url", "gateway_url", "base_url", "endpoint"):
+                    cleaned[k] = "[REDACTED_ENDPOINT]"
                 else:
                     cleaned[k] = _walk(v)
             return cleaned
@@ -135,6 +261,604 @@ def redact_secrets(obj: Any, secrets: Iterable[str] = ()) -> Any:
         return value
 
     return _walk(obj)
+
+
+def read_png_dimensions(image_path: Path) -> tuple[int, int] | None:
+    """纯标准库读取 PNG IHDR 宽高，非 PNG 或读取失败返回 None。"""
+    try:
+        with image_path.open("rb") as fh:
+            header = fh.read(24)
+        if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", header[16:24])
+            if w > 0 and h > 0:
+                return int(w), int(h)
+    except OSError:
+        return None
+    return None
+
+
+def validate_locate_click_candidate(
+    candidate: dict[str, Any],
+    *,
+    roi_name: str,
+    min_confidence: float = MIN_LOCATE_CLICK_CONFIDENCE,
+) -> tuple[bool, str]:
+    """强制校验用于自动点击的 locate 坐标是否满足安全白名单 ROI 与置信度下限。"""
+    roi = SAFE_CLICK_ROIS.get(roi_name)
+    if roi is None:
+        return False, f"未知安全 ROI 名称：{roi_name}（Fail-Closed 拒绝自动点击）"
+    norm = candidate.get("normalized")
+    if not isinstance(norm, (list, tuple)) or len(norm) != 2:
+        return False, "候选缺少合法归一化坐标"
+    try:
+        nx, ny = float(norm[0]), float(norm[1])
+    except (TypeError, ValueError):
+        return False, "候选归一化坐标非数值"
+    if not (math.isfinite(nx) and math.isfinite(ny)):
+        return False, "候选归一化坐标包含非法浮点值"
+
+    x_min, y_min, x_max, y_max = roi
+    if not (x_min <= nx <= x_max and y_min <= ny <= y_max):
+        return False, f"定位坐标 ({nx:.3f}, {ny:.3f}) 超出 {roi_name} 安全白名单 ROI {roi}"
+
+    raw_score = candidate.get("score")
+    if raw_score is None:
+        return False, f"定位候选缺少置信度字段（自动点击门槛 {min_confidence}）"
+    try:
+        score_val = float(raw_score)
+    except (TypeError, ValueError):
+        return False, f"定位置信度非数值：{raw_score!r}"
+    if not math.isfinite(score_val) or score_val < float(min_confidence):
+        return False, f"定位置信度 {score_val:.3f} 低于自动点击下限 {min_confidence:.2f}"
+    return True, "ok"
+
+
+def resolve_local_ai_suite_cli(cli_override: str | None = None) -> Path | None:
+    """动态探测本机 weicoz-local-ai-suite CLI 脚本路径（零硬编码宿主机用户名）。"""
+    env_cli = (cli_override or os.environ.get("LOCAL_AI_SUITE_CLI") or "").strip()
+    candidates: list[Path] = []
+    if env_cli:
+        candidates.append(Path(env_cli).expanduser())
+    here = Path(__file__).resolve()
+    candidates.extend([
+        here.parent.parent.parent / "weicoz-local-ai-suite" / "scripts" / "local_ai_suite.py",
+        Path.home() / ".agents" / "skills" / "weicoz-local-ai-suite" / "scripts" / "local_ai_suite.py",
+        Path.home() / ".agents" / "skill-tiers" / "library" / "weicoz-local-ai-suite" / "scripts" / "local_ai_suite.py",
+    ])
+    for path in candidates:
+        try:
+            if path.is_file():
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def _coerce_coord_pair(
+    raw_x: Any,
+    raw_y: Any,
+    *,
+    frame_width: int = 1920,
+    frame_height: int = 1080,
+) -> dict[str, Any] | None:
+    try:
+        fx = float(raw_x)
+        fy = float(raw_y)
+    except (TypeError, ValueError):
+        return None
+    if fx < 0 or fy < 0:
+        return None
+    if fx <= 1.0 and fy <= 1.0:
+        nx, ny = fx, fy
+        px, py = int(round(nx * frame_width)), int(round(ny * frame_height))
+    else:
+        px, py = int(round(fx)), int(round(fy))
+        nx = min(1.0, max(0.0, px / float(frame_width)))
+        ny = min(1.0, max(0.0, py / float(frame_height)))
+    return {
+        "pixel": [px, py],
+        "normalized": [round(nx, 4), round(ny, 4)],
+    }
+
+
+def extract_coordinate_candidates(
+    locate_data: Any,
+    *,
+    frame_width: int = 1920,
+    frame_height: int = 1080,
+) -> list[dict[str, Any]]:
+    """从 local_ai_suite.py locate 输出中提取统一的像素/归一化坐标候选。"""
+    candidates: list[dict[str, Any]] = []
+    seen: set[tuple[int, int]] = set()
+
+    def _add(pair: dict[str, Any] | None, *, source: str, label: str | None = None, score: Any = None) -> None:
+        if not pair:
+            return
+        key = (int(pair["pixel"][0]), int(pair["pixel"][1]))
+        if key in seen:
+            return
+        seen.add(key)
+        entry = dict(pair)
+        entry["source"] = source
+        if label:
+            entry["label"] = str(label)
+        if score is not None:
+            entry["score"] = score
+        candidates.append(entry)
+
+    def _inspect(node: Any, prefix: str = "locate") -> None:
+        if not isinstance(node, dict):
+            return
+        label = node.get("label") or node.get("target") or node.get("name")
+        score = node.get("score") if "score" in node else node.get("confidence")
+        if "x" in node and "y" in node:
+            _add(
+                _coerce_coord_pair(node["x"], node["y"], frame_width=frame_width, frame_height=frame_height),
+                source=prefix,
+                label=label,
+                score=score,
+            )
+        for pt_key in ("point", "center", "coordinates", "coord"):
+            pt = node.get(pt_key)
+            if isinstance(pt, (list, tuple)) and len(pt) == 2:
+                _add(
+                    _coerce_coord_pair(pt[0], pt[1], frame_width=frame_width, frame_height=frame_height),
+                    source=f"{prefix}.{pt_key}",
+                    label=label,
+                    score=score,
+                )
+        for box_key in ("bbox", "box"):
+            bx = node.get(box_key)
+            if isinstance(bx, (list, tuple)) and len(bx) == 4:
+                try:
+                    cx = (float(bx[0]) + float(bx[2])) / 2.0
+                    cy = (float(bx[1]) + float(bx[3])) / 2.0
+                except (TypeError, ValueError):
+                    cx = cy = -1.0
+                _add(
+                    _coerce_coord_pair(cx, cy, frame_width=frame_width, frame_height=frame_height),
+                    source=f"{prefix}.{box_key}",
+                    label=label,
+                    score=score,
+                )
+        for list_key in ("candidates", "points", "matches", "results"):
+            arr = node.get(list_key)
+            if isinstance(arr, list):
+                for item in arr:
+                    _inspect(item, prefix=f"{prefix}.{list_key}")
+        for nested_key in ("result", "data", "location"):
+            nested = node.get(nested_key)
+            if isinstance(nested, dict):
+                _inspect(nested, prefix=f"{prefix}.{nested_key}")
+
+    _inspect(locate_data)
+    return candidates
+
+
+def should_trigger_local_ai_diag(payload: Any) -> bool:
+    """判断 run 结果是否命中需要触发只读视觉诊断的异常/超时特征。"""
+    if payload is None:
+        return False
+    if is_big_month_card_timeout(payload):
+        return True
+    if isinstance(payload, dict):
+        state = str(payload.get("state") or "").lower()
+        for w in payload.get("warnings") or []:
+            if isinstance(w, dict) and str(w.get("code") or "").upper() == "BIG_MONTH_CARD_TIMEOUT":
+                return True
+        if state in ("failed", "partial_failure", "timeout_waiting", "error"):
+            return True
+        summary = payload.get("summary")
+        if isinstance(summary, dict):
+            for val in summary.values():
+                if isinstance(val, str) and (
+                    val.startswith("failed:")
+                    or val.startswith("timeout")
+                    or _contains_any(val, _LOCAL_AI_DIAG_TRIGGERS)
+                ):
+                    return True
+        text_pool = "\n".join(_flatten_strings([
+            payload.get("error"),
+            payload.get("message"),
+            payload.get("logs"),
+            payload.get("result") if state != "succeeded" else None,
+        ]))
+        if text_pool and _contains_any(text_pool, _LOCAL_AI_DIAG_TRIGGERS):
+            return True
+        return False
+    return _contains_any("\n".join(_flatten_strings(payload)), _LOCAL_AI_DIAG_TRIGGERS)
+
+
+class LocalAiSuiteClient:
+    """weicoz-local-ai-suite 可选只读客户端（纯标准库，未配置/退出码 2/3/503/超时一律优雅降级）。"""
+
+    def __init__(
+        self,
+        *,
+        cli_path: Path | None = None,
+        base_url: str | None = None,
+        token: str | None = None,
+        timeout: float | None = None,
+        runner: Any = None,
+        auto_discover_cli: bool = True,
+    ) -> None:
+        self._cli_path = cli_path if cli_path is not None else (resolve_local_ai_suite_cli() if auto_discover_cli else None)
+        self._base_url = (
+            os.environ.get("LOCAL_AI_SUITE_URL", "") if base_url is None else base_url
+        ).strip().rstrip("/")
+        self._token = (
+            os.environ.get("LOCAL_AI_SUITE_TOKEN", "") if token is None else token
+        ).strip()
+        if timeout is not None:
+            self._timeout = float(timeout)
+        else:
+            raw_t = os.environ.get("LOCAL_AI_SUITE_TIMEOUT", "").strip()
+            try:
+                self._timeout = float(raw_t) if raw_t else DEFAULT_LOCAL_AI_TIMEOUT_SEC
+            except ValueError:
+                self._timeout = DEFAULT_LOCAL_AI_TIMEOUT_SEC
+        self._runner = runner
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._base_url)
+
+    @property
+    def _secrets(self) -> tuple[str, ...]:
+        items: list[str] = []
+        if self._token:
+            items.append(self._token)
+        for part in _extract_url_secrets(self._base_url):
+            if part not in items:
+                items.append(part)
+        return tuple(items)
+
+    def _redact(self, obj: Any) -> Any:
+        return redact_secrets(obj, self._secrets, redact_ips=True)
+
+    def _unconfigured_response(self, action: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "status": "skipped",
+            "action": action,
+            "skipped": True,
+            "degraded": True,
+            "fallback": True,
+            "upstream_exit_code": LOCAL_AI_EXIT_UNCONFIGURED,
+            "reason": "LOCAL_AI_SUITE_URL 未配置，已优雅跳过本地视觉定位/诊断",
+        }
+
+    def _degraded_response(self, action: str, reason: str, exit_code: int = LOCAL_AI_EXIT_FALLBACK) -> dict[str, Any]:
+        return self._redact({
+            "ok": False,
+            "status": "degraded",
+            "action": action,
+            "skipped": False,
+            "degraded": True,
+            "fallback": True,
+            "upstream_exit_code": exit_code,
+            "reason": reason,
+        })
+
+    def _invoke_cli(self, subargs: list[str], *, action: str, timeout: float | None = None) -> dict[str, Any]:
+        if not self.is_configured:
+            return self._unconfigured_response(action)
+        req_timeout = float(timeout if timeout is not None else self._timeout)
+        cmd = [sys.executable, str(self._cli_path), "--timeout", str(req_timeout), *subargs]
+        env = dict(os.environ)
+        env["LOCAL_AI_SUITE_URL"] = self._base_url
+        if self._token:
+            env["LOCAL_AI_SUITE_TOKEN"] = self._token
+        else:
+            env.pop("LOCAL_AI_SUITE_TOKEN", None)
+
+        try:
+            if self._runner is not None:
+                proc = self._runner(cmd, env, req_timeout + 5.0)
+            else:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=req_timeout + 5.0,
+                    check=False,
+                )
+        except subprocess.TimeoutExpired:
+            return self._degraded_response(action, f"local-ai-suite {action} 调用超时（>{req_timeout}s），已优雅降级")
+        except OSError as exc:
+            return self._degraded_response(action, f"local-ai-suite {action} 执行失败：{exc}")
+
+        rc = int(getattr(proc, "returncode", 1))
+        stdout = str(getattr(proc, "stdout", "") or "").strip()
+        stderr = str(getattr(proc, "stderr", "") or "").strip()
+
+        if rc == LOCAL_AI_EXIT_OK:
+            try:
+                data = json.loads(stdout) if stdout else {}
+            except (json.JSONDecodeError, ValueError) as exc:
+                return self._degraded_response(action, f"local-ai-suite {action} 返回非 JSON 输出：{exc}")
+            if not isinstance(data, dict):
+                return self._degraded_response(
+                    action,
+                    f"local-ai-suite {action} 返回非对象 JSON（{type(data).__name__}），已优雅降级",
+                )
+            return self._redact({
+                "ok": True,
+                "status": "ok",
+                "action": action,
+                "skipped": False,
+                "degraded": False,
+                "fallback": False,
+                "upstream_exit_code": LOCAL_AI_EXIT_OK,
+                "data": data,
+            })
+        if rc == LOCAL_AI_EXIT_UNCONFIGURED:
+            return self._redact({
+                "ok": False,
+                "status": "skipped",
+                "action": action,
+                "skipped": True,
+                "degraded": True,
+                "fallback": True,
+                "upstream_exit_code": LOCAL_AI_EXIT_UNCONFIGURED,
+                "reason": stderr or "local-ai-suite 未配置或参数缺失，已跳过",
+            })
+        if rc == LOCAL_AI_EXIT_FALLBACK:
+            return self._degraded_response(
+                action,
+                stderr or "local-ai-suite 触发 503 内存护栏或网关不可达（退出码 3），已优雅降级",
+                exit_code=LOCAL_AI_EXIT_FALLBACK,
+            )
+        return self._degraded_response(
+            action,
+            stderr or f"local-ai-suite {action} 返回异常退出码 {rc}，已优雅降级",
+            exit_code=rc,
+        )
+
+    def _invoke_http(self, path: str, payload: dict[str, Any], *, action: str, timeout: float | None = None) -> dict[str, Any]:
+        if not self.is_configured:
+            return self._unconfigured_response(action)
+        if not (self._base_url.startswith("http://") or self._base_url.startswith("https://")):
+            return self._unconfigured_response(action)
+        req_timeout = float(timeout if timeout is not None else self._timeout)
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(f"{self._base_url}{path}", data=body, headers=headers, method="POST")
+        try:
+            with opener.open(req, timeout=req_timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    data = json.loads(raw) if raw.strip() else {}
+                except (json.JSONDecodeError, ValueError) as exc:
+                    return self._degraded_response(
+                        action,
+                        f"local-ai-suite HTTP {action} 返回损坏 JSON：{exc}",
+                        exit_code=LOCAL_AI_EXIT_FALLBACK,
+                    )
+                if not isinstance(data, dict):
+                    return self._degraded_response(
+                        action,
+                        f"local-ai-suite HTTP {action} 返回非对象 JSON（{type(data).__name__}），已优雅降级",
+                        exit_code=LOCAL_AI_EXIT_FALLBACK,
+                    )
+                return self._redact({
+                    "ok": True,
+                    "status": "ok",
+                    "action": action,
+                    "skipped": False,
+                    "degraded": False,
+                    "fallback": False,
+                    "upstream_exit_code": LOCAL_AI_EXIT_OK,
+                    "data": data,
+                })
+        except urllib.error.HTTPError as exc:
+            if exc.code in (502, 503, 504):
+                return self._degraded_response(
+                    action,
+                    f"local-ai-suite 网关返回 HTTP {exc.code}（内存护栏或暂不可用），已优雅降级",
+                    exit_code=LOCAL_AI_EXIT_FALLBACK,
+                )
+            return self._degraded_response(action, f"local-ai-suite HTTP {exc.code} 请求失败，已优雅降级")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            return self._degraded_response(action, f"local-ai-suite 网关不可达或超时：{exc}")
+
+    def parse(self, image_path: Path, *, conf: float = 0.05, caption: bool = False) -> dict[str, Any]:
+        if not self.is_configured:
+            return self._unconfigured_response("parse")
+        if self._cli_path is not None or self._runner is not None:
+            args = ["parse", str(image_path), "--conf", str(conf)]
+            if caption:
+                args.append("--caption")
+            return self._invoke_cli(args, action="parse")
+        try:
+            b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+        except OSError as exc:
+            return self._degraded_response("parse", f"读取截图文件失败：{exc}", exit_code=LOCAL_AI_EXIT_FALLBACK)
+        return self._invoke_http(
+            "/v1/omniparser",
+            {"image": b64, "conf": conf, "caption": bool(caption), "draw": False},
+            action="parse",
+        )
+
+    def locate(self, image_path: Path, *, target: str) -> dict[str, Any]:
+        if not self.is_configured:
+            return self._unconfigured_response("locate")
+        if self._cli_path is not None or self._runner is not None:
+            return self._invoke_cli(["locate", str(image_path), "--target", target], action="locate")
+        try:
+            b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+        except OSError as exc:
+            return self._degraded_response("locate", f"读取截图文件失败：{exc}", exit_code=LOCAL_AI_EXIT_FALLBACK)
+        return self._invoke_http("/v1/vlm/locate", {"image": b64, "target": target}, action="locate")
+
+    def decide(
+        self,
+        *,
+        state: str,
+        choices: dict[str, str],
+        question_name: str = "diagnosis",
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.is_configured:
+            return self._unconfigured_response("decide")
+        if self._cli_path is not None or self._runner is not None:
+            args = ["decide", "--state", state, "--question-name", question_name]
+            if model:
+                args.extend(["--model", model])
+            for k, desc in choices.items():
+                args.extend(["--choice", f"{k}={desc}"])
+            return self._invoke_cli(args, action="decide")
+        payload: dict[str, Any] = {
+            "state": state,
+            "questions": {question_name: {"type": "choice", "criteria": dict(choices)}},
+        }
+        if model:
+            payload["model"] = model
+        return self._invoke_http("/v1/systemone", payload, action="decide")
+
+    def diagnose_failure(self, image_path: Path, *, error_context: str) -> dict[str, Any]:
+        """只读视觉异常诊断（OmniParser parse + D3-mini decide），绝不点击任何游戏按钮。"""
+        if not self.is_configured:
+            return {
+                "enabled": True,
+                "status": "skipped",
+                "degraded": True,
+                "upstream_exit_code": LOCAL_AI_EXIT_UNCONFIGURED,
+                "reason": "LOCAL_AI_SUITE_URL 未配置，已跳过视觉诊断",
+                "read_only": True,
+                "auto_clicked": False,
+            }
+        try:
+            parse_res = self.parse(image_path, conf=0.05, caption=False)
+            if not isinstance(parse_res, dict) or not parse_res.get("ok"):
+                return self._redact({
+                    "enabled": True,
+                    "status": (parse_res.get("status", "degraded") if isinstance(parse_res, dict) else "degraded"),
+                    "degraded": True,
+                    "fallback": True,
+                    "upstream_exit_code": (
+                        parse_res.get("upstream_exit_code", LOCAL_AI_EXIT_FALLBACK)
+                        if isinstance(parse_res, dict)
+                        else LOCAL_AI_EXIT_FALLBACK
+                    ),
+                    "reason": (parse_res.get("reason") if isinstance(parse_res, dict) else "parse 响应格式异常"),
+                    "read_only": True,
+                    "auto_clicked": False,
+                })
+
+            raw_parse_data = parse_res.get("data")
+            parse_data = raw_parse_data if isinstance(raw_parse_data, dict) else {}
+            raw_elements = (
+                parse_data.get("elements")
+                or parse_data.get("controls")
+                or parse_data.get("items")
+                or parse_data.get("parsed_content_list")
+                or []
+            )
+            controls_list = raw_elements if isinstance(raw_elements, list) else []
+            controls_preview: list[Any] = controls_list[:20]
+            controls_text = json.dumps(controls_preview, ensure_ascii=False)[:1500]
+            state_text = (
+                f"AzurPromilia ok-ap 异常上下文：\n{error_context[:1200]}\n\n"
+                f"OmniParser 检测到的界面控件摘要（共 {len(controls_list)} 个）：\n"
+                f"{controls_text}"
+            )
+            choices = {
+                "empty_team": "画面停留在空编队或未选满角色的编队界面（如09/第九小队或队伍为空）",
+                "ui_drift": "界面按钮位置或文案发生版本漂移导致常规识别未命中",
+                "modal_or_popup": "存在未关闭的全屏弹窗、收获结算、家园升级或活动遮罩",
+                "page_loading_or_transition": "界面仍在加载、黑屏或切页过渡动画未完成",
+                "big_month_card_stuck": "大月卡入口或大月卡页面跳转超时/未弹出",
+                "other_unknown": "其他未归类界面状态，需要人工核对截图",
+            }
+            decide_res = self.decide(state=state_text, choices=choices, question_name="anomaly_type")
+            diagnosis_summary: dict[str, Any] = {}
+            if isinstance(decide_res, dict) and decide_res.get("ok"):
+                raw_ddata = decide_res.get("data")
+                ddata = raw_ddata if isinstance(raw_ddata, dict) else {}
+                raw_answers = ddata.get("answers")
+                answers = raw_answers if isinstance(raw_answers, dict) else {}
+                raw_ans = answers.get("anomaly_type")
+                ans = raw_ans if isinstance(raw_ans, dict) else {}
+                diagnosis_summary = {
+                    "category": ans.get("choice"),
+                    "probabilities": ans.get("probabilities"),
+                    "model": ddata.get("routed_worker") or ddata.get("model") or "d3-mini",
+                }
+            else:
+                diagnosis_summary = {
+                    "category": None,
+                    "degraded": True,
+                    "upstream_exit_code": (
+                        decide_res.get("upstream_exit_code", LOCAL_AI_EXIT_FALLBACK)
+                        if isinstance(decide_res, dict)
+                        else LOCAL_AI_EXIT_FALLBACK
+                    ),
+                    "reason": (decide_res.get("reason") if isinstance(decide_res, dict) else "decide 响应格式异常"),
+                }
+
+            decide_ok = isinstance(decide_res, dict) and bool(decide_res.get("ok"))
+            return self._redact({
+                "enabled": True,
+                "status": "ok" if decide_ok else "partial_parse_only",
+                "degraded": not decide_ok,
+                "controls_count": len(controls_list),
+                "controls_preview": controls_preview,
+                "diagnosis": diagnosis_summary,
+                "read_only": True,
+                "auto_clicked": False,
+            })
+        except Exception as exc:
+            return self._redact({
+                "enabled": True,
+                "status": "degraded",
+                "degraded": True,
+                "fallback": True,
+                "upstream_exit_code": LOCAL_AI_EXIT_FALLBACK,
+                "reason": f"只读视觉诊断内部异常，已优雅降级：{exc}",
+                "read_only": True,
+                "auto_clicked": False,
+            })
+
+
+def capture_single_frame_via_mcp(cli: Any, out_path: Path) -> Path | None:
+    """从 ok-ap MCP 安全抓取单帧截图保存至本地路径（仅 1 帧，不修改游戏状态）。"""
+    snippet = f"""
+import os
+from src.tasks.onetime.daily_task import DailyTask
+
+t = self.get_task_by_class(DailyTask)
+frame = t.next_frame()
+saved = False
+target_path = {str(out_path)!r}
+os.makedirs(os.path.dirname(target_path) or ".", exist_ok=True)
+if frame is not None:
+    try:
+        import cv2
+        saved = bool(cv2.imwrite(target_path, frame))
+    except Exception:
+        try:
+            from PIL import Image
+            Image.fromarray(frame[:, :, ::-1]).save(target_path)
+            saved = True
+        except Exception:
+            saved = False
+{{"saved": saved, "path": target_path}}
+"""
+    try:
+        st = cli.run_code_wait(snippet, timeout_sec=20, poll_interval=1.0)
+    except Exception:
+        return None
+    if st.get("state") == "succeeded" and out_path.is_file() and out_path.stat().st_size > 0:
+        return out_path
+    return None
 
 
 def parse_run_summary(raw_result: Any) -> dict[str, Any] | None:
@@ -404,7 +1128,7 @@ class McpClient:
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "weicoz-azur-promilia-daily", "version": "1.1.0"},
+                "clientInfo": {"name": "weicoz-azur-promilia-daily", "version": SKILL_VERSION},
             },
         })
         self._id += 1
@@ -452,47 +1176,570 @@ class McpClient:
         return {"state": "timeout_waiting", "run_id": run_id}
 
 
-def _launch_via_interactive_task(task_name: str, exe: str, args: str, workdir: str) -> None:
-    """使用一次性高权限交互计划任务，将 GUI 进程启动到真实互动桌面 WinSta0\\Default。"""
-    ps_script = (
+def _normalize_proc_name(name: str) -> str:
+    cleaned = str(name or "").strip().lower()
+    if cleaned.endswith(".exe"):
+        cleaned = cleaned[:-4]
+    return cleaned
+
+
+def parse_emulator_process_patterns(
+    extra_cli: Iterable[str] | None = None,
+    env_value: str | None = None,
+) -> tuple[str, ...]:
+    """合并默认安卓模拟器进程名与环境变量/CLI 扩展项（去重保序）。"""
+    raw_items: list[str] = list(DEFAULT_EMULATOR_PROCESSES)
+    env_raw = os.environ.get("OK_AP_EMULATOR_PROCESSES", "") if env_value is None else env_value
+    if env_raw:
+        raw_items.extend(re.split(r"[,;\s]+", env_raw))
+    if extra_cli:
+        for entry in extra_cli:
+            if entry:
+                raw_items.extend(re.split(r"[,;\s]+", str(entry)))
+    seen: set[str] = set()
+    patterns: list[str] = []
+    for item in raw_items:
+        norm = _normalize_proc_name(item)
+        if norm and norm not in seen:
+            seen.add(norm)
+            patterns.append(norm)
+    return tuple(patterns)
+
+
+def match_emulator_processes(
+    processes: Iterable[Any],
+    patterns: Iterable[str],
+) -> list[dict[str, Any]]:
+    """从本机运行进程列表中匹配常见安卓模拟器进程。"""
+    norm_patterns = [_normalize_proc_name(p) for p in patterns if str(p).strip()]
+    hits: list[dict[str, Any]] = []
+    seen: set[tuple[str, int | None]] = set()
+    for proc in processes:
+        if isinstance(proc, str):
+            raw_name = proc
+            pid: int | None = None
+        elif isinstance(proc, dict):
+            raw_name = str(proc.get("name") or proc.get("Name") or "")
+            raw_pid = proc.get("pid") if "pid" in proc else proc.get("ProcessId")
+            try:
+                pid = int(raw_pid) if raw_pid is not None else None
+            except (TypeError, ValueError):
+                pid = None
+        else:
+            continue
+        norm_name = _normalize_proc_name(raw_name)
+        if not norm_name:
+            continue
+        matched_pattern: str | None = None
+        for pat in norm_patterns:
+            if any(ch in pat for ch in ("*", "?")):
+                if fnmatch.fnmatchcase(norm_name, pat):
+                    matched_pattern = pat
+                    break
+            elif norm_name == pat:
+                matched_pattern = pat
+                break
+        if matched_pattern is not None:
+            key = (norm_name, pid)
+            if key not in seen:
+                seen.add(key)
+                hits.append({
+                    "name": raw_name,
+                    "pid": pid,
+                    "matched_pattern": matched_pattern,
+                })
+    return hits
+
+
+def _query_running_processes() -> list[dict[str, Any]]:
+    """查询本机运行中的进程名与 PID，异常/超时/空输出/0 进程一律抛出异常走 Fail-Closed。"""
+    ps_cmd = (
+        "@(Get-CimInstance Win32_Process -ErrorAction Stop | "
+        "Select-Object Name, ProcessId) | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=PROCESS_QUERY_TIMEOUT_SEC,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"查询本机运行进程超时（>{PROCESS_QUERY_TIMEOUT_SEC}s）") from None
+    except OSError as exc:
+        raise RuntimeError(f"无法执行本机进程查询：{exc}") from None
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit_code={proc.returncode}").strip()
+        raise RuntimeError(f"查询本机运行进程失败：{err}")
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        raise RuntimeError("本机进程查询返回空输出，按 Fail-Closed 策略拒绝放行")
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"解析本机进程列表失败：{exc}") from None
+
+    if isinstance(data, dict):
+        items = [data]
+    elif isinstance(data, list):
+        items = [item for item in data if isinstance(item, dict)]
+    else:
+        raise RuntimeError("本机进程列表返回格式异常")
+
+    valid_items = [item for item in items if str(item.get("Name") or item.get("name") or "").strip()]
+    if not valid_items:
+        raise RuntimeError("本机进程查询结果为空（0 个有效进程），按 Fail-Closed 策略拒绝放行")
+    return valid_items
+
+
+def _query_ap_and_ok_ap_processes() -> tuple[list[int], list[int]]:
+    """返回 (AzurPromilia PIDs, ok-ap pythonw PIDs)，异常或超时抛出 RuntimeError。"""
+    ps_cmd = (
+        "$ap = @(Get-CimInstance Win32_Process -ErrorAction Stop | "
+        "Where-Object { $_.Name -like 'AzurPromilia*' } | ForEach-Object { [int]$_.ProcessId }); "
+        "$ok = @(Get-CimInstance Win32_Process -ErrorAction Stop | "
+        "Where-Object { $_.Name -eq 'pythonw.exe' -and $_.CommandLine -like '*ok-ap*' -and $_.CommandLine -notlike '*okap_daily.py*' } | "
+        "ForEach-Object { [int]$_.ProcessId }); "
+        "[pscustomobject]@{ ap_pids = $ap; ok_ap_pids = $ok } | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=PROCESS_QUERY_TIMEOUT_SEC,
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"查询 AzurPromilia/ok-ap 进程超时（>{PROCESS_QUERY_TIMEOUT_SEC}s）") from None
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or exc.stdout or f"exit_code={exc.returncode}").strip()
+        raise RuntimeError(f"查询 AzurPromilia/ok-ap 进程失败：{err}") from None
+    except OSError as exc:
+        raise RuntimeError(f"无法执行 AzurPromilia/ok-ap 进程查询：{exc}") from None
+
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        raise RuntimeError("查询 AzurPromilia/ok-ap 进程返回空输出")
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"解析 AzurPromilia/ok-ap 进程结果失败：{exc}") from None
+    if not isinstance(data, dict):
+        raise RuntimeError("AzurPromilia/ok-ap 进程查询返回非对象 JSON")
+
+    raw_ap = data.get("ap_pids") or []
+    raw_ok = data.get("ok_ap_pids") or []
+    if isinstance(raw_ap, int):
+        raw_ap = [raw_ap]
+    if isinstance(raw_ok, int):
+        raw_ok = [raw_ok]
+    if not isinstance(raw_ap, list) or not isinstance(raw_ok, list):
+        raise RuntimeError("AzurPromilia/ok-ap 进程 PID 字段格式异常")
+    self_pid = os.getpid()
+    ap_pids = [int(p) for p in raw_ap if int(p) != self_pid]
+    ok_pids = [int(p) for p in raw_ok if int(p) != self_pid and int(p) not in ap_pids]
+    return ap_pids, ok_pids
+
+
+def _build_stop_ok_ap_ps_script(target_pids: list[int]) -> str:
+    """构造仅安全停止 ok-ap 进程的 PowerShell 脚本（严禁使用只读自动变量 $pid）。"""
+    clean_pids = [int(p) for p in target_pids if int(p) > 0]
+    pid_csv = ",".join(str(p) for p in clean_pids)
+    return (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$targets = @({pid_csv}); "
+        "$stopped = @(); "
+        "foreach ($targetPid in $targets) { "
+        "  $p = Get-CimInstance Win32_Process -Filter \"ProcessId=$targetPid\" -ErrorAction SilentlyContinue; "
+        "  if ($null -ne $p -and $p.Name -eq 'pythonw.exe' -and $p.Name -notlike 'AzurPromilia*' "
+        "-and $p.CommandLine -like '*ok-ap*' -and $p.CommandLine -notlike '*okap_daily.py*') { "
+        "    Stop-Process -Id $targetPid -Force -ErrorAction Stop; "
+        "    $stopped += [int]$targetPid "
+        "  } "
+        "}; "
+        "[pscustomobject]@{ stopped = $stopped } | ConvertTo-Json -Compress"
+    )
+
+
+def _stop_ok_ap_processes() -> list[int]:
+    """仅安全停止 ok-ap 进程（pythonw.exe 且命令行含 ok-ap），绝不触碰 AzurPromilia，失败抛异常。"""
+    ap_pids, ok_pids = _query_ap_and_ok_ap_processes()
+    safe_targets = [p for p in ok_pids if p not in ap_pids and p != os.getpid() and p > 0]
+    if not safe_targets:
+        return []
+    ps_cmd = _build_stop_ok_ap_ps_script(safe_targets)
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=PROCESS_QUERY_TIMEOUT_SEC,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"安全停止 ok-ap 进程超时（>{PROCESS_QUERY_TIMEOUT_SEC}s）") from None
+    except OSError as exc:
+        raise RuntimeError(f"无法执行安全停止 ok-ap 进程命令：{exc}") from None
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit_code={proc.returncode}").strip()
+        raise RuntimeError(f"安全停止 ok-ap 进程失败（rc={proc.returncode}）：{err}")
+
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return safe_targets
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return safe_targets
+    if isinstance(parsed, dict):
+        stopped = parsed.get("stopped")
+        if isinstance(stopped, int):
+            return [stopped]
+        if isinstance(stopped, list):
+            return [int(x) for x in stopped]
+    return safe_targets
+
+
+def resolve_ok_script_log_path(ok_ap_dir: Path) -> Path:
+    working_log = resolve_working_dir(ok_ap_dir) / "logs" / "ok-script.log"
+    if working_log.exists():
+        return working_log
+    alt_log = ok_ap_dir / "logs" / "ok-script.log"
+    if alt_log.exists():
+        return alt_log
+    return working_log
+
+
+def resolve_main_window_config_path(ok_ap_dir: Path) -> Path:
+    working = resolve_working_dir(ok_ap_dir)
+    for candidate in (
+        working / "configs" / "main_window.json",
+        working / "main_window.json",
+        ok_ap_dir / "configs" / "main_window.json",
+    ):
+        if candidate.exists():
+            return candidate
+    return working / "configs" / "main_window.json"
+
+
+def extract_main_window_version(main_window_path: Path) -> str | None:
+    """从 main_window.json 提取已写入的版本号（兼容 last_version / version 等键）。"""
+    if not main_window_path.exists():
+        return None
+    try:
+        data = json.loads(main_window_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in (
+        "last_version",
+        "version",
+        "app_version",
+        "current_version",
+        "copyright_version",
+        "shown_version",
+    ):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for key, val in data.items():
+        if "version" in str(key).lower() and isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _read_log_since_offset(log_path: Path, start_offset: int = 0, tail_bytes: int = 65536) -> str:
+    if not log_path.exists():
+        return ""
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as fh:
+            if start_offset > 0 and size >= start_offset:
+                fh.seek(start_offset)
+                raw = fh.read()
+            elif size > tail_bytes:
+                fh.seek(size - tail_bytes)
+                raw = fh.read()
+            else:
+                raw = fh.read()
+        return raw.decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _slice_latest_startup_segment(log_text: str) -> str:
+    """只截取日志中最后一个启动边界（如 ok-script init）之后的片段，避免命中历史旧日志。"""
+    matches = list(_STARTUP_BOUNDARY_RE.finditer(log_text))
+    if not matches:
+        return log_text
+    return log_text[matches[-1].start():]
+
+
+def detect_copyright_modal_block(
+    *,
+    log_path: Path,
+    main_window_path: Path,
+    mcp_ready: bool,
+    log_start_offset: int = 0,
+    previous_version: str | None = None,
+    previous_main_window_mtime: float | None = None,
+    ok_ap_already_running: bool = False,
+    now_wall_time: float | None = None,
+    recent_window_sec: float = COPYRIGHT_RECENT_WINDOW_SEC,
+) -> dict[str, Any]:
+    """检测 ok-ap 升级后首次版权模态框阻塞 MCP 启动的特征。
+
+    仅当同时满足：
+    1) MCP 仍未就绪；
+    2) logs/ok-script.log 最近一次启动段（或本次新增日志）含 `update success, show copyright`；
+    3) main_window.json 已写入有效版本，且满足版本变更/mtime 更新（或已运行态下 mtime 在近期窗口内）；
+    时判定为命中，杜绝历史旧日志误杀正常加载中的 ok-ap。
+    """
+    result: dict[str, Any] = {
+        "blocked": False,
+        "log_matched": False,
+        "version": None,
+        "version_updated": False,
+        "log_path": str(log_path),
+        "main_window_path": str(main_window_path),
+    }
+    if mcp_ready:
+        return result
+
+    effective_offset = 0 if ok_ap_already_running else log_start_offset
+    raw_log_text = _read_log_since_offset(log_path, start_offset=effective_offset)
+    scoped_log_text = _slice_latest_startup_segment(raw_log_text)
+    log_matched = COPYRIGHT_MODAL_LOG_MARKER in scoped_log_text.lower()
+    result["log_matched"] = log_matched
+    if not log_matched:
+        return result
+
+    current_version = extract_main_window_version(main_window_path)
+    result["version"] = current_version
+    if not current_version:
+        return result
+
+    mw_mtime: float | None = None
+    if main_window_path.exists():
+        try:
+            mw_mtime = main_window_path.stat().st_mtime
+        except OSError:
+            mw_mtime = None
+
+    mtime_updated = (
+        previous_main_window_mtime is not None
+        and mw_mtime is not None
+        and mw_mtime > previous_main_window_mtime
+    )
+    version_changed = previous_version is None or current_version != previous_version
+
+    if ok_ap_already_running:
+        # 已运行态下绝不无条件短路：必须版本/mtime 变更，或 main_window.json 确在近期窗口内写入
+        wall_now = time.time() if now_wall_time is None else float(now_wall_time)
+        mw_recently_written = (
+            mw_mtime is not None
+            and 0.0 <= (wall_now - mw_mtime) <= float(recent_window_sec)
+        )
+        version_updated = bool(
+            (previous_version is not None and current_version != previous_version)
+            or mtime_updated
+            or mw_recently_written
+        )
+    else:
+        version_updated = bool(version_changed or mtime_updated)
+
+    result["version_updated"] = version_updated
+    result["blocked"] = bool(log_matched and version_updated)
+    return result
+
+
+def _make_unique_task_name(prefix: str) -> str:
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", str(prefix or "Weicoz_Launch_Tmp")).strip("_") or "Weicoz_Launch_Tmp"
+    return f"{safe_prefix}_{os.getpid()}_{secrets_mod.token_hex(4)}"
+
+
+def _build_interactive_task_ps_script() -> str:
+    """构造零字符串插值、带 try/finally 自动清理的高权限交互计划任务脚本。"""
+    return (
+        "$ErrorActionPreference = 'Stop'; "
+        "$taskName = $env:WEICOZ_TASK_NAME; "
+        "$exe = $env:WEICOZ_TASK_EXE; "
+        "$taskArgs = $env:WEICOZ_TASK_ARGS; "
+        "$workdir = $env:WEICOZ_TASK_WORKDIR; "
         "$user = \"$env:USERDOMAIN\\$env:USERNAME\"; "
         "$p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest; "
         "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
-        f"$a = New-ScheduledTaskAction -Execute '{exe}' -Argument '{args}' -WorkingDirectory '{workdir}'; "
-        f"Register-ScheduledTask -TaskName '{task_name}' -Action $a -Principal $p -Settings $s -Force | Out-Null; "
-        f"Start-ScheduledTask -TaskName '{task_name}'; "
-        "Start-Sleep -Seconds 2; "
-        f"Unregister-ScheduledTask -TaskName '{task_name}' -Confirm:$false -ErrorAction SilentlyContinue"
+        "$a = New-ScheduledTaskAction -Execute $exe -Argument $taskArgs -WorkingDirectory $workdir; "
+        "try { "
+        "  Register-ScheduledTask -TaskName $taskName -Action $a -Principal $p -Settings $s -Force | Out-Null; "
+        "  Start-ScheduledTask -TaskName $taskName; "
+        "  Start-Sleep -Seconds 2; "
+        "} finally { "
+        "  Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null; "
+        "}"
     )
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], check=True)
 
 
-def cmd_launch(args: argparse.Namespace) -> int:
-    ok_ap_dir = resolve_ok_ap_dir(args.ok_ap_dir)
-    conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
-    game_exe = resolve_game_exe(ok_ap_dir, args.game_exe)
-
-    check_ps = (
-        "$ap = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.Name -like 'AzurPromilia*' }).Count; "
-        "$ok = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.Name -eq 'pythonw.exe' -and $_.CommandLine -like '*ok-ap*' }).Count; "
-        "Write-Output \"$ap,$ok\""
-    )
-    proc = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", check_ps],
-        capture_output=True,
-        text=True,
+def _launch_via_interactive_task(task_name: str, exe: str, args: str, workdir: str) -> None:
+    """使用一次性高权限交互计划任务，经环境变量传参防注入并在 finally 中确保清理任务。"""
+    unique_name = _make_unique_task_name(task_name)
+    ps_script = _build_interactive_task_ps_script()
+    env = dict(os.environ)
+    env["WEICOZ_TASK_NAME"] = unique_name
+    env["WEICOZ_TASK_EXE"] = str(exe)
+    env["WEICOZ_TASK_ARGS"] = str(args)
+    env["WEICOZ_TASK_WORKDIR"] = str(workdir)
+    subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_script],
+        env=env,
+        timeout=INTERACTIVE_TASK_TIMEOUT_SEC,
         check=True,
     )
-    ap_cnt, ok_cnt = [int(x) for x in proc.stdout.strip().split(",")]
+
+
+def launch_stack(
+    *,
+    ok_ap_dir: Path,
+    conn_dir: Path,
+    game_exe: Path | None,
+    no_game: bool = False,
+    wait_mcp: int = DEFAULT_WAIT_MCP_SEC,
+    allow_emulator_coexist: bool = False,
+    extra_emulator_processes: Iterable[str] | None = None,
+    poll_interval: float = 2.0,
+    restart_settle_sec: float = 1.5,
+    process_lister: Any = None,
+    ap_ok_inspector: Any = None,
+    task_launcher: Any = None,
+    ok_ap_stopper: Any = None,
+    sleep_fn: Any = None,
+    monotonic_fn: Any = None,
+) -> tuple[dict[str, Any], int]:
+    """拉起 ok-ap 与游戏，内置模拟器互斥防卡死守卫与升级版权模态框阻塞 MCP 1 次自愈。"""
+    list_procs = process_lister or _query_running_processes
+    inspect_ap_ok = ap_ok_inspector or _query_ap_and_ok_ap_processes
+    launch_task = task_launcher or _launch_via_interactive_task
+    stop_ok_ap = ok_ap_stopper or _stop_ok_ap_processes
+    do_sleep = sleep_fn or time.sleep
+    now_mono = monotonic_fn or time.monotonic
+
+    try:
+        ap_pids, ok_pids = inspect_ap_ok()
+    except Exception as exc:
+        if not no_game and not allow_emulator_coexist:
+            return {
+                "ok": False,
+                "blocked": True,
+                "error_code": "EMULATOR_CHECK_FAILED",
+                "error": f"查询 AzurPromilia/ok-ap 运行态失败，按 Fail-Closed 策略拒绝启动：{exc}",
+                "detected_emulators": [],
+                "emulator_guard": {
+                    "checked": True,
+                    "blocked": True,
+                    "override": False,
+                    "check_error": str(exc),
+                },
+                "launched": [],
+                "already_running": {"AzurPromilia": False, "ok_ap": False},
+                "mcp_ready": False,
+                "mcp_conn_dir": str(conn_dir),
+                "action_required": "排查本机进程查询权限后重试，或确认无模拟器运行后显式传入 --allow-emulator-coexist",
+            }, 3
+        raise
+    ap_cnt, ok_cnt = len(ap_pids), len(ok_pids)
+
+    detected_emulators: list[dict[str, Any]] = []
+    emulator_guard: dict[str, Any] = {
+        "checked": False,
+        "blocked": False,
+        "override": bool(allow_emulator_coexist),
+    }
+
+    # 1. 启动 AzurPromilia 前执行严格 Fail-Closed 安卓模拟器互斥守卫
+    if ap_cnt == 0 and not no_game:
+        patterns = parse_emulator_process_patterns(extra_cli=extra_emulator_processes)
+        emulator_guard["checked"] = True
+        emulator_guard["patterns_count"] = len(patterns)
+        try:
+            running_procs = list_procs()
+        except Exception as exc:
+            emulator_guard["check_error"] = str(exc)
+            if not allow_emulator_coexist:
+                emulator_guard["blocked"] = True
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "EMULATOR_CHECK_FAILED",
+                    "error": f"模拟器互斥守卫无法核验本机进程，按 Fail-Closed 策略拒绝启动 AzurPromilia：{exc}",
+                    "detected_emulators": [],
+                    "emulator_guard": emulator_guard,
+                    "launched": [],
+                    "already_running": {
+                        "AzurPromilia": False,
+                        "ok_ap": ok_cnt > 0,
+                    },
+                    "mcp_ready": False,
+                    "mcp_conn_dir": str(conn_dir),
+                    "action_required": "排查本机进程查询权限后重试，或确认无模拟器运行后显式传入 --allow-emulator-coexist",
+                }, 3
+            print(
+                f"警告：进程检测失败（{exc}），因已显式指定 --allow-emulator-coexist 继续启动。",
+                file=sys.stderr,
+            )
+        else:
+            detected_emulators = match_emulator_processes(running_procs, patterns)
+            if detected_emulators and not allow_emulator_coexist:
+                emulator_guard["blocked"] = True
+                emu_summary = ", ".join(
+                    f"{e['name']}(pid={e['pid']})" if e.get("pid") is not None else str(e["name"])
+                    for e in detected_emulators
+                )
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error_code": "EMULATOR_COEXIST_BLOCKED",
+                    "error": (
+                        f"检测到运行中的安卓模拟器进程（{emu_summary}），默认严格拒绝启动 AzurPromilia "
+                        "以防止 16GB 内存机器卡死；请先关闭模拟器，或显式传入 --allow-emulator-coexist 覆写。"
+                    ),
+                    "detected_emulators": detected_emulators,
+                    "emulator_guard": emulator_guard,
+                    "launched": [],
+                    "already_running": {
+                        "AzurPromilia": False,
+                        "ok_ap": ok_cnt > 0,
+                    },
+                    "mcp_ready": False,
+                    "mcp_conn_dir": str(conn_dir),
+                    "action_required": "先关闭运行中的安卓模拟器进程后重试，或显式传入 --allow-emulator-coexist 覆写",
+                }, 3
+            if detected_emulators and allow_emulator_coexist:
+                print(
+                    f"警告：检测到安卓模拟器进程（{[e['name'] for e in detected_emulators]}），"
+                    "因已显式指定 --allow-emulator-coexist 继续启动。",
+                    file=sys.stderr,
+                )
+    else:
+        emulator_guard["reason"] = "no_game" if no_game else "game_already_running"
+
+    # 记录启动前日志偏移与 main_window.json 基线，供升级版权弹窗检测使用
+    log_path_before = resolve_ok_script_log_path(ok_ap_dir)
+    mw_path_before = resolve_main_window_config_path(ok_ap_dir)
+    log_start_offset = log_path_before.stat().st_size if log_path_before.exists() else 0
+    prev_version = extract_main_window_version(mw_path_before)
+    prev_mw_mtime = mw_path_before.stat().st_mtime if mw_path_before.exists() else None
 
     launched: list[str] = []
     if ok_cnt == 0:
         cmd_file = ok_ap_dir / "ok-ap.cmd"
         if not cmd_file.exists():
             raise SystemExit(f"错误：未找到 {cmd_file}")
-        _launch_via_interactive_task(
+        launch_task(
             "Weicoz_Launch_OkAp_Tmp",
             "cmd.exe",
             f'/c "{cmd_file}"',
@@ -500,14 +1747,14 @@ def cmd_launch(args: argparse.Namespace) -> int:
         )
         launched.append("ok-ap")
 
-    if ap_cnt == 0 and not args.no_game:
+    if ap_cnt == 0 and not no_game:
         if game_exe is None or not game_exe.exists():
             print(
                 "警告：未找到 AzurPromilia.exe（请设 AZUR_PROMILIA_EXE 或在 ok-ap 中绑定游戏路径），仅拉起 ok-ap。",
                 file=sys.stderr,
             )
         else:
-            _launch_via_interactive_task(
+            launch_task(
                 "Weicoz_Launch_Azur_Tmp",
                 str(game_exe),
                 "-start=azurpromilia_launcher",
@@ -515,42 +1762,124 @@ def cmd_launch(args: argparse.Namespace) -> int:
             )
             launched.append("AzurPromilia")
 
-    deadline = time.time() + args.wait_mcp
+    # 2. 等待 MCP 就绪（默认 90s）+ 升级版权模态框阻塞 MCP 1 次安全重启自愈
+    copyright_recovery: dict[str, Any] = {
+        "triggered": False,
+        "restarted_ok_ap": False,
+        "killed_game": False,
+        "attempts": 0,
+        "max_attempts": MAX_COPYRIGHT_MODAL_RESTARTS,
+        "detected_version": None,
+        "recovered": False,
+    }
+
     mcp_ready = False
-    while time.time() < deadline:
+    wait_budget = max(0, int(wait_mcp))
+    deadline = now_mono() + wait_budget
+    while True:
         if glob.glob(str(conn_dir / "*.json")):
             mcp_ready = True
             break
-        time.sleep(2.0)
+
+        if copyright_recovery["attempts"] < MAX_COPYRIGHT_MODAL_RESTARTS:
+            modal_check = detect_copyright_modal_block(
+                log_path=resolve_ok_script_log_path(ok_ap_dir),
+                main_window_path=resolve_main_window_config_path(ok_ap_dir),
+                mcp_ready=False,
+                log_start_offset=log_start_offset,
+                previous_version=prev_version,
+                previous_main_window_mtime=prev_mw_mtime,
+                ok_ap_already_running=(ok_cnt > 0),
+            )
+            if modal_check["blocked"]:
+                cmd_file = ok_ap_dir / "ok-ap.cmd"
+                copyright_recovery["triggered"] = True
+                copyright_recovery["detected_version"] = modal_check["version"]
+                copyright_recovery["attempts"] += 1
+                if cmd_file.exists():
+                    try:
+                        stopped_pids = stop_ok_ap()
+                    except Exception as exc:
+                        copyright_recovery["restarted_ok_ap"] = False
+                        copyright_recovery["killed_game"] = False
+                        copyright_recovery["error"] = f"安全停止 ok-ap 进程失败，中止自动重启：{exc}"
+                    else:
+                        copyright_recovery["restarted_ok_ap"] = True
+                        copyright_recovery["stopped_ok_ap_pids"] = list(stopped_pids)
+                        copyright_recovery["killed_game"] = False
+                        if restart_settle_sec > 0:
+                            do_sleep(restart_settle_sec)
+                        launch_task(
+                            "Weicoz_Launch_OkAp_Tmp",
+                            "cmd.exe",
+                            f'/c "{cmd_file}"',
+                            str(ok_ap_dir),
+                        )
+                        launched.append("ok-ap(restarted)")
+                        deadline = now_mono() + wait_budget
+                        continue
+                else:
+                    copyright_recovery["restarted_ok_ap"] = False
+                    copyright_recovery["error"] = f"未找到 {cmd_file}，无法安全重启 ok-ap"
+
+        if now_mono() >= deadline:
+            break
+        do_sleep(poll_interval)
+
+    if mcp_ready and copyright_recovery["triggered"]:
+        copyright_recovery["recovered"] = True
 
     out = {
+        "ok": mcp_ready,
+        "blocked": False,
         "launched": launched,
         "already_running": {
             "AzurPromilia": ap_cnt > 0,
             "ok_ap": ok_cnt > 0,
         },
+        "emulator_guard": emulator_guard,
+        "detected_emulators": detected_emulators,
+        "wait_mcp_sec": wait_budget,
+        "copyright_modal_recovery": copyright_recovery,
         "mcp_ready": mcp_ready,
         "mcp_conn_dir": str(conn_dir),
     }
+    return out, (0 if mcp_ready else 2)
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    ok_ap_dir = resolve_ok_ap_dir(args.ok_ap_dir)
+    conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
+    game_exe = resolve_game_exe(ok_ap_dir, args.game_exe)
+    out, exit_code = launch_stack(
+        ok_ap_dir=ok_ap_dir,
+        conn_dir=conn_dir,
+        game_exe=game_exe,
+        no_game=bool(args.no_game),
+        wait_mcp=args.wait_mcp,
+        allow_emulator_coexist=bool(args.allow_emulator_coexist),
+        extra_emulator_processes=args.emulator_process,
+    )
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if mcp_ready else 2
+    return exit_code
 
 
 def _is_game_running() -> bool:
-    proc = subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'AzurPromilia*' }).Count",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
     try:
-        return int(proc.stdout.strip() or "0") > 0
-    except ValueError:
+        proc = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'AzurPromilia*' }).Count",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=PROCESS_QUERY_TIMEOUT_SEC,
+            check=False,
+        )
+        return int((proc.stdout or "").strip() or "0") > 0
+    except (subprocess.TimeoutExpired, OSError, ValueError):
         return False
 
 
@@ -598,14 +1927,21 @@ boxes = t.ocr(frame=f)
     return 0 if st.get("state") == "succeeded" else 1
 
 
-def cmd_scan_xingci(args: argparse.Namespace) -> int:
-    conn_dir = resolve_mcp_conn_dir(
-        resolve_ok_ap_dir(args.ok_ap_dir) if args.ok_ap_dir or os.environ.get("OK_AP_DIR") else None,
-        args.mcp_conn_dir,
-    )
-    cli = McpClient(conn_dir)
-    slots = list(SLOT_Y_POSITIONS[: max(1, min(args.slots, len(SLOT_Y_POSITIONS)))])
-    snippet = f"""
+def build_scan_xingci_snippet(
+    slots: list[float],
+    *,
+    char_page_timeout_sec: float = DEFAULT_CHAR_PAGE_TIMEOUT_SEC,
+    xingci_tab_timeout_sec: float = DEFAULT_XINGCI_TAB_TIMEOUT_SEC,
+    poll_interval_sec: float = 0.8,
+    xingci_tab_override: tuple[float, float] | None = None,
+    source_btn_override: tuple[float, float] | None = None,
+    save_tab_fail_frame_path: str | None = None,
+    save_missing_src_frame_path: str | None = None,
+) -> str:
+    """构造带弱加载 OCR 到达守卫、动态分辨率缩放与 try/finally 归位的星赐巡检代码片段。"""
+    return f"""
+import os
+import time
 from src.tasks.onetime.daily_task import DailyTask
 from src.data.page import page_main
 
@@ -613,73 +1949,926 @@ t = self.get_task_by_class(DailyTask)
 t.executor.interaction.activate()
 t.sleep(0.4)
 
-def ocr_items():
+CHAR_PAGE_MARKERS = {CHAR_PAGE_ARRIVAL_MARKERS!r}
+XINGCI_TAB_MARKERS = {XINGCI_TAB_READY_MARKERS!r}
+XINGCI_BADGE_MARKERS = ("未赐予", "可赐予", "已赐予", "前往升级")
+FALLBACK_TAB_POS = {XINGCI_TAB_FALLBACK_POS!r}
+XINGCI_TAB_OVERRIDE = {xingci_tab_override!r}
+SOURCE_BTN_OVERRIDE = {source_btn_override!r}
+SAVE_TAB_FAIL_FRAME_PATH = {save_tab_fail_frame_path!r}
+SAVE_MISSING_SRC_FRAME_PATH = {save_missing_src_frame_path!r}
+CHAR_PAGE_TIMEOUT = {float(char_page_timeout_sec)!r}
+XINGCI_TAB_TIMEOUT = {float(xingci_tab_timeout_sec)!r}
+POLL_INTERVAL = {float(poll_interval_sec)!r}
+
+frame_dims = [1920.0, 1080.0]
+last_frame_holder = [None]
+saved_tab_fail_frame = [False]
+saved_missing_src_frame = [False]
+
+def _update_dims(frame):
+    shape = getattr(frame, "shape", None)
+    if shape is not None and len(shape) >= 2:
+        try:
+            fh = float(shape[0])
+            fw = float(shape[1])
+            if fw > 0 and fh > 0:
+                frame_dims[0] = fw
+                frame_dims[1] = fh
+                return
+        except Exception:
+            pass
+    tw = getattr(t, "width", 0) or 0
+    th = getattr(t, "height", 0) or 0
+    if tw > 0 and th > 0:
+        frame_dims[0] = float(tw)
+        frame_dims[1] = float(th)
+
+def _save_frame_file(frame, path_str):
+    if not path_str or frame is None:
+        return False
+    try:
+        os.makedirs(os.path.dirname(path_str) or ".", exist_ok=True)
+        try:
+            import cv2
+            return bool(cv2.imwrite(path_str, frame))
+        except Exception:
+            from PIL import Image
+            Image.fromarray(frame[:, :, ::-1]).save(path_str)
+            return True
+    except Exception:
+        return False
+
+def click_norm(rx, ry):
+    t.click(int(round(rx * frame_dims[0])), int(round(ry * frame_dims[1])))
+
+def ocr_boxes():
     f = t.next_frame()
-    return [(round(b.x / 1920, 3), round(b.y / 1080, 3), b.name) for b in t.ocr(frame=f) if b.name.strip()]
+    last_frame_holder[0] = f
+    _update_dims(f)
+    fw, fh = frame_dims[0], frame_dims[1]
+    out = []
+    for b in t.ocr(frame=f):
+        name = str(getattr(b, "name", "") or "").strip()
+        if not name:
+            continue
+        bx = float(getattr(b, "x", 0))
+        by = float(getattr(b, "y", 0))
+        bw = float(getattr(b, "width", 0) or 0)
+        bh = float(getattr(b, "height", 0) or 0)
+        cx = (bx + bw / 2.0) / fw
+        cy = (by + bh / 2.0) / fh
+        out.append((round(bx / fw, 3), round(by / fh, 3), name, round(cx, 3), round(cy, 3)))
+    return out
 
-if t.ui_page_appear(page_main):
-    t.send_key("c")
-    t.sleep(5.5)
+def match_any_marker(boxes, markers):
+    for item in boxes:
+        txt = item[2]
+        low = txt.lower()
+        for m in markers:
+            if m.isascii():
+                if m.lower() in low:
+                    return m
+            elif m in txt:
+                return m
+    return None
 
-# 切星赐页签
-t.click(int(0.165 * 1920), int(0.955 * 1080))
-t.sleep(1.8)
+def find_xingci_tab_pos(boxes):
+    if XINGCI_TAB_OVERRIDE is not None:
+        return tuple(XINGCI_TAB_OVERRIDE), "local_ai_locate"
+    bottom_hits = [item for item in boxes if "星赐" in item[2] and item[4] >= 0.80]
+    if bottom_hits:
+        return (bottom_hits[0][3], bottom_hits[0][4]), "ocr"
+    exact_hits = [item for item in boxes if item[2].strip() == "星赐"]
+    if exact_hits:
+        return (exact_hits[0][3], exact_hits[0][4]), "ocr"
+    return FALLBACK_TAB_POS, "fallback"
 
-slots = {slots!r}
-report = []
-for idx, sy in enumerate(slots, start=1):
-    if idx > 1:
-        t.click(int(0.042 * 1920), int(sy * 1080))
-        t.sleep(1.0)
-    items = ocr_items()
-    missing_badges = [x for x in items if "未赐予" in x[2]]
-    grantable = [x for x in items if "可赐予" in x[2]]
-    entry = {{
-        "slot": idx,
-        "missing_count": len(missing_badges),
-        "grantable_count": len(grantable),
-        "texts": [x[2] for x in items if x[0] > 0.45 and x[1] < 0.92],
-        "missing_details": [],
-    }}
-    for mb in missing_badges[:3]:
-        t.click(int((mb[0] - 0.02) * 1920), int((mb[1] + 0.05) * 1080))
-        t.sleep(0.9)
-        info = ocr_items()
-        info_texts = [x[2] for x in info]
-        src_texts = []
-        src_btn = [x for x in info if "前往获取" in x[2]]
-        if src_btn:
-            t.click(int((src_btn[0][0] + 0.02) * 1920), int((src_btn[0][1] + 0.01) * 1080))
-            t.sleep(0.9)
-            src_texts = [x[2] for x in ocr_items()]
+def ensure_back_to_main():
+    if t.ui_page_appear(page_main):
+        return True
+    for _ in range(3):
+        try:
+            click_norm(0.973, 0.037)
+            t.sleep(0.8)
+        except Exception:
+            pass
+        if t.ui_page_appear(page_main):
+            return True
+        try:
             t.send_key("esc")
-            t.sleep(0.5)
-        t.click(int(0.973 * 1920), int(0.037 * 1080))
-        t.sleep(0.9)
-        entry["missing_details"].append({{"info": info_texts, "sources": src_texts}})
-    report.append(entry)
+            t.sleep(0.8)
+        except Exception:
+            pass
+        if t.ui_page_appear(page_main):
+            return True
+    return bool(t.ui_page_appear(page_main))
 
-# 关闭角色页回主界面
-t.click(int(0.973 * 1920), int(0.037 * 1080))
-t.sleep(2.5)
-{{"on_main": t.ui_page_appear(page_main), "slots": report}}
+result_payload = None
+try:
+    if t.ui_page_appear(page_main):
+        t.send_key("c")
+        t.sleep(0.5)
+
+    # 1. 最长 15s 轮询等待角色页加载完成（直到 OCR 命中 星赐 / DETAILS / 临阶度）
+    t_char_start = time.monotonic()
+    char_page_ready = False
+    char_matched_marker = None
+    last_boxes = []
+    while True:
+        last_boxes = ocr_boxes()
+        char_matched_marker = match_any_marker(last_boxes, CHAR_PAGE_MARKERS)
+        if char_matched_marker is not None:
+            char_page_ready = True
+            break
+        if time.monotonic() - t_char_start >= CHAR_PAGE_TIMEOUT:
+            break
+        t.sleep(POLL_INTERVAL)
+
+    if not char_page_ready:
+        result_payload = {{
+            "ok": False,
+            "error_code": "CHAR_PAGE_LOAD_TIMEOUT",
+            "error": "按 c 后超时未检测到角色页（未命中 星赐 / DETAILS / 临阶度），已中止扫描以防误报全 0",
+            "char_page_ready": False,
+            "xingci_tab_ready": False,
+            "char_wait_sec": round(time.monotonic() - t_char_start, 2),
+            "frame_size": [int(frame_dims[0]), int(frame_dims[1])],
+            "on_main": False,
+            "last_ocr": [x[2] for x in last_boxes[:25]],
+            "slots": [],
+        }}
+    else:
+        # 2. 点击「星赐」页签：优先 OCR 定位坐标，否则回退 (0.165, 0.955)（或经过 ROI 校验的 local-ai 坐标）
+        tab_pos, tab_source = find_xingci_tab_pos(last_boxes)
+        click_norm(tab_pos[0], tab_pos[1])
+        t.sleep(0.8)
+
+        # 3. 验证已真实进入星赐页签后再扫描 4 个槽位（中途允许按最新 OCR 补点 1 次）
+        t_tab_start = time.monotonic()
+        xingci_tab_ready = False
+        xingci_matched_marker = None
+        retried_tab_click = False
+        while True:
+            last_boxes = ocr_boxes()
+            xingci_matched_marker = match_any_marker(last_boxes, XINGCI_TAB_MARKERS)
+            if xingci_matched_marker is not None:
+                xingci_tab_ready = True
+                break
+            elapsed_tab = time.monotonic() - t_tab_start
+            if elapsed_tab >= XINGCI_TAB_TIMEOUT:
+                break
+            if not retried_tab_click and elapsed_tab >= max(POLL_INTERVAL * 2.0, XINGCI_TAB_TIMEOUT / 2.0):
+                retried_tab_click = True
+                retry_pos, retry_src = find_xingci_tab_pos(last_boxes)
+                if retry_src in ("ocr", "local_ai_locate"):
+                    tab_pos, tab_source = retry_pos, retry_src
+                click_norm(tab_pos[0], tab_pos[1])
+            t.sleep(POLL_INTERVAL)
+
+        if not xingci_tab_ready:
+            if SAVE_TAB_FAIL_FRAME_PATH:
+                saved_tab_fail_frame[0] = _save_frame_file(last_frame_holder[0], SAVE_TAB_FAIL_FRAME_PATH)
+            result_payload = {{
+                "ok": False,
+                "error_code": "XINGCI_TAB_NOT_READY",
+                "error": "点击星赐页签后未验证进入星赐界面，已中止槽位扫描以防误报全 0",
+                "char_page_ready": True,
+                "char_matched_marker": char_matched_marker,
+                "xingci_tab_ready": False,
+                "tab_click_source": tab_source,
+                "tab_click_pos": [round(tab_pos[0], 3), round(tab_pos[1], 3)],
+                "frame_size": [int(frame_dims[0]), int(frame_dims[1])],
+                "saved_tab_fail_frame": bool(saved_tab_fail_frame[0]),
+                "on_main": False,
+                "last_ocr": [x[2] for x in last_boxes[:25]],
+                "slots": [],
+            }}
+        else:
+            slots = {slots!r}
+            report = []
+            for idx, sy in enumerate(slots, start=1):
+                if idx > 1:
+                    click_norm(0.042, sy)
+                    t.sleep(1.0)
+                    items = ocr_boxes()
+                else:
+                    if match_any_marker(last_boxes, XINGCI_BADGE_MARKERS) is None:
+                        t.sleep(0.5)
+                        items = ocr_boxes()
+                    else:
+                        items = last_boxes
+                missing_badges = [x for x in items if "未赐予" in x[2]]
+                grantable = [x for x in items if "可赐予" in x[2]]
+                entry = {{
+                    "slot": idx,
+                    "missing_count": len(missing_badges),
+                    "grantable_count": len(grantable),
+                    "texts": [x[2] for x in items if x[0] > 0.45 and x[1] < 0.92],
+                    "missing_details": [],
+                }}
+                for mb in missing_badges[:3]:
+                    click_norm(mb[0] - 0.02, mb[1] + 0.05)
+                    t.sleep(0.9)
+                    info = ocr_boxes()
+                    info_texts = [x[2] for x in info]
+                    src_texts = []
+                    src_btn = [x for x in info if "前往获取" in x[2]]
+                    source_btn_source = "ocr" if src_btn else "missing"
+                    if src_btn:
+                        click_norm(src_btn[0][0] + 0.02, src_btn[0][1] + 0.01)
+                        t.sleep(0.9)
+                        src_texts = [x[2] for x in ocr_boxes()]
+                        t.send_key("esc")
+                        t.sleep(0.5)
+                    elif SOURCE_BTN_OVERRIDE is not None:
+                        source_btn_source = "local_ai_locate"
+                        click_norm(SOURCE_BTN_OVERRIDE[0], SOURCE_BTN_OVERRIDE[1])
+                        t.sleep(0.9)
+                        src_texts = [x[2] for x in ocr_boxes()]
+                        t.send_key("esc")
+                        t.sleep(0.5)
+                    else:
+                        # 仅在弹窗仍打开时抓取当前弹窗帧供宿主机只读诊断（绝不在关页后错位盲点）
+                        if SAVE_MISSING_SRC_FRAME_PATH and not saved_missing_src_frame[0]:
+                            saved_missing_src_frame[0] = _save_frame_file(
+                                last_frame_holder[0], SAVE_MISSING_SRC_FRAME_PATH
+                            )
+                    click_norm(0.973, 0.037)
+                    t.sleep(0.9)
+                    entry["missing_details"].append({{
+                        "info": info_texts,
+                        "sources": src_texts,
+                        "missing_source_btn": source_btn_source == "missing",
+                        "source_btn_source": source_btn_source,
+                    }})
+                report.append(entry)
+
+            result_payload = {{
+                "ok": True,
+                "char_page_ready": True,
+                "char_matched_marker": char_matched_marker,
+                "xingci_tab_ready": True,
+                "xingci_matched_marker": xingci_matched_marker,
+                "tab_click_source": tab_source,
+                "tab_click_pos": [round(tab_pos[0], 3), round(tab_pos[1], 3)],
+                "frame_size": [int(frame_dims[0]), int(frame_dims[1])],
+                "saved_missing_src_frame": bool(saved_missing_src_frame[0]),
+                "on_main": False,
+                "slots": report,
+            }}
+except Exception as exc:
+    result_payload = {{
+        "ok": False,
+        "error_code": "SCAN_XINGCI_EXCEPTION",
+        "error": f"星赐巡检执行异常：{{type(exc).__name__}}: {{exc}}",
+        "char_page_ready": False,
+        "xingci_tab_ready": False,
+        "frame_size": [int(frame_dims[0]), int(frame_dims[1])],
+        "on_main": False,
+        "slots": [],
+    }}
+finally:
+    on_main_after = ensure_back_to_main()
+    if isinstance(result_payload, dict):
+        result_payload["on_main"] = bool(on_main_after)
+
+result_payload
 """
-    st = cli.run_code_wait(snippet, timeout_sec=90, poll_interval=1.5)
-    raw_res = st.get("result")
-    parsed_sources: list[dict[str, Any]] = []
-    if isinstance(raw_res, str):
-        parsed_sources = match_stages_in_texts(
-            [raw_res],
-            exclude_basic_training=not args.allow_basic_training,
+
+
+def _has_missing_source_btn(parsed: dict[str, Any] | None) -> bool:
+    if not isinstance(parsed, dict):
+        return False
+    for slot in parsed.get("slots") or []:
+        if not isinstance(slot, dict):
+            continue
+        for detail in slot.get("missing_details") or []:
+            if isinstance(detail, dict) and detail.get("missing_source_btn"):
+                return True
+    return False
+
+
+def _try_one_shot_local_ai_locate(
+    cli: Any,
+    *,
+    local_ai_client: LocalAiSuiteClient,
+    target: str,
+    roi_name: str,
+    allow_auto_click: bool = True,
+    min_confidence: float = MIN_LOCATE_CLICK_CONFIDENCE,
+    image_path: Path | None = None,
+    frame_capturer: Any = None,
+    frame_size: tuple[int, int] | None = None,
+) -> tuple[tuple[float, float] | None, dict[str, Any]]:
+    """一次性低频 local-ai-suite locate 坐标兜底/只读诊断（严格 ROI + 置信度门禁，绝不抛异常）。"""
+    if not local_ai_client.is_configured:
+        return None, {
+            "enabled": True,
+            "target": target,
+            "status": "skipped",
+            "degraded": True,
+            "upstream_exit_code": LOCAL_AI_EXIT_UNCONFIGURED,
+            "reason": "LOCAL_AI_SUITE_URL 未配置，已跳过视觉定位兜底",
+            "read_only": not allow_auto_click,
+            "auto_clicked": False,
+        }
+
+    tmp_file: Path | None = None
+    try:
+        img_path: Path | None = None
+        if image_path is not None and Path(image_path).is_file() and Path(image_path).stat().st_size > 0:
+            img_path = Path(image_path)
+        elif frame_capturer is not None:
+            img_path = frame_capturer(cli)
+        elif allow_auto_click:
+            fd, raw_tmp = tempfile.mkstemp(prefix="okap_locate_", suffix=".png")
+            os.close(fd)
+            tmp_file = Path(raw_tmp)
+            img_path = capture_single_frame_via_mcp(cli, tmp_file)
+
+        if img_path is None or not Path(img_path).is_file():
+            return None, {
+                "enabled": True,
+                "target": target,
+                "status": "skipped",
+                "degraded": True,
+                "reason": "无可用目标界面截图，已跳过视觉定位（绝不对已关闭弹窗盲抓盲点）",
+                "read_only": not allow_auto_click,
+                "auto_clicked": False,
+            }
+
+        loc_res = local_ai_client.locate(Path(img_path), target=target)
+        if not isinstance(loc_res, dict) or not loc_res.get("ok"):
+            return None, local_ai_client._redact({
+                "enabled": True,
+                "target": target,
+                "status": (loc_res.get("status", "degraded") if isinstance(loc_res, dict) else "degraded"),
+                "degraded": True,
+                "fallback": True,
+                "upstream_exit_code": (
+                    loc_res.get("upstream_exit_code", LOCAL_AI_EXIT_FALLBACK)
+                    if isinstance(loc_res, dict)
+                    else LOCAL_AI_EXIT_FALLBACK
+                ),
+                "reason": (loc_res.get("reason") if isinstance(loc_res, dict) else "locate 响应异常"),
+                "read_only": not allow_auto_click,
+                "auto_clicked": False,
+            })
+
+        dims = frame_size or read_png_dimensions(Path(img_path)) or (1920, 1080)
+        candidates = extract_coordinate_candidates(
+            loc_res.get("data"),
+            frame_width=int(dims[0]),
+            frame_height=int(dims[1]),
         )
-    output = {
+        if not candidates:
+            return None, local_ai_client._redact({
+                "enabled": True,
+                "target": target,
+                "status": "no_candidate",
+                "degraded": True,
+                "reason": "local-ai-suite locate 未返回有效坐标候选",
+                "read_only": not allow_auto_click,
+                "auto_clicked": False,
+            })
+
+        top = candidates[0]
+        nx, ny = float(top["normalized"][0]), float(top["normalized"][1])
+        gate_ok, gate_reason = validate_locate_click_candidate(
+            top,
+            roi_name=roi_name,
+            min_confidence=min_confidence,
+        )
+
+        if not allow_auto_click:
+            return None, local_ai_client._redact({
+                "enabled": True,
+                "target": target,
+                "status": "ok",
+                "degraded": False,
+                "read_only": True,
+                "auto_clicked": False,
+                "roi_name": roi_name,
+                "roi_gate_passed": gate_ok,
+                "roi_gate_reason": gate_reason,
+                "suggested_normalized": [round(nx, 4), round(ny, 4)],
+                "suggested_pixel": top["pixel"],
+                "candidates": candidates[:3],
+            })
+
+        if not gate_ok:
+            return None, local_ai_client._redact({
+                "enabled": True,
+                "target": target,
+                "status": "rejected_by_safety_gate",
+                "degraded": True,
+                "auto_click_rejected": True,
+                "auto_clicked": False,
+                "roi_name": roi_name,
+                "reason": gate_reason,
+                "rejected_normalized": [round(nx, 4), round(ny, 4)],
+                "rejected_pixel": top["pixel"],
+                "candidates": candidates[:3],
+            })
+
+        return (nx, ny), local_ai_client._redact({
+            "enabled": True,
+            "target": target,
+            "status": "ok",
+            "degraded": False,
+            "read_only": False,
+            "roi_name": roi_name,
+            "used_normalized": [round(nx, 4), round(ny, 4)],
+            "used_pixel": top["pixel"],
+            "candidates": candidates[:3],
+        })
+    except Exception as exc:
+        return None, local_ai_client._redact({
+            "enabled": True,
+            "target": target,
+            "status": "degraded",
+            "degraded": True,
+            "fallback": True,
+            "upstream_exit_code": LOCAL_AI_EXIT_FALLBACK,
+            "reason": f"视觉定位兜底异常，已静默降级：{exc}",
+            "read_only": not allow_auto_click,
+            "auto_clicked": False,
+        })
+    finally:
+        if tmp_file is not None:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def run_scan_xingci(
+    cli: Any,
+    *,
+    slots_count: int = 4,
+    allow_basic_training: bool = False,
+    char_page_timeout_sec: float = DEFAULT_CHAR_PAGE_TIMEOUT_SEC,
+    xingci_tab_timeout_sec: float = DEFAULT_XINGCI_TAB_TIMEOUT_SEC,
+    timeout_sec: int = 110,
+    local_ai_diag: bool = False,
+    local_ai_client: LocalAiSuiteClient | None = None,
+    frame_capturer: Any = None,
+) -> tuple[dict[str, Any], int]:
+    """执行带到达守卫的星赐巡检；可选开启 --local-ai-diag 作安全 ROI 门禁坐标兜底或弹窗只读诊断。"""
+    secrets = getattr(cli, "_secrets", ())
+    slots = list(SLOT_Y_POSITIONS[: max(1, min(slots_count, len(SLOT_Y_POSITIONS)))])
+    active_ai_cli = local_ai_client or (LocalAiSuiteClient() if local_ai_diag else None)
+
+    tab_fail_tmp: Path | None = None
+    missing_src_tmp: Path | None = None
+    if local_ai_diag:
+        fd1, p1 = tempfile.mkstemp(prefix="okap_xingci_tab_", suffix=".png")
+        os.close(fd1)
+        tab_fail_tmp = Path(p1)
+        try:
+            tab_fail_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        fd2, p2 = tempfile.mkstemp(prefix="okap_xingci_src_", suffix=".png")
+        os.close(fd2)
+        missing_src_tmp = Path(p2)
+        try:
+            missing_src_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _execute_once(
+        *,
+        tab_override: tuple[float, float] | None = None,
+        src_override: tuple[float, float] | None = None,
+        capture_diag_frames: bool = False,
+    ) -> tuple[dict[str, Any], Any, dict[str, Any] | None]:
+        snippet = build_scan_xingci_snippet(
+            slots,
+            char_page_timeout_sec=char_page_timeout_sec,
+            xingci_tab_timeout_sec=xingci_tab_timeout_sec,
+            xingci_tab_override=tab_override,
+            source_btn_override=src_override,
+            save_tab_fail_frame_path=(str(tab_fail_tmp) if (capture_diag_frames and tab_fail_tmp) else None),
+            save_missing_src_frame_path=(str(missing_src_tmp) if (capture_diag_frames and missing_src_tmp) else None),
+        )
+        st = cli.run_code_wait(snippet, timeout_sec=timeout_sec, poll_interval=1.5)
+        raw_res = st.get("result")
+        return st, raw_res, parse_run_summary(raw_res)
+
+    local_ai_info: dict[str, Any] | None = None
+    try:
+        st, raw_res, parsed = _execute_once(capture_diag_frames=bool(local_ai_diag))
+
+        if local_ai_diag and active_ai_cli is not None:
+            raw_fs = parsed.get("frame_size") if isinstance(parsed, dict) else None
+            parsed_frame_size = (
+                (int(raw_fs[0]), int(raw_fs[1]))
+                if isinstance(raw_fs, (list, tuple)) and len(raw_fs) == 2
+                else None
+            )
+            if isinstance(parsed, dict) and parsed.get("error_code") == "XINGCI_TAB_NOT_READY":
+                saved_img = (
+                    tab_fail_tmp
+                    if (tab_fail_tmp is not None and tab_fail_tmp.is_file() and tab_fail_tmp.stat().st_size > 0)
+                    else None
+                )
+                coords, diag_rec = _try_one_shot_local_ai_locate(
+                    cli,
+                    local_ai_client=active_ai_cli,
+                    target="角色界面底部星赐页签按钮",
+                    roi_name="xingci_tab",
+                    allow_auto_click=True,
+                    image_path=saved_img,
+                    frame_capturer=frame_capturer,
+                    frame_size=parsed_frame_size,
+                )
+                local_ai_info = diag_rec
+                if coords is not None:
+                    st, raw_res, parsed = _execute_once(tab_override=coords, capture_diag_frames=False)
+                    local_ai_info["retried"] = True
+            elif st.get("state") == "succeeded" and isinstance(parsed, dict) and _has_missing_source_btn(parsed):
+                # 仅对弹窗打开态预先捕获的截图执行纯只读定位附注，绝不对已关闭弹窗盲点
+                saved_src_img = (
+                    missing_src_tmp
+                    if (missing_src_tmp is not None and missing_src_tmp.is_file() and missing_src_tmp.stat().st_size > 0)
+                    else None
+                )
+                _, diag_rec = _try_one_shot_local_ai_locate(
+                    cli,
+                    local_ai_client=active_ai_cli,
+                    target="星赐信息弹窗中的前往获取按钮",
+                    roi_name="source_btn",
+                    allow_auto_click=False,
+                    image_path=saved_src_img,
+                    frame_capturer=frame_capturer,
+                    frame_size=parsed_frame_size,
+                )
+                local_ai_info = diag_rec
+    finally:
+        for fpath in (tab_fail_tmp, missing_src_tmp):
+            if fpath is not None:
+                try:
+                    fpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    mcp_succeeded = st.get("state") == "succeeded"
+    parsed_is_dict = isinstance(parsed, dict)
+    parsed_ok = parsed_is_dict and parsed.get("ok") is True
+    ok = mcp_succeeded and parsed_ok
+
+    parsed_sources: list[dict[str, Any]] = []
+    if ok:
+        if isinstance(raw_res, str):
+            parsed_sources = match_stages_in_texts(
+                [raw_res],
+                exclude_basic_training=not allow_basic_training,
+            )
+        elif raw_res is not None:
+            parsed_sources = match_stages_in_texts(
+                _flatten_strings(raw_res),
+                exclude_basic_training=not allow_basic_training,
+            )
+
+    if parsed_is_dict:
+        error_code = parsed.get("error_code") if not ok else None
+        if not ok and not error_code:
+            error_code = "SCAN_GUARD_FAILED"
+        error_msg = st.get("error") or (parsed.get("error") if not ok else None)
+    else:
+        error_code = None if ok else ("SCAN_RESULT_UNPARSEABLE" if mcp_succeeded else "MCP_RUN_FAILED")
+        error_msg = st.get("error") or (
+            None if ok else "scan-xingci 返回结果不可解析或非结构化字典，按 Fail-Closed 判定失败"
+        )
+
+    output: dict[str, Any] = {
+        "ok": ok,
         "mcp_state": st.get("state"),
-        "error": st.get("error"),
+        "error_code": error_code,
+        "error": error_msg,
+        "char_page_ready": parsed.get("char_page_ready") if parsed_is_dict else None,
+        "xingci_tab_ready": parsed.get("xingci_tab_ready") if parsed_is_dict else None,
+        "on_main": parsed.get("on_main") if parsed_is_dict else None,
         "recommended_stages": parsed_sources,
         "raw_result": raw_res,
     }
-    print(json.dumps(redact_secrets(output, cli._secrets), ensure_ascii=False, indent=2))
-    return 0 if st.get("state") == "succeeded" else 1
+    if local_ai_info is not None:
+        output["local_ai_diag"] = local_ai_info
+    extra_secrets = tuple(secrets) + (active_ai_cli._secrets if active_ai_cli is not None else ())
+    return redact_secrets(output, extra_secrets, redact_ips=bool(local_ai_diag)), (0 if ok else 1)
+
+
+def cmd_scan_xingci(args: argparse.Namespace) -> int:
+    conn_dir = resolve_mcp_conn_dir(
+        resolve_ok_ap_dir(args.ok_ap_dir) if args.ok_ap_dir or os.environ.get("OK_AP_DIR") else None,
+        args.mcp_conn_dir,
+    )
+    cli = McpClient(conn_dir)
+    ai_cli = (
+        LocalAiSuiteClient(cli_path=resolve_local_ai_suite_cli(args.local_ai_cli))
+        if args.local_ai_diag
+        else None
+    )
+    output, exit_code = run_scan_xingci(
+        cli,
+        slots_count=args.slots,
+        allow_basic_training=bool(args.allow_basic_training),
+        char_page_timeout_sec=args.char_page_timeout,
+        xingci_tab_timeout_sec=args.xingci_tab_timeout,
+        local_ai_diag=bool(args.local_ai_diag),
+        local_ai_client=ai_cli,
+    )
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return exit_code
+
+
+def _parse_kv_choices(items: Iterable[str] | None) -> dict[str, str]:
+    choices: dict[str, str] = {}
+    for raw in items or []:
+        if "=" not in raw:
+            continue
+        k, v = raw.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k and v:
+            choices[k] = v
+    return choices
+
+
+def run_locate(
+    *,
+    target: str,
+    screenshot: Path | None = None,
+    conf: float = 0.05,
+    skip_parse: bool = False,
+    decide_choices: dict[str, str] | None = None,
+    local_ai_client: LocalAiSuiteClient | None = None,
+    mcp_client_factory: Any = None,
+    game_running_checker: Any = None,
+    frame_capturer: Any = None,
+) -> tuple[dict[str, Any], int]:
+    """只读视觉定位与控件解析（支持本地截图或从 ok-ap MCP 单帧抓图，全程脱敏不回显 Token/IP）。"""
+    ai_cli = local_ai_client or LocalAiSuiteClient()
+    if not ai_cli.is_configured:
+        out = ai_cli._redact({
+            "ok": False,
+            "status": "skipped",
+            "skipped": True,
+            "degraded": True,
+            "fallback": True,
+            "upstream_exit_code": LOCAL_AI_EXIT_UNCONFIGURED,
+            "target": target,
+            "controls": [],
+            "candidates": [],
+            "reason": "LOCAL_AI_SUITE_URL 未配置，已优雅跳过本地视觉定位",
+            "read_only": True,
+        })
+        return out, LOCAL_AI_EXIT_UNCONFIGURED
+
+    tmp_file: Path | None = None
+    image_source = "screenshot"
+    try:
+        if screenshot is not None:
+            img_path = Path(screenshot)
+            if not img_path.is_file():
+                out = ai_cli._redact({
+                    "ok": False,
+                    "status": "error",
+                    "error_code": "SCREENSHOT_NOT_FOUND",
+                    "error": f"截图文件不存在：{img_path}",
+                    "target": target,
+                    "controls": [],
+                    "candidates": [],
+                    "read_only": True,
+                })
+                return out, LOCAL_AI_EXIT_UNCONFIGURED
+        else:
+            image_source = "mcp_single_frame"
+            check_game = game_running_checker or _is_game_running
+            if not check_game():
+                out = ai_cli._redact({
+                    "ok": False,
+                    "status": "skipped",
+                    "error_code": "GAME_NOT_RUNNING",
+                    "error": "未传 --screenshot 且游戏未运行；为防止 ok-ap prepare() 误拉起游戏，已拒绝抓帧",
+                    "target": target,
+                    "controls": [],
+                    "candidates": [],
+                    "read_only": True,
+                })
+                return out, LOCAL_AI_EXIT_UNCONFIGURED
+            mcp_cli = None
+            if mcp_client_factory is not None:
+                try:
+                    mcp_cli = mcp_client_factory()
+                except Exception as exc:
+                    return ai_cli._redact({
+                        "ok": False,
+                        "status": "degraded",
+                        "degraded": True,
+                        "fallback": True,
+                        "upstream_exit_code": LOCAL_AI_EXIT_FALLBACK,
+                        "reason": f"初始化 ok-ap MCP 客户端失败，已优雅降级：{exc}",
+                        "target": target,
+                        "image_source": image_source,
+                        "controls": [],
+                        "candidates": [],
+                        "read_only": True,
+                    }), LOCAL_AI_EXIT_FALLBACK
+            if mcp_cli is None:
+                return ai_cli._redact({
+                    "ok": False,
+                    "status": "degraded",
+                    "degraded": True,
+                    "fallback": True,
+                    "upstream_exit_code": LOCAL_AI_EXIT_FALLBACK,
+                    "reason": "未提供 MCP 客户端且未指定 --screenshot，已优雅降级",
+                    "target": target,
+                    "controls": [],
+                    "candidates": [],
+                    "read_only": True,
+                }), LOCAL_AI_EXIT_FALLBACK
+            try:
+                if frame_capturer is not None:
+                    captured = frame_capturer(mcp_cli)
+                else:
+                    fd, raw_tmp = tempfile.mkstemp(prefix="okap_locate_cmd_", suffix=".png")
+                    os.close(fd)
+                    tmp_file = Path(raw_tmp)
+                    captured = capture_single_frame_via_mcp(mcp_cli, tmp_file)
+            except Exception as exc:
+                return ai_cli._redact({
+                    "ok": False,
+                    "status": "degraded",
+                    "degraded": True,
+                    "fallback": True,
+                    "upstream_exit_code": LOCAL_AI_EXIT_FALLBACK,
+                    "reason": f"从 ok-ap MCP 抓取单帧异常，已优雅降级：{exc}",
+                    "target": target,
+                    "image_source": image_source,
+                    "controls": [],
+                    "candidates": [],
+                    "read_only": True,
+                }), LOCAL_AI_EXIT_FALLBACK
+            if captured is None or not Path(captured).is_file():
+                return ai_cli._redact({
+                    "ok": False,
+                    "status": "degraded",
+                    "degraded": True,
+                    "fallback": True,
+                    "upstream_exit_code": LOCAL_AI_EXIT_FALLBACK,
+                    "reason": "从 ok-ap MCP 抓取单帧截图失败，已优雅降级",
+                    "target": target,
+                    "controls": [],
+                    "candidates": [],
+                    "read_only": True,
+                }), LOCAL_AI_EXIT_FALLBACK
+            img_path = Path(captured)
+
+        parse_res: dict[str, Any] | None = None
+        controls: list[Any] = []
+        if not skip_parse:
+            parse_res = ai_cli.parse(img_path, conf=conf, caption=False)
+            if isinstance(parse_res, dict) and parse_res.get("ok"):
+                raw_pdata = parse_res.get("data")
+                pdata = raw_pdata if isinstance(raw_pdata, dict) else {}
+                raw_els = (
+                    pdata.get("elements")
+                    or pdata.get("controls")
+                    or pdata.get("items")
+                    or pdata.get("parsed_content_list")
+                    or []
+                )
+                if isinstance(raw_els, list):
+                    controls = raw_els
+            elif isinstance(parse_res, dict) and parse_res.get("upstream_exit_code") in (
+                LOCAL_AI_EXIT_UNCONFIGURED,
+                LOCAL_AI_EXIT_FALLBACK,
+            ):
+                rc = int(parse_res["upstream_exit_code"])
+                out = ai_cli._redact({
+                    "ok": False,
+                    "status": parse_res.get("status", "degraded"),
+                    "skipped": bool(parse_res.get("skipped")),
+                    "degraded": True,
+                    "fallback": True,
+                    "upstream_exit_code": rc,
+                    "reason": parse_res.get("reason"),
+                    "target": target,
+                    "image_source": image_source,
+                    "controls": [],
+                    "candidates": [],
+                    "read_only": True,
+                })
+                return out, rc
+
+        loc_res = ai_cli.locate(img_path, target=target)
+        if not isinstance(loc_res, dict) or not loc_res.get("ok"):
+            rc = int((loc_res.get("upstream_exit_code") if isinstance(loc_res, dict) else None) or LOCAL_AI_EXIT_FALLBACK)
+            out = ai_cli._redact({
+                "ok": False,
+                "status": (loc_res.get("status", "degraded") if isinstance(loc_res, dict) else "degraded"),
+                "skipped": bool(loc_res.get("skipped")) if isinstance(loc_res, dict) else False,
+                "degraded": True,
+                "fallback": True,
+                "upstream_exit_code": rc,
+                "reason": (loc_res.get("reason") if isinstance(loc_res, dict) else "locate 响应异常"),
+                "target": target,
+                "image_source": image_source,
+                "controls": controls,
+                "candidates": [],
+                "read_only": True,
+            })
+            return out, rc
+
+        dims = read_png_dimensions(img_path) or (1920, 1080)
+        candidates = extract_coordinate_candidates(
+            loc_res.get("data"),
+            frame_width=dims[0],
+            frame_height=dims[1],
+        )
+        decide_out: dict[str, Any] | None = None
+        if decide_choices:
+            state_str = (
+                f"定位目标：{target}\n"
+                f"坐标候选：{json.dumps(candidates[:5], ensure_ascii=False)}\n"
+                f"控件摘要：{json.dumps(controls[:15], ensure_ascii=False)[:1200]}"
+            )
+            dec_res = ai_cli.decide(state=state_str, choices=decide_choices, question_name="locate_decision")
+            decide_out = (
+                dec_res.get("data")
+                if (isinstance(dec_res, dict) and dec_res.get("ok"))
+                else {
+                    "degraded": True,
+                    "upstream_exit_code": (
+                        dec_res.get("upstream_exit_code", LOCAL_AI_EXIT_FALLBACK)
+                        if isinstance(dec_res, dict)
+                        else LOCAL_AI_EXIT_FALLBACK
+                    ),
+                    "reason": (dec_res.get("reason") if isinstance(dec_res, dict) else "decide 响应异常"),
+                }
+            )
+
+        out = ai_cli._redact({
+            "ok": True,
+            "status": "ok",
+            "skipped": False,
+            "degraded": False,
+            "fallback": False,
+            "upstream_exit_code": LOCAL_AI_EXIT_OK,
+            "target": target,
+            "image_source": image_source,
+            "controls_count": len(controls),
+            "controls": controls,
+            "candidates": candidates,
+            "locate": loc_res.get("data"),
+            "decide": decide_out,
+            "read_only": True,
+        })
+        return out, LOCAL_AI_EXIT_OK
+    except Exception as exc:
+        return ai_cli._redact({
+            "ok": False,
+            "status": "degraded",
+            "skipped": False,
+            "degraded": True,
+            "fallback": True,
+            "upstream_exit_code": LOCAL_AI_EXIT_FALLBACK,
+            "reason": f"只读视觉定位发生未预期异常，已优雅降级：{exc}",
+            "target": target,
+            "image_source": image_source,
+            "controls": [],
+            "candidates": [],
+            "read_only": True,
+        }), LOCAL_AI_EXIT_FALLBACK
+    finally:
+        if tmp_file is not None:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def cmd_locate(args: argparse.Namespace) -> int:
+    ai_cli = LocalAiSuiteClient(cli_path=resolve_local_ai_suite_cli(args.local_ai_cli))
+
+    def _mcp_factory() -> McpClient:
+        ok_ap_dir = resolve_ok_ap_dir(args.ok_ap_dir) if (args.ok_ap_dir or os.environ.get("OK_AP_DIR")) else None
+        conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
+        return McpClient(conn_dir)
+
+    out, code = run_locate(
+        target=args.target,
+        screenshot=Path(args.screenshot) if args.screenshot else None,
+        conf=args.conf,
+        skip_parse=bool(args.skip_parse),
+        decide_choices=_parse_kv_choices(args.decide_choice),
+        local_ai_client=ai_cli,
+        mcp_client_factory=_mcp_factory,
+    )
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return code
 
 
 def cmd_configure(args: argparse.Namespace) -> int:
@@ -939,6 +3128,90 @@ def _extract_completed_summary(
     }
 
 
+def _attach_local_ai_failure_diag(
+    out: dict[str, Any],
+    *,
+    cli: Any,
+    local_ai_diag: bool,
+    local_ai_client: LocalAiSuiteClient | None,
+    diag_screenshot: Path | None,
+    frame_capturer: Any,
+) -> dict[str, Any]:
+    """在 run 遇到超时/Unknown page/大月卡超时时按需附加只读 local_ai_diag 附注。"""
+    if not local_ai_diag or not should_trigger_local_ai_diag(out):
+        return out
+    ai_cli = local_ai_client or LocalAiSuiteClient()
+    if not ai_cli.is_configured:
+        out["local_ai_diag"] = {
+            "enabled": True,
+            "status": "skipped",
+            "degraded": True,
+            "upstream_exit_code": LOCAL_AI_EXIT_UNCONFIGURED,
+            "reason": "LOCAL_AI_SUITE_URL 未配置，已优雅跳过只读视觉诊断",
+            "read_only": True,
+            "auto_clicked": False,
+        }
+        return out
+
+    tmp_file: Path | None = None
+    try:
+        img_path: Path | None = None
+        if diag_screenshot is not None and Path(diag_screenshot).is_file():
+            img_path = Path(diag_screenshot)
+        elif frame_capturer is not None:
+            img_path = frame_capturer(cli)
+        else:
+            fd, raw_tmp = tempfile.mkstemp(prefix="okap_diag_", suffix=".png")
+            os.close(fd)
+            tmp_file = Path(raw_tmp)
+            img_path = capture_single_frame_via_mcp(cli, tmp_file)
+
+        if img_path is None or not Path(img_path).is_file():
+            out["local_ai_diag"] = {
+                "enabled": True,
+                "status": "skipped",
+                "degraded": True,
+                "reason": "无可用最新截图，已跳过只读视觉诊断",
+                "read_only": True,
+                "auto_clicked": False,
+            }
+            return out
+
+        error_ctx = json.dumps(
+            redact_secrets(
+                {
+                    "state": out.get("state"),
+                    "error": out.get("error"),
+                    "summary": out.get("summary"),
+                    "warnings": out.get("warnings"),
+                },
+                tuple(getattr(cli, "_secrets", ())) + tuple(ai_cli._secrets),
+                redact_ips=True,
+            ),
+            ensure_ascii=False,
+        )
+        out["local_ai_diag"] = ai_cli.diagnose_failure(Path(img_path), error_context=error_ctx)
+        return out
+    except Exception as exc:
+        out["local_ai_diag"] = ai_cli._redact({
+            "enabled": True,
+            "status": "degraded",
+            "degraded": True,
+            "fallback": True,
+            "upstream_exit_code": LOCAL_AI_EXIT_FALLBACK,
+            "reason": f"只读视觉诊断异常，已静默降级：{exc}",
+            "read_only": True,
+            "auto_clicked": False,
+        })
+        return out
+    finally:
+        if tmp_file is not None:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def run_daily_with_recovery(
     cli: Any,
     *,
@@ -951,9 +3224,15 @@ def run_daily_with_recovery(
     timeout_sec: int = 900,
     poll_interval: float = 10.0,
     max_bmc_retries: int = MAX_BIG_MONTH_CARD_RETRIES,
+    local_ai_diag: bool = False,
+    local_ai_client: LocalAiSuiteClient | None = None,
+    diag_screenshot: Path | None = None,
+    frame_capturer: Any = None,
 ) -> tuple[dict[str, Any], int]:
     """执行日常流水线并在命中 page_big_month_card 超时时触发有界（最多 1 次）自愈。"""
     secrets = getattr(cli, "_secrets", ())
+    active_ai_cli = local_ai_client or (LocalAiSuiteClient() if local_ai_diag else None)
+    extra_secrets = tuple(secrets) + (active_ai_cli._secrets if active_ai_cli is not None else ())
     snippet = build_daily_run_snippet(
         homestead=homestead,
         commission=commission,
@@ -964,7 +3243,7 @@ def run_daily_with_recovery(
     started = cli.run_code_async(snippet)
     run_id = started.get("run_id")
     if not watch or not run_id:
-        return redact_secrets(started, secrets), 0
+        return redact_secrets(started, extra_secrets), 0
 
     final_st = cli.watch(run_id, timeout_sec=timeout_sec, poll_interval=poll_interval)
     summary = _extract_completed_summary(
@@ -978,9 +3257,18 @@ def run_daily_with_recovery(
         output = dict(final_st)
         output["summary"] = summary
         output.setdefault("warnings", list(summary.get("warnings") or []))
-        cleaned = redact_secrets(output, secrets)
         claim_failed = isinstance(summary.get("claim"), str) and summary["claim"].startswith("failed:")
-        ok = cleaned.get("state") == "succeeded" and not claim_failed
+        ok = output.get("state") == "succeeded" and not claim_failed
+        if not ok:
+            _attach_local_ai_failure_diag(
+                output,
+                cli=cli,
+                local_ai_diag=local_ai_diag,
+                local_ai_client=active_ai_cli,
+                diag_screenshot=diag_screenshot,
+                frame_capturer=frame_capturer,
+            )
+        cleaned = redact_secrets(output, extra_secrets, redact_ips=bool(local_ai_diag))
         return cleaned, (0 if ok else 1)
 
     # 命中 page_big_month_card 超时：触发有界自愈（硬上限 1 次），绝不重跑家园/委托
@@ -1030,7 +3318,7 @@ def run_daily_with_recovery(
                 "warnings": [],
                 "big_month_card_recovery": recovery_info,
             }
-            return redact_secrets(out, secrets), 0
+            return redact_secrets(out, extra_secrets), 0
 
         recovery_info["last_error"] = (
             rec_st.get("error")
@@ -1057,7 +3345,15 @@ def run_daily_with_recovery(
         "warnings": warnings,
         "big_month_card_recovery": recovery_info,
     }
-    return redact_secrets(out, secrets), 1
+    _attach_local_ai_failure_diag(
+        out,
+        cli=cli,
+        local_ai_diag=local_ai_diag,
+        local_ai_client=active_ai_cli,
+        diag_screenshot=diag_screenshot,
+        frame_capturer=frame_capturer,
+    )
+    return redact_secrets(out, extra_secrets, redact_ips=bool(local_ai_diag)), 1
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -1072,6 +3368,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             "如需允许基础训练请加 --allow-basic-training。"
         )
     in_game_auto_val = args.in_game_auto.lower() in ("1", "true", "yes", "on") if args.in_game_auto else None
+    ai_cli = (
+        LocalAiSuiteClient(cli_path=resolve_local_ai_suite_cli(args.local_ai_cli))
+        if args.local_ai_diag
+        else None
+    )
 
     result, exit_code = run_daily_with_recovery(
         cli,
@@ -1084,6 +3385,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         timeout_sec=args.timeout,
         poll_interval=args.poll_interval,
         max_bmc_retries=args.max_bmc_retries,
+        local_ai_diag=bool(args.local_ai_diag),
+        local_ai_client=ai_cli,
+        diag_screenshot=Path(args.diag_screenshot) if args.diag_screenshot else None,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return exit_code
@@ -1119,7 +3423,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch = sub.add_parser("launch", help="在真实互动桌面拉起 ok-ap 与游戏并等待 MCP 就绪")
     p_launch.add_argument("--game-exe", help="AzurPromilia.exe 路径（默认读 AZUR_PROMILIA_EXE 或 devices.json）")
     p_launch.add_argument("--no-game", action="store_true", help="仅拉起 ok-ap，不启动游戏")
-    p_launch.add_argument("--wait-mcp", type=int, default=45, help="等待 MCP 就绪秒数（默认 45）")
+    p_launch.add_argument(
+        "--wait-mcp",
+        type=int,
+        default=DEFAULT_WAIT_MCP_SEC,
+        help=f"等待 MCP 就绪秒数（默认 {DEFAULT_WAIT_MCP_SEC}，兼容高负载 OpenVINO 初始化）",
+    )
+    p_launch.add_argument(
+        "--allow-emulator-coexist",
+        action="store_true",
+        help="显式允许在检测到安卓模拟器运行时仍启动 AzurPromilia（默认严格 Fail-Closed 拒启防卡死）",
+    )
+    p_launch.add_argument(
+        "--emulator-process",
+        action="append",
+        default=[],
+        help="追加检测的安卓模拟器进程名（可重复或逗号分隔，亦可经 OK_AP_EMULATOR_PROCESSES 扩展）",
+    )
     p_launch.set_defaults(func=cmd_launch)
 
     p_st = sub.add_parser("status", help="查看当前游戏页面/配置或指定 run_id 状态")
@@ -1130,7 +3450,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--slots", type=int, default=4, help="巡检左侧角色槽位数（1-4，默认 4）")
     p_scan.add_argument("--exclude-basic-training", action="store_true", default=True, help="默认排除基础训练")
     p_scan.add_argument("--allow-basic-training", action="store_true", help="允许返回基础训练关卡")
+    p_scan.add_argument(
+        "--char-page-timeout",
+        type=float,
+        default=DEFAULT_CHAR_PAGE_TIMEOUT_SEC,
+        help="按 c 后等待角色页 OCR 到达的最长秒数（默认 15）",
+    )
+    p_scan.add_argument(
+        "--xingci-tab-timeout",
+        type=float,
+        default=DEFAULT_XINGCI_TAB_TIMEOUT_SEC,
+        help="点击星赐页签后验证进入星赐界面的最长秒数（默认 8）",
+    )
+    p_scan.add_argument(
+        "--local-ai-diag",
+        action="store_true",
+        default=False,
+        help="可选，常规 OCR 未命中星赐页签或前往获取按钮时启用 weicoz-local-ai-suite locate 一次性坐标定位兜底（默认关闭）",
+    )
+    p_scan.add_argument("--local-ai-cli", default=None, help="可选，覆盖 local_ai_suite.py 脚本路径")
     p_scan.set_defaults(func=cmd_scan_xingci)
+
+    p_loc = sub.add_parser("locate", help="可选只读调用 weicoz-local-ai-suite 解析控件表并定位目标像素坐标")
+    p_loc.add_argument("--target", required=True, help="目标 UI 元素的自然语言描述（如 底部星赐页签 / 前往获取按钮）")
+    p_loc.add_argument("--screenshot", default=None, help="可选，本地截图路径；省略时在游戏运行中从 ok-ap MCP 仅抓 1 帧诊断")
+    p_loc.add_argument("--conf", type=float, default=0.05, help="OmniParser 控件解析置信度阈值（默认 0.05）")
+    p_loc.add_argument("--skip-parse", action="store_true", help="跳过 OmniParser 控件表解析，仅调用 locate")
+    p_loc.add_argument("--decide-choice", action="append", default=[], help="可选，附加 decide 决策选项（key=描述，可重复）")
+    p_loc.add_argument("--local-ai-cli", default=None, help="可选，覆盖 local_ai_suite.py 脚本路径")
+    p_loc.set_defaults(func=cmd_locate)
 
     p_cfg = sub.add_parser("configure", help="备份并修改 CommissionDailyTask.json")
     p_cfg.add_argument("--stage", required=True, help="目标委托名称（如 焚灼之域）")
@@ -1155,6 +3503,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=MAX_BIG_MONTH_CARD_RETRIES,
         help="page_big_month_card 超时后的有界自愈重试次数（上限 1，默认 1）",
     )
+    p_run.add_argument(
+        "--local-ai-diag",
+        action="store_true",
+        default=False,
+        help="可选，遇到 BIG_MONTH_CARD_TIMEOUT / Unknown page / TimeoutError 时附注只读视觉诊断 local_ai_diag（默认关闭）",
+    )
+    p_run.add_argument("--diag-screenshot", default=None, help="可选，配合 --local-ai-diag 使用的本地最新截图路径")
+    p_run.add_argument("--local-ai-cli", default=None, help="可选，覆盖 local_ai_suite.py 脚本路径")
     p_run.set_defaults(func=cmd_run)
 
     p_watch = sub.add_parser("watch", help="监听已有 run_id 至结束")

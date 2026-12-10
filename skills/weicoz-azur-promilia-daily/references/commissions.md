@@ -16,8 +16,8 @@
 
 | 界面 / 元素 | 归一化坐标 `(rx, ry)` | 说明 |
 | :--- | :---: | :--- |
-| 打开角色界面 | 按键 `c` | 过场加载动画约 `4.5–5.5s`，需等画面稳定 |
-| 底部「星赐」页签 | `(0.165, 0.955)` | 切换后等待 `1.5s` |
+| 打开角色界面 | 按键 `c` | 弱加载 OCR 轮询到达守卫（最长 `15s`，直到命中 `星赐` / `DETAILS` / `临阶度`） |
+| 底部「星赐」页签 | OCR 优先定位，回退 `(0.165, 0.955)` | 点击后轮询验证进入星赐界面（命中 `临阶度` / `未赐予` / `可赐予` / `已赐予` / `前往升级` / `全部赐予`）再扫描槽位 |
 | 左侧主力角色槽位 1–4 | `(0.042, 0.140)` / `0.228` / `0.318` / `0.408` | ①②③ 为当前编队，④ 为首位替补 |
 | 临阶度切换左/右箭头 | `(0.669, 0.160)` / `(0.766, 0.160)` | 顶部 `< III >` / `< IV >` |
 | 「未赐予」节点点击偏移 | `(badge_x - 0.02, badge_y + 0.05)` | 徽章位于节点圆环右上方 |
@@ -34,3 +34,6 @@
 | `家园每日` 报 `PageNotFoundError: Unknown page.` | 收菜触发「~收获物品~」或「~家园等级提升~」全屏弹窗 | 循环点击 `safe_box` 清空弹窗回到 `page_home` / `page_main` 后继续 |
 | `委托每日` 切页 5 秒报 `Unknown page.` | `F4` 进委托页动画略超 5 秒，实际已到达 `page_commission` | 核实当前已在 `page_commission` 后直接续跑 `CommissionDailyTask` |
 | `SetCursorPos` Win32 异常或游戏闪退重拉 | 游戏崩溃/锁屏导致输入失败，重拉后登录加载超 30s | 确认桌面已解锁，等游戏进入 `page_main` 后续跑剩余体力与 `ClaimDailyTask` |
+| `EMULATOR_COEXIST_BLOCKED`（拒启） | 本机同时运行 MuMu / 雷电等安卓模拟器，16GB 内存易卡死 | 先关闭模拟器再运行 `launch`，或确认内存充足后显式传 `--allow-emulator-coexist` |
+| `ok-ap` 升级后 MCP 长时间无连接文件 | `logs/ok-script.log` 出现 `update success, show copyright` 且 `main_window.json` 已写入新版本，Qt 模态框阻塞 MCP 启动 | `okap_daily.py launch` 自动仅重启 1 次 `ok-ap` 进程（绝不强杀游戏）并在 `90s` 窗口内重等 MCP 就绪 |
+| `CHAR_PAGE_LOAD_TIMEOUT` / `XINGCI_TAB_NOT_READY` | 弱加载下角色页 15s 未加载或点击星赐页签未切换成功 | Fail-Closed 中止扫描（不误报全 0），排查卡顿或弹窗后重试 `scan-xingci` |
