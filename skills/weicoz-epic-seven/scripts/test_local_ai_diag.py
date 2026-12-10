@@ -734,6 +734,141 @@ class TestLocalAIDiag(unittest.TestCase):
         decide_cmd = [c for c in seen_cmds if "decide" in c][0]
         self.assertTrue(any(arg.startswith("--state=") for arg in decide_cmd))
 
+    def test_redteam_r2_p1_1_short_hostnames_preserve_schema_keys_and_enums(self) -> None:
+        """第 2 轮红队 NEW P1-1 回归：http://ok:8100 / http://ai:8100 / http://box:8100 不得篡改 ok/box/status/maintenance。"""
+        for short_url, short_host in (
+            ("http://ok:8100", "ok"),
+            ("http://ai:8100", "ai"),
+            ("http://box:8100", "box"),
+        ):
+            with self.subTest(short_url=short_url):
+                def _ok_http(_url: str, path: str, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                    if path == "/v1/omniparser":
+                        return {
+                            "count": 1,
+                            "elements": [
+                                {
+                                    "id": 0,
+                                    "type": "button",
+                                    "content": f"maintenance dial {short_url}/v1 ({short_host}:8100)",
+                                    "center": [640, 480],
+                                    "box": [600, 460, 680, 500],
+                                    "score": 0.95,
+                                }
+                            ],
+                        }
+                    if path == "/v1/vlm/locate":
+                        return {"center": [640, 480], "box": [600, 460, 680, 500], "confidence": 0.9}
+                    return {
+                        "routed_worker": "d3-mini",
+                        "answers": {
+                            "fault_category": {
+                                "choice": "maintenance",
+                                "confidence": 0.94,
+                                "probabilities": {"maintenance": 0.94, "ui_drift": 0.06},
+                            }
+                        },
+                    }
+
+                res = laid.diagnose_unknown_screen(
+                    self.shot_path,
+                    f"maintenance check via {short_url} host={short_host}",
+                    enabled=True,
+                    locate_target="关闭按钮",
+                    transport="http",
+                    http_call_fn=_ok_http,
+                    env={"LOCAL_AI_SUITE_URL": short_url},
+                )
+                self.assertIn("ok", res)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["status"], "ok")
+                self.assertIn("box", res["elements"][0])
+                self.assertEqual(res["elements"][0]["box"], [600, 460, 680, 500])
+                self.assertIn("box", res["locate"])
+                self.assertEqual(res["attribution"]["category"], "maintenance")
+                self.assertIn("maintenance", res["attribution"]["probabilities"])
+                self.assertIn("maintenance", res["elements"][0]["content"])
+                dumped = json.dumps(res, ensure_ascii=False)
+                self.assertNotIn(short_url, dumped)
+                self.assertNotIn(f"{short_host}:8100", dumped)
+                self.assertNotIn(f"host={short_host}", dumped)
+                self.assertIn("[REDACTED_URL]", dumped)
+
+    def test_redteam_r2_p2_1_straddling_240_char_boundary_token_and_url_zero_prefix_leak(self) -> None:
+        """第 2 轮红队 NEW P2-1 回归：横跨第 240 字符边界的 Token/URL 在 CLI stderr 与 HTTPError 路径均零前缀泄露。"""
+        import io
+
+        boundary_tok = "BoundarySecretPrefix9876543210TailXYZ"
+        boundary_url = "http://straddle-node.tail99.ts.net:8100"
+        pad_stderr = "E" * 225
+        # 1) CLI stderr JSON 路径（token 起始位置 225，横跨 240 截断边界；先脱敏再截断，绝无前缀泄露）
+        stderr_json = json.dumps(
+            {
+                "ok": False,
+                "fallback": True,
+                "status_code": 503,
+                "reason": f"{pad_stderr}{boundary_tok} {boundary_url}",
+            },
+            ensure_ascii=False,
+        )
+        res_cli_json = laid.diagnose_unknown_screen(
+            self.shot_path,
+            "ctx",
+            enabled=True,
+            transport="cli",
+            cli_path="stub_cli.py",
+            subproc_run_fn=lambda *_a, **_kw: SimpleNamespace(returncode=3, stdout="", stderr=stderr_json),
+            env={"LOCAL_AI_SUITE_URL": boundary_url, "LOCAL_AI_SUITE_TOKEN": boundary_tok},
+        )
+        self.assertEqual(res_cli_json["status"], "degraded")
+        dumped_cli_json = json.dumps(res_cli_json, ensure_ascii=False)
+        self.assertNotIn("Boundary", dumped_cli_json)
+        self.assertNotIn("straddle-node", dumped_cli_json)
+        self.assertIn("[REDACTED_TO", dumped_cli_json)
+
+        # 2) CLI 纯文本 stderr 路径（URL 横跨 240 边界）
+        stderr_plain = ("X" * 228) + boundary_url + " " + boundary_tok
+        res_cli_plain = laid.diagnose_unknown_screen(
+            self.shot_path,
+            "ctx",
+            enabled=True,
+            transport="cli",
+            cli_path="stub_cli.py",
+            subproc_run_fn=lambda *_a, **_kw: SimpleNamespace(returncode=1, stdout="", stderr=stderr_plain),
+            env={"LOCAL_AI_SUITE_URL": boundary_url, "LOCAL_AI_SUITE_TOKEN": boundary_tok},
+        )
+        dumped_cli_plain = json.dumps(res_cli_plain, ensure_ascii=False)
+        self.assertNotIn("straddle", dumped_cli_plain)
+        self.assertNotIn("Boundary", dumped_cli_plain)
+        self.assertIn("[REDACTED", dumped_cli_plain)
+
+        # 3) HTTP HTTPError 响应体路径（Token 横跨 240 边界，位于 4096B 读入范围内）
+        body_bytes = (("H" * 220) + boundary_tok + " " + boundary_url).encode("utf-8")
+
+        def _raise_http_err(base_url: str, path: str, *_a: Any, **_kw: Any) -> Any:
+            raise urllib.error.HTTPError(
+                f"{base_url}{path}",
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(body_bytes),
+            )
+
+        res_http = laid.diagnose_unknown_screen(
+            self.shot_path,
+            "ctx",
+            enabled=True,
+            transport="http",
+            http_call_fn=_raise_http_err,
+            env={"LOCAL_AI_SUITE_URL": boundary_url, "LOCAL_AI_SUITE_TOKEN": boundary_tok},
+        )
+        self.assertEqual(res_http["status"], "degraded")
+        self.assertEqual(res_http["status_code"], 503)
+        dumped_http = json.dumps(res_http, ensure_ascii=False)
+        self.assertNotIn("Boundary", dumped_http)
+        self.assertNotIn("straddle", dumped_http)
+        self.assertIn("[REDACT", dumped_http)
+
 
 if __name__ == "__main__":
     unittest.main()

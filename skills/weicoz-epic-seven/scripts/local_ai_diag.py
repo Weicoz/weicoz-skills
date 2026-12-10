@@ -116,8 +116,53 @@ def _extract_runtime_secrets(raw_url: str = "", token: str = "") -> dict[str, li
     return {"urls": url_exact, "hosts": host_exact, "tokens": tokens}
 
 
+_FIXED_SCHEMA_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "ok",
+        "status",
+        "called",
+        "advisory_only",
+        "transport",
+        "reason",
+        "exit_code",
+        "fallback",
+        "status_code",
+        "context_hint",
+        "elements_total",
+        "elements",
+        "locate",
+        "attribution",
+        "degraded_steps",
+        "elapsed_s",
+        "detail",
+        "truncated",
+        "id",
+        "type",
+        "content",
+        "center",
+        "box",
+        "score",
+        "target",
+        "confidence",
+        "category",
+        "probabilities",
+        "model",
+        "step",
+        *FAULT_ATTRIBUTION_CATEGORIES.keys(),
+    }
+)
+
+_PROTECTED_ENUM_VALUES: dict[str, frozenset[str]] = {
+    "status": frozenset({"ok", "partial", "skipped", "degraded"}),
+    "category": frozenset({*FAULT_ATTRIBUTION_CATEGORIES.keys(), "unknown"}),
+    "transport": frozenset({"cli", "http", "none"}),
+    "step": frozenset({"parse", "locate", "decide"}),
+}
+
+
 def _scrub_runtime_str(text: str, runtime_secrets: dict[str, list[str]] | None) -> str:
-    """对单条文本递归擦除运行时 Token、URL、netloc 与 hostname，并与 fault_tracker.sanitize_text 组合脱敏。"""
+    """对单条文本递归擦除运行时 Token、URL、netloc 与带词边界的 hostname，并与 fault_tracker.sanitize_text 组合脱敏。"""
     s = str(text or "")
     if not s:
         return ""
@@ -130,8 +175,27 @@ def _scrub_runtime_str(text: str, runtime_secrets: dict[str, list[str]] | None) 
             s = re.sub(re.escape(u), "[REDACTED_URL]", s, flags=re.IGNORECASE)
     s = ft.sanitize_text(s)
     for h in secrets.get("hosts") or ():
-        if h:
-            s = re.sub(re.escape(h), "[REDACTED_URL]", s, flags=re.IGNORECASE)
+        if not h:
+            continue
+        escaped = re.escape(h)
+        if "." in h or ":" in h:
+            s = re.sub(rf"(?<![A-Za-z0-9._:-]){escaped}(?![A-Za-z0-9._:-])", "[REDACTED_URL]", s, flags=re.IGNORECASE)
+        elif len(h) <= 3:
+            # 短单标签主机名（如 ok / ai / box）仅在明确 URL/netloc/host 上下文出现时擦除，绝不误伤普通词或枚举
+            s = re.sub(
+                rf"((?://|@|\b(?:host|server|dial|connect)\s*[:=]?\s*)){escaped}(?![A-Za-z0-9_-])",
+                r"\1[REDACTED_URL]",
+                s,
+                flags=re.IGNORECASE,
+            )
+            s = re.sub(
+                rf"(?<![A-Za-z0-9_-]){escaped}(?=:\d{{1,5}}\b|/)",
+                "[REDACTED_URL]",
+                s,
+                flags=re.IGNORECASE,
+            )
+        else:
+            s = re.sub(rf"(?<![A-Za-z0-9_-]){escaped}(?![A-Za-z0-9_-])", "[REDACTED_URL]", s, flags=re.IGNORECASE)
     for tok in secrets.get("tokens") or ():
         if tok and tok in s:
             s = s.replace(tok, "[REDACTED_TOKEN]")
@@ -150,9 +214,16 @@ def _scrub_runtime_payload(obj: Any, runtime_secrets: dict[str, list[str]] | Non
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
-            key_str = _scrub_runtime_str(str(k), runtime_secrets)
+            raw_key = str(k)
+            key_str = raw_key if raw_key in _FIXED_SCHEMA_KEYS else _scrub_runtime_str(raw_key, runtime_secrets)
             if ft._is_sensitive_dict_key(key_str) and not isinstance(v, (dict, list, tuple, set, frozenset)):
                 cleaned[key_str] = "" if (v is None or v == "") else "[REDACTED]"
+            elif (
+                key_str in _PROTECTED_ENUM_VALUES
+                and isinstance(v, str)
+                and v in _PROTECTED_ENUM_VALUES[key_str]
+            ):
+                cleaned[key_str] = v
             else:
                 cleaned[key_str] = _scrub_runtime_payload(v, runtime_secrets, depth=depth + 1)
         return cleaned
@@ -590,7 +661,11 @@ def truncate_diag_payload(
     return cleaned
 
 
-def _parse_fallback_stderr(stderr_text: str) -> tuple[int | None, str]:
+def _parse_fallback_stderr(
+    stderr_text: str,
+    *,
+    runtime_secrets: dict[str, list[str]] | None = None,
+) -> tuple[int | None, str]:
     raw = (stderr_text or "").strip()
     if not raw:
         return None, ""
@@ -602,11 +677,15 @@ def _parse_fallback_stderr(stderr_text: str) -> tuple[int | None, str]:
                 if isinstance(obj, dict):
                     code = obj.get("status_code")
                     sc = int(code) if isinstance(code, int) and not isinstance(code, bool) else None
-                    rsn = _clean_str(obj.get("reason") or obj.get("detail") or "", MAX_REASON_CHARS)
+                    rsn = _clean_str(
+                        obj.get("reason") or obj.get("detail") or "",
+                        MAX_REASON_CHARS,
+                        runtime_secrets=runtime_secrets,
+                    )
                     return sc, rsn
             except (json.JSONDecodeError, ValueError):
                 pass
-    return None, _clean_str(raw, MAX_REASON_CHARS)
+    return None, _clean_str(raw, MAX_REASON_CHARS, runtime_secrets=runtime_secrets)
 
 
 def _invoke_cli(
@@ -705,7 +784,7 @@ def _invoke_cli(
             )
 
     if rc == EXIT_CONFIG_OR_USAGE:
-        _, detail = _parse_fallback_stderr(stderr_txt)
+        _, detail = _parse_fallback_stderr(stderr_txt, runtime_secrets=runtime_secrets)
         return (
             "skipped",
             None,
@@ -714,12 +793,12 @@ def _invoke_cli(
                 "fallback": False,
                 "status_code": None,
                 "reason": "cli_config_error",
-                "detail": _clean_str(detail, MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
+                "detail": detail,
             },
         )
 
     if rc == EXIT_FALLBACK:
-        sc, detail = _parse_fallback_stderr(stderr_txt)
+        sc, detail = _parse_fallback_stderr(stderr_txt, runtime_secrets=runtime_secrets)
         reason = "host_memory_guard" if sc == 503 else "gateway_fallback"
         return (
             "degraded",
@@ -729,11 +808,11 @@ def _invoke_cli(
                 "fallback": True,
                 "status_code": sc,
                 "reason": reason,
-                "detail": _clean_str(detail, MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
+                "detail": detail,
             },
         )
 
-    _, detail = _parse_fallback_stderr(stderr_txt)
+    _, detail = _parse_fallback_stderr(stderr_txt, runtime_secrets=runtime_secrets)
     return (
         "degraded",
         None,
@@ -742,7 +821,7 @@ def _invoke_cli(
             "fallback": True,
             "status_code": None,
             "reason": f"cli_exit_{rc}",
-            "detail": _clean_str(detail, MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
+            "detail": detail,
         },
     )
 
@@ -862,7 +941,7 @@ def _invoke_http(
                 "fallback": True,
                 "status_code": code,
                 "reason": "host_memory_guard" if code == 503 else (f"http_{code}_fallback" if is_guard else f"http_{code}"),
-                "detail": _clean_str(f"HTTP {code}: {body_txt[:240]}", MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
+                "detail": _clean_str(f"HTTP {code}: {body_txt}", MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
             },
         )
     except http.client.HTTPException as exc:
