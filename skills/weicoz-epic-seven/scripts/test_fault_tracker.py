@@ -820,6 +820,155 @@ class TestFaultTracker(unittest.TestCase):
         # 行内反引号仅有一对包裹整段摘要，内部无注入反引号
         self.assertEqual(diag_lines[0].count("`"), 2)
 
+    def test_version_server_error_variants_dedup_consistent_fingerprint_and_count(self) -> None:
+        """回归 FLT-0eb615b135e0 / FLT-dc290c423751 / FLT-42bae56799a2：3 条 VERSION_SERVER_ERROR 变体稳定生成同一指纹并累加 count。"""
+        variants = [
+            {
+                "message": "冷重启后仍无法连接至版本服务器（无法连接至版本服务器 | 第士7史诗 | App:1.0.1030 R:0 T:0 M:0'S:0 SG），确认为网络/代理节点或官方维护故障，已 Fail-Closed 终止。",
+                "ocr_snippet": "无法连接至版本服务器 | 第士7史诗 | App:1.0.1030 R:0 T:0 M:0'S:0 SG",
+                "repro_cmd": "python e7_recovery.py recover --target guild_war --execute",
+            },
+            {
+                "message": "冷重启后仍无法连接至版本服务器（无法连接至版本服务器 | 点击重试 | App:1.0.1030 R:0 T:0 M:0'S:0 SG），确认为网络/代理节点或官方维护故障，已 Fail-Closed 终止。",
+                "ocr_snippet": "无法连接至版本服务器 | 点击重试 | App:1.0.1030 R:0 T:0 M:0'S:0 SG",
+                "repro_cmd": "python e7_recovery.py recover --target lobby --execute",
+            },
+            {
+                "message": "冷重启后仍无法连接至版本服务器（无法连接至版本服务器 | 第士7史诗 | App:1.0.1030 R:0 T:0 M:0'S:0 HK），确认为网络/代理节点或官方维护故障，已 Fail-Closed 终止。",
+                "ocr_snippet": "无法连接至版本服务器 | 第士7史诗 | App:1.0.1030 R:0 T:0 M:0'S:0 HK",
+                "repro_cmd": "python e7_recovery.py recover --target lobby --execute",
+            },
+        ]
+        recs = [
+            ft.record_fault(
+                script="e7_recovery",
+                error_code="NETWORK_UNREACHABLE_AFTER_RESTART",
+                message=v["message"],
+                page_state="VERSION_SERVER_ERROR",
+                ocr_snippet=v["ocr_snippet"],
+                repro_cmd=v["repro_cmd"],
+                severity="P0",
+                fault_dir=self.fault_dir,
+            )
+            for v in variants
+        ]
+        self.assertEqual(recs[0]["fingerprint"], recs[1]["fingerprint"])
+        self.assertEqual(recs[1]["fingerprint"], recs[2]["fingerprint"])
+        self.assertEqual([r["count"] for r in recs], [1, 2, 3])
+        self.assertEqual(len(ft.list_faults(status="OPEN", fault_dir=self.fault_dir)), 1)
+
+        # 同时校验 normalize_message 对 OCR 噪点、版本/区域后缀与动态参数归一化，且仍严格区分 code:301 与 code:302
+        n_sg = ft.normalize_message(
+            "冷重启失败（无法连接 | 第士7史诗 | SG）App:1.0.1030 R:0 T:0 M:0'S:0 SG probes=9/20 --target guild_war"
+        )
+        n_hk = ft.normalize_message(
+            "冷重启失败（无法连接 | 点击重试 | HK）App:1.0.1030 R:0 T:0 M:0'S:0 HK probes=15/20 --target lobby"
+        )
+        self.assertEqual(n_sg, n_hk)
+
+        fp_301 = ft.compute_fingerprint(
+            "e7_recovery",
+            "NETWORK_UNREACHABLE_AFTER_RESTART",
+            "NETWORK_CODE_ERROR",
+            "冷重启后仍持续返回网络错误 code:301，已终止。",
+        )
+        fp_302 = ft.compute_fingerprint(
+            "e7_recovery",
+            "NETWORK_UNREACHABLE_AFTER_RESTART",
+            "NETWORK_CODE_ERROR",
+            "冷重启后仍持续返回网络错误 code:302，已终止。",
+        )
+        self.assertNotEqual(fp_301, fp_302)
+
+        # RECONNECT_WATCH_TIMEOUT 相同原因不同探针次数合并，不同原因保持区分
+        fp_rw_a = ft.compute_fingerprint(
+            "e7_recovery",
+            "RECONNECT_WATCH_TIMEOUT",
+            "VERSION_SERVER_ERROR",
+            "断线连线守候超时仍未连通（MAX_RECONNECT_PROBES_EXCEEDED，probes=9/20，wait=1623.0s/3600.0s）",
+        )
+        fp_rw_b = ft.compute_fingerprint(
+            "e7_recovery",
+            "RECONNECT_WATCH_TIMEOUT",
+            "VERSION_SERVER_ERROR",
+            "断线连线守候超时仍未连通（MAX_RECONNECT_PROBES_EXCEEDED，probes=20/20，wait=3599.5s/3600.0s）",
+        )
+        fp_rw_c = ft.compute_fingerprint(
+            "e7_recovery",
+            "RECONNECT_WATCH_TIMEOUT",
+            "VERSION_SERVER_ERROR",
+            "连通性探针报通后重登上线连续失败达到上限 (2/2 轮)，累计探针 9 次，已 Fail-Closed 终止。",
+        )
+        self.assertEqual(fp_rw_a, fp_rw_b)
+        self.assertNotEqual(fp_rw_a, fp_rw_c)
+
+    def test_legacy_fault_records_backward_compat_read_list_and_resolve(self) -> None:
+        """历史旧 fingerprint 故障单（如 FLT-0eb615b135e0 / FLT-dc290c423751 / FLT-42bae56799a2）必须保持 100% 读取与 resolve 兼容。"""
+        os.makedirs(self.fault_dir, exist_ok=True)
+        legacy_fps = ("0eb615b135e0", "dc290c423751", "42bae56799a2")
+        for fp in legacy_fps:
+            legacy_rec = {
+                "schema_version": "1.0.0",
+                "fault_id": f"FLT-{fp}",
+                "fingerprint": fp,
+                "status": "OPEN",
+                "count": 2,
+                "first_seen": "2026-12-10T12:00:00Z",
+                "last_seen": "2026-12-10T13:00:00Z",
+                "script": "e7_recovery",
+                "error_code": "NETWORK_UNREACHABLE_AFTER_RESTART",
+                "severity": "P0",
+                "message": f"legacy record {fp}",
+                "page_state": "VERSION_SERVER_ERROR",
+                "ocr_snippet": "无法连接至版本服务器",
+                "tap_log_tail": [],
+                "repro_cmd": "python e7_recovery.py recover --target lobby --execute",
+                "snapshot_path": "",
+                "resolution_note": "",
+                "resolved_commit": "",
+            }
+            with open(os.path.join(self.fault_dir, f"{fp}.json"), "w", encoding="utf-8") as fh:
+                json.dump(legacy_rec, fh, ensure_ascii=False, indent=2)
+
+        # 读取（完整 fault_id / 完整 fp / 前缀）与列表全部兼容
+        got = ft.get_fault("FLT-0eb615b135e0", fault_dir=self.fault_dir)
+        self.assertIsNotNone(got)
+        assert got is not None
+        self.assertEqual(got["fingerprint"], "0eb615b135e0")
+        self.assertEqual(ft.get_fault("0eb615b1", fault_dir=self.fault_dir)["fault_id"], "FLT-0eb615b135e0")
+        self.assertEqual(len(ft.list_faults(status="OPEN", fault_dir=self.fault_dir)), 3)
+
+        # resolve 原地更新旧单不改旧 fault_id/fingerprint，且同步刷新索引与 Markdown
+        resolved = ft.resolve_fault(
+            "FLT-0eb615b135e0",
+            note="已修复指纹分裂并归并新单",
+            commit="abc1234",
+            status="FIXED",
+            fault_dir=self.fault_dir,
+        )
+        self.assertEqual(resolved["fault_id"], "FLT-0eb615b135e0")
+        self.assertEqual(resolved["fingerprint"], "0eb615b135e0")
+        self.assertEqual(resolved["status"], "FIXED")
+        self.assertEqual(resolved["resolved_commit"], "abc1234")
+        self.assertEqual(len(ft.list_faults(status="OPEN", fault_dir=self.fault_dir)), 2)
+        self.assertEqual(len(ft.list_faults(status="FIXED", fault_dir=self.fault_dir)), 1)
+
+        # GBK 控制台下经 CLI 列出并查看历史单不报编码错误
+        e7_cli_path = os.path.join(_SCRIPT_DIR, "e7_cli.py")
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "0"
+        env["PYTHONIOENCODING"] = "gbk"
+        proc = subprocess.run(
+            [sys.executable, e7_cli_path, "faults", "show", "FLT-0eb615b135e0", "--fault-dir", self.fault_dir, "--json-out"],
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
+        shown = json.loads(proc.stdout.decode("utf-8"))
+        self.assertTrue(shown["ok"])
+        self.assertEqual(shown["fault"]["status"], "FIXED")
+
 
 if __name__ == "__main__":
     unittest.main()

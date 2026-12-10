@@ -103,12 +103,50 @@ _PRIVATE_DOMAIN_RE = re.compile(
     r"(?:ts\.net|local|lan|internal|home\.arpa|localdomain|intranet|corp|private)\b(?::\d{1,5})?"
 )
 
-# 消息归一化用正则（剥离易变噪声但保留错误码）
+# 消息归一化用正则（剥离易变噪声但保留错误码，避免 OCR 噪点/节点后缀/动态参数导致同根因指纹分裂）
 _ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
 _COORD_PAIR_RE = re.compile(r"\(\s*\d+\s*,\s*\d+\s*\)")
 _DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|sec|s)\b", re.IGNORECASE)
 _HEX_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]{4,}\b")
+_APP_VERSION_FOOTER_RE = re.compile(
+    r"(?i)\bapp\s*[:：]\s*\d+(?:\.\d+){1,4}(?:\s*['\"]?\s*[rtms]\s*[:：']?\s*\d+['\"]?)*"
+    r"(?:\s+(?:hk|sg|kr|jp|eu|gl|tw|cn|us|asia|global))?\b"
+)
+_BRACKETED_OCR_SNIPPET_RE = re.compile(r"[（(][^）()]*\|[^）()]*[）)]")
+_CLI_TARGET_ARG_RE = re.compile(r"(?i)(--target(?:\s*=\s*|\s+))[A-Za-z0-9_-]+")
+_DYNAMIC_METRIC_RE = re.compile(
+    r"(?i)\b(?:cycle_steps|total_steps|steps_taken|probes|tap_retries|cold_restarts|"
+    r"app_launches|max_cold_restarts|max_tap_retries|max_steps|attempt|count)"
+    r"\s*=\s*\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?"
+)
+_RATIO_COUNTER_RE = re.compile(r"\b\d+\s*/\s*\d+\b")
+_ZH_STEP_STREAK_RE = re.compile(r"连续\s*\d+\s*步")
+_ZH_PROBE_COUNT_RE = re.compile(r"累计探针\s*\d+\s*次")
+_ZH_LIMIT_RE = re.compile(r"上限\s*\d+")
+_REGION_SUFFIX_RE = re.compile(
+    r"(?:^|(?<=[\s|（(\.,，。·/_-]))(?:HK|SG|KR|JP|EU|GL|ASIA|GLOBAL)(?=[\s|）)\.,，。/_-]|$)"
+)
 _WHITESPACE_RE = re.compile(r"\s+")
+
+# 以下错误码在携带 page_state（加可选数字错误码 code:<N> 或守候原因码）时已完整表征稳定根因；
+# 剥离 message 中易变 OCR 片段、节点后缀与动态目标/步数参数，防止同根因故障单指纹分裂。
+_STABLE_ROOT_CAUSE_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "NETWORK_UNREACHABLE_AFTER_RESTART",
+        "COLD_RESTART_BUDGET_EXHAUSTED",
+        "NETWORK_RETRY_EXHAUSTED",
+        "RECONNECT_WATCH_TIMEOUT",
+        "APP_UPDATE_REQUIRED",
+        "APP_LAUNCH_LIMIT_EXCEEDED",
+        "POPUP_DISMISS_STALLED",
+        "UNKNOWN_SCREEN_TIMEOUT",
+        "MAX_STEPS_EXCEEDED",
+    }
+)
+_CANONICAL_ERROR_SUBCODE_RE = re.compile(r"(?i)\bcode\s*[:：]\s*(\d+)\b")
+_RECONNECT_REASON_RE = re.compile(
+    r"\b(MAX_ONLINE_RELOGIN_CYCLES_EXCEEDED|MAX_RECONNECT_PROBES_EXCEEDED|MAX_RECONNECT_WAIT_EXCEEDED)\b"
+)
 
 
 def _utc_now_iso() -> str:
@@ -226,14 +264,45 @@ def sanitize_payload(obj: Any) -> Any:
 
 
 def normalize_message(message: str) -> str:
-    """归一化错误消息用于去重指纹：先脱敏，再折叠时间戳/坐标/耗时/十六进制地址与空白。"""
+    """归一化错误消息用于去重指纹：先脱敏，再折叠时间戳/坐标/耗时/OCR 噪点/版本与节点后缀/动态参数。"""
     s = sanitize_text(message)
     s = _ISO_TS_RE.sub("<TS>", s)
     s = _COORD_PAIR_RE.sub("(<X>,<Y>)", s)
     s = _DURATION_RE.sub("<DUR>", s)
     s = _HEX_ADDR_RE.sub("<HEX>", s)
+    s = _APP_VERSION_FOOTER_RE.sub("<APP_VER>", s)
+    s = _BRACKETED_OCR_SNIPPET_RE.sub("(<OCR>)", s)
+    s = _CLI_TARGET_ARG_RE.sub(r"\1<TARGET>", s)
+    s = _DYNAMIC_METRIC_RE.sub("<METRIC>", s)
+    s = _RATIO_COUNTER_RE.sub("<N>/<M>", s)
+    s = _ZH_STEP_STREAK_RE.sub("连续 <N> 步", s)
+    s = _ZH_PROBE_COUNT_RE.sub("累计探针 <N> 次", s)
+    s = _ZH_LIMIT_RE.sub("上限 <N>", s)
+    s = _REGION_SUFFIX_RE.sub("<REGION>", s)
     s = _WHITESPACE_RE.sub(" ", s).strip().lower()
     return s
+
+
+def _canonical_fingerprint_message(error_code: str, page_state: str, message: str) -> str:
+    """为稳定根因错误码生成抗 OCR 噪点/节点后缀/动态参数分裂的规范消息键，保留真实子错误码区分度。"""
+    code_upper = str(error_code or "").strip().upper()
+    page_upper = str(page_state or "").strip().upper()
+    raw_msg = str(message or "")
+    if code_upper in _STABLE_ROOT_CAUSE_ERROR_CODES and (
+        page_upper or code_upper in {"APP_UPDATE_REQUIRED", "APP_LAUNCH_LIMIT_EXCEEDED"}
+    ):
+        tags: list[str] = []
+        m_code = _CANONICAL_ERROR_SUBCODE_RE.search(raw_msg)
+        if m_code:
+            tags.append(f"code:{m_code.group(1)}")
+        if code_upper == "RECONNECT_WATCH_TIMEOUT":
+            m_reason = _RECONNECT_REASON_RE.search(raw_msg)
+            if m_reason:
+                tags.append(m_reason.group(1).lower())
+            elif "重登上线连续失败" in raw_msg:
+                tags.append("max_online_relogin_cycles_exceeded")
+        return ",".join(tags)
+    return normalize_message(raw_msg)
 
 
 def compute_fingerprint(
@@ -242,12 +311,14 @@ def compute_fingerprint(
     page_state: str = "",
     message: str = "",
 ) -> str:
-    """基于 script + error_code + page_state + normalized_message 计算 12 位确定性指纹。"""
+    """基于 script + error_code + page_state + canonical_message 计算 12 位确定性指纹。"""
+    code_upper = str(error_code or "").strip().upper()
+    page_upper = str(page_state or "").strip().upper()
     parts = (
         str(script or "").strip().lower(),
-        str(error_code or "").strip().upper(),
-        str(page_state or "").strip().upper(),
-        normalize_message(str(message or "")),
+        code_upper,
+        page_upper,
+        _canonical_fingerprint_message(code_upper, page_upper, str(message or "")),
     )
     raw = "|".join(parts).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:12]

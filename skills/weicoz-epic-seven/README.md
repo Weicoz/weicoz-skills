@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.17.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.17.1）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -180,6 +180,10 @@
     - **可选接入 `weicoz-local-ai-suite` 失败现场只读视觉诊断附注（v1.17.0）**：
       - **零依赖轻量适配器（`scripts/local_ai_diag.py`）**：纯 Python 标准库实现，仅从 `LOCAL_AI_SUITE_URL` / `LOCAL_AI_SUITE_TOKEN` / `LOCAL_AI_SUITE_TIMEOUT` 或本机已安装的 `weicoz-local-ai-suite` CLI（兼容 `~/.agents/skill-tiers/library/weicoz-local-ai-suite` 与 `~/.agents/skills/weicoz-local-ai-suite`）发起只读诊断，零硬编码私有 IP/端口/Token/路径；提供 `diagnose_unknown_screen(image_path, context_hint, enabled=False, timeout_s=8.0)` 提取 OmniParser 控件 Top-N、可选 Qwen3-VL-4B 目标坐标候选与 `d3-mini` 5 类故障归因（`network_disconnect` / `maintenance` / `ui_drift` / `popup_overlay` / `script_bug`），全部输出经 `fault_tracker.sanitize_text` 脱敏并限制 4KB 体积防膨胀；未配置、退出码 2/3、HTTP 503 内存护栏或超时时绝对优雅降级，永不抛未捕获异常、永不重跑热循环；
       - **故障单与恢复状态机 opt-in 接入（`fault_tracker.py` + `e7_recovery.py` + `e7_cli.py recover`）**：`fault_tracker.record_fault()` 新增可选 `local_ai_diag=None` 参数（100% 向后兼容既有 schema 与指纹去重，自动脱敏限容并在 `OPEN_FAULTS.md` 输出只读摘要）；`recover` 新增默认关闭的 `--local-ai-diag` 与 `--local-ai-timeout`（默认 `8.0s`），仅在失败写单路径（`UNKNOWN_SCREEN_TIMEOUT` / `MAX_STEPS_EXCEEDED` / 断线失败）且存在现场截图时写入附注，日常热路径与 `--dry-run` 严格 0 延迟 0 调用，严禁将小模型输出直接用于点击或消费决策。
+    - **恢复状态机 15 态加固与故障单稳定根因指纹去重（v1.17.1）**：
+      - **桌面脱离检测与受控拉起（`APP_NOT_IN_FOREGROUND`）**：在 `e7_recovery.py` 最高优先级支持只读 ADB `dumpsys` 前台包名探针（`parse_foreground_package()` + 可注入 `foreground_pkg_fn`，探针异常/离线安全降级不阻断游戏内恢复）与纯 OCR 安卓/MuMu 桌面特征兜底，彻底消除桌面「Play商店」误判 `LOGIN_POPUP` 连按 BACK；命中后受控拉起目标包名并在 `--max-app-launches`（默认 `2`）超限时 Fail-Closed 返回 `APP_LAUNCH_LIMIT_EXCEEDED`。
+      - **客户端强制更新零副作用熔断（`APP_UPDATE_REQUIRED`）与 BACK 无进展早停（`POPUP_DISMISS_STALLED`）**：覆盖简/繁/英客户端强更弹窗高置信短语且严防误伤普通公告/促销/大厅，命中时即使启用 `--wait-reconnect` 也立即 Fail-Closed（0 点击/0 BACK/0 冷重启/0 联网探针）；`LOGIN_POPUP` 连续无进展 BACK 达到 `--max-popup-back-stagnation`（默认 `4`，忽略状态栏时钟跳变）即早停写单，避免白耗步数。
+      - **同根因指纹防分裂（`fault_tracker.py` + `e7_recovery.py`）**：`e7_recovery.py` 不再将原始噪声 OCR 拼入 `VERSION_SERVER_ERROR` 错误消息；`fault_tracker.py` 增强 `normalize_message()`（折叠嵌入 OCR 括号串、应用版本/节点后缀 `HK`/`SG`、动态目标与步数指标）并为稳定根因错误码按规范键生成一致指纹（保留 `code:301/302` 等子错码区分度），同时 100% 向后兼容读取与 `resolve` 历史旧 `fault_id` / `fingerprint` 故障单。
 
 ---
 

@@ -2122,6 +2122,294 @@ class TestE7Recovery(unittest.TestCase):
         self.assertNotIn("`bad`", diag_md_lines[0])
         self.assertNotIn("`inj`", diag_md_lines[0])
 
+    # =========================================================================
+    # 2026-12-11 真实故障单回归：FLT-f1e5291e7272 / FLT-1b3b553d8789 / BACK 早停 / 指纹去重 / GBK
+    # =========================================================================
+
+    def test_flt_f1e5291e7272_launcher_ocr_and_foreground_probe_recovery_and_limit(self) -> None:
+        """回归 FLT-f1e5291e7272：安卓/MuMu 桌面（含 Play商店）绝不误判 LOGIN_POPUP 死按 BACK；支持前台包名探针与拉起上限 Fail-Closed。"""
+        real_launcher_boxes = [
+            _box(t, 120 + (i % 4) * 260, 120 + (i // 4) * 140)
+            for i, t in enumerate(
+                [
+                    "21:46",
+                    "10",
+                    "热血江湖：归来丨再赴少年，再赴江湖",
+                    "每日新发现",
+                    "游戏中心",
+                    "Play商店",
+                    "通讯录",
+                    "神火大陆",
+                    "灵妖动",
+                    "新三国：荣耀再起",
+                    "公测开启下载抽大额京东卡！",
+                    "饼干人联盟",
+                    "大航海时代",
+                    "Play 游戏",
+                    "第七史诗",
+                ]
+            )
+        ]
+
+        # 1) 纯 OCR 兜底（无前台探针）必须识别为 APP_NOT_IN_FOREGROUND，绝不误判为 LOGIN_POPUP
+        cls_ocr = rec.classify_recovery_screen(real_launcher_boxes)
+        self.assertEqual(cls_ocr["state"], "APP_NOT_IN_FOREGROUND")
+        self.assertEqual(cls_ocr["action_hint"], "launch_app")
+
+        # 2) 状态机完整回放：纯 OCR 桌面 -> 受控拉起游戏 -> 黑屏加载 -> 标题页 -> 大厅（0 次 BACK、0 次误点）
+        lobby_boxes = [_box("圣域", 380, 120), _box("战斗", 1210, 324)]
+        drv_recover = FakeRecoveryDriver(
+            [
+                real_launcher_boxes,
+                [],
+                [_box("轻触屏幕开始")],
+                lobby_boxes,
+            ]
+        )
+        res_ok = self._make_runner(drv_recover, max_app_launches=2).recover(target="lobby")
+        self.assertTrue(res_ok["ok"], f"expected recovery from launcher OCR, got {res_ok}")
+        self.assertEqual(res_ok["final_state"], "LOBBY")
+        self.assertEqual(res_ok["app_launches_used"], 1)
+        self.assertEqual(drv_recover.launches, [rec.DEFAULT_ANDROID_PACKAGE])
+        self.assertEqual(drv_recover.backs, [])
+        self.assertEqual(drv_recover.force_stops, [])
+
+        # 3) 前台包名探针解析与异常安全降级
+        self.assertEqual(
+            rec.parse_foreground_package(
+                "  mCurrentFocus=Window{def u0 com.mumu.launcher/.Launcher}\n"
+                "  mFocusedApp=ActivityRecord{abc u0 com.mumu.launcher/.Launcher t1}\n"
+            ),
+            "com.mumu.launcher",
+        )
+        # 瞬态 systemui 覆盖时回退 mFocusedApp，避免误判游戏退出
+        self.assertEqual(
+            rec.parse_foreground_package(
+                "  mCurrentFocus=Window{111 u0 com.android.systemui/com.android.systemui.VolumeDialog}\n"
+                "  mFocusedApp=ActivityRecord{222 u0 com.stove.epic7.google/kr.supercreative.epic7.AppActivity t9}\n"
+            ),
+            "com.stove.epic7.google",
+        )
+        self.assertIsNone(rec.parse_foreground_package("mCurrentFocus=null\nerror: device offline"))
+
+        stub_fast = _StubFastDriver()
+        stub_fast.exec = lambda _cmd: (_ for _ in ()).throw(RuntimeError("adb offline"))  # type: ignore[method-assign]
+        live = rec.LiveRecoveryDriver(fast_driver=stub_fast, sleep_fn=lambda _s: None)  # type: ignore[arg-type]
+        self.assertIsNone(live.get_foreground_package())
+
+        # 前台探针抛异常时必须安全降级，绝不阻断正常游戏内恢复
+        drv_degraded = FakeRecoveryDriver([[_box("网络连接异常"), _box("点击重试", 640, 480)], lobby_boxes])
+        res_degraded = self._make_runner(
+            drv_degraded,
+            foreground_pkg_fn=lambda: (_ for _ in ()).throw(RuntimeError("probe timeout")),
+        ).recover(target="lobby")
+        self.assertTrue(res_degraded["ok"])
+        self.assertEqual(res_degraded["final_state"], "LOBBY")
+
+        # 4) 前台包名确认非目标游戏（即使 OCR 为空或竖屏 RESOLUTION_MISMATCH）-> 受控拉起后恢复
+        fg_seq = iter(["com.android.launcher3", rec.DEFAULT_ANDROID_PACKAGE])
+
+        class _PortraitOnLauncherDriver(FakeRecoveryDriver):
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                if isinstance(img, dict) and img.get("idx") == 0:
+                    raise rec.RecoverySafetyError("RESOLUTION_MISMATCH", "720x1280 portrait on launcher")
+                return super().ocr_boxes(img, crop)
+
+        drv_fg = _PortraitOnLauncherDriver([[], lobby_boxes])
+        res_fg = self._make_runner(
+            drv_fg,
+            foreground_pkg_fn=lambda: next(fg_seq, rec.DEFAULT_ANDROID_PACKAGE),
+        ).recover(target="lobby")
+        self.assertTrue(res_fg["ok"])
+        self.assertEqual(res_fg["app_launches_used"], 1)
+        self.assertEqual(drv_fg.launches, [rec.DEFAULT_ANDROID_PACKAGE])
+
+        # 5) 闪退死循环：连续命中 APP_NOT_IN_FOREGROUND 达到 max_app_launches 上限立即 Fail-Closed 并写单
+        drv_loop = FakeRecoveryDriver([real_launcher_boxes] * 10)
+        res_limit = self._make_runner(
+            drv_loop,
+            max_app_launches=2,
+            max_steps=20,
+            foreground_pkg_fn=lambda: "com.mumu.launcher",
+        ).recover(target="expedition_map")
+        self.assertFalse(res_limit["ok"])
+        self.assertEqual(res_limit["error_code"], "APP_LAUNCH_LIMIT_EXCEEDED")
+        self.assertEqual(res_limit["final_state"], "APP_NOT_IN_FOREGROUND")
+        self.assertEqual(res_limit["app_launches_used"], 2)
+        self.assertEqual(len(drv_loop.launches), 2)
+        self.assertEqual(drv_loop.backs, [])
+        self.assertEqual(drv_loop.taps, [])
+        self.assertIsNotNone(res_limit["fault_record"])
+        self.assertEqual(res_limit["fault_record"]["error_code"], "APP_LAUNCH_LIMIT_EXCEEDED")
+
+    def test_flt_1b3b553d8789_app_update_required_fail_closed_under_wait_reconnect_and_no_false_positives(self) -> None:
+        """回归 FLT-1b3b553d8789：客户端强制更新弹窗在 --wait-reconnect 下立即 Fail-Closed（0 探针/0 冷重启/0 点击/0 BACK）且零误伤。"""
+        real_update_boxes = [
+            _box("应用程序更新通知", 640, 260),
+            _box("有新的应用程序更新,", 640, 340),
+            _box("点击跳转至商店。", 640, 390),
+            _box("点击重试", 642, 539),
+            _box("App:1.0.1030 R:0 T:0 M:0'S:0 HK", 180, 690),
+        ]
+
+        # 1) 简中 / 繁中 / 英文客户端强更弹窗全覆盖
+        for sample in (
+            real_update_boxes,
+            [_box("應用程式更新通知"), _box("有新的應用程式更新"), _box("點擊跳轉至商店"), _box("點擊重試")],
+            [_box("App Update Notice"), _box("A new version of the app is available."), _box("Go to Store")],
+            [_box("Update Required"), _box("Go to Store")],
+        ):
+            with self.subTest(sample=[b["text"] for b in sample]):
+                cls = rec.classify_recovery_screen(sample)
+                self.assertEqual(cls["state"], "APP_UPDATE_REQUIRED")
+                self.assertEqual(cls["error_code"], "APP_UPDATE_REQUIRED")
+                self.assertEqual(cls["action_hint"], "fail_closed_app_update_required")
+
+        # 2) 开启 --wait-reconnect 回放真实 FLT-1b3b553d8789：第 1 步立即 Fail-Closed，0 探针/0 冷重启/0 点击/0 BACK
+        probe_calls: list[int] = []
+        drv = FakeRecoveryDriver([real_update_boxes] * 5)
+        runner = self._make_runner(
+            drv,
+            wait_reconnect=True,
+            max_tap_retries=2,
+            max_cold_restarts=1,
+            reconnect_interval_s=180.0,
+            max_reconnect_probes=20,
+            max_reconnect_wait_s=3600.0,
+            probe_fn=lambda: probe_calls.append(1) or {"online": True, "status_code": 200, "error": ""},
+        )
+        res = runner.recover(target="expedition_map")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "APP_UPDATE_REQUIRED")
+        self.assertEqual(res["final_state"], "APP_UPDATE_REQUIRED")
+        self.assertEqual(res["steps_taken"], 1)
+        self.assertEqual(res["actions_executed"], 0)
+        self.assertEqual(res["cold_restarts_used"], 0)
+        self.assertEqual(res["reconnect_probes_total"], 0)
+        self.assertEqual(probe_calls, [])
+        self.assertEqual(drv.taps, [])
+        self.assertEqual(drv.backs, [])
+        self.assertEqual(drv.force_stops, [])
+        self.assertEqual(drv.launches, [])
+        self.assertIsNotNone(res["fault_record"])
+        self.assertEqual(res["fault_record"]["error_code"], "APP_UPDATE_REQUIRED")
+        self.assertEqual(res["fault_record"]["severity"], "P0")
+
+        # 3) 负例防误伤：普通网络重试、普通更新公告、促销前往商店、大厅常驻商店与版本服失败均不被误判
+        non_update_cases = [
+            ([_box("网络连接异常"), _box("点击重试", 640, 480)], "NETWORK_RETRY_POPUP"),
+            ([_box("更新公告"), _box("今日不再显示", 220, 650), _box("关闭", 1150, 80)], "LOGIN_POPUP"),
+            ([_box("限时礼包"), _box("前往商店", 640, 500), _box("￥68", 640, 420)], "LOGIN_POPUP"),
+            ([_box("Special Pack"), _box("Update Sale"), _box("$4.99"), _box("Go to Store")], "LOGIN_POPUP"),
+            (
+                [_box("秘密商店", 55, 220), _box("圣域", 380, 120), _box("商店", 110, 220), _box("公告", 220, 50), _box("战斗", 1210, 324)],
+                "LOBBY",
+            ),
+            ([_box("无法连接至版本服务器"), _box("第七史诗"), _box("点击重试")], "VERSION_SERVER_ERROR"),
+        ]
+        for boxes, expected in non_update_cases:
+            with self.subTest(expected=expected, texts=[b["text"] for b in boxes]):
+                cls = rec.classify_recovery_screen(boxes)
+                self.assertEqual(cls["state"], expected)
+
+    def test_login_popup_back_stagnation_early_stop_and_multi_popup_still_passes(self) -> None:
+        """连续无进展 LOGIN_POPUP + BACK 早停护栏（忽略时钟跳变，避免白耗 35 步），同时不误拦正常多连弹窗。"""
+        # 1) 卡死弹窗（无关闭按钮，仅状态栏时间从 21:46 跳到 21:51）在 max_steps=35 下必须在第 5 步早停
+        stuck_frames = [
+            [_box(f"21:{46 + i}", 60, 20), _box("未知促销页", 640, 260), _box("限时礼包", 640, 420)]
+            for i in range(10)
+        ]
+        drv_stuck = FakeRecoveryDriver(stuck_frames)
+        res_stuck = self._make_runner(
+            drv_stuck,
+            max_steps=35,
+            max_popup_back_stagnation=4,
+        ).recover(target="lobby")
+        self.assertFalse(res_stuck["ok"])
+        self.assertEqual(res_stuck["error_code"], "POPUP_DISMISS_STALLED")
+        self.assertEqual(res_stuck["final_state"], "LOGIN_POPUP")
+        self.assertEqual(res_stuck["steps_taken"], 5)
+        self.assertEqual(len(drv_stuck.backs), 4)
+        self.assertIsNotNone(res_stuck["fault_record"])
+        self.assertEqual(res_stuck["fault_record"]["error_code"], "POPUP_DISMISS_STALLED")
+
+        # 2) 连续 5 张不同内容的登录弹窗（均无关闭按钮）-> 每次文本签名变化，必须全部安全按 BACK 消掉并到达大厅
+        diff_popups = [
+            [_box(f"限时礼包 #{i}", 640, 360), _box(f"活动说明 {i}", 640, 460)]
+            for i in range(1, 6)
+        ]
+        lobby = [_box("圣域", 380, 120), _box("战斗", 1210, 324)]
+        drv_multi = FakeRecoveryDriver(diff_popups + [lobby])
+        res_multi = self._make_runner(drv_multi, max_steps=12, max_popup_back_stagnation=4).recover(target="lobby")
+        self.assertTrue(res_multi["ok"], f"multi distinct popups should succeed, got {res_multi}")
+        self.assertEqual(res_multi["final_state"], "LOBBY")
+        self.assertEqual(len(drv_multi.backs), 5)
+
+    def test_version_server_error_variants_dedup_into_single_fault_ticket(self) -> None:
+        """同根因 VERSION_SERVER_ERROR 在不同 OCR 噪点、HK/SG 节点后缀与 target 下必须归并到同一故障单并累加 count。"""
+        variant_runs = [
+            ("guild_war", [_box("无法连接至版本服务器"), _box("第士7史诗"), _box("App:1.0.1030 R:0 T:0 M:0 S:0 SG")]),
+            ("lobby", [_box("无法连接至版本服务器"), _box("点击重试"), _box("App:1.0.1030 R:0 T:0 M:0 S:0 SG")]),
+            ("lobby", [_box("无法连接至版本服务器"), _box("第士7史诗"), _box("App:1.0.1030 R:0 T:0 M:0 S:0 HK")]),
+        ]
+        fps: list[str] = []
+        counts: list[int] = []
+        for target_name, err_frame in variant_runs:
+            drv = FakeRecoveryDriver([err_frame, err_frame])
+            res = self._make_runner(drv, max_cold_restarts=1).recover(target=target_name)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error_code"], "NETWORK_UNREACHABLE_AFTER_RESTART")
+            self.assertIsNotNone(res["fault_record"])
+            fps.append(res["fault_record"]["fingerprint"])
+            counts.append(res["fault_record"]["count"])
+
+        self.assertEqual(len(set(fps)), 1, f"fingerprints split across variants: {fps}")
+        self.assertEqual(counts, [1, 2, 3])
+        self.assertEqual(len(ft.list_faults(status="OPEN", fault_dir=self.fault_dir)), 1)
+
+    def test_recover_cli_subprocess_gbk_console_no_encoding_error(self) -> None:
+        """Windows GBK 控制台（PYTHONUTF8=0 PYTHONIOENCODING=gbk）执行 recover dry-run 的 JSON 与文本输出均零编码报错。"""
+        import subprocess
+
+        script_path = os.path.join(_SCRIPT_DIR, "e7_recovery.py")
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "0"
+        env["PYTHONIOENCODING"] = "gbk"
+
+        proc_json = subprocess.run(
+            [sys.executable, script_path, "recover", "--target", "lobby", "--dry-run", "--json-out"],
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc_json.returncode, 0, f"stderr={proc_json.stderr!r}")
+        payload = json.loads(proc_json.stdout.decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mode"], "dry_run")
+        self.assertTrue(payload["safety_policy"]["launcher_detection_enabled"])
+        self.assertTrue(payload["safety_policy"]["fail_closed_on_app_update_required"])
+
+        proc_txt = subprocess.run(
+            [sys.executable, script_path, "recover", "--target", "expedition_map", "--dry-run"],
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc_txt.returncode, 0, f"stderr={proc_txt.stderr!r}")
+        self.assertIn("[recover] mode=dry_run", proc_txt.stdout.decode("utf-8"))
+
+        # 同时验证严格 GBK 流（不可 reconfigure 时）输出含生僻字/特殊符号的恢复结果零 UnicodeEncodeError
+        raw_buf = io.BytesIO()
+        gbk_stream = io.TextIOWrapper(raw_buf, encoding="gbk", errors="strict")
+        parser = rec.build_parser()
+        args = parser.parse_args(["recover", "--target", "lobby", "--dry-run", "--json-out"])
+        with redirect_stdout(gbk_stream):
+            rc = rec.run_cli(args)
+        gbk_stream.flush()
+        self.assertEqual(rc, 0)
+        strict_payload = json.loads(raw_buf.getvalue().decode("gbk"))
+        self.assertTrue(strict_payload["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

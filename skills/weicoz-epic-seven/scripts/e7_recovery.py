@@ -3,7 +3,8 @@
 
 全面复用 e7_fast_driver.py（通过可注入 RecoveryDriverProtocol 支持 100% 离线单测，
 本模块内零 mock）与 fault_tracker.py，提供：
-1. 13 态画面分类器 classify_recovery_screen(boxes, frame_info=None)：精准识别
+1. 15 态画面分类器 classify_recovery_screen(boxes, frame_info=None)：精准识别
+   前台脱离/安卓桌面（APP_NOT_IN_FOREGROUND）、客户端强制更新（APP_UPDATE_REQUIRED）、
    版本服失败、code:301/302、网络重试弹窗、标题页、登录公告/签到/消费弹窗、
    大厅、战斗菜单、赛季大厅、远征地图/招募/结算、骑士团大厅/团战与未知过渡页。
 2. 纯标准库轻量 HTTPS/TLS 连通性探针 probe_connectivity() 与有界 3 分钟连线守候
@@ -59,10 +60,15 @@ DEFAULT_MAX_RECONNECT_PROBES: int = 20
 DEFAULT_PROBE_TIMEOUT_S: float = 8.0
 DEFAULT_LOCAL_AI_TIMEOUT_S: float = laid.DEFAULT_DIAG_TIMEOUT_S
 DEFAULT_MAX_ONLINE_RELOGIN_CYCLES: int = 2
+DEFAULT_MAX_APP_LAUNCHES: int = 2
+DEFAULT_MAX_POPUP_BACK_STAGNATION: int = 4
 _ALLOWED_URL_SCHEMES: tuple[str, ...] = ("http", "https")
 VALID_TARGETS: tuple[str, ...] = ("lobby", "battle", "season", "expedition_map", "guild_war")
 
 _ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+_DUMPSYS_PKG_ACT_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/[^\s}]+")
+_DUMPSYS_BRACE_PKG_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\}")
+_CLOCK_TOKEN_RE = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\b")
 _NETWORK_CODE_RE = re.compile(r"(?i)code\s*[:：]\s*(\d+)")
 # 货币价签正则：
 # - 仅对无 US/NT/HK 前缀的裸 [¥￥$€] + 纯整数排除裸体力分数（如 "$50/360"、"$1250/360"、"$50 / 360"、"￥50/360"、"€50/360"）；
@@ -142,6 +148,91 @@ SAFE_NON_COMMERCE_ACK_KEYWORDS: tuple[str, ...] = (
     "确认",
     "确定",
     "知道了",
+)
+
+# 客户端强制更新弹窗高置信短语（简中 / 繁中 / 英文，优先级高于网络重试与普通登录弹窗）
+APP_UPDATE_STRONG_KEYWORDS: tuple[str, ...] = (
+    "应用程序更新通知",
+    "有新的应用程序更新",
+    "点击跳转至商店",
+    "请更新应用程序",
+    "请前往商店更新",
+    "前往商店更新",
+    "跳转至商店更新",
+    "需要更新应用程序",
+    "應用程式更新通知",
+    "有新的應用程式更新",
+    "點擊跳轉至商店",
+    "請更新應用程式",
+    "請前往商店更新",
+    "跳轉至商店更新",
+    "需要更新應用程式",
+    "app update notice",
+    "application update notice",
+    "a new version of the app",
+    "new version of the app",
+    "new app version is available",
+    "please update the app",
+    "please update your app",
+)
+
+# 需与更新/版本上下文共同出现、且不含消费促销词才触发的商店跳转线索（防误伤普通公告或促销弹窗）
+APP_UPDATE_STORE_CUES: tuple[str, ...] = (
+    "go to store",
+    "go to the store",
+    "move to store",
+    "跳转至商店",
+    "跳轉至商店",
+)
+APP_UPDATE_CONTEXT_CUES: tuple[str, ...] = (
+    "update",
+    "new version",
+    "latest version",
+    "更新",
+    "新版本",
+    "最新版本",
+    "应用程序",
+    "應用程式",
+    "客户端",
+    "客戶端",
+)
+
+# 安卓 / MuMu 桌面（Launcher）高置信系统图标与佐证词（匹配时移除空白并转小写）
+LAUNCHER_STRONG_KEYWORDS: tuple[str, ...] = (
+    "play商店",
+    "googleplay",
+    "playstore",
+    "play游戏",
+    "playgames",
+    "游戏中心",
+    "应用中心",
+    "应用商店",
+    "系统应用",
+    "每日新发现",
+    "通讯录",
+    "文件管理器",
+    "文件管理",
+    "多开器",
+)
+LAUNCHER_SUPPORT_KEYWORDS: tuple[str, ...] = (
+    "第七史诗",
+    "epicseven",
+    "chrome",
+    "google",
+    "浏览器",
+    "相册",
+    "图库",
+    "相机",
+    "计算器",
+    "时钟",
+    "日历",
+    "桌面",
+    "mumu",
+    "雷电",
+    "应用宝",
+    "taptap",
+    "qooapp",
+    "设置",
 )
 
 VERSION_SERVER_KEYWORDS: tuple[str, ...] = (
@@ -296,6 +387,41 @@ def resolve_android_package(package: str = "") -> str:
             {"package": pkg},
         )
     return pkg
+
+
+def _extract_pkg_from_dumpsys_line(line: str) -> str | None:
+    m_act = _DUMPSYS_PKG_ACT_RE.search(line)
+    if m_act:
+        cand = m_act.group(1).strip()
+        if _ANDROID_PACKAGE_RE.fullmatch(cand):
+            return cand
+    m_brace = _DUMPSYS_BRACE_PKG_RE.search(line)
+    if m_brace:
+        cand = m_brace.group(1).strip()
+        if _ANDROID_PACKAGE_RE.fullmatch(cand):
+            return cand
+    return None
+
+
+def parse_foreground_package(dumpsys_output: str) -> str | None:
+    """从只读 dumpsys window / dumpsys activity 输出解析当前前台应用包名；无法解析返回 None。"""
+    if not dumpsys_output:
+        return None
+    current_focus_pkg: str | None = None
+    focused_app_pkg: str | None = None
+    for raw_line in str(dumpsys_output).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if current_focus_pkg is None and re.search(r"\bmCurrentFocus\b", line):
+            current_focus_pkg = _extract_pkg_from_dumpsys_line(line)
+        if focused_app_pkg is None and re.search(r"\b(?:mFocusedApp|topResumedActivity|mResumedActivity)\b", line):
+            focused_app_pkg = _extract_pkg_from_dumpsys_line(line)
+    if current_focus_pkg and current_focus_pkg.lower() != "com.android.systemui":
+        return current_focus_pkg
+    if focused_app_pkg:
+        return focused_app_pkg
+    return current_focus_pkg
 
 
 def _parse_strict_int(value: Any, name: str, *, min_value: int | None = None) -> int:
@@ -816,6 +942,18 @@ class LiveRecoveryDriver:
         pkg = resolve_android_package(package)
         return self.fast.exec(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
 
+    def get_foreground_package(self) -> str | None:
+        """只读查询当前前台焦点应用包名；ADB 异常或离线时安全返回 None，绝不阻断游戏内恢复。"""
+        for cmd in ("dumpsys window", "dumpsys activity activities"):
+            try:
+                out = str(self.fast.exec(cmd) or "")
+            except Exception:
+                return None
+            pkg = parse_foreground_package(out)
+            if pkg:
+                return pkg
+        return None
+
     def save_snapshot(self, local_path: str, frame: Any = None) -> str:
         """尽最大努力将现场截屏写入 local_path（供故障单可选只读诊断使用），失败静默返回空串。"""
         saved = _persist_frame_png(frame, local_path)
@@ -1042,11 +1180,59 @@ def _build_snippet(boxes: list[dict[str, Any]], max_chars: int = 240) -> str:
     return joined
 
 
+def _screen_text_signature(boxes: list[dict[str, Any]]) -> str:
+    """构建画面文本归一化签名（剥离状态栏时钟分钟跳变与空白），用于检测连续无进展重复动作。"""
+    joined = " | ".join(b["text"] for b in boxes if b.get("text"))
+    if not joined:
+        return ""
+    sig = _CLOCK_TOKEN_RE.sub("<TIME>", joined)
+    return re.sub(r"\s+", " ", sig).strip().lower()
+
+
+def _detect_app_update_required(joined: str, joined_lower: str) -> list[str]:
+    """高置信检测客户端强制更新弹窗（覆盖简中/繁中/英文，避免误伤普通公告、促销礼包或商店页）。"""
+    compact_lower = re.sub(r"\s+", "", joined_lower)
+    hits: list[str] = []
+    for kw in APP_UPDATE_STRONG_KEYWORDS:
+        kw_low = kw.lower()
+        kw_compact = re.sub(r"\s+", "", kw_low)
+        if (kw_low in joined_lower or kw_compact in compact_lower) and kw not in hits:
+            hits.append(kw)
+    if hits:
+        return hits
+
+    store_hits = [
+        kw
+        for kw in APP_UPDATE_STORE_CUES
+        if kw.lower() in joined_lower or re.sub(r"\s+", "", kw.lower()) in compact_lower
+    ]
+    ctx_hits = [
+        kw
+        for kw in APP_UPDATE_CONTEXT_CUES
+        if kw.lower() in joined_lower or re.sub(r"\s+", "", kw.lower()) in compact_lower
+    ]
+    if store_hits and ctx_hits and not find_strong_commerce_keywords(joined):
+        return list(dict.fromkeys(ctx_hits + store_hits))
+    return []
+
+
+def _detect_launcher_ocr(joined_lower: str) -> list[str]:
+    """纯 OCR 兜底识别安卓/MuMu 桌面（需命中多个桌面特征，严防单一游戏内词误判）。"""
+    compact_lower = re.sub(r"\s+", "", joined_lower)
+    strong_hits = [kw for kw in LAUNCHER_STRONG_KEYWORDS if kw in compact_lower]
+    if not strong_hits:
+        return []
+    support_hits = [kw for kw in LAUNCHER_SUPPORT_KEYWORDS if kw in compact_lower]
+    if len(strong_hits) >= 2 or (len(strong_hits) >= 1 and len(support_hits) >= 1):
+        return list(dict.fromkeys(strong_hits + support_hits))
+    return []
+
+
 def classify_recovery_screen(
     boxes: Sequence[Any] | None,
     frame_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """根据当前帧 OCR 框（及可选帧元数据）精准分类 13 种游戏画面与可安全操作坐标。"""
+    """根据当前帧 OCR 框（及可选帧元数据/前台包名）精准分类 15 种画面与可安全操作坐标。"""
     norm = _normalize_boxes(boxes)
     snippet = _build_snippet(norm)
     joined = " ".join(b["text"] for b in norm)
@@ -1066,6 +1252,28 @@ def classify_recovery_screen(
         "ocr_snippet": snippet,
     }
 
+    # 0. APP_NOT_IN_FOREGROUND（最高优先级：ADB 前台包名探针确认非目标游戏包名）
+    raw_fg_pkg = finfo.get("foreground_package")
+    fg_pkg = str(raw_fg_pkg).strip() if isinstance(raw_fg_pkg, str) else ""
+    if fg_pkg and _ANDROID_PACKAGE_RE.fullmatch(fg_pkg):
+        raw_target_pkg = finfo.get("target_package")
+        target_pkg = str(raw_target_pkg).strip() if isinstance(raw_target_pkg, str) and str(raw_target_pkg).strip() else ""
+        if not target_pkg:
+            try:
+                target_pkg = resolve_android_package()
+            except RecoverySafetyError:
+                target_pkg = DEFAULT_ANDROID_PACKAGE
+        if fg_pkg.lower() != target_pkg.lower():
+            base.update(
+                {
+                    "state": "APP_NOT_IN_FOREGROUND",
+                    "confidence": 0.99,
+                    "matched_keywords": [f"foreground_package:{fg_pkg}"],
+                    "action_hint": "launch_app",
+                }
+            )
+            return base
+
     if not norm:
         if finfo.get("is_black") or (
             isinstance(finfo.get("mean_luma"), (int, float)) and float(finfo["mean_luma"]) < 8.0
@@ -1073,7 +1281,36 @@ def classify_recovery_screen(
             base["action_hint"] = "wait_black_screen"
         return base
 
-    # 1. VERSION_SERVER_ERROR（最高优先级：无法连接版本服 / 网络连接失败）
+    # 0.5. APP_UPDATE_REQUIRED（高于 VERSION_SERVER_ERROR / NETWORK_RETRY_POPUP / LOGIN_POPUP 与 OCR 桌面）
+    update_hits = _detect_app_update_required(joined, joined_lower)
+    if update_hits:
+        base.update(
+            {
+                "state": "APP_UPDATE_REQUIRED",
+                "confidence": 0.99,
+                "matched_keywords": update_hits,
+                "error_code": "APP_UPDATE_REQUIRED",
+                "forbidden_popup": True,
+                "strong_popup": True,
+                "action_hint": "fail_closed_app_update_required",
+            }
+        )
+        return base
+
+    # 0.6. APP_NOT_IN_FOREGROUND（纯 OCR 安卓/MuMu 桌面兜底，优先级严格高于 LOGIN_POPUP 与 forbidden_popup）
+    launcher_hits = _detect_launcher_ocr(joined_lower)
+    if launcher_hits:
+        base.update(
+            {
+                "state": "APP_NOT_IN_FOREGROUND",
+                "confidence": 0.97,
+                "matched_keywords": launcher_hits,
+                "action_hint": "launch_app",
+            }
+        )
+        return base
+
+    # 1. VERSION_SERVER_ERROR（无法连接版本服 / 网络连接失败）
     ver_hits = [kw for kw in VERSION_SERVER_KEYWORDS if kw in joined]
     net_code = _extract_network_code(joined)
     if ver_hits:
@@ -1330,6 +1567,7 @@ def format_recovery_markdown(result: dict[str, Any]) -> str:
         (
             f"- Stats: steps={result.get('steps_taken', 0)}, actions={result.get('actions_executed', 0)}, "
             f"tap_retries={result.get('tap_retries_used', 0)}, cold_restarts={result.get('cold_restarts_used', 0)}, "
+            f"app_launches={result.get('app_launches_used', 0)}, "
             f"reconnect_probes={result.get('reconnect_probes_total', 0)}, "
             f"reconnect_wait={float(result.get('reconnect_wait_elapsed_s', 0.0)):.1f}s, "
             f"elapsed={result.get('elapsed_s', 0.0):.3f}s"
@@ -1409,6 +1647,8 @@ class E7RecoveryRunner:
         dry_run: bool = True,
         max_tap_retries: int = 2,
         max_cold_restarts: int = 1,
+        max_app_launches: int = DEFAULT_MAX_APP_LAUNCHES,
+        max_popup_back_stagnation: int = DEFAULT_MAX_POPUP_BACK_STAGNATION,
         max_steps: int = 25,
         max_unknown_streak: int = 4,
         boot_unknown_streak: int = 20,
@@ -1427,6 +1667,7 @@ class E7RecoveryRunner:
         probe_url: str | None = None,
         proxy_url: str | None = None,
         probe_fn: Callable[[], dict[str, Any]] | None = None,
+        foreground_pkg_fn: Callable[[], str | None] | None = None,
         local_ai_diag: bool = False,
         local_ai_timeout_s: float = DEFAULT_LOCAL_AI_TIMEOUT_S,
         out_dir: str = "",
@@ -1438,6 +1679,10 @@ class E7RecoveryRunner:
     ) -> None:
         parsed_tap_retries = _parse_strict_int(max_tap_retries, "max_tap_retries", min_value=0)
         parsed_cold_restarts = _parse_strict_int(max_cold_restarts, "max_cold_restarts", min_value=0)
+        parsed_app_launches = _parse_strict_int(max_app_launches, "max_app_launches", min_value=0)
+        parsed_popup_stagnation = _parse_strict_int(
+            max_popup_back_stagnation, "max_popup_back_stagnation", min_value=1
+        )
         parsed_max_steps = _parse_strict_int(max_steps, "max_steps", min_value=1)
         parsed_unknown_streak = _parse_strict_int(max_unknown_streak, "max_unknown_streak", min_value=1)
         parsed_boot_unknown = _parse_strict_int(boot_unknown_streak, "boot_unknown_streak", min_value=1)
@@ -1471,6 +1716,7 @@ class E7RecoveryRunner:
         self.probe_url = str(probe_url).strip() if probe_url is not None and str(probe_url).strip() else None
         self.proxy_url = str(proxy_url).strip() if proxy_url is not None and str(proxy_url).strip() else None
         self.probe_fn = probe_fn
+        self.foreground_pkg_fn = foreground_pkg_fn
 
         # 若开启断线守候或显式传入 probe_url / proxy_url，提前做 scheme 校验（即使 dry-run 也快速拦截非法 URL）
         self.resolved_probe_url = (
@@ -1489,6 +1735,8 @@ class E7RecoveryRunner:
         self.dry_run = bool(dry_run)
         self.max_tap_retries = parsed_tap_retries
         self.max_cold_restarts = parsed_cold_restarts
+        self.max_app_launches = parsed_app_launches
+        self.max_popup_back_stagnation = parsed_popup_stagnation
         self.max_steps = parsed_max_steps
         self.max_unknown_streak = parsed_unknown_streak
         self.boot_unknown_streak = parsed_boot_unknown
@@ -1556,6 +1804,33 @@ class E7RecoveryRunner:
         if self.post_launch_wait_s > 0:
             self.sleep_fn(self.post_launch_wait_s)
         return {"force_stop_out": stop_out, "launch_out": launch_out}
+
+    def _perform_app_launch(self) -> str:
+        drv = self._require_live_driver()
+        launch_out = str(drv.launch_app(self.package) or "")
+        if self.post_launch_wait_s > 0:
+            self.sleep_fn(self.post_launch_wait_s)
+        return launch_out
+
+    def _probe_foreground_package(self, drv: RecoveryDriverProtocol) -> str | None:
+        """安全探测当前前台包名：探针异常、离线或未实现时静默返回 None，不阻断游戏内恢复。"""
+        probe_callable: Callable[[], str | None] | None = self.foreground_pkg_fn
+        if probe_callable is None:
+            cand = getattr(drv, "get_foreground_package", None)
+            if callable(cand):
+                probe_callable = cand
+        if probe_callable is None:
+            return None
+        try:
+            raw = probe_callable()
+        except Exception:
+            return None
+        if not isinstance(raw, str):
+            return None
+        pkg = raw.strip()
+        if not pkg or not _ANDROID_PACKAGE_RE.fullmatch(pkg):
+            return None
+        return pkg
 
     def _resolve_failure_screenshot(self, last_frame: Any = None, *, snapshot_path: str = "") -> str:
         """定位或落盘失败现场截图路径（仅在开启 local_ai_diag 时按需落盘，绝不抛出异常）。"""
@@ -1744,6 +2019,7 @@ class E7RecoveryRunner:
             "actions_executed": 0,
             "tap_retries_used": 0,
             "cold_restarts_used": 0,
+            "app_launches_used": 0,
             "reconnect_probes_total": 0,
             "reconnect_wait_elapsed_s": 0.0,
             "online_relogin_cycles_used": 0,
@@ -1757,10 +2033,14 @@ class E7RecoveryRunner:
                 "zero_network_probe_in_dry_run": True,
                 "max_tap_retries": self.max_tap_retries,
                 "max_cold_restarts": self.max_cold_restarts,
+                "max_app_launches": self.max_app_launches,
+                "max_popup_back_stagnation": self.max_popup_back_stagnation,
                 "max_steps": self.max_steps,
                 "forbidden_keywords_count": len(SKYSTONE_FORBIDDEN_KEYWORDS),
                 "skystone_and_shop_hard_locked": True,
                 "lobby_avatar_guard_enabled": True,
+                "launcher_detection_enabled": True,
+                "fail_closed_on_app_update_required": True,
                 "fail_closed_on_post_restart_network_error": True,
                 "wait_reconnect": self.wait_reconnect,
                 "reconnect_interval_s": self.reconnect_interval_s,
@@ -1776,11 +2056,11 @@ class E7RecoveryRunner:
                 "zero_local_ai_call_in_dry_run": True,
             },
             "plan": {
-                "step_1": "识别当前画面状态（13 态分类器）",
-                "step_2": f"普通断线弹窗点击重试（上限 {self.max_tap_retries} 次）",
+                "step_1": "识别当前画面状态（15 态分类器：含前台包名/桌面检测与客户端强更 Fail-Closed 拦截）",
+                "step_2": f"不在前台/桌面受控拉起 {self.package}（上限 {self.max_app_launches} 次）；普通断线弹窗点击重试（上限 {self.max_tap_retries} 次）",
                 "step_3": f"连续 2 次 code:301/302、重试耗尽或版本服报错时冷重启 {self.package}（上限 {self.max_cold_restarts} 次）",
                 "step_4": step_4_desc,
-                "step_5": f"安全关闭登录公告/签到弹窗（严禁误点商店/礼包/天空石），导航至目标 {target} ({TARGET_STATE_MAP[target]})",
+                "step_5": f"安全关闭登录公告/签到弹窗（严禁误点商店/礼包/天空石，连续 {self.max_popup_back_stagnation} 次无进展 BACK 早停），导航至目标 {target} ({TARGET_STATE_MAP[target]})",
             },
         }
         result["audit_markdown"] = format_recovery_markdown(result)
@@ -1887,6 +2167,7 @@ class E7RecoveryRunner:
         online_relogin_cycles = 0
         tap_retries_used = 0
         cold_restarts_used = 0
+        app_launches_used = 0
         cycle_cold_restarts_used = 0
         actions_executed = 0
         consecutive_code_errors = 0
@@ -1896,6 +2177,8 @@ class E7RecoveryRunner:
         title_tap_streak = 0
         unknown_streak = 0
         popup_streak = 0
+        popup_back_same_sig_streak = 0
+        last_popup_back_sig = ""
         last_state = "UNKNOWN"
         last_snippet = ""
         last_frame: Any = None
@@ -1931,6 +2214,7 @@ class E7RecoveryRunner:
                 "actions_executed": actions_executed,
                 "tap_retries_used": tap_retries_used,
                 "cold_restarts_used": cold_restarts_used,
+                "app_launches_used": app_launches_used,
                 "reconnect_probes_total": len(reconnect_probe_log),
                 "reconnect_wait_elapsed_s": round(reconnect_wait_elapsed_s, 4),
                 "online_relogin_cycles_used": online_relogin_cycles,
@@ -1943,7 +2227,11 @@ class E7RecoveryRunner:
                     "skystone_and_shop_hard_locked": True,
                     "max_tap_retries": self.max_tap_retries,
                     "max_cold_restarts": self.max_cold_restarts,
+                    "max_app_launches": self.max_app_launches,
+                    "max_popup_back_stagnation": self.max_popup_back_stagnation,
                     "max_steps": self.max_steps,
+                    "launcher_detection_enabled": True,
+                    "fail_closed_on_app_update_required": True,
                     "wait_reconnect": self.wait_reconnect,
                     "reconnect_interval_s": self.reconnect_interval_s,
                     "max_reconnect_wait_s": self.max_reconnect_wait_s,
@@ -1970,6 +2258,7 @@ class E7RecoveryRunner:
             nonlocal tap_retries_used, cold_restarts_used, cycle_cold_restarts_used
             nonlocal actions_executed, consecutive_code_errors, restarted_for_network
             nonlocal in_cold_boot_phase, pending_nav_transition, title_tap_streak, unknown_streak, popup_streak
+            nonlocal popup_back_same_sig_streak, last_popup_back_sig
             nonlocal cycle_steps
 
             if not (self.wait_reconnect and default_err_code == "NETWORK_UNREACHABLE_AFTER_RESTART"):
@@ -2151,6 +2440,8 @@ class E7RecoveryRunner:
             title_tap_streak = 0
             unknown_streak = 0
             popup_streak = 0
+            popup_back_same_sig_streak = 0
+            last_popup_back_sig = ""
 
             self._perform_cold_restart()
             cold_restarts_used += 1
@@ -2179,12 +2470,27 @@ class E7RecoveryRunner:
             step = total_steps
             frame = drv.snap()
             last_frame = frame
-            raw_boxes = drv.ocr_boxes(frame)
+            fg_pkg = self._probe_foreground_package(drv)
+            fg_mismatch = bool(fg_pkg and fg_pkg.lower() != self.package.lower())
+            try:
+                raw_boxes = drv.ocr_boxes(frame)
+            except RecoverySafetyError as exc:
+                if fg_mismatch and exc.code == "RESOLUTION_MISMATCH":
+                    raw_boxes = []
+                else:
+                    raise
             norm_boxes = _normalize_boxes(raw_boxes)
-            cls = classify_recovery_screen(norm_boxes)
+            frame_info: dict[str, Any] = {"target_package": self.package}
+            if fg_pkg is not None:
+                frame_info["foreground_package"] = fg_pkg
+            cls = classify_recovery_screen(norm_boxes, frame_info=frame_info)
             state = cls["state"]
             last_state = state
             last_snippet = cls["ocr_snippet"]
+
+            if state != "LOGIN_POPUP":
+                popup_back_same_sig_streak = 0
+                last_popup_back_sig = ""
 
             if self.wait_reconnect:
                 self._emit(
@@ -2211,6 +2517,101 @@ class E7RecoveryRunner:
                     steps_taken=step,
                 )
 
+            # ---- 0. 客户端强制更新弹窗：立即 Fail-Closed（严禁点击跳转/BACK/冷重启/连线等待）----
+            if state == "APP_UPDATE_REQUIRED":
+                err_code = "APP_UPDATE_REQUIRED"
+                msg = (
+                    f"检测到客户端强制更新弹窗（package={self.package}），"
+                    "请人工前往应用商店更新客户端后重试；已立即 Fail-Closed 终止（0 点击、0 重启、0 联网等待）。"
+                )
+                action_log.append(
+                    {
+                        "step": step,
+                        "state": state,
+                        "action": "fail_closed",
+                        "detail": f"{err_code} (matched={cls.get('matched_keywords', [])[:6]})",
+                    }
+                )
+                fault = self._record_failure_fault(
+                    error_code=err_code,
+                    message=msg,
+                    page_state=state,
+                    ocr_snippet=last_snippet,
+                    action_log=action_log,
+                    target=clean_target,
+                    severity="P0",
+                    reconnect_probe_log=reconnect_probe_log,
+                    reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                    last_frame=last_frame,
+                )
+                return _finalize(
+                    ok=False,
+                    status="FAILED",
+                    error_code=err_code,
+                    message=msg,
+                    steps_taken=step,
+                    fault_record=fault,
+                )
+
+            # ---- 0.5. 应用不在前台 / 安卓桌面：受控拉起目标游戏包名并设上限防闪退死循环 ----
+            if state == "APP_NOT_IN_FOREGROUND":
+                pending_nav_transition = False
+                title_tap_streak = 0
+                unknown_streak = 0
+                popup_streak = 0
+                consecutive_code_errors = 0
+                if app_launches_used >= self.max_app_launches:
+                    err_code = "APP_LAUNCH_LIMIT_EXCEEDED"
+                    msg = (
+                        f"应用不在前台且受控拉起达到上限（{app_launches_used}/{self.max_app_launches}，"
+                        f"package={self.package}），疑似闪退或包未就绪，已 Fail-Closed 终止。"
+                    )
+                    action_log.append(
+                        {
+                            "step": step,
+                            "state": state,
+                            "action": "fail_closed",
+                            "detail": f"{err_code} ({app_launches_used}/{self.max_app_launches})",
+                        }
+                    )
+                    fault = self._record_failure_fault(
+                        error_code=err_code,
+                        message=msg,
+                        page_state=state,
+                        ocr_snippet=last_snippet,
+                        action_log=action_log,
+                        target=clean_target,
+                        severity="P1",
+                        reconnect_probe_log=reconnect_probe_log,
+                        reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                        last_frame=last_frame,
+                    )
+                    return _finalize(
+                        ok=False,
+                        status="FAILED",
+                        error_code=err_code,
+                        message=msg,
+                        steps_taken=step,
+                        fault_record=fault,
+                    )
+
+                self._perform_app_launch()
+                app_launches_used += 1
+                actions_executed += 1
+                in_cold_boot_phase = True
+                action_log.append(
+                    {
+                        "step": step,
+                        "state": state,
+                        "action": "launch_app",
+                        "detail": (
+                            f"launch {self.package} ({app_launches_used}/{self.max_app_launches}, "
+                            f"matched={cls.get('matched_keywords', [])[:4]})"
+                        ),
+                    }
+                )
+                continue
+
             # ---- A. 严重网络/版本服错误 ----
             if state == "VERSION_SERVER_ERROR":
                 in_cold_boot_phase = False
@@ -2225,7 +2626,7 @@ class E7RecoveryRunner:
                         else "COLD_RESTART_BUDGET_EXHAUSTED"
                     )
                     msg = (
-                        f"冷重启后仍无法连接至版本服务器（{cls['ocr_snippet'] or state}），"
+                        "冷重启后仍无法连接至版本服务器，"
                         "确认为网络/代理节点或官方维护故障，已 Fail-Closed 终止。"
                     )
                     terminal = _fail_or_wait_reconnect(
@@ -2449,6 +2850,8 @@ class E7RecoveryRunner:
                 if close_xy is not None and popup_streak <= 3:
                     safe_ok, hits = check_tap_safety(norm_boxes, close_xy, label="popup_safe_close", current_state=state)
                     if safe_ok:
+                        popup_back_same_sig_streak = 0
+                        last_popup_back_sig = ""
                         self._safe_tap(norm_boxes, close_xy, label="popup_safe_close", current_state=state)
                         actions_executed += 1
                         action_log.append(
@@ -2468,6 +2871,50 @@ class E7RecoveryRunner:
                             "detail": f"blocked {list(close_xy)} hits={hits}, fallback keyevent_back",
                         }
                     )
+
+                cur_popup_sig = _screen_text_signature(norm_boxes)
+                if cur_popup_sig and cur_popup_sig == last_popup_back_sig:
+                    popup_back_same_sig_streak += 1
+                    if popup_back_same_sig_streak >= self.max_popup_back_stagnation:
+                        err_code = "POPUP_DISMISS_STALLED"
+                        msg = (
+                            f"连续 {popup_back_same_sig_streak} 次在 LOGIN_POPUP 执行 BACK 后画面无任何变化"
+                            f"（上限 {self.max_popup_back_stagnation}），已早停 Fail-Closed 终止。"
+                        )
+                        action_log.append(
+                            {
+                                "step": step,
+                                "state": state,
+                                "action": "fail_closed",
+                                "detail": (
+                                    f"{err_code} (unchanged_backs={popup_back_same_sig_streak}/"
+                                    f"{self.max_popup_back_stagnation})"
+                                ),
+                            }
+                        )
+                        fault = self._record_failure_fault(
+                            error_code=err_code,
+                            message=msg,
+                            page_state=state,
+                            ocr_snippet=last_snippet,
+                            action_log=action_log,
+                            target=clean_target,
+                            severity="P1",
+                            reconnect_probe_log=reconnect_probe_log,
+                            reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                            last_frame=last_frame,
+                        )
+                        return _finalize(
+                            ok=False,
+                            status="FAILED",
+                            error_code=err_code,
+                            message=msg,
+                            steps_taken=step,
+                            fault_record=fault,
+                        )
+                else:
+                    last_popup_back_sig = cur_popup_sig
+                    popup_back_same_sig_streak = 0
 
                 self._safe_back(label="popup_keyevent_back")
                 actions_executed += 1
@@ -2530,6 +2977,8 @@ class E7RecoveryRunner:
             title_tap_streak = 0
             unknown_streak = 0
             popup_streak = 0
+            popup_back_same_sig_streak = 0
+            last_popup_back_sig = ""
             consecutive_code_errors = 0
             restarted_for_network = False
             tap_retries_used = 0
@@ -2601,6 +3050,18 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
     p.add_argument("--execute", action="store_true", help="显式开启实机执行模式")
     p.add_argument("--max-tap-retries", type=int, default=2, help="普通网络重试弹窗最大点击次数（默认 2）")
     p.add_argument("--max-cold-restarts", type=int, default=1, help="最大冷重启次数硬上限（默认 1）")
+    p.add_argument(
+        "--max-app-launches",
+        type=int,
+        default=DEFAULT_MAX_APP_LAUNCHES,
+        help=f"应用不在前台/安卓桌面时受控拉起最大次数上限（默认 {DEFAULT_MAX_APP_LAUNCHES}）",
+    )
+    p.add_argument(
+        "--max-popup-back-stagnation",
+        type=int,
+        default=DEFAULT_MAX_POPUP_BACK_STAGNATION,
+        help=f"LOGIN_POPUP 连续无进展 BACK 早停阈值（默认 {DEFAULT_MAX_POPUP_BACK_STAGNATION}）",
+    )
     p.add_argument("--max-steps", type=int, default=25, help="最大状态机步数熔断上限（默认 25）")
     p.add_argument("--post-launch-wait", type=float, default=8.0, help="冷重启 launch_app 后的启动等待秒数（默认 8.0）")
     p.add_argument("--boot-unknown-streak", type=int, default=20, help="冷重启启动阶段宽容未知/黑屏步数上限（默认 20）")
@@ -2696,6 +3157,10 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
             dry_run=not is_execute,
             max_tap_retries=getattr(args, "max_tap_retries", 2),
             max_cold_restarts=getattr(args, "max_cold_restarts", 1),
+            max_app_launches=getattr(args, "max_app_launches", DEFAULT_MAX_APP_LAUNCHES),
+            max_popup_back_stagnation=getattr(
+                args, "max_popup_back_stagnation", DEFAULT_MAX_POPUP_BACK_STAGNATION
+            ),
             max_steps=getattr(args, "max_steps", 25),
             boot_unknown_streak=getattr(args, "boot_unknown_streak", 20),
             post_launch_wait_s=getattr(args, "post_launch_wait", 8.0),
