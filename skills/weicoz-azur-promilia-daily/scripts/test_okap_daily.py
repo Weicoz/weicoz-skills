@@ -1,5 +1,7 @@
+import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,14 @@ from okap_daily import (  # noqa: E402
     LOCAL_AI_EXIT_UNCONFIGURED,
     XINGCI_TAB_FALLBACK_POS,
     LocalAiSuiteClient,
+    _build_interactive_task_ps_script,
+    _build_stop_ok_ap_ps_script,
+    _launch_via_interactive_task,
+    _make_unique_task_name,
+    _query_ap_and_ok_ap_processes,
+    _query_running_processes,
+    _stop_ok_ap_processes,
+    _try_one_shot_local_ai_locate,
     build_big_month_card_recovery_snippet,
     build_parser,
     build_scan_xingci_snippet,
@@ -33,6 +43,7 @@ from okap_daily import (  # noqa: E402
     run_daily_with_recovery,
     run_locate,
     run_scan_xingci,
+    validate_locate_click_candidate,
 )
 
 
@@ -830,7 +841,7 @@ class TestOkapDaily(unittest.TestCase):
         self.assertEqual(payload["tab_click_source"], "ocr")
         self.assertEqual(payload["tab_click_pos"], [0.208, 0.949])
         # 验证第一次点击命中了 OCR 定位坐标而非回退坐标
-        self.assertEqual(task.clicks[0], (int(0.208 * 1920), int(0.949 * 1080)))
+        self.assertEqual(task.clicks[0], (int(round(0.208 * 1920)), int(round(0.949 * 1080))))
         self.assertEqual(len(payload["slots"]), 4)
         self.assertEqual(payload["slots"][0]["missing_count"], 1)
         self.assertEqual(payload["slots"][2]["grantable_count"], 1)
@@ -858,7 +869,7 @@ class TestOkapDaily(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["tab_click_source"], "fallback")
         self.assertEqual(payload["tab_click_pos"], [0.165, 0.955])
-        self.assertEqual(task.clicks[0], (int(0.165 * 1920), int(0.955 * 1080)))
+        self.assertEqual(task.clicks[0], (int(round(0.165 * 1920)), int(round(0.955 * 1080))))
         self.assertEqual(len(payload["slots"]), 2)
 
     def test_v120_scan_xingci_char_page_timeout_fails_closed_no_false_zeros(self):
@@ -878,8 +889,9 @@ class TestOkapDaily(unittest.TestCase):
         self.assertFalse(payload["xingci_tab_ready"])
         self.assertEqual(payload["slots"], [])
         self.assertGreaterEqual(payload["char_wait_sec"], 15.0)
-        # 超时后绝不能盲点星赐页签或 4 个槽位
-        self.assertEqual(task.clicks, [])
+        # 超时后绝不能盲点星赐页签或 4 个槽位（finally 仅允许点击右上角关闭按钮归位）
+        close_pos = (int(round(0.973 * 1920)), int(round(0.037 * 1080)))
+        self.assertTrue(all(pt == close_pos for pt in task.clicks))
 
         fake_cli = _FakeMcpClient(responses=[{"state": "succeeded", "result": json.dumps(payload, ensure_ascii=False)}])
         out, code = run_scan_xingci(fake_cli, slots_count=4)
@@ -1270,6 +1282,598 @@ class TestOkapDaily(unittest.TestCase):
         self.assertEqual(out_on["local_ai_diag"]["used_pixel"], [384, 1026])
         self.assertEqual(len(fake_on.submitted_snippets), 2)
         self.assertIn("XINGCI_TAB_OVERRIDE = (0.2, 0.95)", fake_on.submitted_snippets[1])
+
+    # ------------------------------------------------------------------
+    # 红队审查回归单测（P0-1 / P0-2 / P1-1..P1-6 / P2-1..P2-3）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _assert_valid_powershell_syntax(test_case: unittest.TestCase, ps_script: str) -> None:
+        if os.name != "nt":
+            return
+        check_cmd = (
+            "$errors = $null; "
+            "[void][System.Management.Automation.Language.Parser]::ParseInput("
+            "$env:WEICOZ_PS_UNDER_TEST, [ref]$null, [ref]$errors); "
+            "if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+        )
+        env = dict(os.environ)
+        env["WEICOZ_PS_UNDER_TEST"] = ps_script
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", check_cmd],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        test_case.assertEqual(proc.returncode, 0, f"PowerShell 语法校验失败：{proc.stderr}")
+
+    def test_p0_1_stop_ok_ap_ps_script_uses_target_pid_and_fails_loudly(self):
+        script = _build_stop_ok_ap_ps_script([1234, 5678])
+        self.assertIn("foreach ($targetPid in $targets)", script)
+        self.assertIn("Stop-Process -Id $targetPid", script)
+        # 严禁使用 PowerShell 只读自动常量 $pid
+        self.assertIsNone(re.search(r"\$pid\b", script, re.IGNORECASE))
+        self._assert_valid_powershell_syntax(self, script)
+
+        # subprocess 返回非零时必须抛出 RuntimeError，绝不静默伪报成功
+        with mock.patch("okap_daily._query_ap_and_ok_ap_processes", return_value=([], [4321])):
+            with mock.patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess(["powershell"], 1, stdout="", stderr="Access Denied"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    _stop_ok_ap_processes()
+
+        # launch_stack 捕获停止失败后，必须如实回报 restarted_ok_ap=False 与 error，绝不伪报成功
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_dir = Path(tmp) / "ok-ap"
+            working = ok_dir / "data" / "apps" / "ok-ap" / "working"
+            (working / "logs" / "mcp" / "connections").mkdir(parents=True)
+            (working / "configs").mkdir(parents=True)
+            (ok_dir / "ok-ap.cmd").write_text("@echo off\n", encoding="utf-8")
+            (working / "logs" / "ok-script.log").write_text(
+                "2026-12-10 INFO ok-script init\n2026-12-10 INFO update success, show copyright\n",
+                encoding="utf-8",
+            )
+            (working / "configs" / "main_window.json").write_text(
+                json.dumps({"last_version": "1.2.0"}),
+                encoding="utf-8",
+            )
+            clock = _FakeClock()
+            launched_tasks: list[str] = []
+
+            def _fail_stop():
+                raise RuntimeError("Stop-Process Access Denied")
+
+            out, code = launch_stack(
+                ok_ap_dir=ok_dir,
+                conn_dir=working / "logs" / "mcp" / "connections",
+                game_exe=None,
+                no_game=True,
+                wait_mcp=2,
+                poll_interval=2.0,
+                ap_ok_inspector=lambda: ([], [4321]),
+                task_launcher=lambda name, exe, args, cwd: launched_tasks.append(name),
+                ok_ap_stopper=_fail_stop,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+            )
+            self.assertEqual(code, 2)
+            rec = out["copyright_modal_recovery"]
+            self.assertTrue(rec["triggered"])
+            self.assertFalse(rec["restarted_ok_ap"])
+            self.assertEqual(rec["attempts"], 1)
+            self.assertIn("Access Denied", rec["error"])
+            self.assertEqual(launched_tasks, [])
+
+    def test_p0_2_interactive_task_ps_script_env_only_try_finally_and_unique_name(self):
+        script = _build_interactive_task_ps_script()
+        self.assertIn("$env:WEICOZ_TASK_NAME", script)
+        self.assertIn("$env:WEICOZ_TASK_EXE", script)
+        self.assertIn("$env:WEICOZ_TASK_ARGS", script)
+        self.assertIn("$env:WEICOZ_TASK_WORKDIR", script)
+        self.assertIn("try {", script)
+        self.assertIn("finally {", script)
+        self.assertIn("Unregister-ScheduledTask", script)
+        self._assert_valid_powershell_syntax(self, script)
+
+        n1 = _make_unique_task_name("Weicoz_Launch_OkAp_Tmp")
+        n2 = _make_unique_task_name("Weicoz_Launch_OkAp_Tmp")
+        self.assertNotEqual(n1, n2)
+        self.assertIn(f"_{os.getpid()}_", n1)
+
+        malicious_exe = "C:\\O'Connor\\app.exe'; Start-Process calc; '"
+        captured: dict = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch("subprocess.run", side_effect=_fake_run):
+            _launch_via_interactive_task("Weicoz_Inject'Test", malicious_exe, "/c 'echo hi'", "C:\\O'Connor")
+
+        # 脚本正文绝不包含任何用户输入，所有路径通过环境变量安全传递
+        ps_body = captured["cmd"][-1]
+        self.assertNotIn("Start-Process calc", ps_body)
+        self.assertNotIn("O'Connor", ps_body)
+        self.assertEqual(captured["kwargs"]["env"]["WEICOZ_TASK_EXE"], malicious_exe)
+        self.assertEqual(captured["kwargs"]["timeout"], 30)
+
+    def test_p1_1_process_queries_fail_closed_on_empty_zero_or_timeout(self):
+        # 1) 空 stdout -> RuntimeError（绝不返回 [] 放行）
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["powershell"], 0, stdout="   ", stderr="")):
+            with self.assertRaises(RuntimeError):
+                _query_running_processes()
+
+        # 2) 0 个进程 JSON "[]" -> RuntimeError
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["powershell"], 0, stdout="[]", stderr="")):
+            with self.assertRaises(RuntimeError):
+                _query_running_processes()
+
+        # 3) TimeoutExpired -> RuntimeError 且必须带 timeout=15
+        seen_timeouts: list = []
+
+        def _timeout_run(cmd, **kwargs):
+            seen_timeouts.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 15))
+
+        with mock.patch("subprocess.run", side_effect=_timeout_run):
+            with self.assertRaises(RuntimeError):
+                _query_running_processes()
+            with self.assertRaises(RuntimeError):
+                _query_ap_and_ok_ap_processes()
+        self.assertEqual(seen_timeouts, [15, 15])
+
+        # 4) ap_ok_inspector 抛错时 launch_stack 必须 Fail-Closed 返回 3
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_dir = Path(tmp) / "ok-ap"
+            ok_dir.mkdir()
+            out, code = launch_stack(
+                ok_ap_dir=ok_dir,
+                conn_dir=ok_dir / "conn",
+                game_exe=None,
+                no_game=False,
+                allow_emulator_coexist=False,
+                ap_ok_inspector=lambda: (_ for _ in ()).throw(RuntimeError("CIM timeout")),
+            )
+            self.assertEqual(code, 3)
+            self.assertEqual(out["error_code"], "EMULATOR_CHECK_FAILED")
+
+    def test_p1_2_copyright_modal_already_running_ignores_old_log_and_stale_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "ok-script.log"
+            mw_path = root / "main_window.json"
+
+            # 场景 A：旧日志有 copyright，但最新一次 ok-script init 之后没有 -> 绝不误杀
+            log_path.write_text(
+                "2026-12-08 INFO ok-script init\n"
+                "2026-12-08 INFO update success, show copyright\n"
+                "2026-12-10 INFO ok-script init\n"
+                "2026-12-10 INFO loading OpenVINO...\n",
+                encoding="utf-8",
+            )
+            mw_path.write_text(json.dumps({"last_version": "1.2.0"}), encoding="utf-8")
+            res_after_init = detect_copyright_modal_block(
+                log_path=log_path,
+                main_window_path=mw_path,
+                mcp_ready=False,
+                previous_version="1.2.0",
+                ok_ap_already_running=True,
+            )
+            self.assertFalse(res_after_init["blocked"])
+
+            # 场景 B：日志无新 init 标记，但 main_window.json mtime 为 2 小时前 -> 绝不误杀
+            log_path.write_text("2026-12-08 INFO update success, show copyright\n", encoding="utf-8")
+            stale_now = mw_path.stat().st_mtime + 7200.0
+            res_stale_mw = detect_copyright_modal_block(
+                log_path=log_path,
+                main_window_path=mw_path,
+                mcp_ready=False,
+                previous_version="1.2.0",
+                previous_main_window_mtime=mw_path.stat().st_mtime,
+                ok_ap_already_running=True,
+                now_wall_time=stale_now,
+            )
+            self.assertFalse(res_stale_mw["blocked"])
+
+            # 场景 C：最近一次 init 后出现 copyright 且 main_window.json 刚在 15s 前写入 -> 准确命中
+            log_path.write_text(
+                "2026-12-10 INFO ok-script init\n"
+                "2026-12-10 INFO update success, show copyright\n",
+                encoding="utf-8",
+            )
+            fresh_now = mw_path.stat().st_mtime + 15.0
+            res_fresh = detect_copyright_modal_block(
+                log_path=log_path,
+                main_window_path=mw_path,
+                mcp_ready=False,
+                previous_version="1.2.0",
+                previous_main_window_mtime=mw_path.stat().st_mtime,
+                ok_ap_already_running=True,
+                now_wall_time=fresh_now,
+            )
+            self.assertTrue(res_fresh["blocked"])
+
+    def test_p1_3_scan_xingci_try_finally_returns_to_main_and_unparseable_fails_closed(self):
+        # 1) 超时与异常退出均通过 finally 安全关闭角色页回主界面
+        class _ReturningDailyTask(_FakeDailyTask):
+            def __init__(self, *args, raise_on_ocr: bool = False, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._raise_on_ocr = raise_on_ocr
+
+            def send_key(self, key: str) -> None:
+                super().send_key(key)
+                if key == "esc":
+                    self._on_main = True
+
+            def ocr(self, frame: int) -> list[_FakeOcrBox]:
+                if self._raise_on_ocr:
+                    raise RuntimeError("OCR crash")
+                return super().ocr(frame)
+
+        clock1 = _FakeClock()
+        task_timeout = _ReturningDailyTask([[_FakeOcrBox(900, 500, "加载中")]], clock1, start_on_main=True)
+        payload_to = _exec_scan_xingci_snippet(
+            build_scan_xingci_snippet([0.140], char_page_timeout_sec=2.0, poll_interval_sec=1.0),
+            task_timeout,
+            clock1,
+        )
+        self.assertFalse(payload_to["ok"])
+        self.assertTrue(payload_to["on_main"])
+        self.assertIn("esc", task_timeout.keys)
+
+        clock2 = _FakeClock()
+        task_exc = _ReturningDailyTask([[]], clock2, start_on_main=True, raise_on_ocr=True)
+        payload_exc = _exec_scan_xingci_snippet(
+            build_scan_xingci_snippet([0.140]),
+            task_exc,
+            clock2,
+        )
+        self.assertFalse(payload_exc["ok"])
+        self.assertEqual(payload_exc["error_code"], "SCAN_XINGCI_EXCEPTION")
+        self.assertTrue(payload_exc["on_main"])
+        self.assertIn("esc", task_exc.keys)
+
+        # 2) 不可解析或未显式 ok=True 的结果一律 Fail-Closed
+        for bad_res in ("", "焚灼之域 plain text", "{}", '{"char_page_ready": true}', None):
+            fake = _FakeMcpClient(responses=[{"state": "succeeded", "result": bad_res}])
+            out, code = run_scan_xingci(fake, slots_count=4)
+            self.assertEqual(code, 1, f"bad_res={bad_res!r} 必须 Fail-Closed 返回 1")
+            self.assertFalse(out["ok"])
+            self.assertEqual(out["recommended_stages"], [])
+
+    def test_p1_4_local_ai_http_corrupt_json_non_dict_oserror_and_mcp_factory_error_degrade(self):
+        class _FakeHttpResp:
+            def __init__(self, body: str) -> None:
+                self._buf = io.BytesIO(body.encode("utf-8"))
+
+            def read(self) -> bytes:
+                return self._buf.read()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def __init__(self, body: str) -> None:
+                self._body = body
+
+            def open(self, req, timeout=30.0):
+                return _FakeHttpResp(self._body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "screen.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            ai_http = LocalAiSuiteClient(
+                cli_path=None,
+                base_url="http://127.0.0.1:8100",
+                auto_discover_cli=False,
+            )
+
+            # 1) HTTP 损坏 JSON -> 优雅降级退出码 3
+            with mock.patch("urllib.request.build_opener", return_value=_FakeOpener("{broken-json")):
+                res_bad = ai_http.locate(img, target="星赐")
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["status"], "degraded")
+            self.assertEqual(res_bad["upstream_exit_code"], LOCAL_AI_EXIT_FALLBACK)
+
+            # 2) HTTP 非 dict JSON（如数组或字符串）-> 优雅降级退出码 3
+            for non_dict_body in ("[1, 2, 3]", '"plain-string"'):
+                with mock.patch("urllib.request.build_opener", return_value=_FakeOpener(non_dict_body)):
+                    res_nd = ai_http.parse(img)
+                self.assertFalse(res_nd["ok"])
+                self.assertEqual(res_nd["status"], "degraded")
+                self.assertEqual(res_nd["upstream_exit_code"], LOCAL_AI_EXIT_FALLBACK)
+
+            # 3) HTTP 图片读取 OSError -> 优雅降级退出码 3
+            missing_img = Path(tmp) / "does_not_exist.png"
+            res_os = ai_http.locate(missing_img, target="星赐")
+            self.assertFalse(res_os["ok"])
+            self.assertEqual(res_os["upstream_exit_code"], LOCAL_AI_EXIT_FALLBACK)
+
+            # 4) run_locate 中 mcp_client_factory() 抛异常 -> 优雅降级退出码 3（不 Traceback）
+            out_loc, code_loc = run_locate(
+                target="星赐",
+                screenshot=None,
+                local_ai_client=ai_http,
+                game_running_checker=lambda: True,
+                mcp_client_factory=lambda: (_ for _ in ()).throw(RuntimeError("no mcp conn file")),
+            )
+            self.assertEqual(code_loc, LOCAL_AI_EXIT_FALLBACK)
+            self.assertEqual(out_loc["status"], "degraded")
+
+            # 5) _try_one_shot_local_ai_locate 捕获 frame_capturer 异常不击穿主流程
+            coords, rec = _try_one_shot_local_ai_locate(
+                object(),
+                local_ai_client=ai_http,
+                target="星赐",
+                roi_name="xingci_tab",
+                frame_capturer=lambda c: (_ for _ in ()).throw(OSError("capture failed")),
+            )
+            self.assertIsNone(coords)
+            self.assertEqual(rec["status"], "degraded")
+            self.assertEqual(rec["upstream_exit_code"], LOCAL_AI_EXIT_FALLBACK)
+
+    def test_p1_5_safe_roi_confidence_gate_and_missing_source_btn_readonly_diag(self):
+        # 1) ROI 与置信度门禁单测
+        ok_hit, _ = validate_locate_click_candidate(
+            {"normalized": [0.20, 0.95], "score": 0.90},
+            roi_name="xingci_tab",
+        )
+        self.assertTrue(ok_hit)
+
+        bad_roi, reason_roi = validate_locate_click_candidate(
+            {"normalized": [0.85, 0.20], "score": 0.99},
+            roi_name="xingci_tab",
+        )
+        self.assertFalse(bad_roi)
+        self.assertIn("ROI", reason_roi)
+
+        bad_conf, reason_conf = validate_locate_click_candidate(
+            {"normalized": [0.20, 0.95], "score": 0.40},
+            roi_name="xingci_tab",
+        )
+        self.assertFalse(bad_conf)
+        self.assertIn("置信度", reason_conf)
+
+        no_conf, _ = validate_locate_click_candidate(
+            {"normalized": [0.20, 0.95]},
+            roi_name="xingci_tab",
+        )
+        self.assertFalse(no_conf)
+
+        # 2) XINGCI_TAB_NOT_READY 时若 locate 返回越界坐标 -> 拒绝自动点击，绝不重试盲点
+        with tempfile.TemporaryDirectory() as tmp:
+            shot = Path(tmp) / "tab_fail.png"
+            shot.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+            def _bad_roi_runner(cmd, env, timeout):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"x": 1600, "y": 200, "confidence": 0.95}),
+                    stderr="",
+                )
+
+            ai_bad = LocalAiSuiteClient(
+                cli_path=Path(tmp) / "local_ai_suite.py",
+                base_url="http://127.0.0.1:8100",
+                runner=_bad_roi_runner,
+                auto_discover_cli=False,
+            )
+            fake_tab = _FakeMcpClient(responses=[{
+                "state": "succeeded",
+                "result": json.dumps({
+                    "ok": False,
+                    "error_code": "XINGCI_TAB_NOT_READY",
+                    "char_page_ready": True,
+                    "xingci_tab_ready": False,
+                    "slots": [],
+                }),
+            }])
+            out_rej, code_rej = run_scan_xingci(
+                fake_tab,
+                slots_count=4,
+                local_ai_diag=True,
+                local_ai_client=ai_bad,
+                frame_capturer=lambda c: shot,
+            )
+            self.assertEqual(code_rej, 1)
+            self.assertEqual(len(fake_tab.submitted_snippets), 1)
+            self.assertTrue(out_rej["local_ai_diag"]["auto_click_rejected"])
+            self.assertFalse(out_rej["local_ai_diag"]["auto_clicked"])
+
+            # 3) missing_source_btn=True 时仅做只读诊断附注，绝不对已关闭弹窗发起盲点重试
+            def _src_runner(cmd, env, timeout):
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({"x": 1350, "y": 760, "confidence": 0.92}),
+                    stderr="",
+                )
+
+            ai_src = LocalAiSuiteClient(
+                cli_path=Path(tmp) / "local_ai_suite.py",
+                base_url="http://127.0.0.1:8100",
+                runner=_src_runner,
+                auto_discover_cli=False,
+            )
+            fake_src = _FakeMcpClient(responses=[{
+                "state": "succeeded",
+                "result": json.dumps({
+                    "ok": True,
+                    "char_page_ready": True,
+                    "xingci_tab_ready": True,
+                    "on_main": True,
+                    "slots": [{
+                        "slot": 1,
+                        "missing_count": 1,
+                        "missing_details": [{"info": ["炎鬃燃魂"], "sources": [], "missing_source_btn": True}],
+                    }],
+                }, ensure_ascii=False),
+            }])
+            out_src, code_src = run_scan_xingci(
+                fake_src,
+                slots_count=1,
+                local_ai_diag=True,
+                local_ai_client=ai_src,
+                frame_capturer=lambda c: shot,
+            )
+            self.assertEqual(code_src, 0)
+            self.assertEqual(len(fake_src.submitted_snippets), 1)
+            self.assertTrue(out_src["local_ai_diag"]["read_only"])
+            self.assertFalse(out_src["local_ai_diag"]["auto_clicked"])
+            self.assertEqual(out_src["local_ai_diag"]["suggested_pixel"], [1350, 760])
+
+    def test_p1_6_internal_ai_client_secrets_private_hostname_and_ipv6_redacted(self):
+        priv_host = "ai-gw.corp.internal"
+        priv_url = f"http://{priv_host}:8100"
+        priv_tok = "tok-env-secret-654321"
+        ipv6_addr = "[fd00:1234::5]:8100"
+
+        def _leaky_subprocess(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd,
+                3,
+                stdout="",
+                stderr=f"connect failed {priv_host}:8100 via {ipv6_addr} Bearer {priv_tok}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shot = Path(tmp) / "fail.png"
+            shot.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            with mock.patch.dict(
+                os.environ,
+                {"LOCAL_AI_SUITE_URL": priv_url, "LOCAL_AI_SUITE_TOKEN": priv_tok},
+                clear=False,
+            ):
+                with mock.patch("subprocess.run", side_effect=_leaky_subprocess):
+                    # 不显式传入 local_ai_client，触发函数内部新建 LocalAiSuiteClient()
+                    fake_run = _FakeMcpClient(responses=[{
+                        "state": "failed",
+                        "error": f"TimeoutError hitting {priv_host} and {ipv6_addr} token={priv_tok}",
+                    }])
+                    res_run, code_run = run_daily_with_recovery(
+                        fake_run,
+                        homestead=True,
+                        commission=False,
+                        claim=False,
+                        watch=True,
+                        poll_interval=0.1,
+                        local_ai_diag=True,
+                        local_ai_client=None,
+                        diag_screenshot=shot,
+                    )
+                    self.assertEqual(code_run, 1)
+                    dumped_run = json.dumps(res_run, ensure_ascii=False)
+                    self.assertNotIn(priv_host, dumped_run)
+                    self.assertNotIn(priv_tok, dumped_run)
+                    self.assertNotIn("fd00:1234::5", dumped_run)
+
+                    fake_scan = _FakeMcpClient(responses=[{
+                        "state": "succeeded",
+                        "result": json.dumps({
+                            "ok": False,
+                            "error_code": "XINGCI_TAB_NOT_READY",
+                            "error": f"err {priv_host} {ipv6_addr} {priv_tok}",
+                            "char_page_ready": True,
+                            "xingci_tab_ready": False,
+                            "slots": [],
+                        }),
+                    }])
+                    res_scan, code_scan = run_scan_xingci(
+                        fake_scan,
+                        slots_count=1,
+                        local_ai_diag=True,
+                        local_ai_client=None,
+                        frame_capturer=lambda c: shot,
+                    )
+                    self.assertEqual(code_scan, 1)
+                    dumped_scan = json.dumps(res_scan, ensure_ascii=False)
+                    self.assertNotIn(priv_host, dumped_scan)
+                    self.assertNotIn(priv_tok, dumped_scan)
+                    self.assertNotIn("fd00:1234::5", dumped_scan)
+
+    def test_p2_1_scan_xingci_dynamic_resolution_and_p2_2_missing_cmd_increments_attempts(self):
+        # P2-1: 2560x1440 动态分辨率缩放
+        class _FakeFrame2K:
+            shape = (1440, 2560, 3)
+
+        class _Task2K(_FakeDailyTask):
+            def next_frame(self):
+                idx = self.frame_calls
+                self.frame_calls += 1
+                self._last_idx = idx
+                return _FakeFrame2K()
+
+            def ocr(self, frame):
+                idx = getattr(self, "_last_idx", 0)
+                if idx < len(self._frames):
+                    return self._frames[idx]
+                return self._frames[-1]
+
+        clock = _FakeClock()
+        frames_2k = [
+            [
+                _FakeOcrBox(160, 80, "DETAILS", 120, 40),
+                _FakeOcrBox(462, 1348, "星赐", 100, 40),  # center=(512, 1368) -> (0.200, 0.950)
+            ],
+            [
+                _FakeOcrBox(1700, 220, "临阶度", 100, 30),
+                _FakeOcrBox(1800, 560, "已赐予", 80, 30),
+            ],
+        ]
+        task_2k = _Task2K(frames_2k, clock, start_on_main=True)
+        payload_2k = _exec_scan_xingci_snippet(build_scan_xingci_snippet([0.140]), task_2k, clock)
+        self.assertTrue(payload_2k["ok"])
+        self.assertEqual(payload_2k["frame_size"], [2560, 1440])
+        # 点击星赐页签使用 2560x1440 缩放坐标 (512, 1368)，而非硬编码 1920x1080
+        self.assertEqual(task_2k.clicks[0], (512, 1368))
+
+        # P2-2: ok-ap.cmd 缺失时递增 attempts=1，避免每 2s 重复刷盘检测
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_dir = Path(tmp) / "ok-ap"
+            working = ok_dir / "data" / "apps" / "ok-ap" / "working"
+            (working / "logs" / "mcp" / "connections").mkdir(parents=True)
+            (working / "configs").mkdir(parents=True)
+            # 故意不创建 ok-ap.cmd
+            (working / "logs" / "ok-script.log").write_text(
+                "2026-12-10 INFO ok-script init\n2026-12-10 INFO update success, show copyright\n",
+                encoding="utf-8",
+            )
+            (working / "configs" / "main_window.json").write_text(
+                json.dumps({"last_version": "1.2.0"}),
+                encoding="utf-8",
+            )
+            clock_miss = _FakeClock()
+            detect_calls = {"n": 0}
+            orig_detect = detect_copyright_modal_block
+
+            def _counting_detect(**kwargs):
+                detect_calls["n"] += 1
+                return orig_detect(**kwargs)
+
+            with mock.patch("okap_daily.detect_copyright_modal_block", side_effect=_counting_detect):
+                out_miss, code_miss = launch_stack(
+                    ok_ap_dir=ok_dir,
+                    conn_dir=working / "logs" / "mcp" / "connections",
+                    game_exe=None,
+                    no_game=True,
+                    wait_mcp=10,
+                    poll_interval=2.0,
+                    ap_ok_inspector=lambda: ([], [7777]),
+                    sleep_fn=clock_miss.sleep,
+                    monotonic_fn=clock_miss.monotonic,
+                )
+            self.assertEqual(code_miss, 2)
+            self.assertEqual(out_miss["copyright_modal_recovery"]["attempts"], 1)
+            self.assertEqual(detect_calls["n"], 1)
 
 
 if __name__ == "__main__":
