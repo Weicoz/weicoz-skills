@@ -1704,6 +1704,230 @@ class TestE7Recovery(unittest.TestCase):
         self.assertEqual(data["safety_policy"]["max_reconnect_probes"], 10)
         self.assertTrue(data["safety_policy"]["proxy_configured"])
 
+    # ------------------------------------------------------------------
+    # v1.16.0 红队清零回归单测（P0 凭据全路径脱敏 / P1 407&408&URL校验&双界步数 / P2 纵深防御）
+    # ------------------------------------------------------------------
+
+    def test_redteam_p0_proxy_credential_sanitization_all_schemes_and_cli_error_paths(self) -> None:
+        """P0 回归：含 @ 密码、socks5://、无 scheme 代理凭据在 sanitize_text、异常与 CLI 错误输出中零泄漏。"""
+        raw_samples = [
+            ("http://alice:p@ss@word@proxy.example.test:8080/path", "p@ss@word"),
+            ("socks5://bob:s3cr@t99@proxy.example.test:1080", "s3cr@t99"),
+            ("charlie:topsecret42@proxy.example.test:8080", "topsecret42"),
+            ("dave:p@ssword88@proxy.example.test:8080", "p@ssword88"),
+        ]
+        for raw_val, secret in raw_samples:
+            with self.subTest(raw_val=raw_val):
+                s1 = ft.sanitize_text(f"proxy failed: {raw_val}")
+                s2 = rec._sanitize_probe_text(f"proxy failed: {raw_val}")
+                self.assertNotIn(secret, s1)
+                self.assertNotIn(secret, s2)
+                self.assertIn("[REDACTED]@", s1)
+                self.assertIn("[REDACTED]@", s2)
+
+        # CLI 非法 socks5:// 含 @ 密码与无 scheme 含密码均不得在 JSON / stderr / audit_log 中泄漏密码
+        parser = rec.build_parser()
+        for bad_proxy, secret in (
+            ("socks5://alice:p@ss@word@proxy.example.test:1080", "p@ss@word"),
+            ("bob:plainsecret99@proxy.example.test:8080", "plainsecret99"),
+        ):
+            with self.subTest(bad_proxy=bad_proxy):
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    audit_path = os.path.join(tmp_dir, "err_audit.json")
+                    args_json = parser.parse_args(
+                        [
+                            "recover",
+                            "--dry-run",
+                            "--wait-reconnect",
+                            "--proxy-url",
+                            bad_proxy,
+                            "--audit-log",
+                            audit_path,
+                            "--json-out",
+                        ]
+                    )
+                    buf_json = io.StringIO()
+                    with redirect_stdout(buf_json):
+                        rc_json = rec.run_cli(args_json)
+                    self.assertEqual(rc_json, 1)
+                    out_json = buf_json.getvalue()
+                    self.assertNotIn(secret, out_json)
+                    self.assertIn("[REDACTED]@", out_json)
+                    with open(audit_path, "r", encoding="utf-8") as fh:
+                        disk_txt = fh.read()
+                    self.assertNotIn(secret, disk_txt)
+
+                    args_txt = parser.parse_args(
+                        ["recover", "--dry-run", "--wait-reconnect", "--proxy-url", bad_proxy]
+                    )
+                    err_buf = io.StringIO()
+                    with mock.patch("sys.stderr", err_buf):
+                        rc_txt = rec.run_cli(args_txt)
+                    self.assertEqual(rc_txt, 1)
+                    self.assertNotIn(secret, err_buf.getvalue())
+
+    def test_redteam_p1_probe_407_408_offline_and_url_proxy_hardening(self) -> None:
+        """P1-2 回归：HTTP 407/408 判离线；CRLF/空白/超界端口拒收；HTTPS_PROXY=host:port 自动补 http://。"""
+        # 1) HTTP 407 / 408 均判 online=False（HEAD 与 405->GET 两条路均验证）
+        for code, reason in ((407, "Proxy Authentication Required"), (408, "Request Timeout")):
+            with self.subTest(http_code=code):
+                class _ErrCodeOpener:
+                    def __init__(self, st: int, rsn: str) -> None:
+                        self._st = st
+                        self._rsn = rsn
+
+                    def open(self, req: Any, timeout: float = 0.0) -> Any:
+                        _ = timeout
+                        raise urllib.error.HTTPError(req.full_url, self._st, self._rsn, {}, None)
+
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    res = rec.probe_connectivity(
+                        probe_url="https://example.test/",
+                        opener_factory=lambda _p, _ctx, c=code, r=reason: _ErrCodeOpener(c, r),
+                    )
+                self.assertFalse(res["online"])
+                self.assertEqual(res["status_code"], code)
+                self.assertIn(str(code), res["error"])
+
+        # 2) CRLF / 控制字符 / 内部空白 / 非法端口全拒收
+        bad_urls = [
+            "https://example.test/\r\nX-Injected: 1",
+            "https://example.test/\r\n",
+            "https://example.test/with space",
+            "https://example.test:0/",
+            "https://example.test:65536/",
+            "https://example.test:notaport/",
+        ]
+        for bad in bad_urls:
+            with self.subTest(bad_probe_url=bad):
+                with self.assertRaises(ValueError):
+                    rec.resolve_probe_url(bad)
+            with self.subTest(bad_proxy_url=bad):
+                with self.assertRaises(ValueError):
+                    rec.resolve_proxy_url(bad)
+
+        # 3) HTTPS_PROXY=host:port 与 user:pass@host:port 自动补 http://，非法冒号前缀拒收
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "proxy.example.test:8080"}, clear=True):
+            self.assertEqual(rec.resolve_proxy_url(None), "http://proxy.example.test:8080")
+
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "alice:p@ss@proxy.example.test:8080"}, clear=True):
+            self.assertEqual(rec.resolve_proxy_url(None), "http://alice:p@ss@proxy.example.test:8080")
+
+        for bad_env_proxy in (
+            "file:/etc/passwd",
+            "javascript:alert(1)",
+            "ftp:proxy.example.test:21",
+            "socks5:proxy.example.test:1080",
+            "socks4:proxy.example.test:1080",
+            "proxy.example.test:70000",
+            "proxy.example.test:0",
+        ):
+            with self.subTest(bad_env_proxy=bad_env_proxy):
+                with mock.patch.dict(os.environ, {"HTTPS_PROXY": bad_env_proxy}, clear=True):
+                    with self.assertRaises(ValueError):
+                        rec.resolve_proxy_url(None)
+
+    def test_redteam_p1_dual_step_budget_and_nav_mid_disconnect_wait_reconnect(self) -> None:
+        """P1-4 回归：两轮冷重启各 15 帧黑屏不撞 MAX_STEPS_EXCEEDED；导航途中再次断线仍交由 wait_reconnect 托管。"""
+        now = [0.0]
+
+        def _sleep(dt: float) -> None:
+            now[0] += float(dt)
+
+        ver_err = [_box("无法连接至版本服务器"), _box("网络连接失败")]
+        black: list[dict[str, Any]] = []
+        title = [_box("轻触屏幕开始")]
+        lobby = [_box("圣域", 380, 120), _box("战斗", 1210, 324)]
+        battle = [_box("赛季", 308, 120), _box("一般", 126, 120)]
+        season = [_box("暗影商会", 1120, 620), _box("远征队", 708, 201)]
+        exp_map = [_box("我的通缉传单", 1115, 665), _box("远征队期限", 1000, 80)]
+
+        # 1) 两轮冷重启各 15 帧黑屏（总步数 1 + 15 + 1 + 15 + 5 = 37 > max_steps=25），单轮均 <= 25，必须成功
+        frames_two_boots = (
+            [ver_err]
+            + [black] * 15
+            + [ver_err]
+            + [black] * 15
+            + [title, lobby, battle, season, exp_map]
+        )
+        drv1 = FakeRecoveryDriver(frames_two_boots)
+        runner1 = rec.E7RecoveryRunner(
+            drv1,
+            dry_run=False,
+            max_steps=25,
+            boot_unknown_streak=20,
+            max_cold_restarts=1,
+            cold_restart_wait_s=0.0,
+            post_launch_wait_s=0.0,
+            step_wait_s=0.0,
+            wait_reconnect=True,
+            reconnect_interval_s=180.0,
+            max_reconnect_wait_s=3600.0,
+            max_reconnect_probes=10,
+            probe_fn=lambda: {"online": True, "status_code": 200, "error": ""},
+            sleep_fn=_sleep,
+            clock_fn=lambda: now[0],
+            fault_dir=self.fault_dir,
+        )
+        res1 = runner1.recover(target="expedition_map")
+        self.assertTrue(res1["ok"], f"expected recovery success across 2x15 black frames, got {res1}")
+        self.assertEqual(res1["final_state"], "EXPEDITION_MAP")
+        self.assertGreater(res1["steps_taken"], 25)
+        self.assertEqual(res1["online_relogin_cycles_used"], 1)
+
+        # 2) 冷重启后进大厅导航途中再遇 NETWORK_RETRY_POPUP 耗尽重试 -> 必须交由 wait_reconnect 而非误报 NETWORK_RETRY_EXHAUSTED
+        net_popup = [_box("网络连接异常", 640, 320), _box("点击重试", 640, 480)]
+        frames_nav_drop = [
+            ver_err,        # 冷重启 #1
+            lobby,          # 进入大厅（Branch G 重置 restarted_for_network=False）
+            net_popup,      # 导航途中重试 1/2
+            net_popup,      # 导航途中重试 2/2
+            net_popup,      # 重试耗尽 -> 必须进 wait_reconnect -> 探针报通 -> 冷重启 #2
+            title,
+            lobby,
+            battle,
+            season,
+            exp_map,
+        ]
+        probe_calls: list[int] = []
+        drv2 = FakeRecoveryDriver(frames_nav_drop)
+        runner2 = rec.E7RecoveryRunner(
+            drv2,
+            dry_run=False,
+            max_tap_retries=2,
+            max_cold_restarts=1,
+            cold_restart_wait_s=0.0,
+            post_launch_wait_s=0.0,
+            step_wait_s=0.0,
+            wait_reconnect=True,
+            reconnect_interval_s=180.0,
+            max_reconnect_wait_s=3600.0,
+            max_reconnect_probes=5,
+            probe_fn=lambda: probe_calls.append(1) or {"online": True, "status_code": 200, "error": ""},
+            sleep_fn=_sleep,
+            clock_fn=lambda: now[0],
+            fault_dir=self.fault_dir,
+        )
+        res2 = runner2.recover(target="expedition_map")
+        self.assertTrue(res2["ok"], f"nav mid-disconnect must recover via wait_reconnect, got {res2}")
+        self.assertEqual(len(probe_calls), 1)
+        self.assertEqual(res2["online_relogin_cycles_used"], 1)
+        self.assertEqual(len(drv2.force_stops), 2)
+
+    def test_redteam_p2_record_failure_fault_dry_run_defense_in_depth(self) -> None:
+        """P2-8 回归：dry_run=True 下即使直接调用 _record_failure_fault 也必须返回 None 且 0 落盘。"""
+        runner = rec.E7RecoveryRunner(dry_run=True, record_faults=True, fault_dir=self.fault_dir)
+        rec_out = runner._record_failure_fault(
+            error_code="RECONNECT_WATCH_TIMEOUT",
+            message="should not write in dry_run",
+            page_state="VERSION_SERVER_ERROR",
+            ocr_snippet="",
+            action_log=[],
+            target="lobby",
+        )
+        self.assertIsNone(rec_out)
+        self.assertFalse(os.path.exists(self.fault_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

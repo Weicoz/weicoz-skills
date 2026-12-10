@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 from datetime import datetime
 from typing import Any, Callable, Protocol, Sequence
 
@@ -2307,7 +2308,7 @@ def render_expedition_markdown_report(report: dict[str, Any]) -> str:
             )
 
     if report.get("error"):
-        lines.extend(["", "## 中止/告警信息", "", f"- `{report.get('code', 'ERROR')}`: {report.get('error')}"])
+        lines.extend(["", "## 中止/告警信息", "", f"- `{report.get('code', 'ERROR')}`: {ft.sanitize_text(report.get('error'))}"])
         ticket = report.get("fault_ticket")
         if isinstance(ticket, dict) and ticket.get("fault_id"):
             lines.append(
@@ -2410,7 +2411,7 @@ class ExpeditionRunner:
         record_faults: bool = True,
         fault_dir: str | None = None,
         auto_recover: bool = False,
-        max_net_recoveries: Any = 0,
+        max_net_recoveries: Any = None,
         wait_reconnect: bool = False,
         reconnect_interval_s: Any = er_rec.DEFAULT_RECONNECT_INTERVAL_S,
         max_reconnect_wait_s: Any = er_rec.DEFAULT_MAX_RECONNECT_WAIT_S,
@@ -2450,7 +2451,12 @@ class ExpeditionRunner:
         parsed_refreshes = _parse_strict_int(raw_refreshes, "max_refreshes")
         parsed_claim = _parse_strict_int(claim_interval, "claim_interval")
         parsed_empty_cycles = _parse_strict_int(raw_empty_cycles, "max_empty_cycles")
-        parsed_net_recoveries = _parse_strict_int(max_net_recoveries, "max_net_recoveries")
+        net_recoveries_explicit = max_net_recoveries is not None
+        parsed_net_recoveries = (
+            _parse_strict_int(max_net_recoveries, "max_net_recoveries")
+            if net_recoveries_explicit
+            else 0
+        )
         assert (
             parsed_runs is not None
             and parsed_refreshes is not None
@@ -2493,15 +2499,18 @@ class ExpeditionRunner:
             else er_rec.DEFAULT_CONNECTIVITY_PROBE_URL
         )
         resolved_proxy_url = (
-            er_rec.resolve_proxy_url(clean_proxy_url)
+            er_rec.resolve_proxy_url(
+                clean_proxy_url,
+                target_scheme=urllib.parse.urlsplit(resolved_probe_url).scheme.lower(),
+            )
             if (eff_wait_reconnect or clean_proxy_url is not None)
             else ""
         )
         eff_auto_recover = bool(auto_recover) or eff_wait_reconnect
         eff_max_net_recoveries = parsed_net_recoveries
         auto_promoted_net_recoveries = False
-        if eff_wait_reconnect and eff_max_net_recoveries == 0:
-            eff_max_net_recoveries = max(2, eff_max_net_recoveries)
+        if eff_wait_reconnect and (not net_recoveries_explicit) and eff_max_net_recoveries == 0:
+            eff_max_net_recoveries = 2
             auto_promoted_net_recoveries = True
 
         self.driver = driver
@@ -2583,6 +2592,17 @@ class ExpeditionRunner:
                 self.skystones_before = int(ckpt["skystones_before"])
             if ckpt.get("skystones_after") is not None:
                 self.skystones_after = int(ckpt["skystones_after"])
+            if ckpt.get("reconnect_probes_total") is not None:
+                self.reconnect_probes_total = max(0, int(ckpt["reconnect_probes_total"]))
+            if ckpt.get("reconnect_wait_elapsed_s") is not None:
+                self.reconnect_wait_elapsed_s = max(0.0, float(ckpt["reconnect_wait_elapsed_s"]))
+            prev_room_keys = ckpt.get("completed_room_keys")
+            if isinstance(prev_room_keys, list):
+                for item in prev_room_keys:
+                    if isinstance(item, (list, tuple)) and len(item) == 3:
+                        dedup_key = make_room_dedup_key(str(item[0]), item[1], str(item[2]))
+                        if dedup_key is not None:
+                            self.completed_room_keys.add(dedup_key)
             prev_runs = ckpt.get("runs")
             if isinstance(prev_runs, list):
                 self.runs = list(prev_runs)
@@ -2740,6 +2760,15 @@ class ExpeditionRunner:
             if self._wait_until(pred, timeout_s=timeout_s, max_polls=max_polls, use_ocr=use_ocr):
                 return True
         if fail_code:
+            if self.driver is not None:
+                self._refresh_screen()
+                if self._has_network_error_popup():
+                    ocr_txt = join_boxes_text(self._last_boxes)
+                    raise ExpeditionSafetyError(
+                        "NETWORK_ERROR_POPUP",
+                        f"页面切换等待期间检测到网络异常弹窗（{label}）: {ocr_txt}",
+                        {"label": label, "ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                    )
             raise ExpeditionSafetyError(
                 fail_code,
                 fail_message or f"页面切换到达确认超时（已重试 {retries_used} 次）: {label}",
@@ -4291,6 +4320,7 @@ class ExpeditionRunner:
         }
         pixel_battle_seen = False
         low_hp_streak = 0
+        mid_hp_streak = 0
         ocr_net_err_streak = 0
         if self._last_frame is None and not self._last_boxes and self.driver is not None:
             self._refresh_frame_only()
@@ -4313,10 +4343,12 @@ class ExpeditionRunner:
             if px["available"] and px["hp_green"] >= PIXEL_BATTLE_HP_GREEN_MIN_PX:
                 pixel_battle_seen = True
                 low_hp_streak = 0
+                mid_hp_streak = 0
                 use_pixel_only_refresh = True
                 self._ensure_auto_battle_enabled_pixels(auto_state)
             elif pixel_battle_seen and px["available"] and px["hp_green"] < PIXEL_BATTLE_HP_GREEN_LOW_PX:
                 use_pixel_only_refresh = True
+                mid_hp_streak = 0
                 low_hp_streak += 1
                 fast_settle = self._detect_settlement_fast_micro_ocr(allow_title_only=(low_hp_streak >= 2))
                 if fast_settle is not None:
@@ -4348,6 +4380,23 @@ class ExpeditionRunner:
                     low_hp_streak = 0
             elif pixel_battle_seen and px["available"]:
                 use_pixel_only_refresh = True
+                mid_hp_streak += 1
+                if mid_hp_streak >= 3:
+                    self._refresh_screen()
+                    if self._has_network_error_popup():
+                        ocr_txt = join_boxes_text(self._last_boxes)
+                        self._emit(
+                            f"[expedition] 战斗监控中段血条复查检测到网络断线/重连弹窗，已中止: {ocr_txt}"
+                        )
+                        raise ExpeditionSafetyError(
+                            "NETWORK_ERROR_POPUP",
+                            f"战斗监控中段血条复查检测到网络断线/重连弹窗，已 Fail-Closed 中止: {ocr_txt}",
+                            {"ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                        )
+                    mid_settle = detect_settlement_state(self._last_boxes)
+                    if mid_settle["settled"]:
+                        return mid_settle
+                    mid_hp_streak = 0
             elif self._last_boxes:
                 settle = detect_settlement_state(self._last_boxes)
                 if settle["settled"]:
@@ -4378,6 +4427,15 @@ class ExpeditionRunner:
             else:
                 self._refresh_screen()
 
+        if self.driver is not None:
+            self._refresh_screen()
+            if self._has_network_error_popup():
+                ocr_txt = join_boxes_text(self._last_boxes)
+                raise ExpeditionSafetyError(
+                    "NETWORK_ERROR_POPUP",
+                    f"战斗监控超时复查检测到网络断线/重连弹窗，已中止: {ocr_txt}",
+                    {"ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                )
         raise ExpeditionSafetyError(
             "BATTLE_MONITOR_TIMEOUT",
             f"远征战斗监控超过 {self.battle_timeout_s:.1f}s 未检测到结算页",
@@ -4478,6 +4536,15 @@ class ExpeditionRunner:
                 fail_message="结算后从房间页退回招募页超时",
             )
             return
+        if self.driver is not None:
+            self._refresh_screen()
+            if self._has_network_error_popup():
+                ocr_txt = join_boxes_text(self._last_boxes)
+                raise ExpeditionSafetyError(
+                    "NETWORK_ERROR_POPUP",
+                    f"结算退回超时复查检测到网络断线/重连弹窗，已中止: {ocr_txt}",
+                    {"ocr_text": ocr_txt, "page_state": "NETWORK_ERROR"},
+                )
         raise ExpeditionSafetyError(
             "SETTLE_EXIT_TIMEOUT",
             f"连续 {max_steps} 步结算点击后仍未返回招募页或远征地图",
@@ -4680,6 +4747,10 @@ class ExpeditionRunner:
                 "lag_retries": self.lag_retries,
                 "net_recoveries_used": self.net_recoveries_used,
                 "reconnect_probes_total": self.reconnect_probes_total,
+                "reconnect_wait_elapsed_s": round(self.reconnect_wait_elapsed_s, 4),
+                "completed_room_keys": [
+                    [boss_id, int(lv), disc] for boss_id, lv, disc in sorted(self.completed_room_keys)
+                ],
                 "runs": self.runs,
             },
         )
@@ -4760,7 +4831,7 @@ class ExpeditionRunner:
         report = self._build_final_report(ok=False, stop_reason=str(code), env_info=self.env_info)
         report["mode"] = "dry_run" if self.dry_run else "execute"
         report["code"] = str(code)
-        report["error"] = str(exc)
+        report["error"] = ft.sanitize_text(str(exc))
         if ticket is not None:
             report["fault_ticket"] = {
                 "fault_id": ticket["fault_id"],
@@ -4780,6 +4851,7 @@ class ExpeditionRunner:
         try:
             return self._run_execute_loop()
         except ExpeditionSafetyError as exc:
+            self._persist_checkpoint(exc.code)
             self.record_safety_fault(exc)
             raise
 
@@ -5192,7 +5264,7 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
         "--max-net-recoveries",
         type=int,
         default=None,
-        help="允许网络异常自动重登恢复的最大次数（默认 0，即 Fail-Closed 不自动重登；传 --wait-reconnect 且未设上限时自动提升为 2）",
+        help="允许网络异常自动重登恢复的最大次数（默认 0 即 Fail-Closed；开启 --wait-reconnect 且未显式传此参数时自动补为 2，显式传 0 则尊重 0 不自动重登）",
     )
     p.add_argument(
         "--wait-reconnect",
@@ -5313,7 +5385,7 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
         fault_dir = _pick_cli_or_cfg(getattr(args, "fault_dir", None), raw_cfg, "fault_dir", None)
         auto_recover = bool(_pick_cli_or_cfg(getattr(args, "auto_recover", None), raw_cfg, "auto_recover", False))
         raw_max_net_recoveries = _pick_cli_or_cfg(
-            getattr(args, "max_net_recoveries", None), raw_cfg, "max_net_recoveries", 0
+            getattr(args, "max_net_recoveries", None), raw_cfg, "max_net_recoveries", None
         )
         wait_reconnect = bool(_pick_cli_or_cfg(getattr(args, "wait_reconnect", None), raw_cfg, "wait_reconnect", False))
         raw_reconnect_interval_s = _pick_cli_or_cfg(
@@ -5412,6 +5484,7 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
             )
         return 0 if res.get("ok") else 1
     except (ExpeditionSafetyError, ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
+        safe_err = ft.sanitize_text(str(exc))
         if runner is not None:
             runner._persist_checkpoint(str(getattr(exc, "code", "RUNTIME_ERROR")))
             err = runner.build_error_report(exc)
@@ -5422,7 +5495,7 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
                 "ok": False,
                 "stop_reason": getattr(exc, "code", "INVALID_CONFIG"),
                 "code": getattr(exc, "code", "INVALID_CONFIG"),
-                "error": str(exc),
+                "error": safe_err,
                 "generated_at": datetime.now().isoformat(timespec="seconds"),
                 "actions_executed": 0,
                 "runs_completed": 0,
@@ -5445,7 +5518,7 @@ def run_cli(args: Any, *, driver: ExpeditionDriverProtocol | None = None) -> int
         if getattr(args, "json_out", False):
             print(json.dumps(err, ensure_ascii=False, indent=2))
         else:
-            print(f"[expedition] 中止: {exc}", file=sys.stderr, flush=True)
+            print(f"[expedition] 中止: {safe_err}", file=sys.stderr, flush=True)
         return 1
     finally:
         if owns_driver and eff_driver is not None:

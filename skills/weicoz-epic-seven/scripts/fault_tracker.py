@@ -78,7 +78,12 @@ _KV_SECRET_RE = re.compile(
     r"client[-_]?secret|private[-_]?key|access[-_]?key|token|secret|password|passwd|authorization)\b[\"']?)"
     r"(\s*[:=]\s*)(?!Bearer\b|[\"']?\[REDACTED)(\"[^\"]+\"|'[^']+'|[^\s,;}\]]+)"
 )
-# 5) 宿主机用户路径（macOS / Linux / Windows，扩展至括号/逗号/JSON 闭合符边界）
+# 5) URL userinfo 凭据（含任意 scheme 与密码含 @ 贪婪匹配至末个 @）与无 scheme 代理凭据兜底
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s]+)@")
+_SCHEMELESS_PROXY_CRED_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9._%+-])([^\s/@:'\"<>]+:[^\s/'\"<>]+)@([A-Za-z0-9.\[\]-]+(?::\d+)?)"
+)
+# 6) 宿主机用户路径（macOS / Linux / Windows，扩展至括号/逗号/JSON 闭合符边界）
 _UNIX_USER_PATH_RE = re.compile(
     r"(/(?:Users|home)/)(?!<|\[REDACTED_USER\]|xxx(?:/|$))([A-Za-z0-9._-]+)(?=[\\/]|$|\s|['\"(),\]}])"
 )
@@ -153,6 +158,8 @@ def sanitize_text(text: Any) -> str:
     s = _PREFIX_SECRET_RE.sub("[REDACTED_KEY]", s)
     s = _CLI_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", s)
     s = _KV_SECRET_RE.sub(_redact_kv_value, s)
+    s = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
+    s = _SCHEMELESS_PROXY_CRED_RE.sub(r"[REDACTED]@\2", s)
     s = _UNIX_USER_PATH_RE.sub(lambda m: f"{m.group(1)}[REDACTED_USER]", s)
     s = _WIN_USER_PATH_RE.sub(lambda m: f"{m.group(1)}[REDACTED_USER]", s)
     s = _IPV4_RE.sub(_redact_ipv4, s)

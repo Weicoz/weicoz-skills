@@ -15,6 +15,7 @@ import tokenize
 import unittest
 from contextlib import redirect_stdout
 from typing import Any
+from unittest import mock
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -4314,6 +4315,282 @@ class TestExpeditionV115FaultsAndAutoRecovery(unittest.TestCase):
             self.assertEqual(faults[0]["error_code"], "RECONNECT_WATCH_TIMEOUT")
             tail_txt = json.dumps(faults[0]["tap_log_tail"], ensure_ascii=False)
             self.assertIn("reconnect_probe_log", tail_txt)
+
+    # ------------------------------------------------------------------
+    # v1.16.0 红队清零回归单测（P0 凭据脱敏 / P1 切页&退结算&中段血条断线补检 / P2 代理对齐&checkpoint&显式0）
+    # ------------------------------------------------------------------
+
+    def test_redteam_p0_expedition_cli_and_error_report_redact_proxy_credentials(self) -> None:
+        """P0 回归：expedition CLI 非法代理含 @ 密码/socks5/无 scheme 在 JSON/MD/stderr 中零泄漏。"""
+        parser = er.build_parser()
+        for bad_proxy, secret in (
+            ("socks5://alice:p@ss@word@proxy.example.test:1080", "p@ss@word"),
+            ("bob:mysecret77@proxy.example.test:8080", "mysecret77"),
+        ):
+            with self.subTest(bad_proxy=bad_proxy):
+                with tempfile.TemporaryDirectory() as tmp:
+                    audit_json = os.path.join(tmp, "exp_err.json")
+                    args_j = parser.parse_args(
+                        [
+                            "expedition",
+                            "--dry-run",
+                            "--wait-reconnect",
+                            "--proxy-url",
+                            bad_proxy,
+                            "--audit-log",
+                            audit_json,
+                            "--json-out",
+                        ]
+                    )
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = er.run_cli(args_j)
+                    self.assertEqual(rc, 1)
+                    self.assertNotIn(secret, buf.getvalue())
+                    self.assertIn("[REDACTED]@", buf.getvalue())
+                    with open(audit_json, "r", encoding="utf-8") as fh:
+                        self.assertNotIn(secret, fh.read())
+                    md_path = os.path.splitext(audit_json)[0] + ".md"
+                    with open(md_path, "r", encoding="utf-8") as fh:
+                        self.assertNotIn(secret, fh.read())
+
+                    args_s = parser.parse_args(
+                        ["expedition", "--dry-run", "--wait-reconnect", "--proxy-url", bad_proxy]
+                    )
+                    err_buf = io.StringIO()
+                    with mock.patch("sys.stderr", err_buf):
+                        rc_s = er.run_cli(args_s)
+                    self.assertEqual(rc_s, 1)
+                    self.assertNotIn(secret, err_buf.getvalue())
+
+        # build_error_report 同样对异常文本脱敏
+        runner = er.ExpeditionRunner(dry_run=True)
+        rep = runner.build_error_report(
+            er.ExpeditionSafetyError(
+                "NETWORK_ERROR_POPUP",
+                "connect via http://alice:p@ss@proxy.example.test:8080 failed",
+            )
+        )
+        self.assertNotIn("p@ss", rep["error"])
+        self.assertIn("http://[REDACTED]@proxy.example.test:8080", rep["error"])
+
+    def test_redteam_p1_transition_settle_and_mid_hp_disconnect_raise_network_error_popup(self) -> None:
+        """P1-3 回归：切页超时前、退结算超时前、战斗中段血条(400<=hp<800)连续3帧与战斗超时前命中网络弹窗均改抛 NETWORK_ERROR_POPUP。"""
+
+        class NetPopupStaticDriver(FakeExpeditionSimulator):
+            def __init__(self, frame_factory: Any = None) -> None:
+                super().__init__()
+                self._frame_factory = frame_factory
+                self.snap_calls = 0
+
+            def snap(self) -> Any:
+                self.snap_calls += 1
+                if self._frame_factory is not None:
+                    return self._frame_factory(self.snap_calls)
+                return _blank_frame(fill=(30, 30, 30))
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                return [_box("与服务器的连接已中断", 640, 320), _box("点击重试", 640, 480)]
+
+            def ocr_line(self, roi: tuple[int, int, int, int], img: Any = None) -> str:
+                _ = (roi, img)
+                return ""
+
+        # 1) _tap_and_wait_arrival 超时前补检 -> NETWORK_ERROR_POPUP
+        r1 = er.ExpeditionRunner(
+            NetPopupStaticDriver(),
+            dry_run=False,
+            record_faults=False,
+            max_lag_retries=0,
+            transition_timeout_s=0.1,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx1:
+            r1._tap_and_wait_arrival(
+                (100, 100),
+                "enter_boss",
+                lambda: False,
+                max_polls=2,
+                fail_code="ENTER_RECRUIT_TIMEOUT",
+                use_ocr=False,
+            )
+        self.assertEqual(ctx1.exception.code, "NETWORK_ERROR_POPUP")
+
+        # 2) _exit_settlement 超时前补检 -> NETWORK_ERROR_POPUP（即使像素驱动未触发 ocr_boxes）
+        class SettlePixelNetDriver(NetPopupStaticDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ocr_calls = 0
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                self.ocr_calls += 1
+                # 首次 _settle_advanced 轮询返回普通结算文字，退出超时前的最终复查返回网络断线弹窗
+                if self.ocr_calls <= 1:
+                    return [_box("战斗结果", 640, 140)]
+                return [_box("网络连接异常", 640, 320), _box("点击重试", 640, 480)]
+
+        r2 = er.ExpeditionRunner(
+            SettlePixelNetDriver(),
+            dry_run=False,
+            record_faults=False,
+            transition_timeout_s=0.1,
+            transition_poll_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx2:
+            r2._exit_settlement(max_steps=1)
+        self.assertEqual(ctx2.exception.code, "NETWORK_ERROR_POPUP")
+
+        # 3) 战斗中段血条 (400 <= hp_green < 800) 连续 3 帧触发全屏复查 -> 立即抛 NETWORK_ERROR_POPUP
+        hp_roi = er.EXP_PIXEL_ROIS["battle_hp_green_roi"]
+
+        def _make_hp_frame(hp_width: int) -> Any:
+            f = _blank_frame(fill=(20, 20, 20))
+            _paint_rect(
+                f,
+                (hp_roi[0], hp_roi[1], min(hp_roi[2], hp_roi[0] + hp_width), hp_roi[3]),
+                (40, 200, 40),
+            )
+            return f
+
+        # 第 1 帧 hp_green >= 800 (进入 pixel_battle_seen)；第 2..4 帧 hp_green ≈ 595 (400..799) -> 第 3 帧立即检出断线
+        def _mid_hp_seq(call_no: int) -> Any:
+            if call_no == 1:
+                return _make_hp_frame(100)  # 100*17 = 1700 px >= 800
+            return _make_hp_frame(35)  # 35*17 = 595 px in [400, 800)
+
+        drv3 = NetPopupStaticDriver(frame_factory=_mid_hp_seq)
+        r3 = er.ExpeditionRunner(
+            drv3,
+            dry_run=False,
+            record_faults=False,
+            battle_timeout_s=60.0,
+            battle_poll_interval_s=0.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+        )
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx3:
+            r3._monitor_battle_until_settled()
+        self.assertEqual(ctx3.exception.code, "NETWORK_ERROR_POPUP")
+        self.assertLessEqual(drv3.snap_calls, 8)
+
+        # 4) 战斗监控到期抛 BATTLE_MONITOR_TIMEOUT 前补检 -> 命中网络弹窗改抛 NETWORK_ERROR_POPUP
+        drv4 = NetPopupStaticDriver(frame_factory=lambda _n: _make_hp_frame(100))
+        r4 = er.ExpeditionRunner(
+            drv4,
+            dry_run=False,
+            record_faults=False,
+            battle_timeout_s=0.0,
+            battle_poll_interval_s=1.0,
+            tap_wait_s=0.0,
+            sleep_fn=lambda _: None,
+            clock_fn=lambda: 100.0,
+        )
+        with self.assertRaises(er.ExpeditionSafetyError) as ctx4:
+            r4._monitor_battle_until_settled()
+        self.assertEqual(ctx4.exception.code, "NETWORK_ERROR_POPUP")
+
+    def test_redteam_p2_proxy_target_scheme_checkpoint_and_explicit_zero_recoveries(self) -> None:
+        """P2-5/6/7 回归：http 探针优先读 HTTP_PROXY；runner.run() 异常自动落盘 checkpoint(含 completed_room_keys/wait)；显式 --max-net-recoveries 0 被尊重。"""
+        # P2-5: http probe_url 优先读 HTTP_PROXY（与 e7_recovery 对齐）
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HTTP_PROXY": "http://http-only.example.test:8080",
+                "HTTPS_PROXY": "http://https-only.example.test:8443",
+            },
+            clear=True,
+        ):
+            r_http = er.ExpeditionRunner(
+                dry_run=True,
+                wait_reconnect=True,
+                probe_url="http://example.test/health",
+            )
+            self.assertEqual(r_http.resolved_proxy_url, "http://http-only.example.test:8080")
+
+        # P2-7: CLI 区分未传(自动补 2) 与 显式 --max-net-recoveries 0 (尊重 0)
+        parser = er.build_parser()
+        args_auto = parser.parse_args(["expedition", "--dry-run", "--wait-reconnect", "--json-out"])
+        buf_auto = io.StringIO()
+        with redirect_stdout(buf_auto):
+            self.assertEqual(er.run_cli(args_auto), 0)
+        out_auto = json.loads(buf_auto.getvalue())
+        self.assertEqual(out_auto["strategy"]["max_net_recoveries"], 2)
+        self.assertTrue(out_auto["strategy"]["wait_reconnect_auto_promoted_net_recoveries"])
+
+        args_zero = parser.parse_args(
+            ["expedition", "--dry-run", "--wait-reconnect", "--max-net-recoveries", "0", "--json-out"]
+        )
+        buf_zero = io.StringIO()
+        with redirect_stdout(buf_zero):
+            self.assertEqual(er.run_cli(args_zero), 0)
+        out_zero = json.loads(buf_zero.getvalue())
+        self.assertEqual(out_zero["strategy"]["max_net_recoveries"], 0)
+        self.assertFalse(out_zero["strategy"]["wait_reconnect_auto_promoted_net_recoveries"])
+
+        # P2-6: runner.run() 直接抛 ExpeditionSafetyError 时持久化 checkpoint（含 reconnect_wait_elapsed_s 与 completed_room_keys）且可恢复
+        class AlwaysOfflineSim(FakeExpeditionSimulator):
+            def snap(self) -> Any:
+                return _blank_frame(fill=(25, 25, 25))
+
+            def ocr_boxes(self, img: Any = None, crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+                _ = (img, crop)
+                return [_box("无法连接至版本服务器", 640, 320), _box("网络连接失败", 640, 400)]
+
+            def force_stop(self, package: str) -> str:
+                return "ok"
+
+            def launch_app(self, package: str) -> str:
+                return "ok"
+
+        now = [0.0]
+
+        def _sleep(dt: float) -> None:
+            now[0] += float(dt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_path = os.path.join(tmp, "ckpt.json")
+            fault_dir = os.path.join(tmp, "faults")
+            runner = er.ExpeditionRunner(
+                AlwaysOfflineSim(),
+                dry_run=False,
+                wait_reconnect=True,
+                reconnect_interval_s=180.0,
+                max_reconnect_wait_s=3600.0,
+                max_reconnect_probes=2,
+                probe_fn=lambda: {"online": False, "status_code": 503, "error": "HTTP 503"},
+                checkpoint_path=ckpt_path,
+                fault_dir=fault_dir,
+                sleep_fn=_sleep,
+                clock_fn=lambda: now[0],
+            )
+            runner.completed_room_keys.add(("moroi", 3, "玩家甲"))
+            runner.completed_room_keys.add(("symaqus", 2, "玩家乙"))
+            with self.assertRaises(er.ExpeditionSafetyError) as ctx:
+                runner.run()
+            self.assertEqual(ctx.exception.code, "RECONNECT_WATCH_TIMEOUT")
+            self.assertTrue(os.path.isfile(ckpt_path))
+            saved = er.load_checkpoint(ckpt_path)
+            self.assertEqual(saved["stop_reason"], "RECONNECT_WATCH_TIMEOUT")
+            self.assertEqual(saved["reconnect_probes_total"], 2)
+            self.assertEqual(saved["reconnect_wait_elapsed_s"], 360.0)
+            self.assertEqual(
+                saved["completed_room_keys"],
+                [["moroi", 3, "玩家甲"], ["symaqus", 2, "玩家乙"]],
+            )
+
+            # 新实例加载同一 checkpoint 完整还原 completed_room_keys 与探针统计
+            restored = er.ExpeditionRunner(dry_run=True, checkpoint_path=ckpt_path)
+            self.assertEqual(
+                restored.completed_room_keys,
+                {("moroi", 3, "玩家甲"), ("symaqus", 2, "玩家乙")},
+            )
+            self.assertEqual(restored.reconnect_probes_total, 2)
+            self.assertEqual(restored.reconnect_wait_elapsed_s, 360.0)
 
 
 if __name__ == "__main__":

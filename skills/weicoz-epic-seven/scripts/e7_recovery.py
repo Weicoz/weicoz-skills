@@ -330,35 +330,78 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s]+)@")
+_SCHEMELESS_PROXY_CRED_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9._%+-])([^\s/@:'\"<>]+:[^\s/'\"<>]+)@([A-Za-z0-9.\[\]-]+(?::\d+)?)"
+)
+_DISALLOWED_COLON_PREFIX_RE = re.compile(
+    r"(?i)^(?:file|javascript|ftp|ftps|socks(?:4a?|5h?)?|data|mailto|wss?|gopher|ldap|https?):"
+)
+
+
 def _sanitize_probe_text(text: Any, *, max_chars: int = 240) -> str:
     raw = str(text or "")
-    raw = re.sub(r"(?i)(https?://)([^/@\s]+)@", r"\1[REDACTED]@", raw)
+    raw = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", raw)
+    raw = _SCHEMELESS_PROXY_CRED_RE.sub(r"[REDACTED]@\2", raw)
     clean = ft.sanitize_text(raw).strip()
     if len(clean) > max_chars:
         return clean[: max_chars - 3] + "..."
     return clean
 
 
+def _has_url_control_or_whitespace(url: str) -> bool:
+    return any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url)
+
+
+def _has_raw_control_chars(raw: str) -> bool:
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw)
+
+
+def _validate_parsed_port(url: str, parsed: urllib.parse.SplitResult, kind: str) -> None:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"非法{kind}端口: {_sanitize_probe_text(url)!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"非法{kind}端口（须在 1..65535）: {_sanitize_probe_text(url)!r}")
+
+
 def resolve_probe_url(probe_url: str | None = None) -> str:
-    """解析探针 URL：probe_url > E7_CONNECTIVITY_PROBE_URL > 默认公开页面，仅允许 http/https。"""
-    raw = str(probe_url if probe_url is not None else "").strip()
-    if not raw:
-        raw = str(os.environ.get(ENV_CONNECTIVITY_PROBE_URL, "") or "").strip()
+    """解析探针 URL：probe_url > E7_CONNECTIVITY_PROBE_URL > 默认公开页面，仅允许 http/https 且严校端口与控制符。"""
+    raw_in = str(probe_url if probe_url is not None else "")
+    if raw_in:
+        if _has_raw_control_chars(raw_in):
+            raise ValueError(f"非法探针 URL（禁止包含控制字符/CRLF）: {_sanitize_probe_text(raw_in)!r}")
+        raw = raw_in.strip()
+    else:
+        env_raw = str(os.environ.get(ENV_CONNECTIVITY_PROBE_URL, "") or "")
+        if _has_raw_control_chars(env_raw):
+            raise ValueError(f"非法探针 URL（禁止包含控制字符/CRLF）: {_sanitize_probe_text(env_raw)!r}")
+        raw = env_raw.strip()
     if not raw:
         raw = DEFAULT_CONNECTIVITY_PROBE_URL
+    if _has_url_control_or_whitespace(raw):
+        raise ValueError(f"非法探针 URL（禁止包含空白或控制字符）: {_sanitize_probe_text(raw)!r}")
     parsed = urllib.parse.urlsplit(raw)
     scheme = (parsed.scheme or "").lower()
     if scheme not in _ALLOWED_URL_SCHEMES or not parsed.netloc or not parsed.hostname:
         raise ValueError(
             f"非法探针 URL（仅允许 http:// 或 https:// 且须包含主机名）: {_sanitize_probe_text(raw)!r}"
         )
+    _validate_parsed_port(raw, parsed, "探针 URL ")
     return raw
 
 
 def resolve_proxy_url(proxy_url: str | None = None, *, target_scheme: str = "https") -> str:
     """解析代理地址：proxy_url > E7_PROXY_URL > HTTPS_PROXY/HTTP_PROXY > 直连（严禁硬编码私有端口）。"""
-    explicit = str(proxy_url if proxy_url is not None else "").strip()
-    env_e7 = str(os.environ.get(ENV_PROXY_URL, "") or "").strip() if not explicit else ""
+    raw_explicit = str(proxy_url if proxy_url is not None else "")
+    if raw_explicit and _has_raw_control_chars(raw_explicit):
+        raise ValueError(f"非法代理 URL（禁止包含控制字符/CRLF）: {_sanitize_probe_text(raw_explicit)!r}")
+    explicit = raw_explicit.strip()
+    raw_env_e7 = str(os.environ.get(ENV_PROXY_URL, "") or "") if not explicit else ""
+    if raw_env_e7 and _has_raw_control_chars(raw_env_e7):
+        raise ValueError(f"非法代理 URL（禁止包含控制字符/CRLF）: {_sanitize_probe_text(raw_env_e7)!r}")
+    env_e7 = raw_env_e7.strip()
     chosen = explicit or env_e7
     strict = bool(chosen)
     if not chosen:
@@ -368,22 +411,33 @@ def resolve_proxy_url(proxy_url: str | None = None, *, target_scheme: str = "htt
             else ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")
         )
         for key in env_keys:
-            val = str(os.environ.get(key, "") or "").strip()
+            raw_val = str(os.environ.get(key, "") or "")
+            if raw_val and _has_raw_control_chars(raw_val):
+                raise ValueError(f"非法代理 URL（禁止包含控制字符/CRLF）: {_sanitize_probe_text(raw_val)!r}")
+            val = raw_val.strip()
             if val:
                 chosen = val
                 break
     if not chosen:
         return ""
+    if _has_url_control_or_whitespace(chosen):
+        raise ValueError(f"非法代理 URL（禁止包含空白或控制字符）: {_sanitize_probe_text(chosen)!r}")
+
+    # 在 urlsplit 之前处理无 :// 的代理写法（修复 HTTPS_PROXY=proxy.example.test:8080 被误拆为 scheme）
+    if "://" not in chosen:
+        if strict or _DISALLOWED_COLON_PREFIX_RE.match(chosen) or "/" in chosen:
+            raise ValueError(
+                f"非法代理 URL（仅允许 http:// 或 https:// 且须包含主机名）: {_sanitize_probe_text(chosen)!r}"
+            )
+        chosen = f"http://{chosen}"
+
     parsed = urllib.parse.urlsplit(chosen)
     scheme = (parsed.scheme or "").lower()
-    if not strict and not scheme and "://" not in chosen:
-        chosen = f"http://{chosen}"
-        parsed = urllib.parse.urlsplit(chosen)
-        scheme = (parsed.scheme or "").lower()
     if scheme not in _ALLOWED_URL_SCHEMES or not parsed.netloc or not parsed.hostname:
         raise ValueError(
             f"非法代理 URL（仅允许 http:// 或 https:// 且须包含主机名）: {_sanitize_probe_text(chosen)!r}"
         )
+    _validate_parsed_port(chosen, parsed, "代理 URL ")
     return chosen
 
 
@@ -470,16 +524,20 @@ def probe_connectivity(
                     finally:
                         if hasattr(get_exc, "close"):
                             get_exc.close()
-                    if status_code >= 500:
+                    if status_code >= 500 or status_code in (407, 408):
                         error_summary = _sanitize_probe_text(f"HTTP {status_code}: {get_reason}")
             else:
                 status_code = code
-                if status_code >= 500:
+                if status_code >= 500 or status_code in (407, 408):
                     error_summary = _sanitize_probe_text(f"HTTP {status_code}: {reason}")
 
-        if status_code is not None and 100 <= status_code < 500:
+        if status_code is not None and 100 <= status_code < 500 and status_code not in (407, 408):
             online = True
             error_summary = ""
+        elif status_code in (407, 408):
+            online = False
+            if not error_summary:
+                error_summary = _sanitize_probe_text(f"HTTP {status_code} proxy/request failure")
         elif status_code is not None and status_code >= 500:
             online = False
             if not error_summary:
@@ -1413,7 +1471,7 @@ class E7RecoveryRunner:
         reconnect_probe_log: list[dict[str, Any]] | None = None,
         reconnect_wait_elapsed_s: float = 0.0,
     ) -> dict[str, Any] | None:
-        if not self.record_faults:
+        if self.dry_run or not self.record_faults:
             return None
         repro_parts = [
             f"python e7_recovery.py recover --target {target} --execute",
@@ -1638,6 +1696,13 @@ class E7RecoveryRunner:
         popup_streak = 0
         last_state = "UNKNOWN"
         last_snippet = ""
+        max_total_steps = (
+            self.max_steps * (1 + self.max_online_relogin_cycles)
+            if self.wait_reconnect
+            else self.max_steps
+        )
+        cycle_steps = 0
+        total_steps = 0
 
         def _finalize(
             *,
@@ -1699,6 +1764,7 @@ class E7RecoveryRunner:
             nonlocal tap_retries_used, cold_restarts_used, cycle_cold_restarts_used
             nonlocal actions_executed, consecutive_code_errors, restarted_for_network
             nonlocal in_cold_boot_phase, pending_nav_transition, title_tap_streak, unknown_streak, popup_streak
+            nonlocal cycle_steps
 
             if not (self.wait_reconnect and default_err_code == "NETWORK_UNREACHABLE_AFTER_RESTART"):
                 action_log.append(
@@ -1865,8 +1931,9 @@ class E7RecoveryRunner:
                     fault_record=fault,
                 )
 
-            # 一旦连通：立即重置本轮网络重试/冷重启计数并立刻冷重启重登上线
+            # 一旦连通：立即重置本轮步数与网络重试/冷重启计数并立刻冷重启重登上线
             online_relogin_cycles += 1
+            cycle_steps = 0
             tap_retries_used = 0
             consecutive_code_errors = 0
             cycle_cold_restarts_used = 0
@@ -1896,7 +1963,10 @@ class E7RecoveryRunner:
             )
             return None
 
-        for step in range(1, self.max_steps + 1):
+        while cycle_steps < self.max_steps and total_steps < max_total_steps:
+            total_steps += 1
+            cycle_steps += 1
+            step = total_steps
             frame = drv.snap()
             raw_boxes = drv.ocr_boxes(frame)
             norm_boxes = _normalize_boxes(raw_boxes)
@@ -1905,7 +1975,13 @@ class E7RecoveryRunner:
             last_state = state
             last_snippet = cls["ocr_snippet"]
 
-            self._emit(f"[recover] step={step}/{self.max_steps} state={state} code={cls['error_code']}")
+            if self.wait_reconnect:
+                self._emit(
+                    f"[recover] cycle_step={cycle_steps}/{self.max_steps} "
+                    f"total={total_steps}/{max_total_steps} state={state} code={cls['error_code']}"
+                )
+            else:
+                self._emit(f"[recover] step={step}/{self.max_steps} state={state} code={cls['error_code']}")
 
             if state == goal_state:
                 action_log.append(
@@ -2090,7 +2166,7 @@ class E7RecoveryRunner:
 
                 err_code = (
                     "NETWORK_UNREACHABLE_AFTER_RESTART"
-                    if restarted_for_network
+                    if (restarted_for_network or cold_restarts_used > 0)
                     else "NETWORK_RETRY_EXHAUSTED"
                 )
                 msg = f"网络重试与冷重启均耗尽仍断线（tap_retries={tap_retries_used}, cold_restarts={cold_restarts_used}）"
@@ -2257,10 +2333,13 @@ class E7RecoveryRunner:
             actions_executed += 1
             action_log.append({"step": step, "state": state, "action": act_name, "detail": detail})
 
-        # 超出 max_steps 熔断
+        # 超出步数上限熔断（单轮 cycle_steps 或总步数 max_total_steps）
         err_code = "MAX_STEPS_EXCEEDED"
-        msg = f"超过最大恢复步数上限 max_steps={self.max_steps}，最终停留在 {last_state}，未到达 {goal_state}。"
-        action_log.append({"step": self.max_steps, "state": last_state, "action": "fail_closed", "detail": err_code})
+        msg = (
+            f"超过最大恢复步数上限（cycle_steps={cycle_steps}/{self.max_steps}, "
+            f"total_steps={total_steps}/{max_total_steps}），最终停留在 {last_state}，未到达 {goal_state}。"
+        )
+        action_log.append({"step": total_steps, "state": last_state, "action": "fail_closed", "detail": err_code})
         fault = self._record_failure_fault(
             error_code=err_code,
             message=msg,
@@ -2269,13 +2348,15 @@ class E7RecoveryRunner:
             action_log=action_log,
             target=clean_target,
             severity="P1",
+            reconnect_probe_log=reconnect_probe_log,
+            reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
         )
         return _finalize(
             ok=False,
             status="FAILED",
             error_code=err_code,
             message=msg,
-            steps_taken=self.max_steps,
+            steps_taken=total_steps,
             fault_record=fault,
         )
 
@@ -2421,6 +2502,7 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
             )
         return 0 if res.get("ok") else 1
     except (RecoverySafetyError, ValueError, TypeError, OSError) as exc:
+        safe_err = ft.sanitize_text(str(exc))
         err = {
             "schema_version": RECOVERY_SCHEMA_VERSION,
             "mode": "execute" if is_execute else "dry_run",
@@ -2428,14 +2510,14 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
             "ok": False,
             "status": "ERROR",
             "error_code": getattr(exc, "code", "INVALID_CONFIG"),
-            "error": str(exc),
+            "error": safe_err,
         }
         if audit_log:
             _write_text_file(audit_log, json.dumps(err, ensure_ascii=False, indent=2) + "\n")
         if json_out:
             ft.safe_print_json(err)
         else:
-            ft.safe_print_text(f"[recover] 中止: {exc}", stream=sys.stderr)
+            ft.safe_print_text(f"[recover] 中止: {safe_err}", stream=sys.stderr)
         return 1
     finally:
         if owns_driver and eff_driver is not None:
