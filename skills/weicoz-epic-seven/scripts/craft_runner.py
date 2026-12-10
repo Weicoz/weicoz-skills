@@ -2200,7 +2200,7 @@ class CraftStateMachine:
 
         if fail_reasons:
             ev = {
-                "es": float(official_es) if official_es is not None else 0.0,
+                "es": float(parsed_es) if (parsed_es is not None and parsed_es > 0) else 0.0,
                 "gs": 0.0,
                 "spd": max((int(s["value"]) for s in substats if s.get("type") == "Speed"), default=0),
                 "scarcity": "unknown",
@@ -2466,7 +2466,7 @@ class CraftStateMachine:
 
         ok = fd.wait_until(
             _is_result_ready,
-            timeout=max(self.poll_timeout_s, 3.0) if self.max_verify_polls is None else self.poll_timeout_s,
+            timeout=max(self.poll_timeout_s, 12.0) if self.max_verify_polls is None else self.poll_timeout_s,
             interval=self.poll_interval_s,
             on_poll=self.driver.refresh_frame,
             max_polls=self.max_verify_polls,

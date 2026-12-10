@@ -1935,6 +1935,40 @@ class TestCraftRunner(unittest.TestCase):
         self.assertIn("low_ocr_confidence", rep["crafted_items"][5]["lock_reasons"])
         self.assertTrue(any("返回数量不足" in w for w in rep["warnings"]))
 
+        # P2 备忘回归：非数字 official_es 字符串不得在 fail_reasons 分支触发 float() 崩溃，且复用 parsed_es -> 0.0
+        rec_bad_es = sm._evaluate_and_record_grid_card(
+            {
+                "source": "grid_88",
+                "rank": "Rare",
+                "official_es": "N/A",
+                "main": {"type": "Speed", "value": 9},
+                "substats": [{"type": "HealthPercent", "value": 4}, {"type": "EffectResistancePercent", "value": 4}],
+                "set": "",
+                "ocr_confidence": 0.96,
+            },
+            batch_index=99,
+            slot_index=0,
+            default_slot="Boots",
+            hunt="wyvern",
+        )
+        self.assertEqual(rec_bad_es["es"], 0.0)
+        self.assertTrue(rec_bad_es["needs_lock"])
+        self.assertIn("ocr_parse_failed", rec_bad_es["lock_reasons"])
+
+        # 实机动画超时放宽验证：max_verify_polls=None 时 _wait_for_forge_result_page 传 timeout >= 12.0
+        from unittest.mock import patch
+
+        seen_timeouts: list[float] = []
+
+        def _fake_wait(pred: Any, *, timeout: float, **kwargs: Any) -> bool:
+            seen_timeouts.append(timeout)
+            return True
+
+        sm_live = cr.CraftStateMachine(mode="forge", driver=drv, dry_run=False, hunt="wyvern", slot="weapon")
+        with patch.object(cr.fd, "wait_until", side_effect=_fake_wait):
+            sm_live._wait_for_forge_result_page(batch_index=1)
+        self.assertEqual(seen_timeouts, [12.0])
+
 
 if __name__ == "__main__":
     unittest.main()
