@@ -946,7 +946,7 @@ def resolve_ok_ap_dir(cli_value: str | None = None) -> Path:
     raw = (cli_value or os.environ.get("OK_AP_DIR") or "").strip()
     if not raw:
         raise SystemExit(
-            "错误：未配置 ok-ap 安装目录。\n"
+            "错误：未配置 ok-ap 根目录（安装包目录或源码/Fork 目录）。\n"
             "请先配置环境变量或传入 --ok-ap-dir：\n"
             '  $env:OK_AP_DIR = "<path-to-ok-ap>"'
         )
@@ -957,7 +957,13 @@ def resolve_ok_ap_dir(cli_value: str | None = None) -> Path:
 
 
 def resolve_working_dir(ok_ap_dir: Path) -> Path:
-    return ok_ap_dir / "data" / "apps" / "ok-ap" / "working"
+    """解析 ok-ap 工作目录：同时兼容传统 PyAppify 安装包布局与源码/Fork 根目录布局。"""
+    pyappify_working = ok_ap_dir / "data" / "apps" / "ok-ap" / "working"
+    if pyappify_working.is_dir():
+        return pyappify_working
+    if (ok_ap_dir / "main.py").is_file():
+        return ok_ap_dir
+    return pyappify_working
 
 
 def resolve_mcp_conn_dir(ok_ap_dir: Path | None = None, cli_conn_dir: str | None = None) -> Path:
@@ -982,6 +988,38 @@ def resolve_game_exe(ok_ap_dir: Path, cli_value: str | None = None) -> Path | No
         except Exception:
             return None
     return None
+
+
+def resolve_ok_ap_launch_spec(ok_ap_dir: Path) -> tuple[str, str, str] | None:
+    """解析 ok-ap 启动命令 (exe, args, workdir)，同时兼容 PyAppify 安装包与源码/Fork 布局。
+
+    优先级：
+    1) <ok_ap_dir>/ok-ap.cmd（传统 PyAppify 布局或自定义启动脚本）
+    2) 源码/Fork 布局（<ok_ap_dir>/main.py 存在）：
+       - 优先 <ok_ap_dir>/.venv/Scripts/pythonw.exe "<ok_ap_dir>/main.py"
+       - 回退 <ok_ap_dir>/.venv/Scripts/python.exe "<ok_ap_dir>/main.py"
+    """
+    cmd_file = ok_ap_dir / "ok-ap.cmd"
+    if cmd_file.is_file():
+        return ("cmd.exe", f'/c "{cmd_file}"', str(ok_ap_dir))
+    main_py = ok_ap_dir / "main.py"
+    if main_py.is_file():
+        for rel in (
+            Path(".venv") / "Scripts" / "pythonw.exe",
+            Path(".venv") / "Scripts" / "python.exe",
+        ):
+            py_exe = ok_ap_dir / rel
+            if py_exe.is_file():
+                return (str(py_exe), f'"{main_py}"', str(ok_ap_dir))
+    return None
+
+
+def _format_missing_launcher_error(ok_ap_dir: Path) -> str:
+    cmd_file = ok_ap_dir / "ok-ap.cmd"
+    if (ok_ap_dir / "main.py").is_file():
+        venv_pyw = ok_ap_dir / ".venv" / "Scripts" / "pythonw.exe"
+        return f"未找到 {cmd_file} 或源码虚拟环境解释器（{venv_pyw} / python.exe）"
+    return f"未找到 {cmd_file}"
 
 
 def is_stage_allowed(stage: str, exclude_basic_training: bool = True) -> bool:
@@ -1294,16 +1332,24 @@ def _query_running_processes() -> list[dict[str, Any]]:
     return valid_items
 
 
-def _query_ap_and_ok_ap_processes() -> tuple[list[int], list[int]]:
-    """返回 (AzurPromilia PIDs, ok-ap pythonw PIDs)，异常或超时抛出 RuntimeError。"""
-    ps_cmd = (
+def _build_query_ap_and_ok_ap_ps_script() -> str:
+    """构造查询 AzurPromilia 与 ok-ap（pythonw.exe/python.exe）进程的 PowerShell 脚本。"""
+    return (
         "$ap = @(Get-CimInstance Win32_Process -ErrorAction Stop | "
         "Where-Object { $_.Name -like 'AzurPromilia*' } | ForEach-Object { [int]$_.ProcessId }); "
         "$ok = @(Get-CimInstance Win32_Process -ErrorAction Stop | "
-        "Where-Object { $_.Name -eq 'pythonw.exe' -and $_.CommandLine -like '*ok-ap*' -and $_.CommandLine -notlike '*okap_daily.py*' } | "
+        "Where-Object { ($_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe') "
+        "-and $_.Name -notlike 'AzurPromilia*' "
+        "-and $_.CommandLine -like '*ok-ap*' "
+        "-and $_.CommandLine -notlike '*okap_daily.py*' } | "
         "ForEach-Object { [int]$_.ProcessId }); "
         "[pscustomobject]@{ ap_pids = $ap; ok_ap_pids = $ok } | ConvertTo-Json -Compress"
     )
+
+
+def _query_ap_and_ok_ap_processes() -> tuple[list[int], list[int]]:
+    """返回 (AzurPromilia PIDs, ok-ap pythonw/python PIDs)，异常或超时抛出 RuntimeError。"""
+    ps_cmd = _build_query_ap_and_ok_ap_ps_script()
     try:
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_cmd],
@@ -1354,10 +1400,21 @@ def _build_stop_ok_ap_ps_script(target_pids: list[int]) -> str:
         "$stopped = @(); "
         "foreach ($targetPid in $targets) { "
         "  $p = Get-CimInstance Win32_Process -Filter \"ProcessId=$targetPid\" -ErrorAction SilentlyContinue; "
-        "  if ($null -ne $p -and $p.Name -eq 'pythonw.exe' -and $p.Name -notlike 'AzurPromilia*' "
+        "  if ($null -ne $p -and ($p.Name -eq 'pythonw.exe' -or $p.Name -eq 'python.exe') "
+        "-and $p.Name -notlike 'AzurPromilia*' "
         "-and $p.CommandLine -like '*ok-ap*' -and $p.CommandLine -notlike '*okap_daily.py*') { "
+        "    $children = @(Get-CimInstance Win32_Process -Filter \"ParentProcessId=$targetPid\" -ErrorAction SilentlyContinue | "
+        "      Where-Object { ($_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe') "
+        "-and $_.Name -notlike 'AzurPromilia*' -and $_.CommandLine -notlike '*okap_daily.py*' } | "
+        "      ForEach-Object { [int]$_.ProcessId }); "
         "    Stop-Process -Id $targetPid -Force -ErrorAction Stop; "
-        "    $stopped += [int]$targetPid "
+        "    if ($stopped -notcontains [int]$targetPid) { $stopped += [int]$targetPid }; "
+        "    foreach ($childPid in $children) { "
+        "      if ($childPid -gt 0 -and $childPid -ne $targetPid) { "
+        "        Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue; "
+        "        if ($stopped -notcontains $childPid) { $stopped += $childPid } "
+        "      } "
+        "    } "
         "  } "
         "}; "
         "[pscustomobject]@{ stopped = $stopped } | ConvertTo-Json -Compress"
@@ -1365,7 +1422,7 @@ def _build_stop_ok_ap_ps_script(target_pids: list[int]) -> str:
 
 
 def _stop_ok_ap_processes() -> list[int]:
-    """仅安全停止 ok-ap 进程（pythonw.exe 且命令行含 ok-ap），绝不触碰 AzurPromilia，失败抛异常。"""
+    """仅安全停止 ok-ap 进程（pythonw.exe/python.exe 且命令行含 ok-ap），绝不触碰 AzurPromilia，失败抛异常。"""
     ap_pids, ok_pids = _query_ap_and_ok_ap_processes()
     safe_targets = [p for p in ok_pids if p not in ap_pids and p != os.getpid() and p > 0]
     if not safe_targets:
@@ -1736,14 +1793,15 @@ def launch_stack(
 
     launched: list[str] = []
     if ok_cnt == 0:
-        cmd_file = ok_ap_dir / "ok-ap.cmd"
-        if not cmd_file.exists():
-            raise SystemExit(f"错误：未找到 {cmd_file}")
+        launch_spec = resolve_ok_ap_launch_spec(ok_ap_dir)
+        if launch_spec is None:
+            raise SystemExit(f"错误：{_format_missing_launcher_error(ok_ap_dir)}")
+        launch_exe, launch_args, launch_workdir = launch_spec
         launch_task(
             "Weicoz_Launch_OkAp_Tmp",
-            "cmd.exe",
-            f'/c "{cmd_file}"',
-            str(ok_ap_dir),
+            launch_exe,
+            launch_args,
+            launch_workdir,
         )
         launched.append("ok-ap")
 
@@ -1792,11 +1850,11 @@ def launch_stack(
                 ok_ap_already_running=(ok_cnt > 0),
             )
             if modal_check["blocked"]:
-                cmd_file = ok_ap_dir / "ok-ap.cmd"
+                launch_spec = resolve_ok_ap_launch_spec(ok_ap_dir)
                 copyright_recovery["triggered"] = True
                 copyright_recovery["detected_version"] = modal_check["version"]
                 copyright_recovery["attempts"] += 1
-                if cmd_file.exists():
+                if launch_spec is not None:
                     try:
                         stopped_pids = stop_ok_ap()
                     except Exception as exc:
@@ -1809,18 +1867,19 @@ def launch_stack(
                         copyright_recovery["killed_game"] = False
                         if restart_settle_sec > 0:
                             do_sleep(restart_settle_sec)
+                        launch_exe, launch_args, launch_workdir = launch_spec
                         launch_task(
                             "Weicoz_Launch_OkAp_Tmp",
-                            "cmd.exe",
-                            f'/c "{cmd_file}"',
-                            str(ok_ap_dir),
+                            launch_exe,
+                            launch_args,
+                            launch_workdir,
                         )
                         launched.append("ok-ap(restarted)")
                         deadline = now_mono() + wait_budget
                         continue
                 else:
                     copyright_recovery["restarted_ok_ap"] = False
-                    copyright_recovery["error"] = f"未找到 {cmd_file}，无法安全重启 ok-ap"
+                    copyright_recovery["error"] = f"{_format_missing_launcher_error(ok_ap_dir)}，无法安全重启 ok-ap"
 
         if now_mono() >= deadline:
             break
@@ -3415,7 +3474,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="《蓝色星原：旅谣》ok-ap MCP 日常编排与星赐选关 CLI",
     )
-    p.add_argument("--ok-ap-dir", help="ok-ap 安装根目录（默认读 OK_AP_DIR）")
+    p.add_argument("--ok-ap-dir", help="ok-ap 根目录，同时兼容安装包目录与源码/Fork 目录（默认读 OK_AP_DIR）")
     p.add_argument("--mcp-conn-dir", help="MCP 连接目录（默认读 OK_AP_MCP_CONN_DIR）")
 
     sub = p.add_subparsers(dest="command", required=True)

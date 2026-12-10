@@ -26,10 +26,10 @@ description: >-
 
 所有本机安装路径通过环境变量或 CLI 参数传入（模板见仓库根目录 `.env.example`）：
 
-- `OK_AP_DIR`：`ok-ap` 安装根目录（含 `ok-ap.cmd` 与 `data/apps/ok-ap/working/`）
+- `OK_AP_DIR`：`ok-ap` 根目录，同时兼容传统 PyAppify 安装包目录（含 `ok-ap.cmd` 与 `data/apps/ok-ap/working/`）与源码/Fork 目录（含 `main.py`、`.venv/Scripts/pythonw.exe` 及根目录 `configs/`、`logs/`）
 - `AZUR_PROMILIA_EXE`：游戏主程序 `AzurPromilia.exe` 绝对路径（可选，未设时尝试从 `ok-ap` 的 `configs/devices.json` 读取 `pc_full_path`）
 - `OK_AP_BACKUP_DIR`：修改 `ok-ap` 配置前的备份目录（默认当前目录下 `backup/`）
-- `OK_AP_MCP_CONN_DIR`：可选，覆盖 MCP 连接描述目录（默认 `<OK_AP_DIR>/data/apps/ok-ap/working/logs/mcp/connections`）
+- `OK_AP_MCP_CONN_DIR`：可选，覆盖 MCP 连接描述目录（默认按布局自动解析：安装包目录为 `<OK_AP_DIR>/data/apps/ok-ap/working/logs/mcp/connections`，源码/Fork 目录为 `<OK_AP_DIR>/logs/mcp/connections`）
 - `OK_AP_EMULATOR_PROCESSES`：可选，逗号/空白分隔追加的安卓模拟器互斥检测进程名（如 `CustomEmu.exe,Waydroid*`），与内置常见模拟器列表合并生效
 - `LOCAL_AI_SUITE_URL` / `LOCAL_AI_SUITE_TOKEN` / `LOCAL_AI_SUITE_TIMEOUT`：可选，复用 `weicoz-local-ai-suite` 环境变量（仅在显式调用 `locate` 或开启 `--local-ai-diag` 时生效；未配置或退出码 `2`/`3`/`503` 内存护栏一律优雅降级跳过，全程脱敏不回显 Token/IP）
 

@@ -21,6 +21,7 @@ from okap_daily import (  # noqa: E402
     XINGCI_TAB_FALLBACK_POS,
     LocalAiSuiteClient,
     _build_interactive_task_ps_script,
+    _build_query_ap_and_ok_ap_ps_script,
     _build_stop_ok_ap_ps_script,
     _launch_via_interactive_task,
     _make_unique_task_name,
@@ -40,6 +41,12 @@ from okap_daily import (  # noqa: E402
     match_stages_in_texts,
     parse_emulator_process_patterns,
     redact_secrets,
+    resolve_game_exe,
+    resolve_main_window_config_path,
+    resolve_mcp_conn_dir,
+    resolve_ok_ap_launch_spec,
+    resolve_ok_script_log_path,
+    resolve_working_dir,
     run_daily_with_recovery,
     run_locate,
     run_scan_xingci,
@@ -1874,6 +1881,249 @@ class TestOkapDaily(unittest.TestCase):
             self.assertEqual(code_miss, 2)
             self.assertEqual(out_miss["copyright_modal_recovery"]["attempts"], 1)
             self.assertEqual(detect_calls["n"], 1)
+
+    def test_dual_layout_path_resolvers_pyappify_and_source_fork(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock_game_pyappify = str(root / "Games" / "AzurPromiliaA" / "AzurPromilia.exe")
+            mock_game_source = str(root / "Games" / "AzurPromiliaB" / "AzurPromilia.exe")
+
+            # 1) 传统 PyAppify 安装包布局：<OK_AP_DIR>/data/apps/ok-ap/working
+            pkg_dir = root / "ok-ap"
+            pkg_working = pkg_dir / "data" / "apps" / "ok-ap" / "working"
+            (pkg_working / "configs").mkdir(parents=True)
+            (pkg_working / "logs").mkdir(parents=True)
+            (pkg_working / "configs" / "devices.json").write_text(
+                json.dumps({"pc_full_path": mock_game_pyappify}),
+                encoding="utf-8",
+            )
+            (pkg_working / "logs" / "ok-script.log").write_text("init\n", encoding="utf-8")
+            (pkg_working / "configs" / "main_window.json").write_text(
+                json.dumps({"last_version": "1.2.0"}),
+                encoding="utf-8",
+            )
+
+            # 2) 源码/Fork 根目录布局（如 ok-ap-plus）：根目录含 main.py
+            src_dir = root / "ok-ap-plus"
+            (src_dir / "configs").mkdir(parents=True)
+            (src_dir / "logs").mkdir(parents=True)
+            (src_dir / "main.py").write_text("print('ok-ap-plus')\n", encoding="utf-8")
+            (src_dir / "configs" / "devices.json").write_text(
+                json.dumps({"pc_full_path": mock_game_source}),
+                encoding="utf-8",
+            )
+
+            # 3) 空目录（两者皆无）：保持返回传统 working 路径兼容旧提示
+            empty_dir = root / "ok-ap-empty"
+            empty_dir.mkdir(parents=True)
+
+            # 4) 混合目录（同时存在 working 与 main.py）：优先 PyAppify 布局向后兼容
+            hybrid_dir = root / "ok-ap-hybrid"
+            hybrid_working = hybrid_dir / "data" / "apps" / "ok-ap" / "working"
+            hybrid_working.mkdir(parents=True)
+            (hybrid_dir / "main.py").write_text("# hybrid\n", encoding="utf-8")
+
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("OK_AP_MCP_CONN_DIR", "AZUR_PROMILIA_EXE", "OK_AP_DIR")
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                # PyAppify 布局断言
+                self.assertEqual(resolve_working_dir(pkg_dir), pkg_working)
+                self.assertEqual(
+                    resolve_mcp_conn_dir(pkg_dir),
+                    pkg_working / "logs" / "mcp" / "connections",
+                )
+                self.assertEqual(resolve_game_exe(pkg_dir), Path(mock_game_pyappify))
+                self.assertEqual(
+                    resolve_ok_script_log_path(pkg_dir),
+                    pkg_working / "logs" / "ok-script.log",
+                )
+                self.assertEqual(
+                    resolve_main_window_config_path(pkg_dir),
+                    pkg_working / "configs" / "main_window.json",
+                )
+
+                # 源码/Fork 布局断言（日志文件与 main_window.json 尚未落盘时也应指向根目录布局）
+                self.assertEqual(resolve_working_dir(src_dir), src_dir)
+                self.assertEqual(
+                    resolve_mcp_conn_dir(src_dir),
+                    src_dir / "logs" / "mcp" / "connections",
+                )
+                self.assertEqual(resolve_game_exe(src_dir), Path(mock_game_source))
+                self.assertEqual(
+                    resolve_ok_script_log_path(src_dir),
+                    src_dir / "logs" / "ok-script.log",
+                )
+                self.assertEqual(
+                    resolve_main_window_config_path(src_dir),
+                    src_dir / "configs" / "main_window.json",
+                )
+
+                # 源码/Fork 布局落盘日志与 main_window.json 后断言
+                (src_dir / "logs" / "ok-script.log").write_text("ok-script init\n", encoding="utf-8")
+                (src_dir / "configs" / "main_window.json").write_text(
+                    json.dumps({"last_version": "2.0.0"}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    resolve_ok_script_log_path(src_dir),
+                    src_dir / "logs" / "ok-script.log",
+                )
+                self.assertEqual(
+                    resolve_main_window_config_path(src_dir),
+                    src_dir / "configs" / "main_window.json",
+                )
+
+                # 空目录回退 & 混合目录优先级
+                self.assertEqual(
+                    resolve_working_dir(empty_dir),
+                    empty_dir / "data" / "apps" / "ok-ap" / "working",
+                )
+                self.assertEqual(resolve_working_dir(hybrid_dir), hybrid_working)
+
+    def test_source_fork_launch_spec_and_launch_stack_with_copyright_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) PyAppify 布局 -> cmd.exe /c "<ok-ap.cmd>"
+            pkg_dir = root / "ok-ap"
+            pkg_dir.mkdir(parents=True)
+            pkg_cmd = pkg_dir / "ok-ap.cmd"
+            pkg_cmd.write_text("@echo off\n", encoding="utf-8")
+            self.assertEqual(
+                resolve_ok_ap_launch_spec(pkg_dir),
+                ("cmd.exe", f'/c "{pkg_cmd}"', str(pkg_dir)),
+            )
+
+            # 2) 源码/Fork 布局 -> 优先 .venv/Scripts/pythonw.exe "<main.py>"
+            src_dir = root / "ok-ap-plus"
+            (src_dir / ".venv" / "Scripts").mkdir(parents=True)
+            (src_dir / "logs" / "mcp" / "connections").mkdir(parents=True)
+            (src_dir / "configs").mkdir(parents=True)
+            main_py = src_dir / "main.py"
+            main_py.write_text("# ok-ap-plus entry\n", encoding="utf-8")
+            venv_pyw = src_dir / ".venv" / "Scripts" / "pythonw.exe"
+            venv_py = src_dir / ".venv" / "Scripts" / "python.exe"
+            venv_py.write_text("", encoding="utf-8")
+            self.assertEqual(
+                resolve_ok_ap_launch_spec(src_dir),
+                (str(venv_py), f'"{main_py}"', str(src_dir)),
+            )
+            venv_pyw.write_text("", encoding="utf-8")
+            self.assertEqual(
+                resolve_ok_ap_launch_spec(src_dir),
+                (str(venv_pyw), f'"{main_py}"', str(src_dir)),
+            )
+
+            # 3) 源码/Fork 布局缺失虚拟环境且无 ok-ap.cmd -> 返回 None 且 launch_stack 友好报错
+            bare_src = root / "ok-ap-bare"
+            bare_src.mkdir(parents=True)
+            (bare_src / "main.py").write_text("# bare\n", encoding="utf-8")
+            self.assertIsNone(resolve_ok_ap_launch_spec(bare_src))
+            with self.assertRaises(SystemExit) as ctx_err:
+                launch_stack(
+                    ok_ap_dir=bare_src,
+                    conn_dir=bare_src / "logs" / "mcp" / "connections",
+                    game_exe=None,
+                    no_game=True,
+                    ap_ok_inspector=lambda: ([], []),
+                )
+            self.assertIn("pythonw.exe", str(ctx_err.exception))
+
+            # 4) 源码/Fork 布局 launch_stack 首次启动 + 升级版权弹窗 1 次安全重启自愈
+            clock = _FakeClock()
+            launched_calls: list[tuple[str, str, str, str]] = []
+            stopped_calls: list[int] = []
+            conn_dir = src_dir / "logs" / "mcp" / "connections"
+
+            def _fake_launch(name: str, exe: str, args: str, workdir: str) -> None:
+                launched_calls.append((name, exe, args, workdir))
+                if len(launched_calls) == 1:
+                    (src_dir / "logs" / "ok-script.log").write_text(
+                        "2026-12-11 INFO ok-script init\n"
+                        "2026-12-11 INFO update success, show copyright\n",
+                        encoding="utf-8",
+                    )
+                    (src_dir / "configs" / "main_window.json").write_text(
+                        json.dumps({"last_version": "2.0.1"}),
+                        encoding="utf-8",
+                    )
+                elif len(launched_calls) == 2:
+                    (conn_dir / "9001-12345.json").write_text(
+                        json.dumps({"url": "http://127.0.0.1:12345/mcp", "pid": 9001, "token": "tok-test-9001"}),
+                        encoding="utf-8",
+                    )
+
+            def _fake_stop() -> list[int]:
+                stopped_calls.append(1)
+                return [9000]
+
+            out, code = launch_stack(
+                ok_ap_dir=src_dir,
+                conn_dir=conn_dir,
+                game_exe=None,
+                no_game=True,
+                wait_mcp=10,
+                poll_interval=1.0,
+                restart_settle_sec=0.0,
+                ap_ok_inspector=lambda: ([], []),
+                task_launcher=_fake_launch,
+                ok_ap_stopper=_fake_stop,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(out["ok"])
+            self.assertTrue(out["mcp_ready"])
+            self.assertEqual(len(launched_calls), 2)
+            self.assertEqual(launched_calls[0][1:], (str(venv_pyw), f'"{main_py}"', str(src_dir)))
+            self.assertEqual(launched_calls[1][1:], (str(venv_pyw), f'"{main_py}"', str(src_dir)))
+            self.assertEqual(len(stopped_calls), 1)
+            self.assertTrue(out["copyright_modal_recovery"]["recovered"])
+            self.assertFalse(out["copyright_modal_recovery"]["killed_game"])
+
+    def test_process_query_and_stop_scripts_match_pythonw_and_python_without_collateral(self):
+        query_script = _build_query_ap_and_ok_ap_ps_script()
+        stop_script = _build_stop_ok_ap_ps_script([1234, 5678])
+
+        for ps in (query_script, stop_script):
+            self.assertIn("pythonw.exe", ps)
+            self.assertIn("python.exe", ps)
+            self.assertIn("*ok-ap*", ps)
+            self.assertIn("*okap_daily.py*", ps)
+            self.assertIn("AzurPromilia*", ps)
+            self.assertIsNone(re.search(r"\$pid\b", ps, re.IGNORECASE))
+            self._assert_valid_powershell_syntax(self, ps)
+
+        # Windows 下直接用 PowerShell 评估与脚本一致的进程过滤条件，离线校验不误伤无关进程
+        if os.name == "nt":
+            eval_ps = (
+                "$procs = @("
+                "  [pscustomobject]@{ ProcessId = 101; Name = 'pythonw.exe'; CommandLine = '\"D:\\tools\\ok-ap\\data\\apps\\ok-ap\\pythonw.exe\" main.py' },"
+                "  [pscustomobject]@{ ProcessId = 102; Name = 'pythonw.exe'; CommandLine = '\"C:\\dev\\ok-ap-plus\\.venv\\Scripts\\pythonw.exe\" main.py' },"
+                "  [pscustomobject]@{ ProcessId = 103; Name = 'python.exe';  CommandLine = '\"C:\\dev\\ok-ap-plus\\.venv\\Scripts\\python.exe\" main.py' },"
+                "  [pscustomobject]@{ ProcessId = 201; Name = 'AzurPromilia.exe'; CommandLine = '\"D:\\Games\\AzurPromilia\\AzurPromilia.exe\" -start=ok-ap' },"
+                "  [pscustomobject]@{ ProcessId = 202; Name = 'python.exe';  CommandLine = 'python okap_daily.py --ok-ap-dir C:\\dev\\ok-ap-plus launch' },"
+                "  [pscustomobject]@{ ProcessId = 203; Name = 'python.exe';  CommandLine = 'python C:\\dev\\other_app\\main.py' },"
+                "  [pscustomobject]@{ ProcessId = 204; Name = 'pythonw.exe'; CommandLine = '\"C:\\dev\\ok-ww\\.venv\\Scripts\\pythonw.exe\" main.py' }"
+                "); "
+                "$matched = @($procs | Where-Object { "
+                "  ($_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe') "
+                "  -and $_.Name -notlike 'AzurPromilia*' "
+                "  -and $_.CommandLine -like '*ok-ap*' "
+                "  -and $_.CommandLine -notlike '*okap_daily.py*' "
+                "} | ForEach-Object { [int]$_.ProcessId }); "
+                "$matched | ConvertTo-Json -Compress"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", eval_ps],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            self.assertEqual(json.loads(proc.stdout.strip()), [101, 102, 103])
 
 
 if __name__ == "__main__":

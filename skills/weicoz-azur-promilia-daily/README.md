@@ -19,7 +19,7 @@
      1. MCP 连接目录尚未就绪；
      2. `logs/ok-script.log`（本次新增段或运行中尾部）出现 `update success, show copyright`；
      3. `main_window.json` 已写入新版本；
-   - 则自动执行**最多 1 次**安全重启：仅终止并重启 `ok-ap`（`pythonw.exe` 且命令行含 `ok-ap`，**绝不强杀或重启 `AzurPromilia`**），随后重新等待 MCP 就绪并在结果 JSON 的 `copyright_modal_recovery` 中回报完整诊断。
+   - 则自动执行**最多 1 次**安全重启：仅终止并重启 `ok-ap`（`pythonw.exe` / `python.exe` 且命令行含 `ok-ap`、不含 `okap_daily.py`，**绝不强杀或重启 `AzurPromilia`**），随后重新等待 MCP 就绪并在结果 JSON 的 `copyright_modal_recovery` 中回报完整诊断。
 
 3. **`scan-xingci` 弱加载 OCR 到达守卫（v1.2.0）**
    - 取消按 `c` 后的固定 `sleep(5.5)`，改为最长 **`15s`** 的 OCR 轮询（`--char-page-timeout` 可调），直到 OCR 命中 `星赐` / `DETAILS` / `临阶度`。
@@ -47,10 +47,10 @@
 
 | 变量名 | 必填 | 说明 |
 | :--- | :---: | :--- |
-| `OK_AP_DIR` | 是（或传 `--ok-ap-dir`） | `ok-ap` 安装根目录（含 `ok-ap.cmd` 与 `data/apps/ok-ap/working/`） |
+| `OK_AP_DIR` | 是（或传 `--ok-ap-dir`） | `ok-ap` 根目录，同时兼容传统 PyAppify 安装包目录（含 `ok-ap.cmd` 与 `data/apps/ok-ap/working/`）与源码/Fork 目录（含 `main.py`、`.venv/Scripts/pythonw.exe` 及根目录 `configs/`、`logs/`） |
 | `AZUR_PROMILIA_EXE` | 否 | `AzurPromilia.exe` 绝对路径；未设时尝试从 `configs/devices.json` 的 `pc_full_path` 读取 |
 | `OK_AP_BACKUP_DIR` | 否 | 修改 `CommissionDailyTask.json` 前的备份目录（默认 `./backup`） |
-| `OK_AP_MCP_CONN_DIR` | 否 | 覆盖 MCP 连接描述目录（默认 `<OK_AP_DIR>/data/apps/ok-ap/working/logs/mcp/connections`） |
+| `OK_AP_MCP_CONN_DIR` | 否 | 覆盖 MCP 连接描述目录（默认按布局自动解析：安装包目录 `<OK_AP_DIR>/data/apps/ok-ap/working/logs/mcp/connections`，源码/Fork 目录 `<OK_AP_DIR>/logs/mcp/connections`） |
 | `OK_AP_EMULATOR_PROCESSES` | 否 | 逗号/空白分隔追加的安卓模拟器检测进程名（用于 `launch` 互斥守卫） |
 | `LOCAL_AI_SUITE_URL` | 否 | `weicoz-local-ai-suite` 网关根地址（仅在 `locate` 或 `--local-ai-diag` 时使用；留空自动跳过） |
 | `LOCAL_AI_SUITE_TOKEN` | 否 | `weicoz-local-ai-suite` 可选 Bearer 鉴权令牌（仅内存与子进程环境变量传递，绝不回显） |
