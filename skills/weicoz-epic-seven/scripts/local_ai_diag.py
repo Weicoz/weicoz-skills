@@ -19,9 +19,12 @@
 from __future__ import annotations
 
 import base64
+import http.client
+import ipaddress
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -52,6 +55,8 @@ MAX_ELEMENT_TYPE_CHARS: int = 32
 MAX_TARGET_CHARS: int = 80
 MAX_REASON_CHARS: int = 240
 MAX_DECIDE_STATE_CHARS: int = 1400
+MAX_IMAGE_FILE_BYTES: int = 16 * 1024 * 1024
+MAX_HTTP_RESPONSE_BYTES: int = 16 * 1024 * 1024
 DEFAULT_PARSE_CONF: float = 0.05
 
 EXIT_OK: int = 0
@@ -69,15 +74,116 @@ FAULT_ATTRIBUTION_CATEGORIES: dict[str, str] = {
 }
 
 
+class _EmptyResponseError(RuntimeError):
+    """HTTP 响应正文为空。"""
+
+
+class _ResponseTooLargeError(RuntimeError):
+    """HTTP 响应正文超过硬体积上限。"""
+
+
 def _has_control_or_whitespace(val: str) -> bool:
     return any(ord(c) <= 0x20 or ord(c) == 0x7F for c in val)
 
 
-def _clean_str(value: Any, max_chars: int) -> str:
-    """经 fault_tracker.sanitize_text 脱敏、折叠换行并截断至 max_chars。"""
+def _extract_runtime_secrets(raw_url: str = "", token: str = "") -> dict[str, list[str]]:
+    """从本次运行的 URL 与 Token 提取待递归擦除清单（含 url / netloc / hostname / 裸 token）。"""
+    url_exact: list[str] = []
+    host_exact: list[str] = []
+    clean_url = str(raw_url or "").strip()
+    if clean_url:
+        for cand in (clean_url, clean_url.rstrip("/")):
+            if cand and cand not in url_exact:
+                url_exact.append(cand)
+        try:
+            parsed = urllib.parse.urlsplit(clean_url)
+            if parsed.netloc and parsed.netloc not in url_exact:
+                url_exact.append(parsed.netloc)
+            if parsed.hostname:
+                host = parsed.hostname
+                if ":" in host:
+                    bracketed = f"[{host}]"
+                    if bracketed not in url_exact:
+                        url_exact.append(bracketed)
+                if host not in host_exact:
+                    host_exact.append(host)
+        except ValueError:
+            pass
+    url_exact.sort(key=len, reverse=True)
+    host_exact.sort(key=len, reverse=True)
+    clean_tok = str(token or "").strip()
+    tokens = [clean_tok] if clean_tok else []
+    return {"urls": url_exact, "hosts": host_exact, "tokens": tokens}
+
+
+def _scrub_runtime_str(text: str, runtime_secrets: dict[str, list[str]] | None) -> str:
+    """对单条文本递归擦除运行时 Token、URL、netloc 与 hostname，并与 fault_tracker.sanitize_text 组合脱敏。"""
+    s = str(text or "")
+    if not s:
+        return ""
+    secrets = runtime_secrets or {}
+    for tok in secrets.get("tokens") or ():
+        if tok and tok in s:
+            s = s.replace(tok, "[REDACTED_TOKEN]")
+    for u in secrets.get("urls") or ():
+        if u:
+            s = re.sub(re.escape(u), "[REDACTED_URL]", s, flags=re.IGNORECASE)
+    s = ft.sanitize_text(s)
+    for h in secrets.get("hosts") or ():
+        if h:
+            s = re.sub(re.escape(h), "[REDACTED_URL]", s, flags=re.IGNORECASE)
+    for tok in secrets.get("tokens") or ():
+        if tok and tok in s:
+            s = s.replace(tok, "[REDACTED_TOKEN]")
+    return s
+
+
+def _scrub_runtime_payload(obj: Any, runtime_secrets: dict[str, list[str]] | None, *, depth: int = 0) -> Any:
+    if depth >= 8:
+        return _scrub_runtime_str(str(obj), runtime_secrets)[:160]
+    if obj is None or isinstance(obj, (bool, int)):
+        return obj
+    if isinstance(obj, float):
+        return None if (math.isnan(obj) or math.isinf(obj)) else obj
+    if isinstance(obj, str):
+        return _scrub_runtime_str(obj, runtime_secrets)
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            key_str = _scrub_runtime_str(str(k), runtime_secrets)
+            if ft._is_sensitive_dict_key(key_str) and not isinstance(v, (dict, list, tuple, set, frozenset)):
+                cleaned[key_str] = "" if (v is None or v == "") else "[REDACTED]"
+            else:
+                cleaned[key_str] = _scrub_runtime_payload(v, runtime_secrets, depth=depth + 1)
+        return cleaned
+    if isinstance(obj, (list, tuple)):
+        return [_scrub_runtime_payload(item, runtime_secrets, depth=depth + 1) for item in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [_scrub_runtime_payload(item, runtime_secrets, depth=depth + 1) for item in sorted(obj, key=lambda x: str(x))]
+    return _scrub_runtime_str(str(obj), runtime_secrets)
+
+
+def _truncate_utf8(text: str, max_utf8_bytes: int) -> str:
+    if max_utf8_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_utf8_bytes:
+        return text
+    if max_utf8_bytes <= 3:
+        return raw[:max_utf8_bytes].decode("utf-8", errors="ignore")
+    return raw[: max_utf8_bytes - 3].decode("utf-8", errors="ignore") + "..."
+
+
+def _clean_str(
+    value: Any,
+    max_chars: int,
+    *,
+    runtime_secrets: dict[str, list[str]] | None = None,
+) -> str:
+    """经运行时凭据擦除与 fault_tracker.sanitize_text 脱敏、折叠换行并截断至 max_chars。"""
     if value is None:
         return ""
-    cleaned = ft.sanitize_text(value)
+    cleaned = _scrub_runtime_str(str(value), runtime_secrets)
     cleaned = " ".join(cleaned.splitlines()).strip()
     if max_chars > 3 and len(cleaned) > max_chars:
         return cleaned[: max_chars - 3] + "..."
@@ -179,7 +285,16 @@ def resolve_local_ai_config(
             "timeout_s": eff_timeout,
         }
 
-    parsed = urllib.parse.urlsplit(raw_url)
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return {
+            "configured": False,
+            "reason": "invalid_url",
+            "url": "",
+            "token": "",
+            "timeout_s": eff_timeout,
+        }
     scheme = (parsed.scheme or "").lower()
     if scheme not in _ALLOWED_URL_SCHEMES or not parsed.netloc or not parsed.hostname:
         return {
@@ -189,6 +304,27 @@ def resolve_local_ai_config(
             "token": "",
             "timeout_s": eff_timeout,
         }
+    hostport = parsed.netloc.rsplit("@", 1)[-1]
+    if "[" in hostport or "]" in hostport:
+        m_v6 = re.fullmatch(r"\[([^\]]+)\](?::(\d{1,5}))?", hostport)
+        if not m_v6:
+            return {
+                "configured": False,
+                "reason": "invalid_url",
+                "url": "",
+                "token": "",
+                "timeout_s": eff_timeout,
+            }
+        try:
+            ipaddress.IPv6Address(m_v6.group(1).split("%", 1)[0])
+        except ValueError:
+            return {
+                "configured": False,
+                "reason": "invalid_url",
+                "url": "",
+                "token": "",
+                "timeout_s": eff_timeout,
+            }
     try:
         port = parsed.port
     except ValueError:
@@ -212,6 +348,8 @@ def resolve_local_ai_config(
         "configured": True,
         "reason": "",
         "url": raw_url,
+        "netloc": parsed.netloc,
+        "hostname": parsed.hostname,
         "token": token,
         "timeout_s": eff_timeout,
     }
@@ -393,10 +531,16 @@ def _build_decide_state_text(context_hint: str, elements: list[dict[str, Any]]) 
     return joined
 
 
-def truncate_diag_payload(payload: dict[str, Any], *, max_bytes: int = MAX_DIAG_JSON_BYTES) -> dict[str, Any]:
-    """递归脱敏并强制限制诊断附注序列化体积，防止故障单 JSON 膨胀。"""
-    cap = max(512, int(max_bytes))
-    cleaned: dict[str, Any] = ft.sanitize_payload(dict(payload))
+def truncate_diag_payload(
+    payload: dict[str, Any],
+    *,
+    max_bytes: int = MAX_DIAG_JSON_BYTES,
+    runtime_secrets: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """递归脱敏、擦除运行时凭据/端点并强制收敛 UTF-8 序列化字节体积，绝不超限。"""
+    cap = max(128, int(max_bytes))
+    cleaned: dict[str, Any] = _scrub_runtime_payload(dict(payload), runtime_secrets)
+    cleaned["advisory_only"] = True
 
     def _size_bytes(obj: dict[str, Any]) -> int:
         return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -410,20 +554,39 @@ def truncate_diag_payload(payload: dict[str, Any], *, max_bytes: int = MAX_DIAG_
         while elements and _size_bytes(cleaned) > cap:
             elements.pop()
 
-    for key, limit in (("context_hint", 160), ("reason", 140), ("detail", 140)):
+    for key, byte_limit in (("context_hint", 160), ("detail", 140), ("reason", 120)):
         if _size_bytes(cleaned) <= cap:
             break
         val = cleaned.get(key)
-        if isinstance(val, str) and len(val) > limit:
-            cleaned[key] = val[: limit - 3] + "..."
+        if isinstance(val, str) and len(val.encode("utf-8")) > byte_limit:
+            cleaned[key] = _truncate_utf8(val, byte_limit)
+
+    for drop_key in ("locate", "degraded_steps", "attribution", "detail", "context_hint"):
+        if _size_bytes(cleaned) <= cap:
+            break
+        cleaned.pop(drop_key, None)
 
     if _size_bytes(cleaned) > cap:
-        cleaned.pop("locate", None)
-    if _size_bytes(cleaned) > cap:
         cleaned["elements"] = []
+
     if _size_bytes(cleaned) > cap:
-        cleaned.pop("attribution", None)
-        cleaned["reason"] = _clean_str(cleaned.get("reason") or "truncated", 80)
+        minimal: dict[str, Any] = {
+            "schema_version": _truncate_utf8(str(cleaned.get("schema_version") or DIAG_SCHEMA_VERSION), 24),
+            "ok": bool(cleaned.get("ok", False)),
+            "status": _truncate_utf8(str(cleaned.get("status") or "degraded"), 24),
+            "advisory_only": True,
+            "truncated": True,
+            "reason": _truncate_utf8(str(cleaned.get("reason") or "truncated"), 80),
+        }
+        budget_reason = 80
+        while _size_bytes(minimal) > cap and budget_reason > 0:
+            budget_reason = max(0, budget_reason - 16)
+            minimal["reason"] = _truncate_utf8(minimal["reason"], budget_reason)
+        if _size_bytes(minimal) > cap:
+            minimal.pop("reason", None)
+        if _size_bytes(minimal) > cap:
+            minimal = {"ok": bool(cleaned.get("ok", False)), "advisory_only": True, "truncated": True}
+        return minimal
     return cleaned
 
 
@@ -453,9 +616,13 @@ def _invoke_cli(
     timeout_s: float,
     env: dict[str, str],
     subproc_run_fn: Callable[..., Any] | None = None,
+    runtime_secrets: dict[str, list[str]] | None = None,
 ) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
     runner = subproc_run_fn or subprocess.run
-    cmd = [sys.executable, cli_path, "--timeout", f"{max(0.5, timeout_s):.2f}", *subcmd_args]
+    utf8_env = dict(env)
+    utf8_env["PYTHONIOENCODING"] = "utf-8"
+    utf8_env["PYTHONUTF8"] = "1"
+    cmd = [sys.executable, "-X", "utf8", cli_path, "--timeout", f"{max(0.5, timeout_s):.2f}", *subcmd_args]
     try:
         proc = runner(
             cmd,
@@ -464,7 +631,7 @@ def _invoke_cli(
             encoding="utf-8",
             errors="replace",
             timeout=max(0.5, timeout_s) + 0.5,
-            env=env,
+            env=utf8_env,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
@@ -476,7 +643,7 @@ def _invoke_cli(
                 "fallback": True,
                 "status_code": None,
                 "reason": "timeout",
-                "detail": _clean_str(f"CLI timeout ({timeout_s:.1f}s): {exc}", MAX_REASON_CHARS),
+                "detail": _clean_str(f"CLI timeout ({timeout_s:.1f}s): {exc}", MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
             },
         )
     except OSError as exc:
@@ -488,7 +655,7 @@ def _invoke_cli(
                 "fallback": True,
                 "status_code": None,
                 "reason": "cli_os_error",
-                "detail": _clean_str(f"{type(exc).__name__}: {exc}", MAX_REASON_CHARS),
+                "detail": _clean_str(f"{type(exc).__name__}: {exc}", MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
             },
         )
 
@@ -497,8 +664,20 @@ def _invoke_cli(
     stderr_txt = str(getattr(proc, "stderr", "") or "")
 
     if rc == EXIT_OK:
+        if not stdout_txt.strip():
+            return (
+                "degraded",
+                None,
+                {
+                    "exit_code": EXIT_FALLBACK,
+                    "fallback": True,
+                    "status_code": None,
+                    "reason": "empty_response",
+                    "detail": "CLI stdout is empty",
+                },
+            )
         try:
-            parsed = json.loads(stdout_txt) if stdout_txt.strip() else {}
+            parsed = json.loads(stdout_txt)
             if not isinstance(parsed, dict):
                 return (
                     "degraded",
@@ -521,7 +700,7 @@ def _invoke_cli(
                     "fallback": True,
                     "status_code": None,
                     "reason": "invalid_json",
-                    "detail": _clean_str(f"JSONDecodeError: {exc}", MAX_REASON_CHARS),
+                    "detail": _clean_str(f"JSONDecodeError: {exc}", MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
                 },
             )
 
@@ -535,7 +714,7 @@ def _invoke_cli(
                 "fallback": False,
                 "status_code": None,
                 "reason": "cli_config_error",
-                "detail": detail,
+                "detail": _clean_str(detail, MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
             },
         )
 
@@ -550,7 +729,7 @@ def _invoke_cli(
                 "fallback": True,
                 "status_code": sc,
                 "reason": reason,
-                "detail": detail,
+                "detail": _clean_str(detail, MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
             },
         )
 
@@ -563,7 +742,7 @@ def _invoke_cli(
             "fallback": True,
             "status_code": None,
             "reason": f"cli_exit_{rc}",
-            "detail": detail,
+            "detail": _clean_str(detail, MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
         },
     )
 
@@ -575,7 +754,8 @@ def _http_json_request(
     *,
     token: str,
     timeout_s: float,
-) -> dict[str, Any]:
+    max_response_bytes: int = MAX_HTTP_RESPONSE_BYTES,
+) -> Any:
     url = f"{base_url}{path}"
     headers: dict[str, str] = {
         "Accept": "application/json",
@@ -587,10 +767,15 @@ def _http_json_request(
     # 局域网/回环调用显式绕过系统代理，与 weicoz-local-ai-suite 一致
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    limit = max(1024, int(max_response_bytes))
     with opener.open(req, timeout=max(0.5, timeout_s)) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        parsed = json.loads(raw) if raw.strip() else {}
-        return parsed if isinstance(parsed, dict) else {}
+        raw_bytes = resp.read(limit + 1)
+        if len(raw_bytes) > limit:
+            raise _ResponseTooLargeError(f"HTTP response exceeds {limit} bytes")
+        raw = raw_bytes.decode("utf-8", errors="replace")
+        if not raw.strip():
+            raise _EmptyResponseError("HTTP response body is empty")
+        return json.loads(raw)
 
 
 def _invoke_http(
@@ -600,11 +785,24 @@ def _invoke_http(
     *,
     token: str,
     timeout_s: float,
-    http_call_fn: Callable[..., dict[str, Any]] | None = None,
+    http_call_fn: Callable[..., Any] | None = None,
+    runtime_secrets: dict[str, list[str]] | None = None,
 ) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
     caller = http_call_fn or _http_json_request
     try:
         data = caller(base_url, path, payload, token=token, timeout_s=timeout_s)
+        if isinstance(data, str) and not data.strip():
+            return (
+                "degraded",
+                None,
+                {
+                    "exit_code": EXIT_FALLBACK,
+                    "fallback": True,
+                    "status_code": None,
+                    "reason": "empty_response",
+                    "detail": "HTTP response body is empty",
+                },
+            )
         if not isinstance(data, dict):
             return (
                 "degraded",
@@ -618,10 +816,34 @@ def _invoke_http(
                 },
             )
         return "ok", data, {"exit_code": EXIT_OK}
+    except _EmptyResponseError as exc:
+        return (
+            "degraded",
+            None,
+            {
+                "exit_code": EXIT_FALLBACK,
+                "fallback": True,
+                "status_code": None,
+                "reason": "empty_response",
+                "detail": _clean_str(str(exc), MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
+            },
+        )
+    except _ResponseTooLargeError as exc:
+        return (
+            "degraded",
+            None,
+            {
+                "exit_code": EXIT_FALLBACK,
+                "fallback": True,
+                "status_code": None,
+                "reason": "response_too_large",
+                "detail": _clean_str(str(exc), MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
+            },
+        )
     except urllib.error.HTTPError as exc:
         body_txt = ""
         try:
-            body_txt = exc.read().decode("utf-8", errors="replace")
+            body_txt = exc.read(4096).decode("utf-8", errors="replace")
         except Exception:
             pass
         finally:
@@ -640,7 +862,19 @@ def _invoke_http(
                 "fallback": True,
                 "status_code": code,
                 "reason": "host_memory_guard" if code == 503 else (f"http_{code}_fallback" if is_guard else f"http_{code}"),
-                "detail": _clean_str(f"HTTP {code}: {body_txt[:240]}", MAX_REASON_CHARS),
+                "detail": _clean_str(f"HTTP {code}: {body_txt[:240]}", MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
+            },
+        )
+    except http.client.HTTPException as exc:
+        return (
+            "degraded",
+            None,
+            {
+                "exit_code": EXIT_FALLBACK,
+                "fallback": True,
+                "status_code": None,
+                "reason": "http_protocol_error",
+                "detail": _clean_str(f"{type(exc).__name__}: {exc}", MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
             },
         )
     except TimeoutError as exc:
@@ -652,7 +886,7 @@ def _invoke_http(
                 "fallback": True,
                 "status_code": None,
                 "reason": "timeout",
-                "detail": _clean_str(f"Timeout ({timeout_s:.1f}s): {exc}", MAX_REASON_CHARS),
+                "detail": _clean_str(f"Timeout ({timeout_s:.1f}s): {exc}", MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
             },
         )
     except urllib.error.URLError as exc:
@@ -666,7 +900,7 @@ def _invoke_http(
                 "fallback": True,
                 "status_code": None,
                 "reason": "timeout" if is_timeout else "connection_error",
-                "detail": _clean_str(f"URLError: {exc}", MAX_REASON_CHARS),
+                "detail": _clean_str(f"URLError: {exc}", MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
             },
         )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
@@ -678,7 +912,7 @@ def _invoke_http(
                 "fallback": True,
                 "status_code": None,
                 "reason": f"{type(exc).__name__}",
-                "detail": _clean_str(f"{type(exc).__name__}: {exc}", MAX_REASON_CHARS),
+                "detail": _clean_str(f"{type(exc).__name__}: {exc}", MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
             },
         )
 
@@ -696,6 +930,7 @@ def _base_result(
     context_hint: str = "",
     detail: str = "",
     elapsed_s: float = 0.0,
+    runtime_secrets: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "schema_version": DIAG_SCHEMA_VERSION,
@@ -704,11 +939,11 @@ def _base_result(
         "called": called,
         "advisory_only": True,
         "transport": transport,
-        "reason": _clean_str(reason, MAX_REASON_CHARS),
+        "reason": _clean_str(reason, MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
         "exit_code": exit_code,
         "fallback": fallback,
         "status_code": status_code,
-        "context_hint": _clean_str(context_hint, MAX_CONTEXT_HINT_CHARS),
+        "context_hint": _clean_str(context_hint, MAX_CONTEXT_HINT_CHARS, runtime_secrets=runtime_secrets),
         "elements_total": 0,
         "elements": [],
         "locate": None,
@@ -716,8 +951,8 @@ def _base_result(
         "elapsed_s": round(max(0.0, float(elapsed_s)), 3),
     }
     if detail:
-        out["detail"] = _clean_str(detail, MAX_REASON_CHARS)
-    return truncate_diag_payload(out)
+        out["detail"] = _clean_str(detail, MAX_REASON_CHARS, runtime_secrets=runtime_secrets)
+    return truncate_diag_payload(out, runtime_secrets=runtime_secrets)
 
 
 def diagnose_unknown_screen(
@@ -746,6 +981,13 @@ def diagnose_unknown_screen(
     if not enabled:
         return _base_result(status="skipped", ok=False, called=False, reason="disabled", context_hint=clean_hint)
 
+    env_map = os.environ if env is None else env
+    runtime_secrets = _extract_runtime_secrets(
+        str(env_map.get(ENV_LOCAL_AI_URL, "") or ""),
+        str(env_map.get(ENV_LOCAL_AI_TOKEN, "") or ""),
+    )
+    clean_hint = _clean_str(context_hint, MAX_CONTEXT_HINT_CHARS, runtime_secrets=runtime_secrets)
+
     t0 = clock_fn()
     try:
         raw_path = str(image_path or "").strip()
@@ -757,6 +999,7 @@ def diagnose_unknown_screen(
                 reason="missing_screenshot",
                 context_hint=clean_hint,
                 elapsed_s=clock_fn() - t0,
+                runtime_secrets=runtime_secrets,
             )
         expanded_path = os.path.abspath(os.path.expanduser(raw_path))
         if not os.path.isfile(expanded_path):
@@ -767,6 +1010,21 @@ def diagnose_unknown_screen(
                 reason="missing_screenshot",
                 context_hint=clean_hint,
                 elapsed_s=clock_fn() - t0,
+                runtime_secrets=runtime_secrets,
+            )
+
+        if os.path.getsize(expanded_path) > MAX_IMAGE_FILE_BYTES:
+            return _base_result(
+                status="degraded",
+                ok=False,
+                called=False,
+                reason="image_too_large",
+                exit_code=EXIT_FALLBACK,
+                fallback=True,
+                context_hint=clean_hint,
+                detail=f"Screenshot exceeds {MAX_IMAGE_FILE_BYTES} bytes",
+                elapsed_s=clock_fn() - t0,
+                runtime_secrets=runtime_secrets,
             )
 
         cfg = resolve_local_ai_config(timeout_s, env=env)
@@ -778,7 +1036,9 @@ def diagnose_unknown_screen(
                 reason=str(cfg["reason"] or "env_not_configured"),
                 context_hint=clean_hint,
                 elapsed_s=clock_fn() - t0,
+                runtime_secrets=runtime_secrets,
             )
+        runtime_secrets = _extract_runtime_secrets(cfg["url"], cfg["token"])
 
         eff_timeout = float(cfg["timeout_s"])
         deadline = t0 + eff_timeout
@@ -798,6 +1058,7 @@ def diagnose_unknown_screen(
                     transport="cli",
                     context_hint=clean_hint,
                     elapsed_s=clock_fn() - t0,
+                    runtime_secrets=runtime_secrets,
                 )
             resolved_cli = resolved_cli or "local_ai_suite.py"
             use_transport = "cli"
@@ -805,10 +1066,12 @@ def diagnose_unknown_screen(
             resolved_cli = discover_local_ai_cli()
             use_transport = "cli" if resolved_cli else "http"
 
-        sub_env: dict[str, str] = dict(os.environ if env is None else env)
+        sub_env: dict[str, str] = dict(env_map)
         sub_env[ENV_LOCAL_AI_URL] = cfg["url"]
         if cfg["token"]:
             sub_env[ENV_LOCAL_AI_TOKEN] = cfg["token"]
+        sub_env["PYTHONIOENCODING"] = "utf-8"
+        sub_env["PYTHONUTF8"] = "1"
 
         def _remaining() -> float:
             return max(0.0, deadline - clock_fn())
@@ -819,7 +1082,10 @@ def diagnose_unknown_screen(
             nonlocal b64_cache
             if b64_cache is None:
                 with open(expanded_path, "rb") as fh:
-                    b64_cache = base64.b64encode(fh.read()).decode("ascii")
+                    raw_img = fh.read(MAX_IMAGE_FILE_BYTES + 1)
+                if len(raw_img) > MAX_IMAGE_FILE_BYTES:
+                    raise ValueError(f"image exceeds {MAX_IMAGE_FILE_BYTES} bytes")
+                b64_cache = base64.b64encode(raw_img).decode("ascii")
             return b64_cache
 
         # ---- Step 1: OmniParser 控件表提取（必选主步骤） ----
@@ -835,6 +1101,7 @@ def diagnose_unknown_screen(
                 transport=use_transport,
                 context_hint=clean_hint,
                 elapsed_s=clock_fn() - t0,
+                runtime_secrets=runtime_secrets,
             )
 
         if use_transport == "cli":
@@ -845,6 +1112,7 @@ def diagnose_unknown_screen(
                 timeout_s=rem_parse,
                 env=sub_env,
                 subproc_run_fn=subproc_run_fn,
+                runtime_secrets=runtime_secrets,
             )
         else:
             outcome, parse_data, meta = _invoke_http(
@@ -854,6 +1122,7 @@ def diagnose_unknown_screen(
                 token=cfg["token"],
                 timeout_s=rem_parse,
                 http_call_fn=http_call_fn,
+                runtime_secrets=runtime_secrets,
             )
 
         if outcome != "ok" or parse_data is None:
@@ -869,6 +1138,7 @@ def diagnose_unknown_screen(
                 context_hint=clean_hint,
                 detail=str(meta.get("detail") or ""),
                 elapsed_s=clock_fn() - t0,
+                runtime_secrets=runtime_secrets,
             )
 
         elements, elements_total = _summarize_elements(parse_data, max_elements=max_elements)
@@ -877,7 +1147,7 @@ def diagnose_unknown_screen(
 
         # ---- Step 2: 可选 Qwen3-VL-4B 目标坐标候选（仅作故障单参考） ----
         locate_summary: dict[str, Any] | None = None
-        clean_target = _clean_str(locate_target, MAX_TARGET_CHARS)
+        clean_target = _clean_str(locate_target, MAX_TARGET_CHARS, runtime_secrets=runtime_secrets)
         if clean_target:
             rem_loc = _remaining()
             if rem_loc >= MIN_STEP_BUDGET_S:
@@ -885,10 +1155,11 @@ def diagnose_unknown_screen(
                     assert resolved_cli is not None
                     loc_outcome, loc_data, loc_meta = _invoke_cli(
                         resolved_cli,
-                        ["locate", expanded_path, "--target", clean_target],
+                        ["locate", expanded_path, f"--target={clean_target}"],
                         timeout_s=rem_loc,
                         env=sub_env,
                         subproc_run_fn=subproc_run_fn,
+                        runtime_secrets=runtime_secrets,
                     )
                 else:
                     loc_outcome, loc_data, loc_meta = _invoke_http(
@@ -898,6 +1169,7 @@ def diagnose_unknown_screen(
                         token=cfg["token"],
                         timeout_s=rem_loc,
                         http_call_fn=http_call_fn,
+                        runtime_secrets=runtime_secrets,
                     )
                 if loc_outcome == "ok" and loc_data is not None:
                     locate_summary = _summarize_locate(loc_data, clean_target)
@@ -930,8 +1202,7 @@ def diagnose_unknown_screen(
                         "d3-mini",
                         "--question-name",
                         "fault_category",
-                        "--state",
-                        state_text,
+                        f"--state={state_text}",
                     ]
                     for cat_k, cat_desc in FAULT_ATTRIBUTION_CATEGORIES.items():
                         cli_args.extend(["--choice", f"{cat_k}={cat_desc}"])
@@ -941,6 +1212,7 @@ def diagnose_unknown_screen(
                         timeout_s=rem_dec,
                         env=sub_env,
                         subproc_run_fn=subproc_run_fn,
+                        runtime_secrets=runtime_secrets,
                     )
                 else:
                     dec_payload = {
@@ -960,6 +1232,7 @@ def diagnose_unknown_screen(
                         token=cfg["token"],
                         timeout_s=rem_dec,
                         http_call_fn=http_call_fn,
+                        runtime_secrets=runtime_secrets,
                     )
                 if dec_outcome == "ok" and dec_data is not None:
                     attribution = _summarize_attribution(dec_data, question_name="fault_category")
@@ -996,7 +1269,7 @@ def diagnose_unknown_screen(
         }
         if degraded_steps:
             result["degraded_steps"] = degraded_steps
-        return truncate_diag_payload(result)
+        return truncate_diag_payload(result, runtime_secrets=runtime_secrets)
     except Exception as exc:
         return _base_result(
             status="degraded",
@@ -1006,6 +1279,7 @@ def diagnose_unknown_screen(
             exit_code=EXIT_FALLBACK,
             fallback=True,
             context_hint=clean_hint,
-            detail=_clean_str(str(exc), MAX_REASON_CHARS),
+            detail=_clean_str(str(exc), MAX_REASON_CHARS, runtime_secrets=runtime_secrets),
             elapsed_s=max(0.0, clock_fn() - t0),
+            runtime_secrets=runtime_secrets,
         )

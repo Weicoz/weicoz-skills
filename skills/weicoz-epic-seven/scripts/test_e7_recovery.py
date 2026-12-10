@@ -2082,6 +2082,46 @@ class TestE7Recovery(unittest.TestCase):
         self.assertTrue(res_ok["ok"])
         self.assertEqual(ok_calls, [])
 
+    def test_redteam_p1_4_and_p2_4_diag_non_json_never_blocks_fault_write_and_doc_v120(self) -> None:
+        """红队回归（P1-4/P2-4）：诊断钩子返回非 JSON/advisory_only=False 或反引号/\\r 均不阻断故障单落盘，且 docstring 同步 v1.2.0。"""
+        from pathlib import Path
+
+        self.assertIn("v1.2.0", rec.__doc__ or "")
+
+        shot = os.path.join(self._tmp.name, "non_json_diag.png")
+        with open(shot, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+        class _ShotDriver(FakeRecoveryDriver):
+            def snap(self) -> Any:
+                base = super().snap()
+                base["image_path"] = shot
+                return base
+
+        drv = _ShotDriver([[]] * 5)
+        runner = self._make_runner(
+            drv,
+            max_unknown_streak=3,
+            max_steps=5,
+            local_ai_diag=True,
+            diagnose_fn=lambda *_a, **_kw: {
+                "status": "ok`bad`\r\n",
+                "advisory_only": False,
+                "path_obj": Path("x/y.png"),
+                "raw_set": {"k1", "k2"},
+                "attribution": {"category": "ui_drift`inj`\r", "confidence": 0.8},
+            },
+        )
+        res = runner.recover(target="lobby")
+        self.assertFalse(res["ok"])
+        self.assertIsNotNone(res["fault_record"])
+        self.assertTrue(res["fault_record"]["local_ai_diag"]["advisory_only"])
+        diag_md_lines = [ln for ln in res["audit_markdown"].splitlines() if "可选本地视觉诊断附注" in ln]
+        self.assertEqual(len(diag_md_lines), 1)
+        self.assertNotIn("\r", diag_md_lines[0])
+        self.assertNotIn("`bad`", diag_md_lines[0])
+        self.assertNotIn("`inj`", diag_md_lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()

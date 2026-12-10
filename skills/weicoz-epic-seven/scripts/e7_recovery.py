@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""《第七史诗》重登/异常自愈状态机（v1.1.0，开源零硬编码）。
+"""《第七史诗》重登/异常自愈状态机（v1.2.0，开源零硬编码）。
 
 全面复用 e7_fast_driver.py（通过可注入 RecoveryDriverProtocol 支持 100% 离线单测，
 本模块内零 mock）与 fault_tracker.py，提供：
@@ -1345,10 +1345,11 @@ def format_recovery_markdown(result: dict[str, Any]) -> str:
         diag = fault_rec.get("local_ai_diag")
         if isinstance(diag, dict):
             attr = diag.get("attribution") if isinstance(diag.get("attribution"), dict) else {}
-            cat = attr.get("category") or "-"
+            d_st = str(diag.get("status", "") or "").replace("\r", " ").replace("\n", " ").replace("`", "'").strip()
+            cat = str(attr.get("category") or "-").replace("\r", " ").replace("\n", " ").replace("`", "'").strip()
             el_cnt = len(diag.get("elements")) if isinstance(diag.get("elements"), list) else 0
             lines.append(
-                f"> 可选本地视觉诊断附注（仅参考）：`status={diag.get('status', '')}` | "
+                f"> 可选本地视觉诊断附注（仅参考）：`status={d_st}` | "
                 f"`category={cat}` | `elements={el_cnt}`"
             )
         lines.append("")
@@ -1666,19 +1667,46 @@ class E7RecoveryRunner:
                         "detail": ft.sanitize_text(str(exc))[:200],
                     }
 
-        return ft.record_fault(
-            script="e7_recovery",
-            error_code=error_code,
-            message=message,
-            page_state=page_state,
-            ocr_snippet=ocr_snippet,
-            tap_log=tap_log_payload,
-            repro_cmd=repro,
-            snapshot_path=resolved_shot or snapshot_path,
-            severity=severity,
-            fault_dir=self.fault_dir,
-            local_ai_diag=diag_payload,
-        )
+        try:
+            return ft.record_fault(
+                script="e7_recovery",
+                error_code=error_code,
+                message=message,
+                page_state=page_state,
+                ocr_snippet=ocr_snippet,
+                tap_log=tap_log_payload,
+                repro_cmd=repro,
+                snapshot_path=resolved_shot or snapshot_path,
+                severity=severity,
+                fault_dir=self.fault_dir,
+                local_ai_diag=diag_payload,
+            )
+        except (TypeError, ValueError) as exc:
+            if diag_payload is None:
+                raise
+            degraded_diag = {
+                "schema_version": laid.DIAG_SCHEMA_VERSION,
+                "ok": False,
+                "status": "degraded",
+                "called": True,
+                "advisory_only": True,
+                "fallback": True,
+                "reason": f"diag_serialization_error:{type(exc).__name__}",
+                "detail": ft.sanitize_text(str(exc))[:200],
+            }
+            return ft.record_fault(
+                script="e7_recovery",
+                error_code=error_code,
+                message=message,
+                page_state=page_state,
+                ocr_snippet=ocr_snippet,
+                tap_log=tap_log_payload,
+                repro_cmd=repro,
+                snapshot_path=resolved_shot or snapshot_path,
+                severity=severity,
+                fault_dir=self.fault_dir,
+                local_ai_diag=degraded_diag,
+            )
 
     def _find_nav_xy(
         self,

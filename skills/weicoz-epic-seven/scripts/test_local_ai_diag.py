@@ -2,6 +2,7 @@
 """《第七史诗》可选本地多模态异常诊断适配器离线单元测试（零外部网络/零真机/零硬编码路径）。"""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from typing import Any
@@ -56,6 +58,36 @@ class _MockLocalAIHandler(BaseHTTPRequestHandler):
         )
         if _MockLocalAIHandler.mode == "503":
             self._send(503, {"detail": "host_memory_guard: swap high"})
+            return
+        if _MockLocalAIHandler.mode == "empty_200":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if _MockLocalAIHandler.mode == "list_json":
+            raw_list = b'["x"]'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw_list)))
+            self.end_headers()
+            self.wfile.write(raw_list)
+            return
+        if _MockLocalAIHandler.mode == "null_json":
+            raw_null = b"null"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw_null)))
+            self.end_headers()
+            self.wfile.write(raw_null)
+            return
+        if _MockLocalAIHandler.mode == "str_json":
+            raw_str = b'"oops"'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw_str)))
+            self.end_headers()
+            self.wfile.write(raw_str)
             return
 
         if self.path == "/v1/omniparser":
@@ -478,6 +510,229 @@ class TestLocalAIDiag(unittest.TestCase):
         self.assertLessEqual(len(res_big["elements"]), laid.MAX_ELEMENTS_HARD_CAP)
         encoded = json.dumps(res_big, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.assertLessEqual(len(encoded), laid.MAX_DIAG_JSON_BYTES)
+
+    # =========================================================================
+    # 红队审查 4 P1 + 4 P2 回归单测
+    # =========================================================================
+
+    def test_redteam_p1_1_scrubs_private_domain_ipv6_port_and_bare_token_on_error_paths(self) -> None:
+        """P1-1 回归：私有域名(*.ts.net/*.local/*.lan)、端口、IPv6 与无前缀裸 Token 在所有错误路径均彻底擦除。"""
+        bare_tok = "opaqueBareSecretValue987654"
+        cases = [
+            ("http://gpu-box.tailnet99.ts.net:8100", "gpu-box.tailnet99.ts.net", "8100"),
+            ("http://home-nas.local:9443", "home-nas.local", "9443"),
+            ("http://edge-node.lan:7788", "edge-node.lan", "7788"),
+            ("http://[fd7a:115c:a1e0::1]:8100", "fd7a:115c:a1e0::1", "8100"),
+            ("http://internal-gw-host:8200", "internal-gw-host", "8200"),
+        ]
+        for url, host, port in cases:
+            with self.subTest(url=url):
+                def _fail_urlerror(*_a: Any, u: str = url, h: str = host, p: str = port, **_kw: Any) -> Any:
+                    raise urllib.error.URLError(f"dial {u}/v1/omniparser ({h}:{p}) auth={bare_tok} bare {bare_tok}")
+
+                res = laid.diagnose_unknown_screen(
+                    self.shot_path,
+                    f"ctx {url} {bare_tok}",
+                    enabled=True,
+                    transport="http",
+                    http_call_fn=_fail_urlerror,
+                    env={"LOCAL_AI_SUITE_URL": url, "LOCAL_AI_SUITE_TOKEN": bare_tok},
+                )
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["status"], "degraded")
+                dumped = json.dumps(res, ensure_ascii=False)
+                self.assertNotIn(url, dumped)
+                self.assertNotIn(host, dumped)
+                self.assertNotIn(f":{port}", dumped)
+                self.assertNotIn(bare_tok, dumped)
+                self.assertIn("[REDACTED_TOKEN]", dumped)
+
+    def test_redteam_p1_2_non_dict_json_and_empty_responses_degrade_not_ok(self) -> None:
+        """P1-2 回归：HTTP 非 dict JSON（['x']/null/'oops'）、空 HTTP 响应与空 CLI stdout 均须降级为 degraded。"""
+        for mode, expected_reason in (
+            ("empty_200", "empty_response"),
+            ("list_json", "invalid_json_type"),
+            ("null_json", "invalid_json_type"),
+            ("str_json", "invalid_json_type"),
+        ):
+            with self.subTest(http_mode=mode):
+                _MockLocalAIHandler.mode = mode
+                res = laid.diagnose_unknown_screen(
+                    self.shot_path,
+                    "ctx",
+                    enabled=True,
+                    transport="http",
+                    env={"LOCAL_AI_SUITE_URL": self.url},
+                )
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["status"], "degraded")
+                self.assertEqual(res["reason"], expected_reason)
+
+        # CLI exit 0 但 stdout 为空 -> degraded (empty_response)
+        res_cli_empty = laid.diagnose_unknown_screen(
+            self.shot_path,
+            "ctx",
+            enabled=True,
+            transport="cli",
+            cli_path="stub_local_ai_suite.py",
+            subproc_run_fn=lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout="   \n", stderr=""),
+            env={"LOCAL_AI_SUITE_URL": self.url},
+        )
+        self.assertFalse(res_cli_empty["ok"])
+        self.assertEqual(res_cli_empty["status"], "degraded")
+        self.assertEqual(res_cli_empty["reason"], "empty_response")
+
+    def test_redteam_p1_3_cli_forces_utf8_flag_and_env_survives_windows_gbk_subprocess(self) -> None:
+        """P1-3 回归：CLI 子进程强制 -X utf8 与 PYTHONUTF8=1 / PYTHONIOENCODING=utf-8，真实子进程输出非 GBK 字符零乱码。"""
+        seen_cmd: list[str] = []
+        seen_env: dict[str, str] = {}
+
+        def _capture_run(cmd: list[str], **kwargs: Any) -> Any:
+            seen_cmd.extend(cmd)
+            seen_env.update(kwargs.get("env") or {})
+            return SimpleNamespace(returncode=0, stdout='{"count":0,"elements":[]}', stderr="")
+
+        laid.diagnose_unknown_screen(
+            self.shot_path,
+            "ctx",
+            enabled=True,
+            enable_decide=False,
+            transport="cli",
+            cli_path="stub_cli.py",
+            subproc_run_fn=_capture_run,
+            env={"LOCAL_AI_SUITE_URL": self.url, "PYTHONUTF8": "0", "PYTHONIOENCODING": "gbk"},
+        )
+        self.assertEqual(seen_cmd[:3], [sys.executable, "-X", "utf8"])
+        self.assertEqual(seen_env.get("PYTHONIOENCODING"), "utf-8")
+        self.assertEqual(seen_env.get("PYTHONUTF8"), "1")
+
+        # 真实子进程冒烟：在父环境强设 gbk/PYTHONUTF8=0 下输出中文与非 GBK 符号（★ ⚠️ \u2027）
+        stub_script = os.path.join(self._tmp.name, "utf8_cli_stub.py")
+        with open(stub_script, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import json, sys\n"
+                "print(json.dumps({'count': 1, 'elements': ["
+                "{'id': 0, 'type': 'button', 'content': '★ ⚠️ 秘密\\u2027狡免窟 关闭', 'center': [640, 360]}"
+                "]}, ensure_ascii=False))\n"
+            )
+        real_env = dict(os.environ)
+        real_env["LOCAL_AI_SUITE_URL"] = self.url
+        real_env["PYTHONUTF8"] = "0"
+        real_env["PYTHONIOENCODING"] = "gbk"
+        res_real = laid.diagnose_unknown_screen(
+            self.shot_path,
+            "gbk subprocess test",
+            enabled=True,
+            enable_decide=False,
+            transport="cli",
+            cli_path=stub_script,
+            env=real_env,
+        )
+        self.assertTrue(res_real["ok"])
+        self.assertEqual(res_real["elements"][0]["content"], "★ ⚠️ 秘密\u2027狡免窟 关闭")
+
+    def test_redteam_p2_1_http_exception_caught_and_preserves_step1_elements(self) -> None:
+        """P2-1 回归：Step 2/3 抛 http.client.HTTPException 时归类 degraded，不丢弃 Step 1 已解析控件。"""
+        def _flaky_http(_url: str, path: str, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            if path == "/v1/omniparser":
+                return {"count": 1, "elements": [{"id": 0, "type": "button", "content": "确认", "center": [640, 480]}]}
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+        res = laid.diagnose_unknown_screen(
+            self.shot_path,
+            "ctx",
+            enabled=True,
+            locate_target="确认按钮",
+            transport="http",
+            http_call_fn=_flaky_http,
+            env={"LOCAL_AI_SUITE_URL": self.url},
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "partial")
+        self.assertEqual(len(res["elements"]), 1)
+        self.assertEqual(res["elements"][0]["content"], "确认")
+        self.assertEqual(res["degraded_steps"][0]["step"], "locate")
+        self.assertEqual(res["degraded_steps"][0]["reason"], "http_protocol_error")
+
+    def test_redteam_p2_2_utf8_byte_hard_cap_and_file_response_limits(self) -> None:
+        """P2-2 回归：任意 max_bytes（如 512）含多字节中文必收敛 <= cap；大图与超大响应被安全拦截。"""
+        heavy = {
+            "schema_version": "1.0.0",
+            "ok": True,
+            "status": "ok",
+            "advisory_only": False,
+            "context_hint": "超长中文上下文诊断信息" * 60,
+            "reason": "超长中文降级原因说明" * 60,
+            "detail": "超长中文详情" * 60,
+            "elements": [{"id": i, "type": "button", "content": "中文按钮" * 15, "center": [100, 200]} for i in range(15)],
+        }
+        trimmed = laid.truncate_diag_payload(heavy, max_bytes=512)
+        self.assertTrue(trimmed["advisory_only"])
+        self.assertTrue(trimmed["truncated"])
+        raw_bytes = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.assertLessEqual(len(raw_bytes), 512)
+
+        # 大图文件硬上限拦截（0 网络/0 CLI 调用）
+        with mock.patch("local_ai_diag.os.path.getsize", return_value=laid.MAX_IMAGE_FILE_BYTES + 1):
+            res_big_img = laid.diagnose_unknown_screen(
+                self.shot_path,
+                "ctx",
+                enabled=True,
+                transport="http",
+                http_call_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not call http")),
+                env={"LOCAL_AI_SUITE_URL": self.url},
+            )
+        self.assertFalse(res_big_img["ok"])
+        self.assertEqual(res_big_img["status"], "degraded")
+        self.assertEqual(res_big_img["reason"], "image_too_large")
+        self.assertFalse(res_big_img["called"])
+
+        # 超大 HTTP 响应拦截
+        res_big_resp = laid.diagnose_unknown_screen(
+            self.shot_path,
+            "ctx",
+            enabled=True,
+            transport="http",
+            http_call_fn=lambda *_a, **_kw: (_ for _ in ()).throw(laid._ResponseTooLargeError("too large")),
+            env={"LOCAL_AI_SUITE_URL": self.url},
+        )
+        self.assertFalse(res_big_resp["ok"])
+        self.assertEqual(res_big_resp["status"], "degraded")
+        self.assertEqual(res_big_resp["reason"], "response_too_large")
+
+    def test_redteam_p2_3_malformed_ipv6_url_and_leading_dash_locate_target(self) -> None:
+        """P2-3 回归：畸形 IPv6 URL 返回 invalid_url 不崩；前导 - 的 locate_target 用 --target=... 传递防误解析。"""
+        for bad_ipv6 in ("http://[::1", "http://[invalid::ipv6", "http://[::1]extra:8100"):
+            with self.subTest(bad_ipv6=bad_ipv6):
+                cfg = laid.resolve_local_ai_config(env={"LOCAL_AI_SUITE_URL": bad_ipv6})
+                self.assertFalse(cfg["configured"])
+                self.assertEqual(cfg["reason"], "invalid_url")
+
+        seen_cmds: list[list[str]] = []
+
+        def _mock_run(cmd: list[str], **_kw: Any) -> Any:
+            seen_cmds.append(list(cmd))
+            if "parse" in cmd:
+                return SimpleNamespace(returncode=0, stdout='{"count":0,"elements":[]}', stderr="")
+            if "locate" in cmd:
+                return SimpleNamespace(returncode=0, stdout='{"center":[100,200]}', stderr="")
+            return SimpleNamespace(returncode=0, stdout='{"routed_worker":"d3-mini","answers":{"fault_category":{"choice":"ui_drift"}}}', stderr="")
+
+        res = laid.diagnose_unknown_screen(
+            self.shot_path,
+            "-leading-dash-context",
+            enabled=True,
+            locate_target="-v --help 关闭按钮",
+            transport="cli",
+            cli_path="stub_cli.py",
+            subproc_run_fn=_mock_run,
+            env={"LOCAL_AI_SUITE_URL": self.url},
+        )
+        self.assertTrue(res["ok"])
+        locate_cmd = [c for c in seen_cmds if "locate" in c][0]
+        self.assertIn("--target=-v --help 关闭按钮", locate_cmd)
+        decide_cmd = [c for c in seen_cmds if "decide" in c][0]
+        self.assertTrue(any(arg.startswith("--state=") for arg in decide_cmd))
 
 
 if __name__ == "__main__":
