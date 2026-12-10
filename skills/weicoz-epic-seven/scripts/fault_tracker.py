@@ -19,7 +19,9 @@ import contextlib
 from datetime import datetime, timezone
 import hashlib
 import io
+import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -33,6 +35,7 @@ VALID_STATUSES: tuple[str, ...] = ("OPEN", "FIXED", "IGNORED")
 VALID_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2")
 SEVERITY_RANK: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
 MAX_TAP_LOG_TAIL: int = 20
+MAX_LOCAL_AI_DIAG_BYTES: int = 4096
 INDEX_FILENAME: str = "index.json"
 OPEN_MD_FILENAME: str = "OPEN_FAULTS.md"
 LOCK_FILENAME: str = ".faults.lock"
@@ -91,8 +94,14 @@ _WIN_USER_PATH_RE = re.compile(
     r"([A-Za-z]:[\\/]+Users[\\/]+)(?!<|\[REDACTED_USER\]|xxx(?:[\\/]|$))([^\\/\s'\"<>|(),\]}]+)(?=[\\/]|$|\s|['\"(),\]}])",
     re.IGNORECASE,
 )
-# 6) IPv4（排除 127.0.0.1 与 0.0.0.0）
-_IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+# 6) IPv4（排除 127.0.0.1 与 0.0.0.0，连同非回环私有端口一并脱敏）、IPv6（排除 ::1 与 ::）与私有域名+端口
+_IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?(?![\d.])")
+_BRACKET_IPV6_RE = re.compile(r"\[([0-9a-fA-F:]+(?:%[A-Za-z0-9._-]+)?)\](?::\d{1,5})?")
+_BARE_IPV6_RE = re.compile(r"(?<![A-Za-z0-9:])([0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}(?:%[A-Za-z0-9._-]+)?)(?![A-Za-z0-9:])")
+_PRIVATE_DOMAIN_RE = re.compile(
+    r"(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"(?:ts\.net|local|lan|internal|home\.arpa|localdomain|intranet|corp|private)\b(?::\d{1,5})?"
+)
 
 # 消息归一化用正则（剥离易变噪声但保留错误码）
 _ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
@@ -119,15 +128,39 @@ def resolve_fault_dir(fault_dir: str | None = None) -> str:
 def _redact_ipv4(match: re.Match[str]) -> str:
     ip = match.group(1)
     if ip in ("127.0.0.1", "0.0.0.0"):
-        return ip
+        return match.group(0)
     parts = ip.split(".")
     try:
         nums = [int(p) for p in parts]
     except ValueError:
-        return ip
+        return match.group(0)
     if all(0 <= n <= 255 for n in nums):
         return "[REDACTED_IP]"
-    return ip
+    return match.group(0)
+
+
+def _is_non_loopback_ipv6(raw_addr: str) -> bool:
+    addr = raw_addr.split("%", 1)[0]
+    if ":" not in addr:
+        return False
+    try:
+        parsed = ipaddress.IPv6Address(addr)
+    except ValueError:
+        return False
+    return not (parsed.is_loopback or parsed.is_unspecified)
+
+
+def _redact_bracket_ipv6(match: re.Match[str]) -> str:
+    if _is_non_loopback_ipv6(match.group(1)):
+        return "[REDACTED_IP]"
+    return match.group(0)
+
+
+def _redact_bare_ipv6(match: re.Match[str]) -> str:
+    cand = match.group(1)
+    if _is_non_loopback_ipv6(cand):
+        return "[REDACTED_IP]"
+    return match.group(0)
 
 
 def _is_sensitive_dict_key(key: str) -> bool:
@@ -162,7 +195,10 @@ def sanitize_text(text: Any) -> str:
     s = _SCHEMELESS_PROXY_CRED_RE.sub(r"[REDACTED]@\2", s)
     s = _UNIX_USER_PATH_RE.sub(lambda m: f"{m.group(1)}[REDACTED_USER]", s)
     s = _WIN_USER_PATH_RE.sub(lambda m: f"{m.group(1)}[REDACTED_USER]", s)
+    s = _PRIVATE_DOMAIN_RE.sub("[REDACTED_HOST]", s)
+    s = _BRACKET_IPV6_RE.sub(_redact_bracket_ipv6, s)
     s = _IPV4_RE.sub(_redact_ipv4, s)
+    s = _BARE_IPV6_RE.sub(_redact_bare_ipv6, s)
     return s
 
 
@@ -419,6 +455,24 @@ def _render_open_faults_markdown(records: list[dict[str, Any]], *, updated_at: s
             lines.append(f"- OCR: `{rec['ocr_snippet']}`")
         if rec.get("snapshot_path"):
             lines.append(f"- Snapshot: `{rec['snapshot_path']}`")
+        diag = rec.get("local_ai_diag")
+        if isinstance(diag, dict):
+            def _md_inline(val: Any, limit: int = 80) -> str:
+                txt = str(val or "").replace("\r", " ").replace("\n", " ").replace("`", "'").replace("|", "\\|").strip()
+                return txt[:limit]
+
+            d_status = _md_inline(diag.get("status", ""), 32)
+            attr = diag.get("attribution") if isinstance(diag.get("attribution"), dict) else {}
+            d_cat = _md_inline(attr.get("category", ""), 32)
+            d_elems = len(diag.get("elements")) if isinstance(diag.get("elements"), list) else 0
+            d_parts = [f"status={d_status or 'unknown'}"]
+            if d_cat:
+                d_parts.append(f"category={d_cat}")
+            d_parts.append(f"elements={d_elems}")
+            if diag.get("reason"):
+                d_reason = _md_inline(diag.get("reason", ""), 80)
+                d_parts.append(f"reason={d_reason}")
+            lines.append(f"- Local AI Diag (advisory): `{' | '.join(d_parts)}`")
         lines.append("")
     return "\n".join(lines)
 
@@ -472,6 +526,112 @@ def _clean_tap_log_tail(tap_log: Any) -> list[Any]:
     return sanitize_payload(tail)
 
 
+def _truncate_utf8_text(text: str, max_utf8_bytes: int) -> str:
+    if max_utf8_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_utf8_bytes:
+        return text
+    if max_utf8_bytes <= 3:
+        return raw[:max_utf8_bytes].decode("utf-8", errors="ignore")
+    cut = raw[: max_utf8_bytes - 3].decode("utf-8", errors="ignore")
+    return cut + "..."
+
+
+def _coerce_json_primitive(obj: Any, *, depth: int = 0) -> Any:
+    """将任意 Python 对象（含 Path/set/bytes/NaN 等）递归收敛为纯 JSON 兼容原语并脱敏。"""
+    if depth >= 8:
+        return sanitize_text(obj)[:160]
+    if obj is None or isinstance(obj, (bool, int)):
+        return obj
+    if isinstance(obj, float):
+        return None if (math.isnan(obj) or math.isinf(obj)) else obj
+    if isinstance(obj, str):
+        return sanitize_text(obj)
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            key_str = sanitize_text(k)
+            if _is_sensitive_dict_key(key_str) and not isinstance(v, (dict, list, tuple, set, frozenset)):
+                out[key_str] = "" if (v is None or v == "") else "[REDACTED]"
+            else:
+                out[key_str] = _coerce_json_primitive(v, depth=depth + 1)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_coerce_json_primitive(item, depth=depth + 1) for item in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [_coerce_json_primitive(item, depth=depth + 1) for item in sorted(obj, key=lambda x: str(x))]
+    return sanitize_text(obj)
+
+
+def _clean_local_ai_diag(local_ai_diag: Any) -> dict[str, Any] | None:
+    """清洗、递归脱敏、JSON 原语归一化并严格限制 local_ai_diag UTF-8 字节体积。"""
+    if local_ai_diag is None:
+        return None
+    raw_obj: dict[str, Any]
+    if isinstance(local_ai_diag, dict):
+        raw_obj = dict(local_ai_diag)
+    else:
+        raw_obj = {"raw": sanitize_text(local_ai_diag)[:300]}
+
+    cleaned: dict[str, Any] = _coerce_json_primitive(raw_obj)
+    # 强制 advisory_only=True，严禁上游伪造 False 绕过只读红线
+    cleaned["advisory_only"] = True
+
+    def _size_bytes(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    if _size_bytes(cleaned) <= MAX_LOCAL_AI_DIAG_BYTES:
+        return cleaned
+
+    cleaned["truncated"] = True
+    elements = cleaned.get("elements")
+    if isinstance(elements, list):
+        while elements and _size_bytes(cleaned) > MAX_LOCAL_AI_DIAG_BYTES:
+            elements.pop()
+    for key in list(cleaned.keys()):
+        if _size_bytes(cleaned) <= MAX_LOCAL_AI_DIAG_BYTES:
+            break
+        val = cleaned.get(key)
+        if isinstance(val, str) and len(val.encode("utf-8")) > 160:
+            cleaned[key] = _truncate_utf8_text(val, 160)
+    if _size_bytes(cleaned) <= MAX_LOCAL_AI_DIAG_BYTES:
+        return cleaned
+
+    raw_sv = cleaned.get("schema_version")
+    sv_str = _truncate_utf8_text(sanitize_text(raw_sv if isinstance(raw_sv, (str, int, float)) else "1.0.0"), 32) or "1.0.0"
+    raw_st = cleaned.get("status")
+    st_str = _truncate_utf8_text(sanitize_text(raw_st if isinstance(raw_st, str) else "degraded"), 32) or "degraded"
+    raw_rsn = cleaned.get("reason")
+    rsn_str = _truncate_utf8_text(sanitize_text(raw_rsn if isinstance(raw_rsn, str) else "size_truncated"), 160)
+
+    summary: dict[str, Any] = {
+        "schema_version": sv_str,
+        "ok": bool(cleaned.get("ok", False)),
+        "status": st_str,
+        "advisory_only": True,
+        "truncated": True,
+        "reason": rsn_str,
+    }
+    raw_attr = cleaned.get("attribution")
+    if isinstance(raw_attr, dict):
+        raw_cat = raw_attr.get("category")
+        cat_str = _truncate_utf8_text(sanitize_text(raw_cat if isinstance(raw_cat, str) else "unknown"), 32) or "unknown"
+        raw_conf = raw_attr.get("confidence")
+        conf_val: float | None = None
+        if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+            cf = float(raw_conf)
+            if not (math.isnan(cf) or math.isinf(cf)):
+                conf_val = round(cf, 4)
+        summary["attribution"] = {"category": cat_str, "confidence": conf_val}
+
+    if _size_bytes(summary) > MAX_LOCAL_AI_DIAG_BYTES:
+        summary.pop("attribution", None)
+    if _size_bytes(summary) > MAX_LOCAL_AI_DIAG_BYTES:
+        summary["reason"] = _truncate_utf8_text(summary["reason"], 64)
+    return summary
+
+
 def record_fault(
     script: str,
     error_code: str,
@@ -484,6 +644,7 @@ def record_fault(
     snapshot_path: str = "",
     severity: str = "P1",
     fault_dir: str | None = None,
+    local_ai_diag: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """记录或去重合并一条异常反馈单，并原子更新单文件、index.json 与 OPEN_FAULTS.md。"""
     clean_script = str(script or "").strip()
@@ -500,6 +661,7 @@ def record_fault(
     clean_repro = sanitize_text(repro_cmd).strip()
     clean_snap = sanitize_text(snapshot_path).strip()
     clean_tail = _clean_tap_log_tail(tap_log)
+    clean_diag = _clean_local_ai_diag(local_ai_diag)
 
     fp = compute_fingerprint(clean_script, clean_code, clean_page, clean_msg)
     fault_id = f"FLT-{fp}"
@@ -526,6 +688,8 @@ def record_fault(
             new_status = "OPEN" if prev_status == "FIXED" else prev_status
             prev_tail = existing.get("tap_log_tail") if isinstance(existing.get("tap_log_tail"), list) else []
             merged_tail = (prev_tail + clean_tail)[-MAX_TAP_LOG_TAIL:] if clean_tail else prev_tail[-MAX_TAP_LOG_TAIL:]
+            prev_diag = existing.get("local_ai_diag") if isinstance(existing.get("local_ai_diag"), dict) else None
+            merged_diag = clean_diag if clean_diag is not None else prev_diag
 
             record: dict[str, Any] = {
                 "schema_version": FAULT_SCHEMA_VERSION,
@@ -547,6 +711,8 @@ def record_fault(
                 "resolution_note": "" if new_status == "OPEN" else str(existing.get("resolution_note", "")),
                 "resolved_commit": "" if new_status == "OPEN" else str(existing.get("resolved_commit", "")),
             }
+            if merged_diag is not None:
+                record["local_ai_diag"] = merged_diag
         else:
             record = {
                 "schema_version": FAULT_SCHEMA_VERSION,
@@ -568,6 +734,8 @@ def record_fault(
                 "resolution_note": "",
                 "resolved_commit": "",
             }
+            if clean_diag is not None:
+                record["local_ai_diag"] = clean_diag
 
         _atomic_write_json(rec_path, record)
         _rebuild_index_and_markdown(base_dir)

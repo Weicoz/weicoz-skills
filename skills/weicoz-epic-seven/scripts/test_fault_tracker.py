@@ -692,6 +692,134 @@ class TestFaultTracker(unittest.TestCase):
         self.assertEqual(len(unknown_stream.writes), 1)
         self.assertEqual(json.loads(unknown_stream.writes[0]), payload)
 
+    def test_record_fault_local_ai_diag_optional_backward_compat_and_sanitization(self) -> None:
+        """回归 v1.17.0：local_ai_diag 默认 None 完全向后兼容；传入时脱敏、限容、不改指纹且写入 OPEN_FAULTS.md。"""
+        base_rec = ft.record_fault(
+            script="e7_recovery",
+            error_code="UNKNOWN_SCREEN_TIMEOUT",
+            message="连续 4 步处于未知界面",
+            page_state="UNKNOWN",
+            fault_dir=self.fault_dir,
+        )
+        self.assertNotIn("local_ai_diag", base_rec)
+
+        priv_ip = ".".join(["10", "88", "0", "7"])
+        fake_sk = "sk-" + "FaultDiagSecret1234567890"
+        win_path = "C:" + "\\" + "Users" + "\\" + "tester01" + "\\shot.png"
+        diag_payload = {
+            "schema_version": "1.0.0",
+            "ok": True,
+            "status": "ok",
+            "advisory_only": True,
+            "token": fake_sk,
+            "context_hint": f"from {priv_ip} file={win_path}",
+            "elements": [
+                {"id": i, "type": "button", "content": f"关闭 {priv_ip} " + ("X" * 60), "center": [640, 480]}
+                for i in range(40)
+            ],
+            "attribution": {"category": "popup_overlay", "confidence": 0.91, "model": "d3-mini"},
+        }
+        merged = ft.record_fault(
+            script="e7_recovery",
+            error_code="UNKNOWN_SCREEN_TIMEOUT",
+            message="连续 4 步处于未知界面",
+            page_state="UNKNOWN",
+            fault_dir=self.fault_dir,
+            local_ai_diag=diag_payload,
+        )
+        # 指纹去重保持一致，count 累加
+        self.assertEqual(merged["fingerprint"], base_rec["fingerprint"])
+        self.assertEqual(merged["count"], 2)
+        self.assertIn("local_ai_diag", merged)
+        self.assertTrue(merged["local_ai_diag"]["advisory_only"])
+        self.assertEqual(merged["local_ai_diag"]["token"], "[REDACTED]")
+
+        # 全量脱敏与字节体积上限校验
+        serialized = json.dumps(merged, ensure_ascii=False)
+        self.assertNotIn(priv_ip, serialized)
+        self.assertNotIn(fake_sk, serialized)
+        self.assertNotIn("tester01", serialized)
+        diag_bytes = len(json.dumps(merged["local_ai_diag"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLessEqual(diag_bytes, ft.MAX_LOCAL_AI_DIAG_BYTES)
+
+        # 后续复现未传 local_ai_diag 时保留已有诊断附注
+        merged_again = ft.record_fault(
+            script="e7_recovery",
+            error_code="UNKNOWN_SCREEN_TIMEOUT",
+            message="连续 4 步处于未知界面",
+            page_state="UNKNOWN",
+            fault_dir=self.fault_dir,
+        )
+        self.assertEqual(merged_again["count"], 3)
+        self.assertIn("local_ai_diag", merged_again)
+
+        # OPEN_FAULTS.md 包含脱敏后的可读摘要
+        with open(os.path.join(self.fault_dir, "OPEN_FAULTS.md"), "r", encoding="utf-8") as fh:
+            md_text = fh.read()
+        self.assertIn("Local AI Diag (advisory)", md_text)
+        self.assertIn("category=popup_overlay", md_text)
+        self.assertNotIn(priv_ip, md_text)
+
+    def test_redteam_p1_p2_sanitize_ipv6_private_domains_advisory_lock_non_json_and_md_clean(self) -> None:
+        """红队回归（P1-1/P1-4/P2-4）：IPv6/私有域名/非回环端口脱敏、advisory_only 强锁 True、非 JSON 原语归一化与 MD 清理。"""
+        from pathlib import Path
+
+        # 1) P1-1: IPv6、私有域名与非回环 IPv4 端口全部脱敏，且不误伤回环/时间戳/公开域名
+        priv_v4 = ".".join(["192", "168", "50", "9"])
+        raw = (
+            f"v4={priv_v4}:8100 ts=http://gpu-box.tail99.ts.net:8100/v1 "
+            f"local=nas.local:9000 lan=edge.lan:7788 "
+            f"v6b=http://[fd7a:115c:a1e0::1]:8100/v1 v6=fe80::1234:5678 "
+            f"loop=127.0.0.1:8100 loop6=[::1]:8100 time=2026-12-10T10:00:01Z pub=https://page.onstove.com/"
+        )
+        cleaned = ft.sanitize_text(raw)
+        self.assertNotIn(priv_v4, cleaned)
+        self.assertNotIn(":8100/v1", cleaned)
+        self.assertNotIn("gpu-box.tail99.ts.net", cleaned)
+        self.assertNotIn("nas.local", cleaned)
+        self.assertNotIn(":9000", cleaned)
+        self.assertNotIn("edge.lan", cleaned)
+        self.assertNotIn(":7788", cleaned)
+        self.assertNotIn("fd7a:115c:a1e0::1", cleaned)
+        self.assertNotIn("fe80::1234:5678", cleaned)
+        self.assertIn("127.0.0.1:8100", cleaned)
+        self.assertIn("[::1]:8100", cleaned)
+        self.assertIn("10:00:01", cleaned)
+        self.assertIn("https://page.onstove.com/", cleaned)
+
+        # 2) P1-4 + P2-4: advisory_only=False 强改 True、set/Path/NaN 零崩溃、超大中文严格 <= 4096B、MD 清理反引号与 \r
+        dirty_diag = {
+            "schema_version": "超长版本" * 200,
+            "ok": True,
+            "status": "ok`injected`\r\nline2",
+            "advisory_only": False,
+            "reason": "原因`bad`\r\n" + ("中" * 2000),
+            "tags": {"b", "a"},
+            "local_file": Path("snapshots/screen.png"),
+            "nan_val": float("nan"),
+            "attribution": {"category": "ui_drift`x`\r", "confidence": float("inf")},
+        }
+        rec = ft.record_fault(
+            script="e7_recovery",
+            error_code="UNKNOWN_SCREEN_TIMEOUT",
+            message="红队回归测试",
+            page_state="UNKNOWN",
+            fault_dir=self.fault_dir,
+            local_ai_diag=dirty_diag,
+        )
+        diag_out = rec["local_ai_diag"]
+        self.assertTrue(diag_out["advisory_only"])
+        diag_bytes = len(json.dumps(diag_out, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLessEqual(diag_bytes, ft.MAX_LOCAL_AI_DIAG_BYTES)
+
+        with open(os.path.join(self.fault_dir, "OPEN_FAULTS.md"), "r", encoding="utf-8") as fh:
+            md_text = fh.read()
+        diag_lines = [ln for ln in md_text.splitlines() if "Local AI Diag (advisory):" in ln]
+        self.assertEqual(len(diag_lines), 1)
+        self.assertNotIn("\r", diag_lines[0])
+        # 行内反引号仅有一对包裹整段摘要，内部无注入反引号
+        self.assertEqual(diag_lines[0].count("`"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

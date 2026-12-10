@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""《第七史诗》重登/异常自愈状态机（v1.1.0，开源零硬编码）。
+"""《第七史诗》重登/异常自愈状态机（v1.2.0，开源零硬编码）。
 
 全面复用 e7_fast_driver.py（通过可注入 RecoveryDriverProtocol 支持 100% 离线单测，
 本模块内零 mock）与 fault_tracker.py，提供：
@@ -44,8 +44,9 @@ if _SCRIPT_DIR not in sys.path:
 
 import e7_fast_driver as fd  # noqa: E402
 import fault_tracker as ft  # noqa: E402
+import local_ai_diag as laid  # noqa: E402
 
-RECOVERY_SCHEMA_VERSION: str = "1.1.0"
+RECOVERY_SCHEMA_VERSION: str = "1.2.0"
 EXPECTED_RESOLUTION: tuple[int, int] = (1280, 720)
 ENV_ANDROID_PACKAGE: str = "E7_ANDROID_PACKAGE"
 DEFAULT_ANDROID_PACKAGE: str = "com.stove.epic7.google"
@@ -56,6 +57,7 @@ DEFAULT_RECONNECT_INTERVAL_S: float = 180.0
 DEFAULT_MAX_RECONNECT_WAIT_S: float = 3600.0
 DEFAULT_MAX_RECONNECT_PROBES: int = 20
 DEFAULT_PROBE_TIMEOUT_S: float = 8.0
+DEFAULT_LOCAL_AI_TIMEOUT_S: float = laid.DEFAULT_DIAG_TIMEOUT_S
 DEFAULT_MAX_ONLINE_RELOGIN_CYCLES: int = 2
 _ALLOWED_URL_SCHEMES: tuple[str, ...] = ("http", "https")
 VALID_TARGETS: tuple[str, ...] = ("lobby", "battle", "season", "expedition_map", "guild_war")
@@ -485,7 +487,7 @@ def probe_connectivity(
     error_summary = ""
 
     def _do_request(method: str) -> int:
-        headers = {"User-Agent": "weicoz-epic-seven/1.16.0"}
+        headers = {"User-Agent": "weicoz-epic-seven/1.17.0"}
         if method == "GET":
             headers["Range"] = "bytes=0-63"
         req = urllib.request.Request(resolved_url, method=method, headers=headers)
@@ -814,8 +816,84 @@ class LiveRecoveryDriver:
         pkg = resolve_android_package(package)
         return self.fast.exec(f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
 
+    def save_snapshot(self, local_path: str, frame: Any = None) -> str:
+        """尽最大努力将现场截屏写入 local_path（供故障单可选只读诊断使用），失败静默返回空串。"""
+        saved = _persist_frame_png(frame, local_path)
+        if saved:
+            return saved
+        try:
+            capturer = getattr(self.fast, "capturer", None)
+            if capturer is not None and hasattr(capturer, "snap_to_file"):
+                path, _used = capturer.snap_to_file(local_path)
+                if path and os.path.isfile(path):
+                    return path
+        except Exception:
+            pass
+        return ""
+
     def close(self) -> None:
         self.fast.close()
+
+
+def _persist_frame_png(frame: Any, out_path: str) -> str:
+    """将内存帧对象（PIL Image 或 BGR ndarray）无异常保存为 PNG；不支持时返回空串。"""
+    if frame is None or not out_path:
+        return ""
+    try:
+        parent = os.path.dirname(os.path.abspath(out_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        # 1) PIL.Image.Image 或兼容 .save(path) 对象
+        save_fn = getattr(frame, "save", None)
+        if callable(save_fn):
+            save_fn(out_path)
+            return out_path if os.path.isfile(out_path) else ""
+        # 2) NumPy BGR/BGRA ndarray（优先 cv2.imwrite，其次标准库 zlib PNG 编码）
+        shape = getattr(frame, "shape", None)
+        if shape is not None and len(shape) == 3 and shape[2] in (3, 4):
+            cv2_mod = getattr(fd, "cv2", None)
+            if cv2_mod is not None and hasattr(cv2_mod, "imwrite"):
+                if cv2_mod.imwrite(out_path, frame) and os.path.isfile(out_path):
+                    return out_path
+            h, w, ch = int(shape[0]), int(shape[1]), int(shape[2])
+            if h > 0 and w > 0 and hasattr(frame, "tobytes"):
+                raw_bgr = frame.tobytes()
+                if len(raw_bgr) == h * w * ch:
+                    import struct
+                    import zlib
+
+                    rows: list[bytes] = []
+                    stride = w * ch
+                    for row_i in range(h):
+                        row = raw_bgr[row_i * stride : (row_i + 1) * stride]
+                        rgba_row = bytearray(w * 4)
+                        for px in range(w):
+                            off = px * ch
+                            dst = px * 4
+                            rgba_row[dst] = row[off + 2]
+                            rgba_row[dst + 1] = row[off + 1]
+                            rgba_row[dst + 2] = row[off]
+                            rgba_row[dst + 3] = row[off + 3] if ch == 4 else 255
+                        rows.append(b"\x00" + bytes(rgba_row))
+                    compressed = zlib.compress(b"".join(rows), level=1)
+
+                    def _chunk(tag: bytes, data: bytes) -> bytes:
+                        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+                    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+                    png_bytes = (
+                        b"\x89PNG\r\n\x1a\n"
+                        + _chunk(b"IHDR", ihdr)
+                        + _chunk(b"IDAT", compressed)
+                        + _chunk(b"IEND", b"")
+                    )
+                    with open(out_path, "wb") as fh:
+                        fh.write(png_bytes)
+                    return out_path if os.path.isfile(out_path) else ""
+    except Exception:
+        return ""
+    return ""
 
 
 # ============================================================================
@@ -1264,6 +1342,16 @@ def format_recovery_markdown(result: dict[str, Any]) -> str:
             f"> 已自动写入故障反馈单：`{fault_rec['fault_id']}` "
             f"(`{fault_rec.get('error_code', '')}`, count={fault_rec.get('count', 1)})"
         )
+        diag = fault_rec.get("local_ai_diag")
+        if isinstance(diag, dict):
+            attr = diag.get("attribution") if isinstance(diag.get("attribution"), dict) else {}
+            d_st = str(diag.get("status", "") or "").replace("\r", " ").replace("\n", " ").replace("`", "'").strip()
+            cat = str(attr.get("category") or "-").replace("\r", " ").replace("\n", " ").replace("`", "'").strip()
+            el_cnt = len(diag.get("elements")) if isinstance(diag.get("elements"), list) else 0
+            lines.append(
+                f"> 可选本地视觉诊断附注（仅参考）：`status={d_st}` | "
+                f"`category={cat}` | `elements={el_cnt}`"
+            )
         lines.append("")
 
     probe_log = result.get("reconnect_probe_log") or []
@@ -1339,6 +1427,10 @@ class E7RecoveryRunner:
         probe_url: str | None = None,
         proxy_url: str | None = None,
         probe_fn: Callable[[], dict[str, Any]] | None = None,
+        local_ai_diag: bool = False,
+        local_ai_timeout_s: float = DEFAULT_LOCAL_AI_TIMEOUT_S,
+        out_dir: str = "",
+        diagnose_fn: Callable[..., dict[str, Any]] | None = None,
         coord_overrides: dict[str, Sequence[int]] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -1367,8 +1459,15 @@ class E7RecoveryRunner:
         parsed_online_relogin_cycles = _parse_strict_int(
             max_online_relogin_cycles, "max_online_relogin_cycles", min_value=1
         )
+        parsed_local_ai_timeout = _parse_strict_float(
+            local_ai_timeout_s, "local_ai_timeout_s", min_value=0.0, allow_zero=False
+        )
 
         self.wait_reconnect = bool(wait_reconnect)
+        self.local_ai_diag = bool(local_ai_diag)
+        self.local_ai_timeout_s = parsed_local_ai_timeout
+        self.out_dir = str(out_dir or "").strip()
+        self.diagnose_fn = diagnose_fn
         self.probe_url = str(probe_url).strip() if probe_url is not None and str(probe_url).strip() else None
         self.proxy_url = str(proxy_url).strip() if proxy_url is not None and str(proxy_url).strip() else None
         self.probe_fn = probe_fn
@@ -1458,6 +1557,42 @@ class E7RecoveryRunner:
             self.sleep_fn(self.post_launch_wait_s)
         return {"force_stop_out": stop_out, "launch_out": launch_out}
 
+    def _resolve_failure_screenshot(self, last_frame: Any = None, *, snapshot_path: str = "") -> str:
+        """定位或落盘失败现场截图路径（仅在开启 local_ai_diag 时按需落盘，绝不抛出异常）。"""
+        try:
+            cand_snap = str(snapshot_path or "").strip()
+            if cand_snap and os.path.isfile(cand_snap):
+                return cand_snap
+            if isinstance(last_frame, str) and os.path.isfile(last_frame):
+                return last_frame
+            if isinstance(last_frame, dict):
+                for key in ("image_path", "snapshot_path", "path"):
+                    val = str(last_frame.get(key) or "").strip()
+                    if val and os.path.isfile(val):
+                        return val
+            if not self.local_ai_diag:
+                return ""
+            snap_dir = self.out_dir or os.path.join(ft.resolve_fault_dir(self.fault_dir), "snapshots")
+            ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+            out_path = os.path.join(snap_dir, f"recovery_diag_{ts_tag}.png")
+            if last_frame is not None:
+                saved = _persist_frame_png(last_frame, out_path)
+                if saved:
+                    return saved
+            save_fn = getattr(self.driver, "save_snapshot", None)
+            if callable(save_fn):
+                saved = str(save_fn(out_path, frame=last_frame) or "").strip()
+                if saved and os.path.isfile(saved):
+                    return saved
+            fast_obj = getattr(self.driver, "fast", None)
+            capturer = getattr(fast_obj, "capturer", None) if fast_obj is not None else None
+            last_cap_path = str(getattr(capturer, "last_path", "") or "").strip()
+            if last_cap_path and os.path.isfile(last_cap_path):
+                return last_cap_path
+        except Exception:
+            return ""
+        return ""
+
     def _record_failure_fault(
         self,
         *,
@@ -1470,6 +1605,8 @@ class E7RecoveryRunner:
         severity: str = "P0",
         reconnect_probe_log: list[dict[str, Any]] | None = None,
         reconnect_wait_elapsed_s: float = 0.0,
+        last_frame: Any = None,
+        snapshot_path: str = "",
     ) -> dict[str, Any] | None:
         if self.dry_run or not self.record_faults:
             return None
@@ -1487,6 +1624,8 @@ class E7RecoveryRunner:
                     f"--max-reconnect-probes {self.max_reconnect_probes}",
                 ]
             )
+        if self.local_ai_diag:
+            repro_parts.append("--local-ai-diag")
         repro = " ".join(repro_parts)
         tap_log_payload: list[Any] = list(action_log)
         if reconnect_probe_log:
@@ -1498,17 +1637,76 @@ class E7RecoveryRunner:
                     "probes": list(reconnect_probe_log),
                 }
             )
-        return ft.record_fault(
-            script="e7_recovery",
-            error_code=error_code,
-            message=message,
-            page_state=page_state,
-            ocr_snippet=ocr_snippet,
-            tap_log=tap_log_payload,
-            repro_cmd=repro,
-            severity=severity,
-            fault_dir=self.fault_dir,
-        )
+
+        resolved_shot = ""
+        diag_payload: dict[str, Any] | None = None
+        if self.local_ai_diag:
+            resolved_shot = self._resolve_failure_screenshot(last_frame, snapshot_path=snapshot_path)
+            if resolved_shot and os.path.isfile(resolved_shot):
+                context_hint = (
+                    f"error_code={error_code}; target={target}; page_state={page_state}; "
+                    f"ocr={ocr_snippet[:120]}; msg={message[:120]}"
+                )
+                diag_callable = self.diagnose_fn or laid.diagnose_unknown_screen
+                try:
+                    diag_payload = diag_callable(
+                        resolved_shot,
+                        context_hint,
+                        enabled=True,
+                        timeout_s=self.local_ai_timeout_s,
+                    )
+                except Exception as exc:
+                    diag_payload = {
+                        "schema_version": laid.DIAG_SCHEMA_VERSION,
+                        "ok": False,
+                        "status": "degraded",
+                        "called": True,
+                        "advisory_only": True,
+                        "fallback": True,
+                        "reason": f"diag_hook_error:{type(exc).__name__}",
+                        "detail": ft.sanitize_text(str(exc))[:200],
+                    }
+
+        try:
+            return ft.record_fault(
+                script="e7_recovery",
+                error_code=error_code,
+                message=message,
+                page_state=page_state,
+                ocr_snippet=ocr_snippet,
+                tap_log=tap_log_payload,
+                repro_cmd=repro,
+                snapshot_path=resolved_shot or snapshot_path,
+                severity=severity,
+                fault_dir=self.fault_dir,
+                local_ai_diag=diag_payload,
+            )
+        except (TypeError, ValueError) as exc:
+            if diag_payload is None:
+                raise
+            degraded_diag = {
+                "schema_version": laid.DIAG_SCHEMA_VERSION,
+                "ok": False,
+                "status": "degraded",
+                "called": True,
+                "advisory_only": True,
+                "fallback": True,
+                "reason": f"diag_serialization_error:{type(exc).__name__}",
+                "detail": ft.sanitize_text(str(exc))[:200],
+            }
+            return ft.record_fault(
+                script="e7_recovery",
+                error_code=error_code,
+                message=message,
+                page_state=page_state,
+                ocr_snippet=ocr_snippet,
+                tap_log=tap_log_payload,
+                repro_cmd=repro,
+                snapshot_path=resolved_shot or snapshot_path,
+                severity=severity,
+                fault_dir=self.fault_dir,
+                local_ai_diag=degraded_diag,
+            )
 
     def _find_nav_xy(
         self,
@@ -1572,6 +1770,10 @@ class E7RecoveryRunner:
                 "probe_timeout_s": self.probe_timeout_s,
                 "probe_url": _sanitize_probe_text(self.resolved_probe_url),
                 "proxy_configured": bool(self.resolved_proxy_url),
+                "local_ai_diag": self.local_ai_diag,
+                "local_ai_timeout_s": self.local_ai_timeout_s,
+                "local_ai_diag_advisory_only": True,
+                "zero_local_ai_call_in_dry_run": True,
             },
             "plan": {
                 "step_1": "识别当前画面状态（13 态分类器）",
@@ -1696,6 +1898,7 @@ class E7RecoveryRunner:
         popup_streak = 0
         last_state = "UNKNOWN"
         last_snippet = ""
+        last_frame: Any = None
         max_total_steps = (
             self.max_steps * (1 + self.max_online_relogin_cycles)
             if self.wait_reconnect
@@ -1746,6 +1949,9 @@ class E7RecoveryRunner:
                     "max_reconnect_wait_s": self.max_reconnect_wait_s,
                     "max_reconnect_probes": self.max_reconnect_probes,
                     "max_online_relogin_cycles": self.max_online_relogin_cycles,
+                    "local_ai_diag": self.local_ai_diag,
+                    "local_ai_timeout_s": self.local_ai_timeout_s,
+                    "local_ai_diag_advisory_only": True,
                 },
             }
             res["audit_markdown"] = format_recovery_markdown(res)
@@ -1785,6 +1991,7 @@ class E7RecoveryRunner:
                     severity="P0",
                     reconnect_probe_log=reconnect_probe_log,
                     reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                    last_frame=last_frame,
                 )
                 return _finalize(
                     ok=False,
@@ -1824,6 +2031,7 @@ class E7RecoveryRunner:
                     severity="P0",
                     reconnect_probe_log=reconnect_probe_log,
                     reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                    last_frame=last_frame,
                 )
                 return _finalize(
                     ok=False,
@@ -1869,6 +2077,7 @@ class E7RecoveryRunner:
                     severity="P0",
                     reconnect_probe_log=reconnect_probe_log,
                     reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                    last_frame=last_frame,
                 )
                 return _finalize(
                     ok=False,
@@ -1921,6 +2130,7 @@ class E7RecoveryRunner:
                     severity="P0",
                     reconnect_probe_log=reconnect_probe_log,
                     reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+                    last_frame=last_frame,
                 )
                 return _finalize(
                     ok=False,
@@ -1968,6 +2178,7 @@ class E7RecoveryRunner:
             cycle_steps += 1
             step = total_steps
             frame = drv.snap()
+            last_frame = frame
             raw_boxes = drv.ocr_boxes(frame)
             norm_boxes = _normalize_boxes(raw_boxes)
             cls = classify_recovery_screen(norm_boxes)
@@ -2292,6 +2503,7 @@ class E7RecoveryRunner:
                         action_log=action_log,
                         target=clean_target,
                         severity="P1",
+                        last_frame=last_frame,
                     )
                     return _finalize(
                         ok=False,
@@ -2350,6 +2562,7 @@ class E7RecoveryRunner:
             severity="P1",
             reconnect_probe_log=reconnect_probe_log,
             reconnect_wait_elapsed_s=reconnect_wait_elapsed_s,
+            last_frame=last_frame,
         )
         return _finalize(
             ok=False,
@@ -2430,6 +2643,18 @@ def register_subparser(subparsers: Any) -> argparse.ArgumentParser:
         default=True,
         help="失败时是否自动写入 fault_tracker 反馈单（默认开启，可用 --no-record-faults 关闭）",
     )
+    p.add_argument(
+        "--local-ai-diag",
+        action="store_true",
+        default=False,
+        help="可选开启 weicoz-local-ai-suite 失败现场只读视觉诊断附注写入故障单（默认关闭，绝不用于点击或消费决策）",
+    )
+    p.add_argument(
+        "--local-ai-timeout",
+        type=float,
+        default=DEFAULT_LOCAL_AI_TIMEOUT_S,
+        help=f"可选本地视觉诊断单次总超时预算秒数（默认 {DEFAULT_LOCAL_AI_TIMEOUT_S:g}）",
+    )
     p.add_argument("--fault-dir", default=None, help="覆盖故障单存储目录（默认 E7_FAULT_DIR）")
     p.add_argument("--package", default="", help="Android 游戏包名（默认 E7_ANDROID_PACKAGE 或 com.stove.epic7.google）")
     for flag in ("--adb", "--serial", "--nemu-folder", "--nemu-instance-id", "--out-dir", "--audit-log", "--md-out"):
@@ -2481,6 +2706,9 @@ def run_cli(args: Any, *, driver: RecoveryDriverProtocol | None = None) -> int:
             probe_url=getattr(args, "probe_url", None),
             proxy_url=getattr(args, "proxy_url", None),
             record_faults=bool(getattr(args, "record_faults", True)),
+            local_ai_diag=bool(getattr(args, "local_ai_diag", False)),
+            local_ai_timeout_s=getattr(args, "local_ai_timeout", DEFAULT_LOCAL_AI_TIMEOUT_S),
+            out_dir=out_dir,
             fault_dir=getattr(args, "fault_dir", None),
             package=str(getattr(args, "package", "") or ""),
             progress_cb=(None if json_out else (lambda msg: ft.safe_print_text(msg, flush=True))),

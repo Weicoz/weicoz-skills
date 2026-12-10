@@ -1,4 +1,4 @@
-# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.16.0）
+# weicoz-epic-seven — 《第七史诗》统一规则真源与配装/运维中枢（v1.17.0）
 
 面向人类玩家、开发者与开源社区的完整操作手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -177,6 +177,9 @@
     - **断线每 3 分钟自动连线检测与连通秒冷重启重登续跑（v1.16.0）**：
       - **轻量 HTTPS/TLS 连通性探针与有界 3 分钟守候（`scripts/e7_recovery.py` + `e7_cli.py recover`）**：新增纯标准库零第三方依赖探针 `probe_connectivity()`（`HEAD`，405 自动回退极小字节 `GET`；URL 优先级 `--probe-url > E7_CONNECTIVITY_PROBE_URL > https://page.onstove.com/` 并严格限定 `http/https` scheme；代理优先级 `--proxy-url > E7_PROXY_URL > HTTPS_PROXY/HTTP_PROXY > 直连`，严禁硬编码私有端口；TLS 握手成功且收到任意非 5xx HTTP 状态码即判定 `online=True`，异常/5xx 自动调用 `fault_tracker.sanitize_text` 脱敏）；新增有界巡检 `wait_for_connectivity()`（默认关闭保持 Fail-Closed，显式开启 `--wait-reconnect` 后冷重启仍断联时每 `--reconnect-interval-s 180` 检测一次，一旦报通立刻重置本轮网络计数并触发 `am force-stop` + `launch_app` 重登直达 `--target`；受 `--max-reconnect-probes 20` / `--max-reconnect-wait-s 3600` / 连通重登连续失败 2 轮三重上限熔断返回 `RECONNECT_WATCH_TIMEOUT` 并写入含脱敏 `reconnect_probe_log` 的结构化故障单；`--dry-run` 严格 0 sleep 0 探测 0 点击）；
       - **远征任务级无缝接入（`scripts/expedition_runner.py` + `e7_cli.py expedition`）**：新增 `--wait-reconnect`、`--reconnect-interval-s`、`--max-reconnect-wait-s`、`--max-reconnect-probes`、`--probe-url`、`--proxy-url`（传 `--wait-reconnect` 且 `max_net_recoveries==0` 时自动安全提升至 `2` 并在策略/日志明示，严禁绕过 `--dry-run`、天空石永久硬禁、生命之叶双标确认与 `once_per_room=True` 四大红线）；进战加载或战斗监控捕获持续 `NETWORK_ERROR_POPUP` 后自动透传给 `E7RecoveryRunner` 守候至连通重登回 `expedition_map`，完整保留已跑 `runs`、`leifs_used`、`skystones_before/after` 与 `completed_room_keys` 继续跑完剩余场次，JSON/Markdown 报告新增 `reconnect_probes_total`、`reconnect_wait_elapsed_s` 与 `net_recovery_log` 明细。
+    - **可选接入 `weicoz-local-ai-suite` 失败现场只读视觉诊断附注（v1.17.0）**：
+      - **零依赖轻量适配器（`scripts/local_ai_diag.py`）**：纯 Python 标准库实现，仅从 `LOCAL_AI_SUITE_URL` / `LOCAL_AI_SUITE_TOKEN` / `LOCAL_AI_SUITE_TIMEOUT` 或本机已安装的 `weicoz-local-ai-suite` CLI（兼容 `~/.agents/skill-tiers/library/weicoz-local-ai-suite` 与 `~/.agents/skills/weicoz-local-ai-suite`）发起只读诊断，零硬编码私有 IP/端口/Token/路径；提供 `diagnose_unknown_screen(image_path, context_hint, enabled=False, timeout_s=8.0)` 提取 OmniParser 控件 Top-N、可选 Qwen3-VL-4B 目标坐标候选与 `d3-mini` 5 类故障归因（`network_disconnect` / `maintenance` / `ui_drift` / `popup_overlay` / `script_bug`），全部输出经 `fault_tracker.sanitize_text` 脱敏并限制 4KB 体积防膨胀；未配置、退出码 2/3、HTTP 503 内存护栏或超时时绝对优雅降级，永不抛未捕获异常、永不重跑热循环；
+      - **故障单与恢复状态机 opt-in 接入（`fault_tracker.py` + `e7_recovery.py` + `e7_cli.py recover`）**：`fault_tracker.record_fault()` 新增可选 `local_ai_diag=None` 参数（100% 向后兼容既有 schema 与指纹去重，自动脱敏限容并在 `OPEN_FAULTS.md` 输出只读摘要）；`recover` 新增默认关闭的 `--local-ai-diag` 与 `--local-ai-timeout`（默认 `8.0s`），仅在失败写单路径（`UNKNOWN_SCREEN_TIMEOUT` / `MAX_STEPS_EXCEEDED` / 断线失败）且存在现场截图时写入附注，日常热路径与 `--dry-run` 严格 0 延迟 0 调用，严禁将小模型输出直接用于点击或消费决策。
 
 ---
 
@@ -248,6 +251,7 @@
 | `E7_PROXY_URL` | 断线连线检测探针代理 URL | 可选，优先级高于 `HTTPS_PROXY`/`HTTP_PROXY`，留空按系统环境变量或直连（严禁硬编码私有端口） |
 | `E7_HTTP_PROXY` | 官方公告核验可选 HTTP/HTTPS 代理 | 可选，供 `fact-check` 拉取 STOVE 公告（`--proxy` 优先覆盖） |
 | `E7_BLESSING_ICONS_DIR` | 星座的祝福 11 张属性/职业 ZNCC 模板目录 | 可选，覆盖默认 `references/blessing_icons/` |
+| `LOCAL_AI_SUITE_URL` / `LOCAL_AI_SUITE_TOKEN` / `LOCAL_AI_SUITE_TIMEOUT` | 可选本地多模态异常诊断网关配置（`recover --local-ai-diag`） | 可选，与 `weicoz-local-ai-suite` 共用；未配置时静默跳过，严禁硬编码私有 IP/端口/Token |
 
 ### 常用命令速查
 
@@ -285,8 +289,9 @@ python "$CLI" expedition --bosses moroi,symaqus,gigantes --levels 1,2,3 --team-m
 python "$CLI" expedition --bosses all --max-runs 15 --max-leifs 2 --confirm-max-leifs 2 --auto-recover --max-net-recoveries 2 --out-dir "<logs>" --dry-run
 python "$CLI" expedition --bosses all --max-runs 30 --wait-reconnect --reconnect-interval-s 180 --max-reconnect-wait-s 3600 --max-reconnect-probes 20 --dry-run --json-out
 python "$CLI" expedition --bosses moroi --no-fast-rotate --max-refreshes 8 --dry-run
-# 2.2) 分级重登异常自愈（含断线每 3 分钟自动连线检测）与统一异常反馈单管理（默认 --dry-run 严格 0 点击 0 重启 0 探测）
+# 2.2) 分级重登异常自愈（含断线每 3 分钟自动连线检测与可选本地视觉诊断附注）与统一异常反馈单管理（默认 --dry-run 严格 0 点击 0 重启 0 探测 0 本地 AI 调用）
 python "$CLI" recover --target expedition_map --dry-run --json-out
+python "$CLI" recover --target expedition_map --dry-run --local-ai-diag --json-out
 python "$CLI" recover --target expedition_map --wait-reconnect --reconnect-interval-s 180 --max-reconnect-wait-s 3600 --max-reconnect-probes 20 --dry-run --json-out
 python "$CLI" recover --target lobby --max-tap-retries 2 --max-cold-restarts 1 --dry-run
 python "$CLI" faults list --status OPEN --json-out
@@ -348,7 +353,7 @@ python "$CLI" reforge --export "<export.json>" --out-dir "<logs>" --dry-run
    - `e7_cli.py expedition` 默认 `--dry-run` 严格 0 点击，显式 `--execute` 才操作实机；单房间强制 `once_per_room=True` 四重硬锁，绝不重复耗体复打同一房间；
    - **天空石永久硬禁（`ALLOW_SKYSTONE_HARD_LOCK=False`）**：拒绝一切天空石配置键或按钮禁词；默认 `--max-leifs 0` 遇行动力不足直接点取消 `(530,550)` 优雅停机；仅当 `--max-leifs N` 与 `--confirm-max-leifs N` 为相等正整数，且左卡 `(495,372)` 奶油黄选中边框 + 绿叶图标 + `80`/持有 `>0` 3 重像素硬锁全通过时才允许购买生命之叶，买后必复核顶栏天空石未下降（下降即 `SKYSTONE_DECREASED_ABORT` 熔断）。
 10. **重登自愈消费禁词硬锁、有界连线守候与异常反馈单零隐私落盘红线**
-    - `e7_cli.py recover` 默认 `--dry-run`（0 点击 0 重启 0 sleep 0 联网探测），`SKYSTONE_FORBIDDEN_KEYWORDS` 永久硬禁点击商店/礼包/天空石/召唤/充值/购买，冷重启硬上限 `--max-cold-restarts 1`；冷重启后仍断联默认立即 Fail-Closed 并写单，显式开启 `--wait-reconnect` 后每 180s 自动连线探测并在连通后立即冷重启重登，严格受 `--max-reconnect-probes 20` / `--max-reconnect-wait-s 3600` / 连通重登 2 轮上限熔断返回 `RECONNECT_WATCH_TIMEOUT` 绝不死循环；
+    - `e7_cli.py recover` 默认 `--dry-run`（0 点击 0 重启 0 sleep 0 联网探测 0 本地 AI 调用），`SKYSTONE_FORBIDDEN_KEYWORDS` 永久硬禁点击商店/礼包/天空石/召唤/充值/购买，冷重启硬上限 `--max-cold-restarts 1`；冷重启后仍断联默认立即 Fail-Closed 并写单，显式开启 `--wait-reconnect` 后每 180s 自动连线探测并在连通后立即冷重启重登，严格受 `--max-reconnect-probes 20` / `--max-reconnect-wait-s 3600` / 连通重登 2 轮上限熔断返回 `RECONNECT_WATCH_TIMEOUT` 绝不死循环；可选 `--local-ai-diag` 默认关闭，仅在失败写单且存在现场截图时只读生成控件/坐标/归因附注，退出码 2/3/503/超时一律优雅降级，严禁将小模型输出直接用于点击或消费决策；
     - `expedition` 默认 `--max-net-recoveries 0`（不自动重登），显式开启 `--auto-recover` 或 `--wait-reconnect` 时仅对纯网络类 `NETWORK_ERROR_POPUP` 触发自愈并完整保留已跑/用叶/天空石/房间去重状态，绝不绕过任何天空石/生命之叶/`once_per_room`/干跑硬红线；`fault_tracker` 在 `--dry-run` 下严格 0 写入，所有故障单自动脱敏用户路径/IP/凭据。
 
 ---
