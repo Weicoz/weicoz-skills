@@ -761,8 +761,9 @@ class TestLockRunner(unittest.TestCase):
             drv = lr.AdbLockDriver(capturer=object(), shell=object(), ocr_engine=fake_ocr)
         drv.last_frame = "dummy_frame"
         self.assertEqual(drv.read_card_text(), "mock_card")
-        fake_ocr.ocr_full.assert_called_with("dummy_frame", (840, 120, 1270, 680))
+        fake_ocr.ocr_full.assert_called_with("dummy_frame", (840, 120, 1270, 680), scale=2)
         self.assertEqual(drv.read_left_card_text(), "mock_card")
+        fake_ocr.ocr_full.assert_called_with("dummy_frame", (840, 120, 1270, 680), scale=2)
 
         # 3. 2026-12-11 Origin 8.8 实屏右侧详情卡 OCR 样本精确核验
         real_ocr = (
@@ -951,6 +952,7 @@ class TestLockRunner(unittest.TestCase):
                 self.selected_main: str | None = None
                 self.selected_sub: str | None = None
                 self.sort_corrupted: bool = False
+                self.modal_collision: bool = False
                 self.snapshots_at_close: list[dict[str, Any]] = []
 
             def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
@@ -971,15 +973,32 @@ class TestLockRunner(unittest.TestCase):
                     self.filter_open = not self.filter_open
                     self.active_panel = ""
                 elif xy == lr.LOCK_COORDS["set_btn"]:
-                    self.active_panel = "set"
+                    if self.active_panel == "set":
+                        self.active_panel = ""
+                    elif self.active_panel:
+                        self.modal_collision = True
+                        self.active_panel = ""
+                    else:
+                        self.active_panel = "set"
                 elif xy == lr.LOCK_COORDS["main_stat_btn"]:
                     if self.current_slot in lr._LEFT_SIDE_SLOTS:
                         # 实机左三页签主能力值按钮灰态禁用，不会弹出右侧子面板
                         self.active_panel = ""
+                    elif self.active_panel == "main":
+                        self.active_panel = ""
+                    elif self.active_panel:
+                        self.modal_collision = True
+                        self.active_panel = ""
                     else:
                         self.active_panel = "main"
                 elif xy == lr.LOCK_COORDS["substat_btn"]:
-                    self.active_panel = "sub"
+                    if self.active_panel == "sub":
+                        self.active_panel = ""
+                    elif self.active_panel:
+                        self.modal_collision = True
+                        self.active_panel = ""
+                    else:
+                        self.active_panel = "sub"
                 elif self.active_panel == "set":
                     if xy == lr.bf.SET_FILTER_COORDS["All"]:
                         self.selected_set = None
@@ -1067,6 +1086,7 @@ class TestLockRunner(unittest.TestCase):
         self.assertIsNone(drv.snapshots_at_close[5]["sub"])
         self.assertIn((lr.LOCK_COORDS["slot_tabs"]["All"], "reset_slot_all"), drv.taps)
         self.assertFalse(drv.sort_corrupted, "左三禁用主能力值下不得误触右侧排序栏")
+        self.assertFalse(drv.modal_collision, "切下一个子面板前必须先收起上一个子面板")
 
     def test_24_p1_1_rank_check_and_set_description_truncation(self) -> None:
         # 1. 红装 +0 (Epic) 严禁误命中 英雄(Heroic) 卡面
@@ -1409,6 +1429,134 @@ class TestLockRunner(unittest.TestCase):
         self.assertLess(i_chk_max, i_first_panel)
         self.assertGreaterEqual(drv.tap_records[i_chk_eq][1], 0.75)
         self.assertGreaterEqual(drv.tap_records[i_chk_max][1], 0.75)
+
+    def test_32_azimanak_rank_scale2_ocr_and_panel_popup_idempotency(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        # 1. Azimanak 传说头盔名称含「不屈的蜘蛛英雄」不得误判为同时含 Heroic
+        azi_epic_helm = _make_epic_item(
+            "azi_epic_1",
+            gear="Helmet",
+            set_name="ImmunitySet",
+            rank="Epic",
+            enhance=0,
+            main_type="Health",
+            main_val=2700,
+            subs=[
+                {"type": "Speed", "value": 4},
+                {"type": "CriticalHitChancePercent", "value": 5},
+                {"type": "CriticalHitDamagePercent", "value": 6},
+                {"type": "HealthPercent", "value": 7},
+            ],
+        )
+        azi_epic_ocr = (
+            "85 | 传说头盔 | 不屈的蜘蛛英雄 | 生命值 | 540 | 速度 | 4 | 暴击率 | 5% | "
+            "暴击伤害 | 6% | 生命值 | 7% | 装备分数 | 31 | 免疫套装(0/2)"
+        )
+        self.assertEqual(lr._detect_card_ranks(azi_epic_ocr), ["Epic"])
+        res_azi_epic = lr.verify_card_quintuple(azi_epic_helm, azi_epic_ocr)
+        self.assertTrue(res_azi_epic["matched"], res_azi_epic["reasons"])
+        self.assertTrue(res_azi_epic["ok_rank"])
+
+        # 异界传说头盔 + 不屈的蜘蛛英雄 -> 同样仅识别 Epic
+        self.assertEqual(lr._detect_card_ranks("85 | 异界传说头盔 | 不屈的蜘蛛英雄 | 生命值 | 540"), ["Epic"])
+
+        # 真机 12962997826 免疫套紫衣样本（scale=2 保留单数字 速度 2）精准识别 Heroic 并 5/5 命中
+        live_12962997826 = _make_epic_item(
+            "12962997826",
+            gear="Armor",
+            set_name="ImmunitySet",
+            rank="Heroic",
+            enhance=0,
+            main_type="Defense",
+            main_val=300,
+            subs=[
+                {"type": "CriticalHitChancePercent", "value": 5},
+                {"type": "Speed", "value": 2},
+                {"type": "DefensePercent", "value": 7},
+            ],
+        )
+        live_12962997826_ocr = (
+            "85 | 英雄铠甲 | 不屈的蜘蛛英雄 | 胸甲 | 防御力 | 60 | 暴击率 | 5% | 速度 | 2 | "
+            "防御力 | 7% | 装备分数 | 24 | 免疫套装(0/2)"
+        )
+        self.assertEqual(lr._detect_card_ranks(live_12962997826_ocr), ["Heroic"])
+        res_1296 = lr.verify_card_quintuple(live_12962997826, live_12962997826_ocr)
+        self.assertTrue(res_1296["matched"], res_1296["reasons"])
+
+        # 2. AdbLockDriver.read_left_card_text 强制传 scale=2，且 read_filter_popup_text 读 (250,140,680,260)
+        fake_disc = {
+            "adb_path": "/mock/adb",
+            "nemu_folder": "/mock/mumu",
+            "nemu_dll": "",
+            "serial": "127.0.0.1:16384",
+            "aes_config_json": "",
+            "sources": {},
+        }
+        fake_ocr = MagicMock()
+        fake_ocr.ocr_full.side_effect = ["card_2x", "显示内容 详细"]
+        with patch.object(lr.fd, "discover_adb_and_nemu", return_value=fake_disc):
+            adb_drv = lr.AdbLockDriver(capturer=object(), shell=object(), ocr_engine=fake_ocr)
+        adb_drv.last_frame = "frame_x"
+        self.assertEqual(adb_drv.read_left_card_text(), "card_2x")
+        self.assertEqual(adb_drv.read_filter_popup_text(), "显示内容 详细")
+        self.assertEqual(fake_ocr.ocr_full.call_args_list[0].args, ("frame_x", (840, 120, 1270, 680)))
+        self.assertEqual(fake_ocr.ocr_full.call_args_list[0].kwargs, {"scale": 2})
+        self.assertEqual(fake_ocr.ocr_full.call_args_list[1].args, ("frame_x", (250, 140, 680, 260)))
+
+        # 3. 子面板配对收起（open_* -> ... -> close_*）校验
+        boots = _make_epic_item("pair_boots", gear="Boots", main_type="Speed", main_val=40)
+        plan = lr.build_bag_lock_filter_plan(boots)
+        psteps = [s["step"] for s in plan]
+        self.assertLess(psteps.index("open_set_panel"), psteps.index("close_set_panel"))
+        self.assertLess(psteps.index("close_set_panel"), psteps.index("open_main_panel"))
+        self.assertLess(psteps.index("open_main_panel"), psteps.index("close_main_panel"))
+        self.assertLess(psteps.index("close_main_panel"), psteps.index("open_sub_panel"))
+        self.assertLess(psteps.index("open_sub_panel"), psteps.index("close_sub_panel"))
+        self.assertEqual(plan[psteps.index("close_set_panel")]["xy"], lr.LOCK_COORDS["set_btn"])
+        self.assertEqual(plan[psteps.index("close_main_panel")]["xy"], lr.LOCK_COORDS["main_stat_btn"])
+        self.assertEqual(plan[psteps.index("close_sub_panel")]["xy"], lr.LOCK_COORDS["substat_btn"])
+
+        rsteps = [s["step"] for s in lr.build_bag_filter_reset_plan()]
+        self.assertLess(rsteps.index("reset_close_set_panel"), rsteps.index("reset_open_main_panel"))
+        self.assertLess(rsteps.index("reset_close_main_panel"), rsteps.index("reset_open_sub_panel"))
+        self.assertLess(rsteps.index("reset_close_sub_panel"), rsteps.index("reset_close_filter"))
+
+        # 4. 主筛选弹窗 open_filter / close_filter 幂等 OCR 守卫（防反关 / 防反开）
+        class PopupGuardDriver(FakeLockDriver):
+            def __init__(self, *, initially_open: bool, auto_close_on_sub: bool = False) -> None:
+                super().__init__(
+                    card_texts=[live_12962997826_ocr],
+                    lock_crops=[_make_origin88_lock_crop(locked=True)],
+                )
+                self.popup_open = initially_open
+                self.auto_close_on_sub = auto_close_on_sub
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                if xy == lr.LOCK_COORDS["filter_btn"]:
+                    self.popup_open = not self.popup_open
+                elif self.auto_close_on_sub and label == "close_sub_panel":
+                    # 模拟真机异常场景：在 close_filter 之前筛选弹窗已提前关闭
+                    self.popup_open = False
+
+            def read_filter_popup_text(self) -> str:
+                return "显示内容 基本 分数 详细" if self.popup_open else "装备 背包 全部"
+
+        # 场景 A：弹窗本就开着，且在 close_filter 前已意外关闭 -> open_filter 跳过不反关、close_filter 跳过绝不反开！
+        drv_guard = PopupGuardDriver(initially_open=True, auto_close_on_sub=True)
+        sm_guard = lr.LockStateMachine(
+            [lr._normalize_target_item(live_12962997826, action="lock")],
+            driver=drv_guard,
+            action="lock",
+            dry_run=False,
+        )
+        rep_g = sm_guard.run()
+        self.assertEqual(rep_g["already_in_state_count"], 1)
+        # 首件目标的 open_filter 与 close_filter 均被幂等守卫拦截，绝不误点 (911, 108)！
+        self.assertFalse(any(t[1] == "open_filter" for t in drv_guard.taps))
+        self.assertFalse(any(t[1] == "close_filter" for t in drv_guard.taps))
+        self.assertFalse(drv_guard.popup_open)
 
 
 if __name__ == "__main__":

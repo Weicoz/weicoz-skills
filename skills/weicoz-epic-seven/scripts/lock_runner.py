@@ -78,6 +78,8 @@ LOCK_COORDS: dict[str, Any] = {
     "hide_equipped_box_roi": (300, 616, 316, 632),
     "hide_max_box": (308, 670),
     "hide_max_box_roi": (300, 662, 316, 678),
+    # 筛选弹窗开合幂等 OCR 守卫 ROI（含「显示内容」即表示筛选主弹窗已展开）
+    "filter_popup_guard_roi": (250, 140, 680, 260),
     # Origin 8.8 实屏校准背包右侧装备详情卡与锁图标（left_card_roi 保留作兼容别名，均指向右侧详情卡）
     "card_roi": (840, 120, 1270, 680),
     "left_card_roi": (840, 120, 1270, 680),
@@ -133,10 +135,15 @@ _GEAR_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
 }
 
 _RANK_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
-    "Epic": ("传说", "Epic"),
+    "Epic": ("异界传说", "传说", "Epic"),
     "Heroic": ("英雄", "Heroic"),
     "Rare": ("稀有", "Rare"),
 }
+
+FILTER_POPUP_GUARD_KEYWORD: str = "显示内容"
+_ALL_GEAR_OCR_TOKENS: tuple[str, ...] = tuple(
+    tok for variants in _GEAR_OCR_VARIANTS.values() for tok in variants
+)
 
 _STAT_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
     "AttackPercent": ("攻击力", "攻击%"),
@@ -309,11 +316,12 @@ def build_bag_lock_filter_plan(
     if eff_hide_max:
         plan.append({"step": "toggle_hide_max", "xy": LOCK_COORDS["hide_max_box"], "wait_s": 0.75})
 
-    # 1. 套装子面板：先点 All 清空残留，再按需选目标套装
+    # 1. 套装子面板：打开 -> 先点 All 清空残留 -> 按需选目标套装 -> 显式再点一次按钮收起子面板（防吞下个面板点击）
     plan.append({"step": "open_set_panel", "xy": LOCK_COORDS["set_btn"], "wait_s": 0.4})
     plan.append({"step": "reset_set_all", "xy": bf.SET_FILTER_COORDS["All"], "wait_s": 0.3})
     if use_set:
         plan.append({"step": f"set:{use_set}", "xy": bf.SET_FILTER_COORDS[use_set], "wait_s": 0.35})
+    plan.append({"step": "close_set_panel", "xy": LOCK_COORDS["set_btn"], "wait_s": 0.35})
 
     # 2. 主属性子面板：仅右三（项链/戒指/鞋子）或 All 页签可用；左三（武器/头盔/铠甲）主能力值灰态禁用，
     #    严禁点击 open_main_panel / reset_main_all，防止 (720, 384) 误点右侧排序栏「套装 (747, 399)」！
@@ -322,28 +330,33 @@ def build_bag_lock_filter_plan(
         plan.append({"step": "reset_main_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3})
         if use_main:
             plan.append({"step": f"main:{use_main}", "xy": bf.STAT_FILTER_COORDS[use_main], "wait_s": 0.35})
+        plan.append({"step": "close_main_panel", "xy": LOCK_COORDS["main_stat_btn"], "wait_s": 0.35})
 
-    # 3. 副属性子面板：先点 All 清空残留，再按需选最具区分度副属性
+    # 3. 副属性子面板：打开 -> 先点 All 清空残留 -> 按需选最具区分度副属性 -> 显式收起子面板
     plan.append({"step": "open_sub_panel", "xy": LOCK_COORDS["substat_btn"], "wait_s": 0.4})
     plan.append({"step": "reset_sub_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3})
     if use_sub:
         plan.append({"step": f"sub:{use_sub}", "xy": bf.STAT_FILTER_COORDS[use_sub], "wait_s": 0.35})
+    plan.append({"step": "close_sub_panel", "xy": LOCK_COORDS["substat_btn"], "wait_s": 0.35})
 
     plan.append({"step": "close_filter", "xy": LOCK_COORDS["filter_btn"], "wait_s": 0.5})
     return plan
 
 
 def build_bag_filter_reset_plan() -> list[dict[str, Any]]:
-    """生成全批次结束收尾重置背包筛选器回 All 的点击计划（避免后续 clean-bag 残留筛选）。"""
+    """生成全批次结束收尾重置背包筛选器回 All 的点击计划（子面板配对收起，避免后续 clean-bag 残留筛选）。"""
     return [
         {"step": "reset_slot_all", "xy": LOCK_COORDS["slot_tabs"]["All"], "wait_s": 0.35},
         {"step": "reset_open_filter", "xy": LOCK_COORDS["filter_btn"], "wait_s": 0.5},
         {"step": "reset_open_set_panel", "xy": LOCK_COORDS["set_btn"], "wait_s": 0.4},
         {"step": "reset_set_all", "xy": bf.SET_FILTER_COORDS["All"], "wait_s": 0.3},
+        {"step": "reset_close_set_panel", "xy": LOCK_COORDS["set_btn"], "wait_s": 0.35},
         {"step": "reset_open_main_panel", "xy": LOCK_COORDS["main_stat_btn"], "wait_s": 0.4},
         {"step": "reset_main_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3},
+        {"step": "reset_close_main_panel", "xy": LOCK_COORDS["main_stat_btn"], "wait_s": 0.35},
         {"step": "reset_open_sub_panel", "xy": LOCK_COORDS["substat_btn"], "wait_s": 0.4},
         {"step": "reset_sub_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3},
+        {"step": "reset_close_sub_panel", "xy": LOCK_COORDS["substat_btn"], "wait_s": 0.35},
         {"step": "reset_close_filter", "xy": LOCK_COORDS["filter_btn"], "wait_s": 0.5},
     ]
 
@@ -846,6 +859,57 @@ def _match_card_main_stat(
     return True, first["span"], ""
 
 
+def is_filter_popup_open(popup_ocr_text: str) -> bool:
+    """依据筛选弹窗守卫 ROI (250,140,680,260) OCR 是否含「显示内容」判断主筛选弹窗是否已展开。"""
+    return FILTER_POPUP_GUARD_KEYWORD in _compact(popup_ocr_text)
+
+
+def _detect_card_ranks(stats_text: str) -> list[str]:
+    """精准识别详情卡品质，防止装备品名含「英雄」（如「不屈的蜘蛛英雄」）误判品质。
+
+    优先匹配「品质+部位」组合词（如 传说头盔/异界传说铠甲/英雄铠甲/稀有武器）；
+    仅在未出现组合词时，才回退扫描卡头前段（截断到品名/首个属性之前）。
+    """
+    text = str(stats_text or "")
+    compact = _compact(text)
+    if not compact:
+        return []
+
+    # 1. 优先匹配「品质 + 部位」组合词
+    combo_ranks: list[str] = []
+    for rk, toks in _RANK_OCR_VARIANTS.items():
+        if any(
+            f"{_compact(tok)}{_compact(g)}" in compact
+            for tok in toks
+            for g in _ALL_GEAR_OCR_TOKENS
+        ):
+            combo_ranks.append(rk)
+    if combo_ranks:
+        return combo_ranks
+
+    # 2. 无组合词时回退卡头前段（截断到首次部位词或首段非等级字段，严禁扫描后续装备品名）
+    pairs = _extract_card_stat_pairs(text)
+    head_raw = text[: pairs[0]["span"][0]] if pairs else text
+    tokens = [seg.strip() for seg in re.split(r"[|｜\r\n]+", head_raw) if seg.strip()]
+    header_parts: list[str] = []
+    for seg in tokens:
+        seg_c = _compact(seg)
+        # 跳过纯等级/强化数字（如 +15 / 85 / Lv.85）
+        if re.fullmatch(r"(?:Lv\.?)?\+?\d+", seg_c, re.IGNORECASE):
+            continue
+        header_parts.append(seg_c)
+        if any(g in seg_c for g in _ALL_GEAR_OCR_TOKENS) or len(header_parts) >= 1:
+            break
+    head_compact = "".join(header_parts)
+    if not head_compact:
+        return []
+    return [
+        rk
+        for rk, toks in _RANK_OCR_VARIANTS.items()
+        if any(_compact(tok) in head_compact for tok in toks)
+    ]
+
+
 def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> dict[str, Any]:
     """装备详情卡五元组精确核验（Origin 8.8 右侧详情卡）：部位 + 套装 + 品质(如有) + 主属性 + 全部副属性 + 强化等级。"""
     raw_text = str(card_ocr_text or "")
@@ -883,13 +947,9 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
     if not ok_set:
         reasons.append(f"套装不匹配: 预期 {set_tokens}")
 
-    # 3. 品质校验（当目标提供 rank 且详情卡 OCR 出现 传说/英雄/稀有 字样时强制一致）
+    # 3. 品质校验（优先「品质+部位」组合词，防装备名含「不屈的蜘蛛英雄」误判）
     rank = str(target.get("rank") or "").strip()
-    detected_ranks = [
-        rk
-        for rk, toks in _RANK_OCR_VARIANTS.items()
-        if any(_compact(tok) in stats_compact for tok in toks)
-    ]
+    detected_ranks = _detect_card_ranks(stats_text)
     if rank in _RANK_OCR_VARIANTS and detected_ranks:
         ok_rank = (rank in detected_ranks) and (len(detected_ranks) == 1)
         if not ok_rank:
@@ -1415,10 +1475,14 @@ class AdbLockDriver:
 
     def read_card_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
-        return self.ocr.ocr_full(frame, LOCK_COORDS["card_roi"])
+        return self.ocr.ocr_full(frame, LOCK_COORDS["card_roi"], scale=2)
 
     def read_left_card_text(self) -> str:
         return self.read_card_text()
+
+    def read_filter_popup_text(self) -> str:
+        frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
+        return self.ocr.ocr_full(frame, LOCK_COORDS["filter_popup_guard_roi"])
 
     def read_lock_icon_crop(self) -> Any:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
@@ -1634,12 +1698,41 @@ class LockStateMachine:
                     results[name] = "assumed_in_state_skipped"
         return results
 
+    def _ensure_filter_popup(self, want_open: bool, *, label: str, wait_s: float = 0.5) -> str:
+        """主筛选弹窗开合幂等 OCR 守卫（检查 (250,140,680,260) 是否含「显示内容」；无 OCR 能力时安全回退直点）。"""
+        assert self.driver is not None
+        read_popup = getattr(self.driver, "read_filter_popup_text", None)
+        if callable(read_popup):
+            self.driver.refresh_frame()
+            popup_txt = read_popup()
+            if popup_txt is not None:
+                currently_open = is_filter_popup_open(str(popup_txt))
+                if want_open and currently_open:
+                    return "already_open_skipped"
+                if (not want_open) and (not currently_open):
+                    return "already_closed_skipped"
+                self.driver.tap(LOCK_COORDS["filter_btn"], wait_s=wait_s, label=label)
+                return "opened_by_tap" if want_open else "closed_by_tap"
+        self.driver.tap(LOCK_COORDS["filter_btn"], wait_s=wait_s, label=label)
+        return "tapped_fallback"
+
+    def _run_filter_step(self, step: dict[str, Any], *, default_wait: float = 0.25) -> None:
+        assert self.driver is not None
+        st = str(step["step"])
+        ws = float(step.get("wait_s", default_wait))
+        if st in ("open_filter", "reset_open_filter"):
+            self._ensure_filter_popup(True, label=st, wait_s=ws)
+        elif st in ("close_filter", "reset_close_filter"):
+            self._ensure_filter_popup(False, label=st, wait_s=ws)
+        else:
+            self.driver.tap(step["xy"], wait_s=ws, label=st)
+
     def _reset_bag_filter(self) -> None:
         """全批次结束收尾重置背包筛选器回 All，防止残留筛选干扰后续 clean-bag。"""
         if not self._filter_dirty or self.dry_run or self.driver is None:
             return
         for step in build_bag_filter_reset_plan():
-            self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.3)), label=str(step["step"]))
+            self._run_filter_step(step, default_wait=0.3)
         self._filter_dirty = False
 
     def _locate_target_in_bag(self, target: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
@@ -1664,7 +1757,7 @@ class LockStateMachine:
         close_steps = [s for s in base_plan[split_idx:] if s["step"] == "close_filter"]
 
         for step in pre_panel_steps:
-            self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.25)), label=str(step["step"]))
+            self._run_filter_step(step, default_wait=0.25)
 
         self._apply_filter_checkboxes_idempotent(
             want_hide_equipped=True,
@@ -1672,13 +1765,13 @@ class LockStateMachine:
         )
 
         for step in panel_steps:
-            self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.25)), label=str(step["step"]))
+            self._run_filter_step(step, default_wait=0.25)
 
         if close_steps:
             for step in close_steps:
-                self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.45)), label=str(step["step"]))
+                self._run_filter_step(step, default_wait=0.45)
         else:
-            self.driver.tap(LOCK_COORDS["filter_btn"], wait_s=0.45, label="close_filter")
+            self._ensure_filter_popup(False, label="close_filter", wait_s=0.45)
         self._filter_dirty = True
 
         grid_cells = _default_grid_cells()
