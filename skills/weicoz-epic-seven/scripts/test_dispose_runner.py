@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import tokenize
@@ -42,7 +41,7 @@ def _make_item(
 ) -> dict[str, Any]:
     it: dict[str, Any] = {
         "id": item_id,
-        "ingameId": item_id,
+        "ingameId": f"ig_{item_id}",
         "gear": gear,
         "set": set_name,
         "rank": rank,
@@ -97,7 +96,9 @@ def _card_text_for(it: dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
-def _make_lock_crop(*, locked: bool) -> list[list[tuple[int, int, int]]]:
+def _make_lock_crop(*, locked: bool, unknown: bool = False) -> list[list[tuple[int, int, int]]]:
+    if unknown:
+        return [[(15, 15, 15) for _ in range(45)] for _ in range(35)]
     total = 45 * 35
     if locked:
         bright_n = int(round(total * 0.71))
@@ -110,24 +111,43 @@ def _make_lock_crop(*, locked: bool) -> list[list[tuple[int, int, int]]]:
 
 
 class FakeDisposeDriver:
-    """可控离线整理模式驱动，支持 0 选中隐藏按钮、单帧预筛、两段式快检与二次确认弹窗。"""
+    """可控离线整理模式驱动（完整满足 DisposeDriver 必填安全契约 + 页面/结算态仿真）。"""
 
     def __init__(
         self,
         *,
         cell_cards: dict[int, tuple[dict[str, str], str]],
         modal_text: str,
+        post_confirm_modal_text: str = "已获得装备根源。",
+        confirm_btn_text: str = "确认",
+        in_arrange: bool = True,
+        initial_residual_count: int = 0,
+        reset_btn_works: bool = True,
+        reenter_clears: bool = True,
+        confirm_settles: bool = True,
         prescan_cells: list[dict[str, Any]] | None = None,
-        live_locked: bool = False,
+        live_lock_state: str = "unlocked",
         swallow_deselect: int = 0,
+        cropped_tight_card: bool = False,
+        top_bar_override: str | None = None,
     ) -> None:
         self.cell_cards = dict(cell_cards)
         self.modal_text = modal_text
+        self.post_confirm_modal_text = post_confirm_modal_text
+        self.confirm_btn_text = confirm_btn_text
+        self.in_arrange = in_arrange
+        self.residual_count = initial_residual_count
+        self.reset_btn_works = reset_btn_works
+        self.reenter_clears = reenter_clears
+        self.confirm_settles = confirm_settles
         self._prescan = prescan_cells
-        self.live_locked = live_locked
+        self.live_lock_state = live_lock_state
         self.swallow_deselect = swallow_deselect
+        self.cropped_tight_card = cropped_tight_card
+        self.top_bar_override = top_bar_override
         self.selected_cells: set[int] = set()
         self.last_cell: int | None = None
+        self.confirmed_tapped: bool = False
         self.taps: list[tuple[tuple[int, int], str]] = []
         self.swipes: list[tuple[tuple[int, int], tuple[int, int], str]] = []
         self.env_verified = False
@@ -141,7 +161,18 @@ class FakeDisposeDriver:
 
     def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
         self.taps.append((xy, label))
-        if label.startswith("dispose_cell_"):
+        if label in ("enter_arrange_mode", "pre_clear_reenter_arrange"):
+            self.in_arrange = True
+            if label == "pre_clear_reenter_arrange" and self.reenter_clears:
+                self.residual_count = 0
+                self.selected_cells.clear()
+        elif label in ("pre_clear_cancel_arrange",):
+            self.in_arrange = False
+        elif label in ("pre_clear_reset_btn", "abort_cleanup_reset"):
+            if self.reset_btn_works:
+                self.residual_count = 0
+                self.selected_cells.clear()
+        elif label.startswith("dispose_cell_"):
             idx = int(label.split("_i")[-1])
             self.last_cell = idx
             if idx in self.selected_cells:
@@ -158,9 +189,21 @@ class FakeDisposeDriver:
         elif label.startswith("restore_already_picked:"):
             idx = int(label.split(":")[1])
             self.selected_cells.add(idx)
+        elif label.startswith("confirm_"):
+            self.confirmed_tapped = True
+            if self.confirm_settles:
+                self.selected_cells.clear()
+                self.in_arrange = False
 
     def swipe(self, s_xy, e_xy, duration_ms=350, wait_s=0.25, label="") -> None:
         self.swipes.append((s_xy, e_xy, label))
+
+    def read_top_bar_text(self) -> str:
+        if self.top_bar_override is not None:
+            return self.top_bar_override
+        if self.in_arrange:
+            return "快速选择 出售 萃取 筛选 取消"
+        return "装备 背包 管理 筛选"
 
     def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
         if self._prescan is not None:
@@ -172,17 +215,23 @@ class FakeDisposeDriver:
         return out
 
     def read_selected_count_text(self) -> str:
-        if not self.selected_cells:
-            return ""
-        return f"已选 ({len(self.selected_cells)})"
+        cnt = self.residual_count + len(self.selected_cells)
+        return "[0]" if cnt == 0 else f"[{cnt}]"
 
     def read_empty_selection_text(self) -> str:
-        return "未选择道具。" if not self.selected_cells else self.read_card_text()
+        cnt = self.residual_count + len(self.selected_cells)
+        return "未选择道具。" if cnt == 0 else self.read_card_text()
 
     def read_card_quick_probe(self) -> dict[str, str]:
         if self.last_cell is None or self.last_cell not in self.cell_cards:
             return {"header": "", "score": ""}
         return dict(self.cell_cards[self.last_cell][0])
+
+    def read_card_tight_text(self) -> str:
+        if self.last_cell is None or self.last_cell not in self.cell_cards:
+            return ""
+        txt = self.cell_cards[self.last_cell][1]
+        return txt.replace("效果抗性 | 4%", "") if self.cropped_tight_card else txt
 
     def read_card_text(self) -> str:
         self.full_ocr_calls += 1
@@ -191,219 +240,274 @@ class FakeDisposeDriver:
         return self.cell_cards[self.last_cell][1]
 
     def read_lock_icon_crop(self) -> Any:
-        return _make_lock_crop(locked=self.live_locked)
+        if self.live_lock_state == "locked":
+            return _make_lock_crop(locked=True)
+        if self.live_lock_state == "unknown":
+            return _make_lock_crop(locked=False, unknown=True)
+        return _make_lock_crop(locked=False)
 
     def read_confirm_modal_text(self) -> str:
+        if self.confirmed_tapped and self.confirm_settles:
+            return self.post_confirm_modal_text
         return self.modal_text
+
+    def read_confirm_button_text(self) -> str:
+        return self.confirm_btn_text
 
 
 class TestDisposeRunner(unittest.TestCase):
-    def test_01_all_fail_closed_hard_redlines(self) -> None:
-        # 1) 已锁装备无论 sell/extract 甚至加 --allow-max15 一律拦截 LOCKED_ITEM_FORBIDDEN
-        locked_it = _make_item("lk_1", locked=True, enhance=0, level=85)
-        for act in ("sell", "extract"):
-            with self.assertRaises(dr.DisposeSafetyError) as ctx:
-                dr.validate_dispose_targets([locked_it], action=act, allow_max15=True)
-            self.assertEqual(ctx.exception.code, "LOCKED_ITEM_FORBIDDEN")
+    def test_01_all_fail_closed_hard_redlines_and_p0_4_bypass_prevention(self) -> None:
+        # 1) 已锁装备（含 locked 与规范化后的 locked_in_export）一律拦截 LOCKED_ITEM_FORBIDDEN
+        for bad_lk in (_make_item("lk_1", locked=True), {**_make_item("lk_2"), "locked_in_export": True}):
+            for act in ("sell", "extract"):
+                with self.assertRaises(dr.DisposeSafetyError) as ctx:
+                    dr.validate_dispose_targets([bad_lk], action=act, allow_max15=True)
+                self.assertEqual(ctx.exception.code, "LOCKED_ITEM_FORBIDDEN")
 
-        # 2) extract 严禁 enhance > 0（即使传 --allow-max15 也严禁放行）
-        enh3 = _make_item("enh_3", enhance=3, level=85)
+        # 2) 保管箱（含 storage=True 与 location="vault"）一律拦截 VAULT_ITEM_FORBIDDEN
+        for bad_v in (_make_item("v_1", storage=True), {**_make_item("v_2"), "location": "vault"}):
+            with self.assertRaises(dr.DisposeSafetyError) as ctx_v:
+                dr.validate_dispose_targets([bad_v], action="extract")
+            self.assertEqual(ctx_v.exception.code, "VAULT_ITEM_FORBIDDEN")
+
+        # 3) P0-4: 缺失/负值/非法 enhance 与缺失/<=0 level 直接 TARGET_INCOMPLETE，严禁静默降级为 0/85
+        for bad_enh in (None, -1, 16, "abc", True):
+            it_bad = _make_item("bad_enh")
+            it_bad["enhance"] = bad_enh
+            with self.assertRaises(dr.DisposeSafetyError) as ctx_be:
+                dr.validate_dispose_targets([it_bad], action="extract")
+            self.assertEqual(ctx_be.exception.code, "TARGET_INCOMPLETE")
+        for bad_lv in (None, 0, -85, "xx", False):
+            it_bad = _make_item("bad_lv")
+            it_bad["level"] = bad_lv
+            with self.assertRaises(dr.DisposeSafetyError) as ctx_bl:
+                dr.validate_dispose_targets([it_bad], action="sell")
+            self.assertEqual(ctx_bl.exception.code, "TARGET_INCOMPLETE")
+
+        # 4) extract 严禁 enhance > 0 或 level >= 88（--allow-max15 不可放宽）
         with self.assertRaises(dr.DisposeSafetyError) as ctx_e:
-            dr.validate_dispose_targets([enh3], action="extract", allow_max15=True)
+            dr.validate_dispose_targets([_make_item("enh_3", enhance=3)], action="extract", allow_max15=True)
         self.assertEqual(ctx_e.exception.code, "EXTRACT_ENHANCED_FORBIDDEN")
-
-        # 3) extract 严禁 level >= 88
-        lv88 = _make_item("lv_88", enhance=0, level=88)
         with self.assertRaises(dr.DisposeSafetyError) as ctx_88:
-            dr.validate_dispose_targets([lv88], action="extract", allow_max15=True)
+            dr.validate_dispose_targets([_make_item("lv_88", level=88)], action="extract", allow_max15=True)
         self.assertEqual(ctx_88.exception.code, "EXTRACT_LV88_FORBIDDEN")
 
-        # 4) sell 默认严禁 +15，显式 --allow-max15 后放行（前提仍须未锁/未穿戴/在背包）
-        p15 = _make_item("sell_p15", enhance=15, level=85, locked=False)
+        # 5) sell 默认严禁 +15，显式 --allow-max15 才放行
+        p15 = _make_item("sell_p15", enhance=15)
         with self.assertRaises(dr.DisposeSafetyError) as ctx_15:
             dr.validate_dispose_targets([p15], action="sell", allow_max15=False)
         self.assertEqual(ctx_15.exception.code, "SELL_MAX15_FORBIDDEN")
-        ok_p15 = dr.validate_dispose_targets([p15], action="sell", allow_max15=True)
-        self.assertEqual([t["id"] for t in ok_p15], ["sell_p15"])
+        self.assertEqual(dr.validate_dispose_targets([p15], action="sell", allow_max15=True)[0]["id"], "sell_p15")
 
-        # 5) 已穿戴 & 保管箱装备一律拦截
-        eq_it = _make_item("eq_1", equipped=True)
+        # 6) 已穿戴拦截
         with self.assertRaises(dr.DisposeSafetyError) as ctx_eq:
-            dr.validate_dispose_targets([eq_it], action="sell")
+            dr.validate_dispose_targets([_make_item("eq_1", equipped=True)], action="sell")
         self.assertEqual(ctx_eq.exception.code, "EQUIPPED_ITEM_FORBIDDEN")
 
-        vault_it = _make_item("v_1", storage=True)
-        with self.assertRaises(dr.DisposeSafetyError) as ctx_v:
-            dr.validate_dispose_targets([vault_it], action="extract")
-        self.assertEqual(ctx_v.exception.code, "VAULT_ITEM_FORBIDDEN")
+    def test_02_p0_1_no_slot_tabs_in_arrange_and_page_guard(self) -> None:
+        # 多部位含 Armor(421,116 紧邻出售 424,104) 与 Ring(577,120 紧邻萃取 576,103)
+        t_armor = _make_item("arm_1", gear="Armor", set_name="SpeedSet", main_type="Defense", main_val=300)
+        t_ring = _make_item("rng_1", gear="Ring", set_name="SpeedSet", main_type="AttackPercent", main_val=60)
+        targets = dr.validate_dispose_targets([t_armor, t_ring], action="sell")
+        es_a = int(round(targets[0]["es"]))
+        es_r = int(round(targets[1]["es"]))
+        cards = {
+            0: ({"header": "85 传说铠甲", "score": str(es_a)}, _card_text_for(t_armor)),
+            1: ({"header": "85 传说戒指", "score": str(es_r)}, _card_text_for(t_ring)),
+        }
+        drv = FakeDisposeDriver(
+            cell_cards=cards,
+            modal_text="出售 确定要出售选中的2件道具？",
+            post_confirm_modal_text="已出售，获得 48,000 金币。",
+            in_arrange=True,
+        )
+        rep = dr.DisposeStateMachine(
+            targets,
+            action="sell",
+            driver=drv,
+            dry_run=False,
+            already_in_arrange=True,
+            max_grid_pages=1,
+        ).run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertTrue(rep["confirmed"])
+        # 整理态内绝不允许点击任何 bag_slot_tabs 坐标（尤其 Armor(421,116) / Ring(577,120)）！
+        forbidden_slot_xys = set(dr.DISPOSE_COORDS["bag_slot_tabs"].values())
+        tapped_xys = [xy for xy, _ in drv.taps]
+        self.assertEqual(forbidden_slot_xys.intersection(tapped_xys), set())
+        self.assertIn(dr.DISPOSE_COORDS["sell_btn"], tapped_xys)
+        self.assertIn(dr.DISPOSE_COORDS["modal_confirm_btn_sell"], tapped_xys)
 
-    def test_02_dry_run_default_zero_clicks_and_cli_integration(self) -> None:
-        it1 = _make_item("dry_sell_1", enhance=0, level=85)
-        it2 = _make_item("dry_p15_2", enhance=15, level=85)
+        # 顶栏既非普通背包也非整理页 -> 页面守卫 Fail-Closed ARRANGE_PAGE_GUARD_FAILED
+        drv_bad_page = FakeDisposeDriver(
+            cell_cards=cards,
+            modal_text="",
+            in_arrange=False,
+            top_bar_override="秘密商店 召唤 购买",
+        )
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_pg:
+            dr.DisposeStateMachine(targets, action="sell", driver=drv_bad_page, dry_run=False).run()
+        self.assertEqual(ctx_pg.exception.code, "ARRANGE_PAGE_GUARD_FAILED")
+        self.assertEqual(drv_bad_page.taps, [])
+
+    def test_03_p0_2_modal_strict_sell_extract_confirm_btn_and_post_verify(self) -> None:
+        # 1) parse_dispose_selected_count 剥离 | 并屏蔽 1017/1200 与 (0/4)
+        self.assertEqual(dr.parse_dispose_selected_count("[0]"), 0)
+        self.assertEqual(dr.parse_dispose_selected_count("| [3] |"), 3)
+        self.assertEqual(dr.parse_dispose_selected_count("已选 (2)"), 2)
+        self.assertIsNone(dr.parse_dispose_selected_count("1017/1200"))
+        self.assertIsNone(dr.parse_dispose_selected_count("速度套装(0/4)"))
+        self.assertIsNone(dr.parse_dispose_selected_count(""))
+
+        # 2) 出售弹窗严格正则：含奖励数「获得 2 个金币」但无「确定要出售选中的N件道具」必须拒绝！
+        ok_reward, reasons_r, _ = dr.verify_dispose_confirm_modal(
+            "出售 可获得 2 个金币奖励", action="sell", expected_count=2
+        )
+        self.assertFalse(ok_reward)
+        self.assertTrue(any("确定要出售选中的2件道具" in r for r in reasons_r))
+
+        ok_sell_exact, _, cnt_s = dr.verify_dispose_confirm_modal(
+            "出售 | 确定要出售选中的 2 件道具？", action="sell", expected_count=2
+        )
+        self.assertTrue(ok_sell_exact)
+        self.assertEqual(cnt_s, 2)
+
+        # 3) 萃取弹窗实测原文（无件数）通过，且拦截 +1..+15 / 全角 ＋15 / 最大强化
+        ok_ext, _, cnt_e = dr.verify_dispose_confirm_modal(
+            "萃取装备：要萃取装备以获得装备根源吗？", action="extract", expected_count=3
+        )
+        self.assertTrue(ok_ext)
+        self.assertEqual(cnt_e, 3)
+        for bad_ext in (
+            "萃取装备：含 +3 装备以获得装备根源",
+            "萃取装备：含 ＋15 装备以获得装备根源",
+            "萃取装备：含最大强化装备以获得装备根源",
+        ):
+            self.assertFalse(dr.verify_dispose_confirm_modal(bad_ext, action="extract", expected_count=1)[0], bad_ext)
+
+        # 4) 端到端萃取：校准 (747,527)/(533,528)，确认按钮 OCR 校验 + 确认后结算校验
+        t1 = _make_item("ext_1", enhance=0, level=85)
+        norm = dr.validate_dispose_targets([t1], action="extract")
+        es1 = int(round(norm[0]["es"]))
+        cards = {0: ({"header": "85 传说武器", "score": str(es1)}, _card_text_for(t1))}
+
+        # 按钮区误读为「取消」 -> CONFIRM_BTN_MISMATCH 且绝不点确认按钮
+        drv_bad_btn = FakeDisposeDriver(
+            cell_cards=cards,
+            modal_text="萃取装备：要萃取装备以获得装备根源吗？",
+            confirm_btn_text="取消",
+        )
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_btn:
+            dr.DisposeStateMachine(norm, action="extract", driver=drv_bad_btn, dry_run=False, already_in_arrange=True).run()
+        self.assertEqual(ctx_btn.exception.code, "CONFIRM_BTN_MISMATCH")
+        self.assertNotIn(dr.DISPOSE_COORDS["modal_confirm_btn_extract"], [xy for xy, _ in drv_bad_btn.taps])
+
+        # 点击确认后弹窗未关闭（confirm_settles=False）-> CONFIRM_POST_VERIFY_FAILED 且 confirmed=False
+        drv_stuck = FakeDisposeDriver(
+            cell_cards=cards,
+            modal_text="萃取装备：要萃取装备以获得装备根源吗？",
+            confirm_settles=False,
+        )
+        sm_stuck = dr.DisposeStateMachine(norm, action="extract", driver=drv_stuck, dry_run=False, already_in_arrange=True)
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_post:
+            sm_stuck.run()
+        self.assertEqual(ctx_post.exception.code, "CONFIRM_POST_VERIFY_FAILED")
+        self.assertFalse(sm_stuck.confirmed)
+
+        # 正常萃取确认后提示「已获得装备根源。」 -> completed & confirmed=True
+        drv_ok = FakeDisposeDriver(
+            cell_cards=cards,
+            modal_text="萃取装备：要萃取装备以获得装备根源吗？",
+            post_confirm_modal_text="已获得装备根源。",
+            confirm_btn_text="萃取",
+            cropped_tight_card=True,
+        )
+        rep_ok = dr.DisposeStateMachine(
+            norm, action="extract", driver=drv_ok, dry_run=False, already_in_arrange=True, max_grid_pages=1
+        ).run()
+        self.assertEqual(rep_ok["status"], "completed")
+        self.assertTrue(rep_ok["confirmed"])
+        self.assertGreaterEqual(drv_ok.full_ocr_calls, 1)
+
+    def test_04_p0_3_driver_contract_pre_clear_abort_cleanup_and_lock_unknown(self) -> None:
+        t1 = _make_item("pc_1", enhance=0, level=85)
+        norm = dr.validate_dispose_targets([t1], action="sell")
+        es1 = int(round(norm[0]["es"]))
+        cards = {0: ({"header": "85 传说武器", "score": str(es1)}, _card_text_for(t1))}
+
+        # 1) 缺少必填安全契约方法 -> Fail-Closed DRIVER_CONTRACT_ERROR（绝不 Fail-Open）
+        class _IncompleteDriver:
+            def verify_environment(self) -> None:
+                return None
+
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_c:
+            dr.DisposeStateMachine(norm, action="sell", driver=_IncompleteDriver(), dry_run=False).run()  # type: ignore[arg-type]
+        self.assertEqual(ctx_c.exception.code, "DRIVER_CONTRACT_ERROR")
+
+        # 2) pre_clear_check：启动前残留 2 件，点重置按钮失效后自动走取消重进归 0
+        drv_pc = FakeDisposeDriver(
+            cell_cards=cards,
+            modal_text="出售 确定要出售选中的1件道具？",
+            initial_residual_count=2,
+            reset_btn_works=False,
+            reenter_clears=True,
+        )
+        rep_pc = dr.DisposeStateMachine(
+            norm,
+            action="sell",
+            driver=drv_pc,
+            dry_run=False,
+            stop_at_confirm=True,
+            already_in_arrange=True,
+            max_grid_pages=1,
+        ).run()
+        self.assertEqual(rep_pc["status"], "stopped_at_confirm")
+        self.assertEqual(rep_pc["pre_cleared_count"], 2)
+        self.assertIn("pre_clear_reenter_arrange", [lbl for _, lbl in drv_pc.taps])
+
+        # 3) 实屏锁态为 unknown 也必须 Fail-Closed LIVE_LOCKED_ITEM_ABORT
+        drv_unk = FakeDisposeDriver(
+            cell_cards=cards,
+            modal_text="出售 确定要出售选中的1件道具？",
+            live_lock_state="unknown",
+        )
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_u:
+            dr.DisposeStateMachine(norm, action="sell", driver=drv_unk, dry_run=False, already_in_arrange=True).run()
+        self.assertEqual(ctx_u.exception.code, "LIVE_LOCKED_ITEM_ABORT")
+
+        # 4) Stage-2 等级校验：卡面为 Lv88 而目标为 Lv85 -> 绝不误选（NO_ITEMS_SELECTED）
+        lv88_txt = _card_text_for(t1).replace("85 | ", "88 | ", 1)
+        self.assertNotIn("85", lv88_txt)
+        lv88_card = {0: ({"header": "", "score": str(es1)}, lv88_txt)}
+        drv_lv = FakeDisposeDriver(cell_cards=lv88_card, modal_text="出售 确定要出售选中的1件道具？")
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_lv:
+            dr.DisposeStateMachine(
+                norm, action="sell", driver=drv_lv, dry_run=False, already_in_arrange=True, max_grid_pages=1
+            ).run()
+        self.assertEqual(ctx_lv.exception.code, "NO_ITEMS_SELECTED")
+
+    def test_05_p2_canonical_id_dedup_rules_cli_and_code_quality(self) -> None:
+        it1 = _make_item("dedup_1", enhance=0, level=85)
         with tempfile.TemporaryDirectory() as td:
             exp = os.path.join(td, "exp.json")
             with open(exp, "w", encoding="utf-8") as fh:
-                json.dump({"items": [it1, it2], "heroes": []}, fh)
+                json.dump({"items": [it1], "heroes": []}, fh)
+            # 同时传 id 与 ingameId 指向同一件装备 -> 按规范主 id 去重为 1 件
+            loaded = dr.load_dispose_targets(action="extract", ids="dedup_1, ig_dedup_1", export_path=exp)
+            self.assertEqual([t["id"] for t in loaded["targets"]], ["dedup_1"])
 
             parser = e7_cli.build_parser()
             args_dry = parser.parse_args([
-                "dispose", "--action", "sell", "--ids", "dry_sell_1", "--export", exp, "--json-out",
+                "dispose", "--action", "extract", "--ids", "dedup_1,ig_dedup_1", "--export", exp, "--json-out",
             ])
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = dr.run_dispose_cli(args_dry)
             self.assertEqual(rc, 0)
             rep = json.loads(buf.getvalue())
-            self.assertEqual(rep["mode"], "dry-run")
-            self.assertEqual(rep["status"], "dry_run_ok")
             self.assertEqual(rep["planned_count"], 1)
+            self.assertEqual(rep["mode"], "dry-run")
 
-            # sell +15 未带 --allow-max15 -> 返回退出码 2 且提示 SELL_MAX15_FORBIDDEN
-            args_bad = parser.parse_args([
-                "dispose", "--action", "sell", "--ids", "dry_p15_2", "--export", exp,
-            ])
-            err_buf = io.StringIO()
-            with redirect_stderr(err_buf):
-                rc_bad = dr.run_dispose_cli(args_bad)
-            self.assertEqual(rc_bad, 2)
-            self.assertIn("SELL_MAX15_FORBIDDEN", err_buf.getvalue())
-
-    def test_03_execute_sell_extract_stop_at_confirm_and_two_stage_pipeline(self) -> None:
-        t1 = _make_item("disp_1", gear="Weapon", set_name="SpeedSet", enhance=0, level=85)
-        t2 = _make_item(
-            "disp_2",
-            gear="Weapon",
-            set_name="SpeedSet",
-            enhance=0,
-            level=85,
-            subs=[
-                {"type": "Speed", "value": 2},
-                {"type": "AttackPercent", "value": 5},
-                {"type": "CriticalHitChancePercent", "value": 3},
-                {"type": "EffectResistancePercent", "value": 4},
-            ],
-        )
-        norm_targets = dr.validate_dispose_targets([t1, t2], action="extract")
-        es1 = int(round(norm_targets[0]["es"]))
-        es2 = int(round(norm_targets[1]["es"]))
-
-        # 格 0 为高分干扰装（Stage-1 快拒 + 防抖反选重试），格 1 命中 t1，格 2 命中 t2
-        cell_cards = {
-            0: ({"header": "+15 85 传说武器", "score": "72"}, ""),
-            1: ({"header": "85 传说武器", "score": str(es1)}, _card_text_for(t1)),
-            2: ({"header": "85 传说武器", "score": str(es2)}, _card_text_for(t2)),
-        }
-        prescan = [{"cell_index": i, "empty": True, "rank_color": "empty", "score": None} for i in range(16)]
-        prescan[0] = {"cell_index": 0, "empty": False, "rank_color": "Epic", "score": float(es1)}
-        prescan[1] = {"cell_index": 1, "empty": False, "rank_color": "Epic", "score": float(es1)}
-        prescan[2] = {"cell_index": 2, "empty": False, "rank_color": "Epic", "score": float(es2)}
-
-        # 1) --stop-at-confirm：通过弹窗 OCR 核验后安全停在弹窗（0 次确认点击）
-        drv_stop = FakeDisposeDriver(
-            cell_cards=cell_cards,
-            modal_text="确认要萃取所选的 2 件装备吗？可获得装备核心。",
-            prescan_cells=prescan,
-            swallow_deselect=1,
-        )
-        sm_stop = dr.DisposeStateMachine(
-            norm_targets,
-            action="extract",
-            driver=drv_stop,
-            dry_run=False,
-            stop_at_confirm=True,
-            already_in_arrange=True,
-            max_grid_pages=1,
-        )
-        rep_stop = sm_stop.run()
-        self.assertEqual(rep_stop["status"], "stopped_at_confirm")
-        self.assertFalse(rep_stop["confirmed"])
-        self.assertEqual(rep_stop["selected_count"], 2)
-        self.assertEqual(rep_stop["filter_reused_count"], 1)
-        self.assertEqual(rep_stop["quick_rejected_cells"], 1)
-        self.assertEqual(rep_stop["modal_parsed_count"], 2)
-        tap_xys = [xy for xy, _ in drv_stop.taps]
-        self.assertIn(dr.DISPOSE_COORDS["extract_btn"], tap_xys)
-        self.assertNotIn(dr.DISPOSE_COORDS["modal_confirm_btn"], tap_xys)
-        self.assertIn("deselect_mismatch:0_retry", [lbl for _, lbl in drv_stop.taps])
-
-        # 2) 正常确认出售：弹窗含「出售」且件数吻合 -> 点击确认按钮完成
-        sell_targets = dr.validate_dispose_targets([t1, t2], action="sell")
-        drv_exec = FakeDisposeDriver(
-            cell_cards=cell_cards,
-            modal_text="确认要出售选中的 2 个装备吗？获得 48,000 金币。",
-            prescan_cells=prescan,
-        )
-        sm_exec = dr.DisposeStateMachine(
-            sell_targets,
-            action="sell",
-            driver=drv_exec,
-            dry_run=False,
-            stop_at_confirm=False,
-            already_in_arrange=False,
-            max_grid_pages=1,
-        )
-        rep_exec = sm_exec.run()
-        self.assertEqual(rep_exec["status"], "completed")
-        self.assertTrue(rep_exec["confirmed"])
-        exec_xys = [xy for xy, _ in drv_exec.taps]
-        self.assertIn(dr.DISPOSE_COORDS["manage_btn"], exec_xys)
-        self.assertIn(dr.DISPOSE_COORDS["arrange_entry"], exec_xys)
-        self.assertIn(dr.DISPOSE_COORDS["sell_btn"], exec_xys)
-        self.assertIn(dr.DISPOSE_COORDS["modal_confirm_btn"], exec_xys)
-
-    def test_04_confirm_modal_fail_closed_and_live_locked_guard(self) -> None:
-        t1 = _make_item("guard_1", gear="Weapon", set_name="SpeedSet", enhance=0, level=85)
-        norm = dr.validate_dispose_targets([t1], action="sell")
-        es1 = int(round(norm[0]["es"]))
-        cards = {0: ({"header": "85 传说武器", "score": str(es1)}, _card_text_for(t1))}
-
-        # 1) 弹窗件数不符 / 跨动作词「萃取」 / 禁词「天空石」 / 空弹窗 -> 一律自动点取消且 0 确认点击
-        bad_modals = [
-            "确认要出售 3 件装备吗？",
-            "确认要萃取 1 件装备吗？",
-            "确认要出售 1 件装备吗？消耗 天空石 100",
-            "确认要出售 1 件含 +15 装备吗？",
-            "",
-        ]
-        for bad_txt in bad_modals:
-            drv_bad = FakeDisposeDriver(cell_cards=cards, modal_text=bad_txt)
-            sm_bad = dr.DisposeStateMachine(
-                norm,
-                action="sell",
-                driver=drv_bad,
-                dry_run=False,
-                stop_at_confirm=False,
-                already_in_arrange=True,
-                max_grid_pages=1,
-            )
-            with self.assertRaises(dr.DisposeSafetyError) as ctx:
-                sm_bad.run()
-            self.assertEqual(ctx.exception.code, "CONFIRM_MODAL_MISMATCH", bad_txt)
-            xys = [xy for xy, _ in drv_bad.taps]
-            self.assertIn(dr.DISPOSE_COORDS["modal_cancel_btn"], xys)
-            self.assertNotIn(dr.DISPOSE_COORDS["modal_confirm_btn"], xys)
-
-        # 2) export 称未锁但实屏锁图标为 locked -> 立刻反选并 Fail-Closed LIVE_LOCKED_ITEM_ABORT
-        drv_live_lk = FakeDisposeDriver(
-            cell_cards=cards,
-            modal_text="确认要出售 1 件装备吗？",
-            live_locked=True,
-        )
-        sm_lk = dr.DisposeStateMachine(
-            norm,
-            action="sell",
-            driver=drv_live_lk,
-            dry_run=False,
-            already_in_arrange=True,
-            max_grid_pages=1,
-        )
-        with self.assertRaises(dr.DisposeSafetyError) as ctx_lk:
-            sm_lk.run()
-        self.assertEqual(ctx_lk.exception.code, "LIVE_LOCKED_ITEM_ABORT")
-        self.assertEqual(len(drv_live_lk.selected_cells), 0)
-        self.assertNotIn(dr.DISPOSE_COORDS["sell_btn"], [xy for xy, _ in drv_live_lk.taps])
-
-    def test_05_code_quality_and_hygiene(self) -> None:
         for fname in ("dispose_runner.py", "test_dispose_runner.py"):
             path = os.path.join(SCRIPT_DIR, fname)
             with open(path, encoding="utf-8") as f:

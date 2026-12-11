@@ -965,7 +965,7 @@ class FastScreenCapture:
 
 
 class PersistentAdbShell:
-    """持久 adb shell 管道（~36ms/tap，断线自动重连，0% 漏点；严禁默认走 MuMu 15 nemu_ipc 触控）。"""
+    """持久 adb shell 管道（~36ms/tap，断线自动重连，0% 漏点；兼作 NemuIpcInput 自动回退与通用 shell 通道）。"""
 
     def __init__(
         self,
@@ -1107,8 +1107,8 @@ def close_shared_adb_shells() -> None:
 def resolve_nemu_rotate_touch(dll_path: str, rotate_touch: str | bool = "auto") -> bool:
     """判定 MuMu nemu_ipc 触控是否需要坐标旋转。
 
-    - MuMu 15（路径含 nx_main）DLL 内部已按 rotation=90 转换，默认直传横屏 (x, y)（返回 False）。
-    - 旧版 MuMu 12（非 nx_main）需将横屏 (x, y) 转为 (h - y, x)（返回 True）。
+    - MuMu 15（路径含 nx_main 或 nx_device）DLL 内部已按 rotation=90 转换，默认直传横屏 (x, y)（返回 False）。
+    - 旧版 MuMu 12（非 nx_main / nx_device）需将横屏 (x, y) 转为 (h - y, x)（返回 True）。
     - 支持显式传 bool 或 'auto' | 'true' | 'false'（或环境变量 E7_NEMU_ROTATE_TOUCH）。
     """
     if isinstance(rotate_touch, bool):
@@ -1121,7 +1121,13 @@ def resolve_nemu_rotate_touch(dll_path: str, rotate_touch: str | bool = "auto") 
         if env_raw in ("false", "0", "no", "off"):
             return False
         norm = str(dll_path or "").replace("\\", "/").lower()
-        return not ("/nx_main/" in norm or norm.startswith("nx_main/"))
+        is_mumu15 = (
+            "/nx_main/" in norm
+            or norm.startswith("nx_main/")
+            or "/nx_device/" in norm
+            or norm.startswith("nx_device/")
+        )
+        return not is_mumu15
     if raw in ("true", "1", "yes", "on"):
         return True
     if raw in ("false", "0", "no", "off"):
@@ -1309,6 +1315,15 @@ class NemuIpcInput:
             return lo / 1000.0
         return self._rng.uniform(lo, hi) / 1000.0
 
+    def _best_effort_touch_up(self) -> None:
+        """在 touch_down 已送达但后续异常时尽力补发 touch_up，防屏幕触控粘连。"""
+        if self._lib is not None and self._cid > 0:
+            try:
+                with _suppress_c_stdout():
+                    self._lib.nemu_input_event_touch_up(self._cid, self.display_id)
+            except Exception:
+                pass
+
     def tap(self, xy: tuple[int, int], wait_s: float = 0.05) -> None:
         if self.active_backend == "nemu_ipc" and self._lib is not None and self._cid > 0:
             jx, jy = self._jitter_xy(xy)
@@ -1319,15 +1334,27 @@ class NemuIpcInput:
                 width=self.width,
                 height=self.height,
             )
+            down_delivered = False
             try:
-                r1 = int(self._lib.nemu_input_event_touch_down(self._cid, self.display_id, tx, ty))
+                with _suppress_c_stdout():
+                    r1 = int(self._lib.nemu_input_event_touch_down(self._cid, self.display_id, tx, ty))
+                if r1 != 0:
+                    raise RuntimeError(f"nemu_ipc tap touch_down 返回异常 (r1={r1})")
+                down_delivered = True
                 hold_s = self._sample_hold_s()
                 if hold_s > 0:
                     self._sleep_fn(hold_s)
-                r2 = int(self._lib.nemu_input_event_touch_up(self._cid, self.display_id))
-                if r1 != 0 or r2 != 0:
-                    raise RuntimeError(f"nemu_ipc tap 返回异常 (r1={r1}, r2={r2})")
+                with _suppress_c_stdout():
+                    r2 = int(self._lib.nemu_input_event_touch_up(self._cid, self.display_id))
+                if r2 != 0:
+                    raise RuntimeError(f"nemu_ipc tap touch_up 返回异常 (r1={r1}, r2={r2})")
             except Exception as exc:
+                if down_delivered:
+                    # down 已送达屏幕：仅尽力补发 touch_up 防粘连并降级后续操作，严禁 ADB 重发造成双击！
+                    self._best_effort_touch_up()
+                    if self.auto_fallback and self.requested_backend != "nemu_ipc":
+                        self._demote_to_adb(str(exc))
+                    raise
                 if not self.auto_fallback or self.requested_backend == "nemu_ipc":
                     raise
                 self._demote_to_adb(str(exc))
@@ -1352,6 +1379,7 @@ class NemuIpcInput:
             sx, sy = self._jitter_xy(start_xy)
             ex, ey = self._jitter_xy(end_xy)
             step_s = (dur_ms / 1000.0) / float(n_steps)
+            down_delivered = False
             try:
                 for idx in range(n_steps + 1):
                     t = idx / float(n_steps)
@@ -1365,15 +1393,23 @@ class NemuIpcInput:
                         width=self.width,
                         height=self.height,
                     )
-                    rc = int(self._lib.nemu_input_event_touch_down(self._cid, self.display_id, tx, ty))
+                    with _suppress_c_stdout():
+                        rc = int(self._lib.nemu_input_event_touch_down(self._cid, self.display_id, tx, ty))
                     if rc != 0:
                         raise RuntimeError(f"nemu_ipc swipe step={idx} 返回异常 (rc={rc})")
+                    down_delivered = True
                     if idx < n_steps and step_s > 0:
                         self._sleep_fn(step_s)
-                r_up = int(self._lib.nemu_input_event_touch_up(self._cid, self.display_id))
+                with _suppress_c_stdout():
+                    r_up = int(self._lib.nemu_input_event_touch_up(self._cid, self.display_id))
                 if r_up != 0:
                     raise RuntimeError(f"nemu_ipc swipe touch_up 返回异常 (rc={r_up})")
             except Exception as exc:
+                if down_delivered:
+                    self._best_effort_touch_up()
+                    if self.auto_fallback and self.requested_backend != "nemu_ipc":
+                        self._demote_to_adb(str(exc))
+                    raise
                 if not self.auto_fallback or self.requested_backend == "nemu_ipc":
                     raise
                 self._demote_to_adb(str(exc))
@@ -1895,19 +1931,29 @@ def wait_until(
     return False
 
 
+def _is_empty_frame(frame: Any) -> bool:
+    if frame is None:
+        return True
+    if np is not None and isinstance(frame, np.ndarray):
+        return frame.size == 0
+    if isinstance(frame, (list, tuple)):
+        return (len(frame) == 0) or (isinstance(frame[0], (list, tuple)) and len(frame[0]) == 0)
+    return False
+
+
 def frame_mean_abs_diff(frame_a: Any, frame_b: Any) -> float:
-    """计算两帧（或同尺寸 ROI 裁剪区）像素平均绝对差，兼容 NumPy ndarray 与纯 Python 2D 像素列表。"""
-    if frame_a is None or frame_b is None:
+    """计算两帧（或同尺寸 ROI 裁剪区）像素平均绝对差，兼容 NumPy ndarray、纯 Python 列表及混合输入。"""
+    if _is_empty_frame(frame_a) or _is_empty_frame(frame_b):
         return 0.0
-    if np is not None and isinstance(frame_a, np.ndarray) and isinstance(frame_b, np.ndarray):
-        if frame_a.size == 0 or frame_b.size == 0:
+    if np is not None and (isinstance(frame_a, np.ndarray) or isinstance(frame_b, np.ndarray)):
+        arr_a = frame_a if isinstance(frame_a, np.ndarray) else np.asarray(frame_a)
+        arr_b = frame_b if isinstance(frame_b, np.ndarray) else np.asarray(frame_b)
+        if arr_a.size == 0 or arr_b.size == 0:
             return 0.0
-        if frame_a.shape != frame_b.shape:
+        if arr_a.shape != arr_b.shape:
             return 255.0
-        diff = np.abs(frame_a.astype(np.int16) - frame_b.astype(np.int16))
+        diff = np.abs(arr_a.astype(np.int16) - arr_b.astype(np.int16))
         return float(diff.mean())
-    if not frame_a or not frame_b:
-        return 0.0
     if len(frame_a) != len(frame_b) or len(frame_a[0]) != len(frame_b[0]):
         return 255.0
     total = 0.0
@@ -1940,17 +1986,22 @@ def wait_for_frame_change(
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> tuple[bool, Any]:
     """双阶段动态帧差等待（防抢跑半帧）：
-    1) 阶段一（变化确认）：先等待 min_wait_s，再轮询直至 ROI 相对点击前 baseline 发生真实像素变化；
-    2) 阶段二（稳定帧确认）：检测到变化后连续读取相邻帧，直至相邻帧 diff < settle_threshold 达到 settle_frames 次，
-       流畅时 ~80-120ms 通过，卡顿时自动等待至渲染完毕（上限 timeout_s，默认 1.2s），杜绝读到过渡半帧或旧帧。
+    1) 阶段一（变化确认）：先等待 min_wait_s（timeout_s<=0 时立即返回 False 且 0 sleep），
+       再轮询直至非空 ROI 相对点击前 baseline 发生真实像素变化；
+    2) 阶段二（稳定帧确认）：检测到变化后连续读取非空相邻帧，直至相邻帧 diff < settle_threshold
+       达到 settle_frames 次才返回 True；超时未稳定返回 False（严禁把空帧/空 ROI 计入稳定帧）。
     """
+    eff_timeout = float(timeout_s)
+    if eff_timeout <= 0.0:
+        return False, None
     t_start = clock_fn()
-    min_w = max(0.0, float(min_wait_s))
+    min_w = min(max(0.0, float(min_wait_s)), eff_timeout)
     if min_w > 0:
         sleep_fn(min_w)
 
-    base_crop = crop_roi(baseline, roi) if (baseline is not None and roi is not None) else baseline
-    deadline = t_start + max(min_w, float(timeout_s))
+    raw_base = crop_roi(baseline, roi) if (baseline is not None and roi is not None) else baseline
+    base_crop = None if _is_empty_frame(raw_base) else raw_base
+    deadline = t_start + eff_timeout
     step = max(0.0, float(poll_s))
     settle_step = max(0.0, float(settle_poll_s))
     thresh = max(0.0, float(diff_threshold))
@@ -1961,52 +2012,59 @@ def wait_for_frame_change(
     changed_crop: Any = None
     changed = False
 
-    # 阶段一：等待 ROI 相对点击前快照发生真实像素变化
+    # 阶段一：等待非空 ROI 相对点击前快照发生真实像素变化
     while True:
         frame = capture_fn()
-        if frame is not None:
-            last_frame = frame
+        if not _is_empty_frame(frame):
             cur_crop = crop_roi(frame, roi) if roi is not None else frame
-            if base_crop is None:
-                changed = True
-                changed_crop = cur_crop
-                break
-            if frame_mean_abs_diff(base_crop, cur_crop) >= thresh:
-                changed = True
-                changed_crop = cur_crop
-                break
+            if not _is_empty_frame(cur_crop):
+                last_frame = frame
+                if base_crop is None:
+                    changed = True
+                    changed_crop = cur_crop
+                    break
+                if frame_mean_abs_diff(base_crop, cur_crop) >= thresh:
+                    changed = True
+                    changed_crop = cur_crop
+                    break
         now = clock_fn()
         if now >= deadline or step <= 0:
             return False, last_frame
         sleep_fn(min(step, max(0.0, deadline - now)))
 
-    if not changed or need_settle <= 0:
+    if not changed:
+        return False, last_frame
+    if need_settle <= 0:
         return True, last_frame
 
-    # 阶段二：连续稳定帧确认（防止动画过渡半帧/残影被误读）
+    # 阶段二：连续稳定帧确认（仅非空帧达标计入 stable_hits，超时未稳返回 False）
     prev_crop = changed_crop
     stable_hits = 0
     while stable_hits < need_settle:
         now = clock_fn()
         if now >= deadline:
-            return True, last_frame
+            return False, last_frame
         if settle_step > 0:
             sleep_fn(min(settle_step, max(0.0, deadline - now)))
         frame = capture_fn()
-        if frame is None:
+        if _is_empty_frame(frame):
             if clock_fn() >= deadline or settle_step <= 0:
-                return True, last_frame
+                return False, last_frame
+            continue
+        cur_crop = crop_roi(frame, roi) if roi is not None else frame
+        if _is_empty_frame(cur_crop):
+            if clock_fn() >= deadline or settle_step <= 0:
+                return False, last_frame
             continue
         last_frame = frame
-        cur_crop = crop_roi(frame, roi) if roi is not None else frame
         if frame_mean_abs_diff(prev_crop, cur_crop) < settle_thr:
             stable_hits += 1
         else:
             stable_hits = 0
         prev_crop = cur_crop
         if settle_step <= 0 and stable_hits < need_settle:
-            break
-    return True, last_frame
+            return False, last_frame
+    return stable_hits >= need_settle, last_frame
 
 
 def has_gold_coin_pixels(crop: Any, *, min_pixels: int = GOLD_COIN_MIN_PIXELS) -> bool:
@@ -2075,6 +2133,7 @@ class E7FastDriver:
             out_dir=self.out_dir,
         )
         self._shell = shell
+        self._external_shell = shell is not None
         self._touch_input = touch_input
         self.ocr = ocr_engine or get_shared_fast_ocr()
         self.last_frame: Any = None
@@ -2087,7 +2146,7 @@ class E7FastDriver:
     def get_touch_input(self) -> Any:
         if self._touch_input is not None:
             return self._touch_input
-        if self._shell is not None:
+        if self._external_shell and self._shell is not None:
             return self._shell
         self._touch_input = NemuIpcInput(
             adb=self.adb,

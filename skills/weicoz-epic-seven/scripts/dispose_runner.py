@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """《第七史诗》1280x720 背包整理模式按 ID 精准出售 / 萃取状态机（默认 --dry-run，严格 Fail-Closed）。
 
-核心能力与不可绕过硬门禁：
+核心能力与不可绕过硬门禁（Origin 8.8 实机标定）：
 1. 输入解析与硬红线拦截（validate_dispose_targets）：
-   - 仅支持 --action sell | extract，必须提供 --ids / --ids-file 与 --export 完整五元组元数据；
-   - 已穿戴、保管箱、任何已锁定装备一律 Fail-Closed 拦截（已锁装备须先用 lock --unlock 解锁）；
+   - 仅支持 --action sell | extract，必须提供 --ids / --ids-file 与 --export 完整五元组元数据（按规范主 id 去重）；
+   - 已穿戴、保管箱（storage 或 location==vault）、任何已锁定装备（locked 或 locked_in_export）一律 Fail-Closed 拦截；
+   - 非法/缺失/负值 enhance 与缺失/<=0 level 直接抛 TARGET_INCOMPLETE，严禁静默降级为 0/85；
    - extract 严禁 enhance > 0 或 effective_level >= 88（--allow-max15 不可放宽）；
    - sell 默认严禁 +15（仅显式 --allow-max15 时放行未锁 +15）。
-2. 零降质极速管线：
-   - 复用 (gear, set) 分组 + 增量筛选复用 + 仅翻页后同组回顶；
-   - 复用 0.05ms 单帧 4x4 详细视图预筛（跳过空格与红/紫左边框不符格，全格为空安全回退全页）；
-   - 复用两段式详情卡核验（14ms 头栏+官分 ±4 容差快拒 -> 收紧区/全卡 scale=2 100% 五元组核验 + 实屏锁态二次复核）；
-   - 复用 NemuIpcInput + 双阶段变化+稳定帧等待（翻页、筛选弹窗、卡片切换、二次确认弹窗均防半帧抢跑）。
-3. 严查选中与二次确认弹窗 OCR 核验：
-   - 每次点选/反选均核验选中计数（兼容 0 选中态隐藏按钮 + 「未选择道具。」），防 UI 防抖吞反选；
-   - 点击出售(424,104) / 萃取(576,103) 后强制对二次确认弹窗做 OCR 核验（含动作关键字、无跨动作串词、
-     无禁词、件数吻合），任一失配立刻点取消并 Fail-Closed 熔断；--stop-at-confirm 停在弹窗供金丝雀核验。
+2. 整理模式页面守卫与零误触红线：
+   - 整理模式顶栏无 slot_tabs（Armor(421,116) 紧邻出售(424,104)、Ring(577,120) 紧邻萃取(576,103)），
+     严禁在整理模式点击普通背包 slot_tabs；仅可在普通背包页（确认顶栏见「管理」且无「出售/萃取」）
+     按需切部位后再进管理(1189,107)->整理(1172,170)；整理模式内翻页回顶一律向上滑回。
+   - 进入整理模式后强制 pre_clear_check（计数区 (710,82,815,130) + 右侧「未选择道具。」），非 0 自动清空并回读归 0。
+3. 零降质极速管线与二次确认闭环：
+   - 复用 4x4 单帧预筛（std<22 判空 + 红/紫边框 + ocr_lines 批读官分，priority 命中即停、未命中顺延回退 0 漏检）；
+   - 复用两段式详情卡核验（14ms 头栏+官分 ±4 容差快拒 -> 收紧区 scale=2，任意失配回退全卡复核，强制核验 Lv{level}）；
+   - 点击出售(424,104)/萃取(576,103) 后强制弹窗 OCR + 确认按钮 OCR 核验（sell 严格匹配「确定要出售选中的N件道具」；
+     extract 核验「萃取装备/装备根源」并拦截 +1..+15/＋15/最大强化），点击确认后必验弹窗关闭或结算文案才置 confirmed=True。
 """
 from __future__ import annotations
 
@@ -39,37 +41,50 @@ import e7_fast_driver as fd
 import gear_eval as ge
 import lock_runner as lr
 
-DISPOSE_SCHEMA_VERSION: str = "1.0"
+DISPOSE_SCHEMA_VERSION: str = "1.1"
 EXPECTED_RESOLUTION: tuple[int, int] = fd.EXPECTED_RESOLUTION
 DEFAULT_QUICK_SCORE_TOLERANCE: float = 4.0
+_UNSET: Any = object()
 
-# Origin 8.8 1280x720 国际服简中背包整理模式实测坐标
-# 路径：背包 -> 装备 -> 管理(1189,107) -> 整理(1172,170)
+# Origin 8.8 1280x720 国际服简中背包整理模式实机标定坐标
+# 警告：整理模式顶栏无 slot_tabs，严禁在整理模式点击 bag_slot_tabs（Armor/Ring 紧邻出售/萃取按钮）！
 DISPOSE_COORDS: dict[str, Any] = {
     "manage_btn": (1189, 107),
     "arrange_entry": (1172, 170),
-    "quick_select_btn": (209, 104),
+    "quick_select_btn": (209, 105),
     "sell_btn": (424, 104),
     "extract_btn": (576, 103),
-    "reset_selection_btn": (808, 108),
+    "selected_count_roi": (710, 82, 815, 130),
+    "reset_selection_btn": (762, 106),
     "filter_btn": (911, 108),
-    "cancel_btn": (1188, 108),
+    "cancel_btn": (1189, 108),
+    "top_bar_guard_roi": (180, 75, 1250, 135),
     "filter_popup_guard_roi": (250, 140, 680, 260),
-    "view_detail": bf.FILTER_COORDS["view"]["detail"],
-    "set_btn": bf.FILTER_COORDS["set_btn"],
-    "main_stat_btn": bf.FILTER_COORDS["main_stat_btn"],
-    "substat_btn": bf.FILTER_COORDS["substat_btn"],
-    "slot_tabs": dict(lr.LOCK_COORDS["slot_tabs"]),
+    "view_detail": (609, 218),
+    "set_btn": (372, 328),
+    "main_stat_btn": (372, 421),
+    "substat_btn": (373, 561),
+    "hide_equipped_box": (308, 624),
+    "hide_equipped_box_roi": (300, 616, 316, 632),
+    "hide_max_box": (308, 671),
+    "hide_max_box_roi": (300, 663, 316, 679),
+    # 仅允许在普通背包页（顶栏含「管理」且无「出售/萃取」）使用，整理模式内严禁触碰
+    "bag_slot_tabs": dict(lr.LOCK_COORDS["slot_tabs"]),
     "grid_swipe_down": (445, 580, 445, 220, 350),
+    "grid_swipe_up": (445, 220, 445, 580, 350),
     "grid_roi": (120, 140, 820, 680),
     "card_roi": (840, 120, 1270, 680),
     "card_tight_roi": fd.RIGHT_CARD_TIGHT_ROI,
     "empty_selection_roi": (830, 120, 1275, 715),
     "lock_icon_roi": lr.LOCK_COORDS["lock_icon_roi"],
-    "selected_count_roi": (350, 80, 660, 130),
     "confirm_modal_roi": (320, 150, 960, 580),
-    "modal_confirm_btn": (755, 515),
-    "modal_cancel_btn": (525, 515),
+    "modal_confirm_btn": (747, 528),
+    "modal_confirm_btn_sell": (747, 528),
+    "modal_confirm_btn_extract": (747, 527),
+    "modal_confirm_btn_roi": (680, 500, 815, 558),
+    "modal_cancel_btn": (533, 529),
+    "modal_cancel_btn_sell": (533, 529),
+    "modal_cancel_btn_extract": (533, 528),
 }
 
 DISPOSE_ACTION_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -94,17 +109,29 @@ DISPOSE_MODAL_FORBIDDEN_WORDS: tuple[str, ...] = (
     "解除装备",
 )
 
-_SELECTED_COUNT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:出售|萃取|已选|选择|选中)\s*[（(]\s*(\d+)\s*[）)]"),
-    re.compile(r"[（(]\s*(\d+)\s*[）)]"),
-    re.compile(r"(?:已选|选择|选中|共)\s*(\d+)\s*(?:个|件)?"),
-    re.compile(r"(\d+)\s*/\s*\d+"),
-)
+# 剥离 | 后仅匹配整理模式计数区或带显式标签的选中计数，严禁匹配 N/M（防背包容量 1017/1200 或套装 0/4 误判）
+_SLASH_RATIO_RE = re.compile(r"\d+\s*/\s*\d+")
+_BRACKET_COUNT_RE = re.compile(r"(?:^|[\s:：])\[\s*(\d{1,3})\s*\](?:$|[\s])")
+_LABELED_COUNT_RE = re.compile(r"(?:已选|选择|选中|出售|萃取)\s*[（(\[]?\s*(\d{1,3})\s*[）)\]]?(?:\s*(?:个|件))?")
+_PURE_INT_COUNT_RE = re.compile(r"^\s*[\[\(（]?\s*(\d{1,3})\s*[\]\)）]?\s*$")
 
-_MODAL_COUNT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:出售|萃取|已选|选择|选中|共)\s*[（(]?\s*(\d+)\s*[）)]?\s*(?:个|件)"),
-    re.compile(r"(?<!\+)(\d+)\s*(?:个|件)(?:装备|道具)?"),
-    re.compile(r"(?:出售|萃取)\s*[（(]\s*(\d+)\s*[）)]"),
+# 出售弹窗严格件数正则（移除宽泛 (\d+)(个|件)，防奖励数量被误判为处置件数）
+_SELL_MODAL_COUNT_RE = re.compile(r"(?:确定要)?出售选中的?\s*(\d+)\s*件道具")
+_EXTRACT_MODAL_COUNT_RE = re.compile(r"(?:确定要)?萃取选中的?\s*(\d+)\s*件道具")
+_ANY_ENH_PLUS_RE = re.compile(r"(?<!\d)[+＋]\s*[1-9]\d?(?!\d)(?!\s*[%％])")
+_MAX15_PLUS_RE = re.compile(r"(?<!\d)[+＋]\s*15(?!\d)(?!\s*[%％])")
+
+REQUIRED_DISPOSE_DRIVER_METHODS: tuple[str, ...] = (
+    "verify_environment",
+    "refresh_frame",
+    "tap",
+    "swipe",
+    "read_card_text",
+    "read_selected_count_text",
+    "read_empty_selection_text",
+    "read_confirm_modal_text",
+    "read_confirm_button_text",
+    "read_top_bar_text",
 )
 
 
@@ -122,19 +149,57 @@ def _compact(text: str) -> str:
     return re.sub(r"\s+", "", str(text or ""))
 
 
+def is_normal_bag_top_bar(top_bar_text: str) -> bool:
+    """确认当前处于普通背包页：顶栏含「管理」且不含「出售」「萃取」。"""
+    comp = _compact(top_bar_text)
+    return ("管理" in comp) and ("出售" not in comp) and ("萃取" not in comp)
+
+
+def is_arrange_mode_top_bar(top_bar_text: str) -> bool:
+    """确认当前处于 Origin 8.8 整理模式：顶栏含「出售/萃取」且含「取消/快速选择」。"""
+    comp = _compact(top_bar_text)
+    return (("出售" in comp) or ("萃取" in comp)) and (("取消" in comp) or ("快速选择" in comp))
+
+
 def parse_dispose_selected_count(bar_text: str) -> int | None:
-    """解析整理模式顶栏（出售/萃取按钮或选中计数角标）的已选数量；无法确定返回 None。"""
-    raw = str(bar_text or "").strip()
+    """解析整理模式选中计数区 (710,82,815,130) OCR 文本。
+
+    剥离 | / ｜ 分隔符并屏蔽 N/M 容量/套装比值（如 1017/1200、0/4），仅返回明确可信的 0..199 整数。
+    """
+    raw = str(bar_text or "").replace("|", " ").replace("｜", " ").strip()
     if not raw:
         return None
-    for pat in _SELECTED_COUNT_PATTERNS:
-        m = pat.search(raw)
-        if m:
-            return int(m.group(1))
-    comp = _compact(raw)
-    if comp in ("出售", "萃取", "出售萃取"):
-        return 0
+    # 移除所有 N/M 比值片段（防背包容量 1017/1200 或套装 (0/4) 误判为选中计数）
+    cleaned = _SLASH_RATIO_RE.sub(" ", raw).strip()
+    if not cleaned:
+        return None
+    m_pure = _PURE_INT_COUNT_RE.fullmatch(cleaned)
+    if m_pure:
+        val = int(m_pure.group(1))
+        return val if 0 <= val <= 199 else None
+    m_brk = _BRACKET_COUNT_RE.search(cleaned)
+    if m_brk:
+        val = int(m_brk.group(1))
+        return val if 0 <= val <= 199 else None
+    m_lbl = _LABELED_COUNT_RE.search(cleaned)
+    if m_lbl:
+        val = int(m_lbl.group(1))
+        return val if 0 <= val <= 199 else None
     return None
+
+
+def verify_confirm_button_text(btn_text: str, *, action: str) -> tuple[bool, str]:
+    """点击二次确认按钮前对按钮区 OCR 校验：须含「确认」或对应动作词，且绝不含「取消」。"""
+    comp = _compact(btn_text)
+    if not comp:
+        return False, "二次确认按钮区 OCR 为空，拒绝盲点"
+    if "取消" in comp:
+        return False, f"确认按钮区实读含「取消」({btn_text!r})，拒绝点击"
+    act = str(action or "").strip().lower()
+    allowed = ("确认", "确定", "萃取") if act == "extract" else ("确认", "确定", "出售")
+    if not any(tok in comp for tok in allowed):
+        return False, f"确认按钮区未见预期文案 {allowed}，实读={btn_text!r}"
+    return True, "ok"
 
 
 def verify_dispose_confirm_modal(
@@ -144,7 +209,11 @@ def verify_dispose_confirm_modal(
     expected_count: int,
     allow_max15: bool = False,
 ) -> tuple[bool, list[str], int | None]:
-    """二次确认弹窗强制 OCR 核验：动作关键字 + 无跨动作串词 + 0 禁词 + 件数严格吻合。"""
+    """二次确认弹窗强制 OCR 核验：动作关键字 + 无跨动作串词 + 0 禁词 + 严格件数校验。
+
+    - sell 实测正文：「出售」「确定要出售选中的{N}件道具？」（严格正则核验 N == expected_count）；
+    - extract 实测正文：「萃取装备：要萃取装备以获得装备根源吗？」（无件数字样，核验萃取装备/装备根源并拦截 +1..+15/＋15/最大强化）。
+    """
     act = str(action or "").strip().lower()
     if act not in DISPOSE_ACTION_KEYWORDS:
         return False, [f"未知动作类型: {action!r}"], None
@@ -165,24 +234,61 @@ def verify_dispose_confirm_modal(
         reasons.append(f"弹窗出现跨动作关键字 {cross_hits}（预期 {act}）")
 
     forbid_hits = [w for w in DISPOSE_MODAL_FORBIDDEN_WORDS if w in comp]
-    if act == "sell" and not allow_max15:
-        if ("最大强化" in comp) or bool(re.search(r"(?<!\d)\+\s*15(?!\d)", raw)):
-            forbid_hits.append("+15/最大强化")
+    if act == "extract":
+        if ("最大强化" in comp) or bool(re.search(r"\bMAX\b", raw, re.IGNORECASE)) or bool(_ANY_ENH_PLUS_RE.search(raw)):
+            forbid_hits.append("已强化/+N/最大强化")
+    elif act == "sell" and not allow_max15:
+        if ("最大强化" in comp) or bool(re.search(r"\bMAX\b", raw, re.IGNORECASE)) or bool(_MAX15_PLUS_RE.search(raw)):
+            forbid_hits.append("+15/＋15/最大强化")
     if forbid_hits:
         reasons.append(f"弹窗命中安全禁词: {forbid_hits}")
 
     parsed_count: int | None = None
-    for pat in _MODAL_COUNT_PATTERNS:
-        m = pat.search(raw)
-        if m:
-            parsed_count = int(m.group(1))
-            break
-    if parsed_count is None:
-        reasons.append(f"弹窗未能解析处置件数（预期 {expected_count} 件）")
-    elif parsed_count != int(expected_count):
-        reasons.append(f"弹窗件数不符: 预期 {expected_count} 件，实读 {parsed_count} 件")
+    if act == "sell":
+        m_sell = _SELL_MODAL_COUNT_RE.search(comp)
+        if m_sell:
+            parsed_count = int(m_sell.group(1))
+        if parsed_count is None:
+            reasons.append(f"出售弹窗未匹配「确定要出售选中的{expected_count}件道具」（防奖励数误判）")
+        elif parsed_count != int(expected_count):
+            reasons.append(f"出售弹窗件数不符: 预期 {expected_count} 件，实读 {parsed_count} 件")
+    else:
+        if ("萃取装备" not in comp) and ("装备根源" not in comp):
+            reasons.append("萃取弹窗缺少「萃取装备」或「装备根源」核心文案")
+        m_ext = _EXTRACT_MODAL_COUNT_RE.search(comp)
+        if m_ext:
+            parsed_count = int(m_ext.group(1))
+            if parsed_count != int(expected_count):
+                reasons.append(f"萃取弹窗件数不符: 预期 {expected_count} 件，实读 {parsed_count} 件")
+        else:
+            parsed_count = int(expected_count)
 
     return len(reasons) == 0, reasons, parsed_count
+
+
+def _parse_strict_int_field(item: dict[str, Any], key: str, *, tid: str) -> int:
+    raw = item.get(key)
+    if raw is None or isinstance(raw, bool):
+        raise DisposeSafetyError(
+            "TARGET_INCOMPLETE",
+            f"装备 {tid} 缺少合法整数 {key} 字段（严禁静默降级默认值）。",
+            {"id": tid, "field": key, "raw": raw},
+        )
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise DisposeSafetyError(
+            "TARGET_INCOMPLETE",
+            f"装备 {tid} 的 {key}={raw!r} 非合法整数。",
+            {"id": tid, "field": key, "raw": raw},
+        ) from exc
+    if isinstance(raw, float) and not raw.is_integer():
+        raise DisposeSafetyError(
+            "TARGET_INCOMPLETE",
+            f"装备 {tid} 的 {key}={raw!r} 非整数。",
+            {"id": tid, "field": key, "raw": raw},
+        )
+    return val
 
 
 def validate_dispose_targets(
@@ -214,29 +320,40 @@ def validate_dispose_targets(
                 {"id": tid, "action": act},
             )
 
-        # 2. 保管箱拦截（背包整理模式仅操作背包内装备）
-        if ge.is_in_storage(it):
+        # 2. 保管箱拦截（同时校验 storage 与规范化后的 location==vault，防二次传入绕过）
+        if ge.is_in_storage(it) or str(it.get("location") or "").strip().lower() == "vault":
             raise DisposeSafetyError(
                 "VAULT_ITEM_FORBIDDEN",
-                f"装备 {tid} 位于保管箱（storage=True），背包整理模式严禁操作。",
+                f"装备 {tid} 位于保管箱（vault/storage），背包整理模式严禁操作。",
                 {"id": tid, "action": act},
             )
 
-        # 3. 任何已锁定装备一律 Fail-Closed 拦截（不可被 --allow-max15 覆盖）
-        if ge.is_locked(it):
+        # 3. 已锁装备拦截（同时校验 ge.is_locked 与 locked_in_export，绝不可被 --allow-max15 覆盖）
+        if ge.is_locked(it) or bool(it.get("locked_in_export", False)):
             raise DisposeSafetyError(
                 "LOCKED_ITEM_FORBIDDEN",
                 f"装备 {tid} 当前处于已锁定状态，严禁 {act}（请先用 e7_cli.py lock --unlock --confirm-unlock --execute 解锁）。",
                 {"id": tid, "action": act},
             )
 
-        try:
-            enh = int(it.get("enhance") or 0)
-        except (TypeError, ValueError):
-            enh = 0
-        eff_lv = int(ge.effective_level(it))
+        # 4. 严格校验 enhance（0..15）与 level（>0），绝不静默降级为 0/85
+        enh = _parse_strict_int_field(it, "enhance", tid=tid)
+        if enh < 0 or enh > 15:
+            raise DisposeSafetyError(
+                "TARGET_INCOMPLETE",
+                f"装备 {tid} 的强化等级 enhance={enh} 超出合法区间 0..15。",
+                {"id": tid, "enhance": enh},
+            )
+        raw_lv = _parse_strict_int_field(it, "level", tid=tid)
+        if raw_lv <= 0:
+            raise DisposeSafetyError(
+                "TARGET_INCOMPLETE",
+                f"装备 {tid} 的等级 level={raw_lv} 非法（必须 > 0）。",
+                {"id": tid, "level": raw_lv},
+            )
+        eff_lv = max(raw_lv, int(ge.effective_level(it)))
 
-        # 4. extract 硬红线：严禁 enhance > 0 或 level >= 88
+        # 5. extract 硬红线：严禁 enhance > 0 或 level >= 88
         if act == "extract":
             if enh > 0:
                 raise DisposeSafetyError(
@@ -251,7 +368,7 @@ def validate_dispose_targets(
                     {"id": tid, "level": eff_lv},
                 )
 
-        # 5. sell 硬红线：默认严禁 +15（仅显式 --allow-max15 时放行）
+        # 6. sell 硬红线：默认严禁 +15（仅显式 --allow-max15 时放行）
         if act == "sell" and enh >= 15 and not allow_max15:
             raise DisposeSafetyError(
                 "SELL_MAX15_FORBIDDEN",
@@ -264,6 +381,8 @@ def validate_dispose_targets(
             lr._validate_target_quintuple_fields(norm)
         except lr.LockSafetyError as exc:
             raise DisposeSafetyError(exc.code, exc.message, exc.details) from exc
+        norm["level"] = raw_lv
+        norm["enhance"] = enh
         norm["effective_level"] = eff_lv
         normalized.append(norm)
     return normalized
@@ -277,7 +396,7 @@ def load_dispose_targets(
     export_path: str = "",
     allow_max15: bool = False,
 ) -> dict[str, Any]:
-    """从 --ids / --ids-file + --export 加载目标装备并执行全部 Fail-Closed 硬红线预审。"""
+    """从 --ids / --ids-file + --export 加载目标装备（按规范主 id 去重）并执行全部 Fail-Closed 硬红线预审。"""
     act = str(action or "").strip().lower()
     if act not in ("sell", "extract"):
         raise DisposeSafetyError("CONFIG_ERROR", f"不支持的 --action={action!r}（仅支持 sell / extract）")
@@ -306,13 +425,18 @@ def load_dispose_targets(
         raise DisposeSafetyError("NO_TARGETS", "未解析到任何目标装备 ID，请提供 --ids 或 --ids-file。")
 
     raw_selected: list[dict[str, Any]] = []
+    seen_canonical: set[str] = set()
     missing_ids: list[str] = []
     for tid in id_list:
         found = exp_index.get(tid)
         if found is None:
             missing_ids.append(tid)
-        else:
-            raw_selected.append(found)
+            continue
+        canonical = str(found.get("id") or found.get("ingameId") or tid).strip()
+        if canonical in seen_canonical:
+            continue
+        seen_canonical.add(canonical)
+        raw_selected.append(found)
     if missing_ids:
         raise DisposeSafetyError(
             "IDS_NOT_FOUND_IN_EXPORT",
@@ -334,7 +458,7 @@ def load_dispose_targets(
 
 
 class DisposeDriver(Protocol):
-    """整理模式精准出售/萃取底层驱动协议（兼容真机与离线 Mock）。"""
+    """整理模式精准出售/萃取底层驱动必填安全契约（禁止 Fail-Open 缺失关键读屏能力）。"""
 
     def verify_environment(self) -> None:
         ...
@@ -358,7 +482,19 @@ class DisposeDriver(Protocol):
     def read_card_text(self) -> str:
         ...
 
+    def read_selected_count_text(self) -> str:
+        ...
+
+    def read_empty_selection_text(self) -> str:
+        ...
+
     def read_confirm_modal_text(self) -> str:
+        ...
+
+    def read_confirm_button_text(self) -> str:
+        ...
+
+    def read_top_bar_text(self) -> str:
         ...
 
 
@@ -487,13 +623,19 @@ class AdbDisposeDriver:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
         return self.ocr.ocr_full(frame, DISPOSE_COORDS["filter_popup_guard_roi"])
 
+    def read_top_bar_text(self) -> str:
+        frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
+        return str(self.ocr.ocr_full(frame, DISPOSE_COORDS["top_bar_guard_roi"], scale=1) or "").strip()
+
     def read_selected_count_text(self) -> str:
+        """读取整理模式实测计数区 (710,82,815,130)：优先 scale=2，失败再试 scale=3。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
         roi = DISPOSE_COORDS["selected_count_roi"]
-        line_txt = str(self.ocr.ocr_line(frame, roi) or "").strip()
-        if line_txt and parse_dispose_selected_count(line_txt) is not None and any(ch.isdigit() for ch in line_txt):
-            return line_txt
-        return str(self.ocr.ocr_full(frame, roi, scale=2) or "").strip()
+        txt2 = str(self.ocr.ocr_full(frame, roi, scale=2) or "").strip()
+        if parse_dispose_selected_count(txt2) is not None:
+            return txt2
+        txt3 = str(self.ocr.ocr_full(frame, roi, scale=3) or "").strip()
+        return txt3 or txt2
 
     def read_empty_selection_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
@@ -503,13 +645,24 @@ class AdbDisposeDriver:
             return txt
         return str(self.ocr.ocr_full(frame, roi, scale=1) or "").strip()
 
-    def read_lock_icon_crop(self) -> Any:
+    def read_checkbox_crop(self, name: str) -> Any:
+        roi_key = f"{name}_box_roi"
+        if roi_key not in DISPOSE_COORDS:
+            raise DisposeSafetyError("CONFIG_ERROR", f"未知筛选复选框标识: {name!r}")
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
-        return fd.crop_roi(frame, DISPOSE_COORDS["lock_icon_roi"])
+        return fd.crop_roi(frame, DISPOSE_COORDS[roi_key])
 
     def read_confirm_modal_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
         return str(self.ocr.ocr_full(frame, DISPOSE_COORDS["confirm_modal_roi"], scale=2) or "").strip()
+
+    def read_confirm_button_text(self) -> str:
+        frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
+        roi = DISPOSE_COORDS["modal_confirm_btn_roi"]
+        txt = str(self.ocr.ocr_line(frame, roi) or "").strip()
+        if txt:
+            return txt
+        return str(self.ocr.ocr_full(frame, roi, scale=2) or "").strip()
 
     def close(self) -> None:
         if self._touch_input is not None:
@@ -529,12 +682,13 @@ class DisposeStateMachine:
         dry_run: bool = True,
         stop_at_confirm: bool = False,
         allow_max15: bool = False,
-        already_in_arrange: bool = True,
+        already_in_arrange: bool = False,
         allow_partial: bool = False,
         confirm_xy: tuple[int, int] | None = None,
         inventory_items: Iterable[dict[str, Any]] | None = None,
         max_grid_pages: int = 3,
         quick_score_tolerance: float = DEFAULT_QUICK_SCORE_TOLERANCE,
+        rule_version: str = "",
         audit_log: str = "",
         out_dir: str = "",
         clock_fn: Callable[[], float] = time.monotonic,
@@ -550,10 +704,22 @@ class DisposeStateMachine:
         self.stop_at_confirm = bool(stop_at_confirm)
         self.already_in_arrange = bool(already_in_arrange)
         self.allow_partial = bool(allow_partial)
-        self.confirm_xy = confirm_xy or DISPOSE_COORDS["modal_confirm_btn"]
+        default_confirm = (
+            DISPOSE_COORDS["modal_confirm_btn_extract"]
+            if act == "extract"
+            else DISPOSE_COORDS["modal_confirm_btn_sell"]
+        )
+        default_cancel = (
+            DISPOSE_COORDS["modal_cancel_btn_extract"]
+            if act == "extract"
+            else DISPOSE_COORDS["modal_cancel_btn_sell"]
+        )
+        self.confirm_xy = confirm_xy or default_confirm
+        self.cancel_xy = default_cancel
         self.inventory_items = list(inventory_items or ())
         self.max_grid_pages = max(1, int(max_grid_pages))
         self.quick_score_tolerance = max(0.0, float(quick_score_tolerance))
+        self.rule_version = str(rule_version or ge.RULE_VERSION)
         self.audit_log = str(audit_log or "").strip()
         self.out_dir = str(out_dir or "").strip()
         self._clock_fn = clock_fn
@@ -565,21 +731,45 @@ class DisposeStateMachine:
         self.warnings: list[str] = []
         self.modal_ocr_text: str = ""
         self.modal_parsed_count: int | None = None
+        self.pre_cleared_count: int = 0
         self.confirmed: bool = False
         self.filter_reused_count: int = 0
         self.prescan_skipped_cells: int = 0
         self.quick_rejected_cells: int = 0
         self.full_ocr_calls: int = 0
+        self._in_arrange_mode: bool = False
+        self._has_any_selection: bool = False
+        self._filter_checkbox_state: dict[str, bool] = {"hide_equipped": False, "hide_max": False}
         self._active_filter: dict[str, Any] | None = None
-        self._last_right_main: str | None = None
-        self._scrolled_down: bool = False
+        self._last_right_main: Any = _UNSET
+        self._scrolled_pages: int = 0
         self.last_audit_files: tuple[str, str] | None = None
+
+    def _validate_driver_contract(self) -> None:
+        if self.driver is None:
+            raise DisposeSafetyError("DRIVER_MISSING", "execute 模式缺少可用 DisposeDriver 实例。")
+        missing = [
+            name for name in REQUIRED_DISPOSE_DRIVER_METHODS
+            if not callable(getattr(self.driver, name, None))
+        ]
+        if missing:
+            raise DisposeSafetyError(
+                "DRIVER_CONTRACT_ERROR",
+                f"DisposeDriver 缺少必填安全契约方法（严禁 Fail-Open 跳过）: {missing}",
+                {"missing_methods": missing},
+            )
 
     def _safe_tap(self, xy: tuple[int, int], *, wait_s: float = 0.15, label: str = "") -> None:
         if self.dry_run:
             raise DisposeSafetyError(
                 "DRY_RUN_VIOLATION",
                 f"dry_run 模式严禁点击模拟器: xy={xy}, label={label}",
+                {"xy": list(xy), "label": label},
+            )
+        if self._in_arrange_mode and label.startswith("slot_tab"):
+            raise DisposeSafetyError(
+                "ARRANGE_SLOT_TAB_FORBIDDEN",
+                f"整理模式顶栏无部位页签，严禁点击 slot_tab 坐标 {xy}（紧邻出售/萃取按钮）！",
                 {"xy": list(xy), "label": label},
             )
         assert self.driver is not None
@@ -604,36 +794,72 @@ class DisposeStateMachine:
         self._safe_tap(xy, wait_s=fallback_wait_s, label=label)
         self.driver.refresh_frame()
 
-    def _ensure_filter_popup(self, want_open: bool, *, label: str, wait_s: float = 0.45) -> None:
+    def _enter_and_verify_arrange_mode(self, single_gear: str = "") -> None:
+        """页面守卫 + 安全进入整理模式：仅确认处于普通背包页时才切部位页签再点 管理->整理。"""
         assert self.driver is not None
-        read_popup = getattr(self.driver, "read_filter_popup_text", None)
-        if callable(read_popup):
-            self.driver.refresh_frame()
-            cur_open = lr.is_filter_popup_open(str(read_popup() or ""))
-            if cur_open == want_open:
-                return
+        self.driver.refresh_frame()
+        top_txt = str(self.driver.read_top_bar_text() or "").strip()
+        if self.already_in_arrange:
+            if not is_arrange_mode_top_bar(top_txt):
+                raise DisposeSafetyError(
+                    "ARRANGE_PAGE_GUARD_FAILED",
+                    f"--already-in-arrange 但顶栏非整理模式（实读={top_txt!r}），Fail-Closed 中止。",
+                    {"top_bar": top_txt},
+                )
+            self._in_arrange_mode = True
+            return
+
+        if is_arrange_mode_top_bar(top_txt):
+            self._in_arrange_mode = True
+            return
+
+        if not is_normal_bag_top_bar(top_txt):
+            raise DisposeSafetyError(
+                "ARRANGE_PAGE_GUARD_FAILED",
+                f"当前既非普通背包页也非整理模式（顶栏={top_txt!r}），严禁盲点管理/部位页签。",
+                {"top_bar": top_txt},
+            )
+
+        # 仅在确认处于普通背包页（见「管理」且无「出售/萃取」）时才切换单部位页签，绝不在整理态点 slot_tabs
+        if single_gear and single_gear in DISPOSE_COORDS["bag_slot_tabs"]:
             self._tap_and_wait_roi(
-                DISPOSE_COORDS["filter_btn"],
-                roi=DISPOSE_COORDS["filter_popup_guard_roi"],
-                fallback_wait_s=wait_s,
-                label=label,
+                DISPOSE_COORDS["bag_slot_tabs"][single_gear],
+                roi=DISPOSE_COORDS["grid_roi"],
+                fallback_wait_s=0.35,
+                label=f"bag_slot_tab:{single_gear}",
                 timeout_s=1.2,
             )
-            return
-        self._safe_tap(DISPOSE_COORDS["filter_btn"], wait_s=wait_s, label=label)
+        self._tap_and_wait_roi(
+            DISPOSE_COORDS["manage_btn"],
+            roi=(1050, 90, 1265, 320),
+            fallback_wait_s=0.5,
+            label="open_manage_menu",
+            timeout_s=1.2,
+        )
+        self._tap_and_wait_roi(
+            DISPOSE_COORDS["arrange_entry"],
+            roi=DISPOSE_COORDS["top_bar_guard_roi"],
+            fallback_wait_s=0.6,
+            label="enter_arrange_mode",
+            timeout_s=1.4,
+        )
+        after_top = str(self.driver.read_top_bar_text() or "").strip()
+        if not is_arrange_mode_top_bar(after_top):
+            raise DisposeSafetyError(
+                "ARRANGE_PAGE_GUARD_FAILED",
+                f"点击管理->整理后顶栏未进入整理模式（实读={after_top!r}），Fail-Closed 中止。",
+                {"top_bar": after_top},
+            )
+        self._in_arrange_mode = True
 
     def _read_selected_count(self) -> int | None:
         assert self.driver is not None
-        read_cnt = getattr(self.driver, "read_selected_count_text", None)
-        if not callable(read_cnt):
-            return None
-        raw = str(read_cnt() or "").strip()
-        parsed = parse_dispose_selected_count(raw)
+        raw_cnt = str(self.driver.read_selected_count_text() or "").strip()
+        parsed = parse_dispose_selected_count(raw_cnt)
         if parsed is not None:
             return parsed
-        if not raw:
-            read_empty = getattr(self.driver, "read_empty_selection_text", None)
-            right_txt = str(read_empty() or "").strip() if callable(read_empty) else str(self.driver.read_card_text() or "").strip()
+        if not raw_cnt:
+            right_txt = str(self.driver.read_empty_selection_text() or "").strip()
             if bs.is_empty_selection_hint(right_txt):
                 return 0
         return None
@@ -652,40 +878,165 @@ class DisposeStateMachine:
             )
         return val
 
-    def _deselect_cell_verified(
-        self,
-        cell_idx: int,
-        xy: tuple[int, int],
-        *,
-        count_before: int | None,
-        count_increased: bool,
-        label: str,
-    ) -> None:
+    def _ensure_clean_arrange_start(self) -> None:
+        """进入整理模式后强制 pre_clear_check：非 0 自动点击重置或取消重进，并回读确认归 0。"""
         assert self.driver is not None
-        if not count_increased:
-            self._safe_tap(xy, wait_s=0.18, label=label)
+        self.driver.refresh_frame()
+        cur = self._read_selected_count_strict(stage="pre_clear_check")
+        if cur == 0:
             return
-        assert count_before is not None
-        last_cnt = count_before + 1
-        for attempt in range(2):
-            tap_lbl = label if attempt == 0 else f"{label}_retry"
-            self._tap_and_wait_roi(
-                xy,
-                roi=DISPOSE_COORDS["empty_selection_roi"],
-                fallback_wait_s=0.22,
-                label=tap_lbl,
-                timeout_s=1.2,
-            )
-            last_cnt = self._read_selected_count_strict(stage=f"dispose_deselect:{cell_idx}:{attempt}")
-            if last_cnt == count_before:
-                return
+        initial = cur
+        # 尝试 1：点击计数/重置图标区 (762,106)
+        self._tap_and_wait_roi(
+            DISPOSE_COORDS["reset_selection_btn"],
+            roi=DISPOSE_COORDS["empty_selection_roi"],
+            fallback_wait_s=0.4,
+            label="pre_clear_reset_btn",
+            timeout_s=1.2,
+        )
+        rem = self._read_selected_count_strict(stage="pre_clear_verify_reset")
+        if rem == 0:
+            self.pre_cleared_count = initial
+            return
+        # 尝试 2：取消退出整理再重进（彻底清空残留）
+        self._tap_and_wait_roi(
+            DISPOSE_COORDS["cancel_btn"],
+            roi=DISPOSE_COORDS["top_bar_guard_roi"],
+            fallback_wait_s=0.5,
+            label="pre_clear_cancel_arrange",
+            timeout_s=1.2,
+        )
+        self._in_arrange_mode = False
+        self._tap_and_wait_roi(
+            DISPOSE_COORDS["manage_btn"],
+            roi=(1050, 90, 1265, 320),
+            fallback_wait_s=0.5,
+            label="pre_clear_reopen_manage",
+            timeout_s=1.2,
+        )
+        self._tap_and_wait_roi(
+            DISPOSE_COORDS["arrange_entry"],
+            roi=DISPOSE_COORDS["top_bar_guard_roi"],
+            fallback_wait_s=0.6,
+            label="pre_clear_reenter_arrange",
+            timeout_s=1.4,
+        )
+        self._in_arrange_mode = True
+        rem2 = self._read_selected_count_strict(stage="pre_clear_verify_reenter")
+        if rem2 == 0:
+            self.pre_cleared_count = initial
+            return
         raise DisposeSafetyError(
-            "DESELECT_VERIFY_FAILED",
-            f"错装反选后计数未回落：预期 {count_before}，实读 {last_cnt}",
-            {"expected": count_before, "actual": last_cnt, "xy": list(xy)},
+            "PRE_CLEAR_FAILED",
+            f"整理模式启动前残留 {initial} 件已选装，重置与退出重进后仍残留 {rem2} 件，Fail-Closed 熔断。",
+            {"initial": initial, "remaining": rem2},
         )
 
+    def _best_effort_abort_cleanup(self) -> None:
+        """中途熔断时尽力清空/退出整理模式，防止残留已选装留在界面。"""
+        if self.dry_run or self.driver is None or not self._in_arrange_mode:
+            return
+        if self.stop_at_confirm or self.confirmed:
+            return
+        if not (self.selected_items or self._has_any_selection):
+            return
+        try:
+            self.driver.tap(DISPOSE_COORDS["reset_selection_btn"], wait_s=0.25, label="abort_cleanup_reset")
+        except Exception:
+            pass
+
+    def _ensure_filter_popup(self, want_open: bool, *, label: str, wait_s: float = 0.45) -> None:
+        assert self.driver is not None
+        read_popup = getattr(self.driver, "read_filter_popup_text", None)
+        if callable(read_popup):
+            self.driver.refresh_frame()
+            cur_open = lr.is_filter_popup_open(str(read_popup() or ""))
+            if cur_open == want_open:
+                return
+            self._tap_and_wait_roi(
+                DISPOSE_COORDS["filter_btn"],
+                roi=DISPOSE_COORDS["filter_popup_guard_roi"],
+                fallback_wait_s=wait_s,
+                label=label,
+                timeout_s=1.2,
+            )
+            return
+        self._safe_tap(DISPOSE_COORDS["filter_btn"], wait_s=wait_s, label=label)
+
+    def _apply_checkboxes_idempotent(self, *, want_hide_equipped: bool, want_hide_max: bool) -> bool | None:
+        """整理模式筛选弹窗内复选框幂等勾选与回读确认；未确认翻转时返回 None 防状态漂移。"""
+        assert self.driver is not None
+        read_cb = getattr(self.driver, "read_checkbox_crop", None)
+        if not callable(read_cb):
+            for name, want in (("hide_equipped", want_hide_equipped), ("hide_max", want_hide_max)):
+                if self._filter_checkbox_state.get(name, False) != want:
+                    self._safe_tap(DISPOSE_COORDS[f"{name}_box"], wait_s=0.4, label=f"toggle_{name}")
+                    self._filter_checkbox_state[name] = want
+            return bool(self._filter_checkbox_state["hide_max"])
+
+        self.driver.refresh_frame()
+        hide_max_synced: bool | None = None
+        for name, want in (("hide_equipped", want_hide_equipped), ("hide_max", want_hide_max)):
+            crop = read_cb(name)
+            if crop is None:
+                continue
+            probe = lr.detect_checkbox_state(crop)
+            state = probe["state"]
+            expected = "checked" if want else "unchecked"
+            if state == expected:
+                self._filter_checkbox_state[name] = want
+                if name == "hide_max":
+                    hide_max_synced = want
+            elif state in ("checked", "unchecked"):
+                self._safe_tap(DISPOSE_COORDS[f"{name}_box"], wait_s=0.5, label=f"toggle_{name}")
+                self.driver.refresh_frame()
+                after = lr.detect_checkbox_state(read_cb(name))
+                if after["state"] == expected:
+                    self._filter_checkbox_state[name] = want
+                    if name == "hide_max":
+                        hide_max_synced = want
+                else:
+                    if after["state"] in ("checked", "unchecked"):
+                        self._filter_checkbox_state[name] = (after["state"] == "checked")
+                    self.warnings.append(f"整理筛选复选框 {name} 回读未确认翻转: {after}")
+                    if name == "hide_max":
+                        hide_max_synced = None
+            else:
+                self.warnings.append(f"整理筛选复选框 {name} 状态 unknown，已跳过点击")
+                if name == "hide_max":
+                    hide_max_synced = None
+        return hide_max_synced
+
+    def _scroll_grid_back_to_top(self) -> None:
+        """整理模式内严禁点 slot_tabs，翻页后一律向上滑回网格顶部。"""
+        assert self.driver is not None
+        if self._scrolled_pages <= 0:
+            return
+        sw_up = DISPOSE_COORDS["grid_swipe_up"]
+        wait_fn = getattr(self.driver, "wait_for_ui_change", None)
+        for idx in range(self._scrolled_pages):
+            baseline = getattr(self.driver, "last_frame", None)
+            if callable(wait_fn) and baseline is not None:
+                self.driver.swipe(
+                    (sw_up[0], sw_up[1]),
+                    (sw_up[2], sw_up[3]),
+                    duration_ms=sw_up[4],
+                    wait_s=0.0,
+                    label=f"dispose_scroll_top:{idx}",
+                )
+                wait_fn(DISPOSE_COORDS["grid_roi"], baseline, timeout_s=1.2)
+            else:
+                self.driver.swipe(
+                    (sw_up[0], sw_up[1]),
+                    (sw_up[2], sw_up[3]),
+                    duration_ms=sw_up[4],
+                    wait_s=0.3,
+                    label=f"dispose_scroll_top:{idx}",
+                )
+        self._scrolled_pages = 0
+
     def _apply_filter_for_target(self, target: dict[str, Any]) -> None:
+        """整理模式内增量筛选复用（0 次 slot_tabs 点击，_UNSET 哨兵防主属残留，复选框以回读态为准）。"""
         assert self.driver is not None
         gear = str(target.get("gear") or target.get("slot") or "").strip()
         set_key = str(target.get("set") or "").strip()
@@ -698,44 +1049,27 @@ class DisposeStateMachine:
             else None
         )
         use_sub = lr.select_minimal_substat(target, inventory_items=self.inventory_items) or None
-        sig = {"gear": gear, "set": use_set, "main": use_main, "sub": use_sub}
+        want_hide_max = lr.should_hide_max_for_target(target)
         supports_main = (gear in lr._RIGHT_SIDE_SLOTS) or (gear in ("", "All"))
 
         prev = self._active_filter
         if prev is not None:
-            same_gear = gear == prev["gear"]
+            prev_hide_max = prev.get("hide_max")
+            need_cb = (prev_hide_max is None) or (want_hide_max != bool(prev_hide_max))
             need_set = use_set != prev["set"]
             need_main = supports_main and (use_main != self._last_right_main)
             need_sub = use_sub != prev["sub"]
-            if same_gear and not (need_set or need_main or need_sub):
+            if not (need_cb or need_set or need_main or need_sub):
                 self.filter_reused_count += 1
-                if self._scrolled_down:
-                    reset_xy = DISPOSE_COORDS["slot_tabs"].get(gear, DISPOSE_COORDS["slot_tabs"]["All"])
-                    self._tap_and_wait_roi(
-                        reset_xy,
-                        roi=DISPOSE_COORDS["grid_roi"],
-                        fallback_wait_s=0.3,
-                        label=f"slot_tab_top:{gear or 'All'}",
-                        timeout_s=1.2,
-                    )
-                    self._scrolled_down = False
-                return
-            if not same_gear and gear in DISPOSE_COORDS["slot_tabs"]:
-                self._tap_and_wait_roi(
-                    DISPOSE_COORDS["slot_tabs"][gear],
-                    roi=DISPOSE_COORDS["grid_roi"],
-                    fallback_wait_s=0.3,
-                    label=f"slot_tab:{gear}",
-                    timeout_s=1.2,
-                )
-                self._scrolled_down = False
-            if not (need_set or need_main or need_sub):
-                self.filter_reused_count += 1
-                self._active_filter = sig
-                if supports_main:
-                    self._last_right_main = use_main
+                self._scroll_grid_back_to_top()
                 return
             self._ensure_filter_popup(True, label="open_filter")
+            synced_hide_max: bool | None = prev_hide_max
+            if need_cb:
+                synced_hide_max = self._apply_checkboxes_idempotent(
+                    want_hide_equipped=True,
+                    want_hide_max=want_hide_max,
+                )
             if need_set:
                 self._safe_tap(DISPOSE_COORDS["set_btn"], wait_s=0.25, label="open_set_panel")
                 self._safe_tap(bf.SET_FILTER_COORDS["All"], wait_s=0.2, label="reset_set_all")
@@ -755,23 +1089,24 @@ class DisposeStateMachine:
                     self._safe_tap(bf.STAT_FILTER_COORDS[use_sub], wait_s=0.25, label=f"sub:{use_sub}")
                 self._safe_tap(DISPOSE_COORDS["substat_btn"], wait_s=0.25, label="close_sub_panel")
             self._ensure_filter_popup(False, label="close_filter")
-            self._active_filter = sig
+            self._active_filter = {
+                "set": use_set,
+                "main": use_main,
+                "sub": use_sub,
+                "hide_max": synced_hide_max,
+            }
             if supports_main:
                 self._last_right_main = use_main
-            self._scrolled_down = False
+            self._scrolled_pages = 0
             return
 
-        # 首次初始化筛选态
-        if gear in DISPOSE_COORDS["slot_tabs"]:
-            self._tap_and_wait_roi(
-                DISPOSE_COORDS["slot_tabs"][gear],
-                roi=DISPOSE_COORDS["grid_roi"],
-                fallback_wait_s=0.3,
-                label=f"slot_tab:{gear}",
-                timeout_s=1.2,
-            )
+        # 首次初始化整理模式筛选（0 次 slot_tabs 点击，复选框严格置于子面板展开之前）
         self._ensure_filter_popup(True, label="open_filter")
         self._safe_tap(DISPOSE_COORDS["view_detail"], wait_s=0.25, label="view:detail")
+        init_hide_max = self._apply_checkboxes_idempotent(
+            want_hide_equipped=True,
+            want_hide_max=want_hide_max,
+        )
         self._safe_tap(DISPOSE_COORDS["set_btn"], wait_s=0.25, label="open_set_panel")
         self._safe_tap(bf.SET_FILTER_COORDS["All"], wait_s=0.2, label="reset_set_all")
         if use_set:
@@ -790,40 +1125,50 @@ class DisposeStateMachine:
             self._safe_tap(bf.STAT_FILTER_COORDS[use_sub], wait_s=0.25, label=f"sub:{use_sub}")
         self._safe_tap(DISPOSE_COORDS["substat_btn"], wait_s=0.25, label="close_sub_panel")
         self._ensure_filter_popup(False, label="close_filter")
-        self._active_filter = sig
-        self._scrolled_down = False
+        self._active_filter = {
+            "set": use_set,
+            "main": use_main,
+            "sub": use_sub,
+            "hide_max": init_hide_max,
+        }
+        self._scrolled_pages = 0
 
-    def _resolve_page_cell_indices(
+    def _resolve_page_cell_groups(
         self,
         target: dict[str, Any],
         grid_cells: list[tuple[int, int]],
-    ) -> list[int]:
+    ) -> tuple[list[int], list[int]]:
+        """单帧 4x4 预筛（0 漏检）：返回 (priority_idx, fallback_idx)，命中即停、未命中顺延扫回退格不丢弃。"""
         all_indices = list(range(len(grid_cells)))
         assert self.driver is not None
         prescan_fn = getattr(self.driver, "prescan_detail_grid_cells", None)
         if not callable(prescan_fn):
-            return all_indices
+            return all_indices, []
         self.driver.refresh_frame()
         summaries = [
             s for s in prescan_fn()
             if isinstance(s, dict) and 0 <= int(s.get("cell_index", -1)) < len(grid_cells)
         ]
         if not summaries:
-            return all_indices
+            return all_indices, []
         non_empty = [
             s for s in summaries
             if not bool(s.get("empty", False)) and str(s.get("rank_color") or "") != "empty"
         ]
         if not non_empty:
-            return all_indices
+            return all_indices, []
+        empty_skipped = max(0, len(grid_cells) - len(non_empty))
         target_rank = str(target.get("rank") or "").strip()
         rank_matched = [
             s for s in non_empty
             if (not target_rank) or str(s.get("rank_color") or "unknown").strip() in (target_rank, "unknown", "")
         ]
         if not rank_matched:
-            self.prescan_skipped_cells += len(grid_cells)
-            return []
+            self.prescan_skipped_cells += empty_skipped
+            return [int(s["cell_index"]) for s in non_empty], []
+        wrong_rank_skipped = max(0, len(non_empty) - len(rank_matched))
+        self.prescan_skipped_cells += empty_skipped + wrong_rank_skipped
+
         raw_es = target.get("es") if target.get("es") is not None else target.get("official_score")
         target_es = float(raw_es) if raw_es is not None else None
         tol = max(0.0, float(self.quick_score_tolerance))
@@ -842,11 +1187,12 @@ class DisposeStateMachine:
                 priority_scored.append((tol * 0.5, idx))
         priority_scored.sort(key=lambda pair: (pair[0], pair[1]))
         priority_idx = [idx for _, idx in priority_scored]
-        ordered = priority_idx if priority_idx else [int(s["cell_index"]) for s in rank_matched]
-        self.prescan_skipped_cells += max(0, len(grid_cells) - len(ordered))
-        return ordered
+        if not priority_idx:
+            return fallback_non_empty, []
+        return priority_idx, fallback_non_empty
 
     def _verify_card_two_stage(self, target: dict[str, Any]) -> dict[str, Any]:
+        """两段式详情卡核验：Stage-1 14ms 快拒 -> Stage-2 收紧区，任意失配回退全卡复核（强制含 Lv{level}）。"""
         assert self.driver is not None
         quick_fn = getattr(self.driver, "read_card_quick_probe", None)
         if callable(quick_fn):
@@ -869,37 +1215,57 @@ class DisposeStateMachine:
             chk = lr.verify_left_card_quintuple(target, tight_text)
             if chk["matched"]:
                 return chk
-            if (not tight_text.strip()) or (not chk.get("ok_set", True)):
-                return lr.verify_left_card_quintuple(target, str(self.driver.read_card_text() or ""))
-            return chk
+            # Stage-1 通过但收紧区任意项失配（副词条/等级/套装裁切）：统一回退全卡复核一次
+            return lr.verify_left_card_quintuple(target, str(self.driver.read_card_text() or ""))
         return lr.verify_left_card_quintuple(target, str(self.driver.read_card_text() or ""))
+
+    def _deselect_cell_verified(
+        self,
+        cell_idx: int,
+        xy: tuple[int, int],
+        *,
+        count_before: int,
+        label: str,
+    ) -> None:
+        assert self.driver is not None
+        last_cnt = count_before + 1
+        for attempt in range(2):
+            tap_lbl = label if attempt == 0 else f"{label}_retry"
+            self._tap_and_wait_roi(
+                xy,
+                roi=DISPOSE_COORDS["empty_selection_roi"],
+                fallback_wait_s=0.22,
+                label=tap_lbl,
+                timeout_s=1.2,
+            )
+            last_cnt = self._read_selected_count_strict(stage=f"dispose_deselect:{cell_idx}:{attempt}")
+            if last_cnt == count_before:
+                return
+        raise DisposeSafetyError(
+            "DESELECT_VERIFY_FAILED",
+            f"错装反选后计数未回落：预期 {count_before}，实读 {last_cnt}",
+            {"expected": count_before, "actual": last_cnt, "xy": list(xy)},
+        )
 
     def _locate_and_select_target(self, target: dict[str, Any]) -> bool:
         assert self.driver is not None
         self._apply_filter_for_target(target)
         grid_cells = lr._default_grid_cells()
         sw = DISPOSE_COORDS["grid_swipe_down"]
-        has_count_guard = callable(getattr(self.driver, "read_selected_count_text", None))
 
         for page in range(self.max_grid_pages):
-            indices = self._resolve_page_cell_indices(target, grid_cells)
-            for idx in indices:
-                xy = grid_cells[idx]
-                count_before = (
-                    self._read_selected_count_strict(stage=f"dispose_before:{idx}")
-                    if has_count_guard
-                    else None
-                )
-                self._tap_and_wait_roi(
-                    xy,
-                    roi=DISPOSE_COORDS["card_roi"],
-                    fallback_wait_s=0.18,
-                    label=f"dispose_cell_p{page}_i{idx}",
-                    timeout_s=1.2,
-                )
-                count_after: int | None = None
-                if has_count_guard:
-                    assert count_before is not None
+            priority_idx, fallback_idx = self._resolve_page_cell_groups(target, grid_cells)
+            for scan_group in (priority_idx, fallback_idx):
+                for idx in scan_group:
+                    xy = grid_cells[idx]
+                    count_before = self._read_selected_count_strict(stage=f"dispose_before:{idx}")
+                    self._tap_and_wait_roi(
+                        xy,
+                        roi=DISPOSE_COORDS["card_roi"],
+                        fallback_wait_s=0.18,
+                        label=f"dispose_cell_p{page}_i{idx}",
+                        timeout_s=1.2,
+                    )
                     count_after = self._read_selected_count_strict(stage=f"dispose_after:{idx}")
                     delta = count_after - count_before
                     if abs(delta) > 1:
@@ -931,44 +1297,42 @@ class DisposeStateMachine:
                     if delta == 0:
                         continue
 
-                count_increased = (
-                    count_before is not None and count_after is not None and (count_after - count_before) == 1
-                )
-                chk = self._verify_card_two_stage(target)
-                if chk["matched"]:
-                    # 实屏锁图标二次兜底：防 export 过时把实屏已锁装混入出售/萃取！
-                    read_lock = getattr(self.driver, "read_lock_icon_crop", None)
-                    if callable(read_lock):
-                        crop = read_lock()
-                        if crop is not None:
-                            probe = lr.detect_lock_icon_state(crop)
-                            if probe["state"] != "unlocked":
-                                self._deselect_cell_verified(
-                                    idx,
-                                    xy,
-                                    count_before=count_before,
-                                    count_increased=count_increased,
-                                    label=f"deselect_live_locked:{idx}",
-                                )
-                                raise DisposeSafetyError(
-                                    "LIVE_LOCKED_ITEM_ABORT",
-                                    f"装备 {target['id']} 实屏锁态为 {probe['state']}（非 unlocked），Fail-Closed 熔断。",
-                                    {"id": target["id"], "pixel_probe": probe},
-                                )
-                    return True
+                    self._has_any_selection = True
+                    chk = self._verify_card_two_stage(target)
+                    if chk["matched"]:
+                        # 若驱动提供实屏锁图标读取能力，遇 locked 或 unknown 一律 Fail-Closed 熔断
+                        read_lock = getattr(self.driver, "read_lock_icon_crop", None)
+                        if callable(read_lock):
+                            crop = read_lock()
+                            if crop is not None:
+                                probe = lr.detect_lock_icon_state(crop)
+                                if probe["state"] != "unlocked":
+                                    self._deselect_cell_verified(
+                                        idx,
+                                        xy,
+                                        count_before=count_before,
+                                        label=f"deselect_live_locked:{idx}",
+                                    )
+                                    raise DisposeSafetyError(
+                                        "LIVE_LOCKED_ITEM_ABORT",
+                                        f"装备 {target['id']} 实屏锁态为 {probe['state']}（非 unlocked），Fail-Closed 熔断。",
+                                        {"id": target["id"], "pixel_probe": probe},
+                                    )
+                        if scan_group is priority_idx and fallback_idx:
+                            self.prescan_skipped_cells += len(fallback_idx)
+                        return True
 
-                self._deselect_cell_verified(
-                    idx,
-                    xy,
-                    count_before=count_before,
-                    count_increased=count_increased,
-                    label=f"deselect_mismatch:{idx}",
-                )
-                self.rejected_cells.append({
-                    "page": page,
-                    "cell_index": idx,
-                    "reasons": chk.get("reasons", []),
-                })
+                    self._deselect_cell_verified(
+                        idx,
+                        xy,
+                        count_before=count_before,
+                        label=f"deselect_mismatch:{idx}",
+                    )
+                    self.rejected_cells.append({
+                        "page": page,
+                        "cell_index": idx,
+                        "reasons": chk.get("reasons", []),
+                    })
 
             if page + 1 < self.max_grid_pages:
                 wait_fn = getattr(self.driver, "wait_for_ui_change", None)
@@ -990,13 +1354,50 @@ class DisposeStateMachine:
                         wait_s=0.35,
                         label="dispose_next_page",
                     )
-                self._scrolled_down = True
+                self._scrolled_pages += 1
         return False
+
+    def _verify_post_confirm_settled(self) -> None:
+        """点击确认后必须核验弹窗关闭/结算文案或退出整理态，绝不无条件置 confirmed=True。"""
+        assert self.driver is not None
+        modal_after = str(self.driver.read_confirm_modal_text() or "").strip()
+        modal_comp = _compact(modal_after)
+        top_after = str(self.driver.read_top_bar_text() or "").strip()
+
+        if self.action == "extract":
+            if "已获得装备根源" in modal_comp:
+                self._in_arrange_mode = False
+                return
+            still_modal = ("要萃取装备" in modal_comp) or ("萃取装备" in modal_comp)
+            if (not still_modal) and is_normal_bag_top_bar(top_after):
+                self._in_arrange_mode = False
+                return
+            raise DisposeSafetyError(
+                "CONFIRM_POST_VERIFY_FAILED",
+                f"点击萃取确认后未见「已获得装备根源」或退出整理态（modal={modal_after!r}, top={top_after!r}）。",
+                {"modal_after": modal_after, "top_after": top_after},
+            )
+
+        # sell 确认后核验：弹窗不再停留「确定要出售」且出现结算文案 / 退出整理态 / 选中数归 0
+        still_sell_modal = "确定要出售" in modal_comp
+        if not still_sell_modal:
+            if ("已出售" in modal_comp) or ("获得" in modal_comp) or is_normal_bag_top_bar(top_after):
+                if is_normal_bag_top_bar(top_after):
+                    self._in_arrange_mode = False
+                return
+            post_cnt = self._read_selected_count()
+            if post_cnt == 0:
+                return
+        raise DisposeSafetyError(
+            "CONFIRM_POST_VERIFY_FAILED",
+            f"点击出售确认后未确认弹窗关闭或归 0 结算（modal={modal_after!r}, top={top_after!r}）。",
+            {"modal_after": modal_after, "top_after": top_after},
+        )
 
     def _build_report(self, status: str, *, error: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
             "schema_version": DISPOSE_SCHEMA_VERSION,
-            "rule_version": ge.RULE_VERSION,
+            "rule_version": self.rule_version,
             "timestamp_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
             "duration_s": round(max(0.0, self._clock_fn() - self._t0), 3),
             "mode": "dry-run" if self.dry_run else "execute",
@@ -1009,6 +1410,7 @@ class DisposeStateMachine:
             "selected_count": len(self.selected_items),
             "missing_count": len(self.missing_items),
             "rejected_count": len(self.rejected_cells),
+            "pre_cleared_count": self.pre_cleared_count,
             "filter_reused_count": self.filter_reused_count,
             "prescan_skipped_cells": self.prescan_skipped_cells,
             "quick_rejected_cells": self.quick_rejected_cells,
@@ -1042,33 +1444,26 @@ class DisposeStateMachine:
             self._persist_audit(report)
             return report
 
-        if self.driver is None:
-            raise DisposeSafetyError("DRIVER_MISSING", "execute 模式缺少可用 DisposeDriver 实例。")
+        self._validate_driver_contract()
+        assert self.driver is not None
 
         try:
             self.driver.verify_environment()
-            if not self.already_in_arrange:
-                self._tap_and_wait_roi(
-                    DISPOSE_COORDS["manage_btn"],
-                    roi=(1050, 90, 1265, 320),
-                    fallback_wait_s=0.6,
-                    label="open_manage_menu",
-                    timeout_s=1.2,
-                )
-                self._tap_and_wait_roi(
-                    DISPOSE_COORDS["arrange_entry"],
-                    roi=DISPOSE_COORDS["selected_count_roi"],
-                    fallback_wait_s=0.8,
-                    label="enter_arrange_mode",
-                    timeout_s=1.4,
-                )
+            unique_gears = {str(t.get("gear") or "").strip() for t in self.targets if str(t.get("gear") or "").strip()}
+            single_gear = next(iter(unique_gears)) if len(unique_gears) == 1 else ""
+            self._enter_and_verify_arrange_mode(single_gear=single_gear)
+            self._ensure_clean_arrange_start()
 
             ordered = lr.group_lock_targets(self.targets, inventory_items=self.inventory_items)
             for target in ordered:
                 if self._locate_and_select_target(target):
                     self.selected_items.append(target)
                 else:
-                    self.missing_items.append({"id": target["id"], "set_zh": target["set_zh"], "gear_zh": target["gear_zh"]})
+                    self.missing_items.append({
+                        "id": target["id"],
+                        "set_zh": target["set_zh"],
+                        "gear_zh": target["gear_zh"],
+                    })
 
             if not self.selected_items:
                 raise DisposeSafetyError("NO_ITEMS_SELECTED", "未在整理列表命中任何目标装备，严禁触发出售/萃取。")
@@ -1082,14 +1477,13 @@ class DisposeStateMachine:
                     {"planned": len(self.targets), "selected": len(self.selected_items)},
                 )
 
-            if callable(getattr(self.driver, "read_selected_count_text", None)):
-                live_cnt = self._read_selected_count_strict(stage="pre_action_count")
-                if live_cnt != len(self.selected_items):
-                    raise DisposeSafetyError(
-                        "SELECTED_COUNT_MISMATCH",
-                        f"动作前复核已选计数不符：预期 {len(self.selected_items)} 件，实读 {live_cnt} 件，Fail-Closed 中止。",
-                        {"expected": len(self.selected_items), "actual": live_cnt},
-                    )
+            live_cnt = self._read_selected_count_strict(stage="pre_action_count")
+            if live_cnt != len(self.selected_items):
+                raise DisposeSafetyError(
+                    "SELECTED_COUNT_MISMATCH",
+                    f"动作前复核已选计数不符：预期 {len(self.selected_items)} 件，实读 {live_cnt} 件，Fail-Closed 中止。",
+                    {"expected": len(self.selected_items), "actual": live_cnt},
+                )
 
             action_btn = DISPOSE_COORDS["sell_btn"] if self.action == "sell" else DISPOSE_COORDS["extract_btn"]
             self._tap_and_wait_roi(
@@ -1108,7 +1502,7 @@ class DisposeStateMachine:
             )
             self.modal_parsed_count = modal_cnt
             if not modal_ok:
-                self._safe_tap(DISPOSE_COORDS["modal_cancel_btn"], wait_s=0.4, label="cancel_bad_modal")
+                self._safe_tap(self.cancel_xy, wait_s=0.4, label="cancel_bad_modal")
                 raise DisposeSafetyError(
                     "CONFIRM_MODAL_MISMATCH",
                     f"二次确认弹窗核验失败（已自动点取消）: {modal_reasons}",
@@ -1120,6 +1514,16 @@ class DisposeStateMachine:
                 self._persist_audit(report)
                 return report
 
+            btn_txt = str(self.driver.read_confirm_button_text() or "").strip()
+            btn_ok, btn_reason = verify_confirm_button_text(btn_txt, action=self.action)
+            if not btn_ok:
+                self._safe_tap(self.cancel_xy, wait_s=0.4, label="cancel_bad_confirm_btn")
+                raise DisposeSafetyError(
+                    "CONFIRM_BTN_MISMATCH",
+                    f"二次确认按钮核验失败（已自动点取消）: {btn_reason}",
+                    {"button_text": btn_txt},
+                )
+
             self._tap_and_wait_roi(
                 self.confirm_xy,
                 roi=DISPOSE_COORDS["confirm_modal_roi"],
@@ -1127,11 +1531,13 @@ class DisposeStateMachine:
                 label=f"confirm_{self.action}",
                 timeout_s=1.5,
             )
+            self._verify_post_confirm_settled()
             self.confirmed = True
             report = self._build_report("completed")
             self._persist_audit(report)
             return report
         except DisposeSafetyError as exc:
+            self._best_effort_abort_cleanup()
             err_obj = {"code": exc.code, "message": exc.message, "details": exc.details}
             report = self._build_report("aborted", error=err_obj)
             self._persist_audit(report)
@@ -1236,6 +1642,9 @@ def run_dispose_cli(args: Any) -> int:
     driver: DisposeDriver | None = None
     try:
         confirm_xy = ac._parse_confirm_xy(getattr(args, "confirm_xy", ""))
+        rules_path = str(getattr(args, "rules", "") or "").strip() or None
+        rules_obj = ge.load_gear_rules(rules_path) if rules_path else ge.load_gear_rules()
+        rule_ver = str(rules_obj.get("rule_version") or ge.RULE_VERSION)
         loaded = load_dispose_targets(
             action=action,
             ids=ids_raw,
@@ -1264,6 +1673,7 @@ def run_dispose_cli(args: Any) -> int:
             confirm_xy=confirm_xy,
             inventory_items=loaded["inventory_items"],
             max_grid_pages=int(getattr(args, "max_pages", 3) or 3),
+            rule_version=rule_ver,
             audit_log=audit_log,
             out_dir=out_dir,
         )

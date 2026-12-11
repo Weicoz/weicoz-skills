@@ -1724,6 +1724,85 @@ class TestLockRunner(unittest.TestCase):
         self.assertEqual(rep_empty["completed_count"], 1)
         self.assertEqual(rep_empty["prescan_skipped_cells"], 0)
 
+    def test_35_redteam_p0_4_level_p1_1_zero_miss_p1_2_tight_fallback_p1_3_filter_drift(self) -> None:
+        # 1) P0-4: Stage-2 五元组校验强制核验装备等级 Lv{level}，杜绝 Lv85 误匹配 Lv88/Lv90
+        it85 = _make_epic_item("lv85_only", level=85, enhance=0)
+        ocr_lv88 = _card_text_for(it85).replace("Lv.85", "Lv.88")
+        chk_lv = lr.verify_card_quintuple(it85, ocr_lv88)
+        self.assertFalse(chk_lv["matched"])
+        self.assertFalse(chk_lv["ok_level"])
+
+        # 2) P1-1 & P1-2: 官分预筛漏判进入 fallback_non_empty 不丢弃；tight ROI 副词条裁切也统一回退全卡复核
+        target = lr._normalize_target_item(it85, action="lock")
+
+        class FallbackAndTightDriver(FakeLockDriver):
+            def __init__(self) -> None:
+                super().__init__(lock_crops=[_make_origin88_lock_crop(locked=False)])
+                self.last_cell = -1
+                self.full_calls = 0
+
+            def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
+                out = [{"cell_index": i, "empty": True, "rank_color": "empty", "score": None} for i in range(16)]
+                # 格 0 在 priority(±4内)但不是目标；格 1 官分 OCR 误读为 65(落入 fallback_non_empty)却是真目标！
+                out[0] = {"cell_index": 0, "empty": False, "rank_color": "Epic", "score": float(target["es"])}
+                out[1] = {"cell_index": 1, "empty": False, "rank_color": "Epic", "score": 65.0}
+                return out
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                if label.startswith("bag_cell_p0_i"):
+                    self.last_cell = int(label.split("_i")[-1])
+                elif xy == lr.LOCK_COORDS["lock_btn"]:
+                    self._tapped_lock = True
+
+            def read_card_tight_text(self) -> str:
+                self._tapped_lock = False
+                if self.last_cell == 1:
+                    # 模拟收紧区裁掉最后一条副词条（套装仍在）-> 必须回退 full card 而非直接拒掉！
+                    return _card_text_for(it85).replace("攻击力 7%", "")
+                return "Lv.85 武器 攻击力 100 速度 2 速度套"
+
+            def read_card_text(self) -> str:
+                self.full_calls += 1
+                self._tapped_lock = False
+                return _card_text_for(it85) if self.last_cell == 1 else "Lv.85 武器 攻击力 100 速度 2 速度套"
+
+            def read_lock_icon_crop(self) -> Any:
+                return _make_origin88_lock_crop(locked=self._tapped_lock)
+
+        drv_fb = FallbackAndTightDriver()
+        rep_fb = lr.LockStateMachine(
+            [target],
+            driver=drv_fb,
+            action="lock",
+            dry_run=False,
+            max_grid_pages=1,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        ).run()
+        self.assertEqual(rep_fb["completed_count"], 1)
+        self.assertGreaterEqual(drv_fb.full_calls, 2)
+
+        # 3) P1-3: _last_right_main _UNSET 哨兵：左三 Weapon -> 右三 Ring(main 不在筛选表/None) 必复位主属面板；
+        #    且复选框未确认翻转时 hide_max 记为 None，下件必重新核验不漂移
+        w_left = lr._normalize_target_item(_make_epic_item("p13_wep", gear="Weapon", enhance=0), action="lock")
+        r_right = lr._normalize_target_item(
+            _make_epic_item("p13_ring", gear="Ring", enhance=0, main_type="UnknownMain", main_val=10),
+            action="lock",
+        )
+        drv_p13 = FakeLockDriver(
+            card_texts=[
+                _card_text_for(w_left),
+                "Lv.85 戒指 UnknownMain 10 速度 4 暴击率 5% 暴击伤害 6% 攻击力 7% 速度套",
+            ],
+            lock_crops=[_make_origin88_lock_crop(locked=True)],
+        )
+        sm_p13 = lr.LockStateMachine([w_left, r_right], driver=drv_p13, action="lock", dry_run=False)
+        sm_p13.run()
+        labels_p13 = [lbl for _, lbl in drv_p13.taps]
+        self.assertIn("open_main_panel", labels_p13)
+        self.assertIn("reset_main_all", labels_p13)
+
 
 if __name__ == "__main__":
     unittest.main()

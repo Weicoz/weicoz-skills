@@ -43,7 +43,9 @@ BATCH_SELECT_COORDS: dict[str, Any] = {
     "enter_batch_btn_roi": (1035, 650, 1210, 695),
     "empty_selection_roi": (830, 120, 1275, 715),
     "detail_card_roi": (860, 110, 1265, 640),
-    "detail_card_tight_roi": fd.RIGHT_CARD_TIGHT_ROI,
+    "detail_card_tight_roi": (860, 110, 1265, 475),
+    "detail_card_header_roi": fd.RIGHT_CARD_HEADER_ROI,
+    "detail_card_score_roi": fd.RIGHT_CARD_SCORE_ROI,
     "grid_roi": (120, 140, 820, 680),
     "filter_btn": (910, 108),
     "filter_popup_guard_roi": (250, 140, 680, 260),
@@ -584,7 +586,7 @@ def prescan_detail_grid_from_frame(
                 line_fn = getattr(ocr_engine, "ocr_single_line", None)
                 if callable(line_fn):
                     batch_texts = [str(line_fn(c) or "").strip() for c in batch_ocr_crops]
-        except (ImportError, RuntimeError):
+        except (ImportError, RuntimeError, ValueError, OSError):
             batch_texts = []
         for idx_pos, target_cell in enumerate(batch_ocr_indices):
             if idx_pos >= len(batch_texts) or not batch_texts[idx_pos]:
@@ -1378,9 +1380,10 @@ class AdbBatchSelectorDriver:
         touch_input: Any | None = None,
         ocr_engine: fd.FastOcrEngine | None = None,
     ) -> None:
-        self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
-        self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
-        self.nemu_folder = nemu_folder or os.environ.get("E7_NEMU_FOLDER", "").strip()
+        disc = fd.discover_adb_and_nemu(adb_path=adb, nemu_folder=nemu_folder, serial=serial)
+        self.adb = str(disc["adb_path"] or "adb")
+        self.serial = str(disc["serial"] or "")
+        self.nemu_folder = str(disc["nemu_folder"] or "") or fd.resolve_nemu_folder(nemu_folder, self.adb)
         self.nemu_instance_id = nemu_instance_id
         self.rotate_touch = rotate_touch
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
@@ -1516,7 +1519,31 @@ class AdbBatchSelectorDriver:
         diff_threshold: float = 6.0,
         min_wait_s: float = 0.04,
     ) -> bool:
-        """双阶段动态帧差等待（变化确认 + 稳定帧确认），更新 _bgr_cache 并防止读到过渡半帧。"""
+        """双阶段动态帧差等待（变化确认 + 稳定帧确认），更新 _bgr_cache 并防止读到过渡半帧。
+
+        当注入了基于落盘路径的 _ocr_fn 时，始终走落盘 refresh_frame 路径，绝不覆写 _frame_path 为内存伪路径。
+        """
+        if self._ocr_fn is not None:
+            def _disk_snap() -> Any:
+                self.refresh_frame()
+                return self._bgr_cache
+
+            if baseline is None:
+                self.refresh_frame()
+                return True
+            changed, _ = fd.wait_for_frame_change(
+                _disk_snap,
+                roi,
+                baseline,
+                timeout_s=timeout_s,
+                poll_s=0.05,
+                diff_threshold=diff_threshold,
+                min_wait_s=min_wait_s,
+                settle_threshold=1.5,
+                settle_poll_s=0.05,
+                settle_frames=1,
+            )
+            return changed
         if baseline is None:
             self.refresh_frame()
             return True
@@ -1553,24 +1580,35 @@ class AdbBatchSelectorDriver:
         return engine.recognize_gray_roi(be._crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
 
     def read_detail_card_quick_probe(self) -> dict[str, str]:
-        """两段式核验第一段（~14-27ms）：单行快读右侧详情卡头栏 + 官分。"""
+        """两段式核验第一段（~14-27ms）：单行快读右侧详情卡头栏 + 官分（与 detail_card_roi 对齐）。"""
         if self._bgr_cache is None:
             self.refresh_frame()
         if self._bgr_cache is not None and self._ocr_fn is None:
             try:
-                return self._get_fast_ocr().read_card_quick_probe(self._bgr_cache)
-            except (ImportError, RuntimeError):
+                return self._get_fast_ocr().read_card_quick_probe(
+                    self._bgr_cache,
+                    header_roi=BATCH_SELECT_COORDS["detail_card_header_roi"],
+                    score_roi=BATCH_SELECT_COORDS["detail_card_score_roi"],
+                )
+            except (ImportError, RuntimeError, ValueError, OSError):
                 pass
         return {"header": "", "score": ""}
 
     def read_detail_card_tight_text(self) -> str:
-        """收紧属性区 ocr_full(scale=2) + 14ms 单行套装栏（~334ms）。"""
+        """收紧属性区 ocr_full(scale=2) + 14ms 单行套装栏（~334ms，ROI 与 detail_card_roi 对齐）。"""
         if self._bgr_cache is None and self._gray_cache is None:
             self.refresh_frame()
         if self._bgr_cache is not None and self._ocr_fn is None:
             try:
-                return str(self._get_fast_ocr().read_card_tight(self._bgr_cache, scale=2) or "").strip()
-            except (ImportError, RuntimeError):
+                return str(
+                    self._get_fast_ocr().read_card_tight(
+                        self._bgr_cache,
+                        roi=BATCH_SELECT_COORDS["detail_card_tight_roi"],
+                        scale=2,
+                    )
+                    or ""
+                ).strip()
+            except (ImportError, RuntimeError, ValueError, OSError):
                 pass
         return self.read_detail_card_text()
 
@@ -1631,7 +1669,7 @@ class AdbBatchSelectorDriver:
         if self._ocr_fn is None and self._bgr_cache is not None:
             try:
                 fast_ocr = self._get_fast_ocr()
-            except (ImportError, RuntimeError):
+            except (ImportError, RuntimeError, ValueError, OSError):
                 fast_ocr = None
         return prescan_detail_grid_from_frame(
             self._bgr_cache,
@@ -2026,26 +2064,18 @@ class BatchSelectorStateMachine:
         return False, reasons
 
     def _read_detail_card_for_verify(self, candidates: list[dict[str, Any]]) -> tuple[str, int | None, list[str]]:
-        """两段式核验第二段：优先收紧属性区 scale=2，若因套装缺失未命中则回退全卡 scale=2 零降质核验。"""
+        """两段式核验第二段：优先收紧属性区 scale=2，任意失配统一回退全卡 scale=2 复核一次再判拒。"""
         assert self.driver is not None
         tight_fn = getattr(self.driver, "read_detail_card_tight_text", None)
         if callable(tight_fn):
             tight_text = str(tight_fn() or "")
-            matched_idx: int | None = None
-            last_reasons: list[str] = []
-            need_full_fallback = False
             for idx, cand in enumerate(candidates):
-                ok, reasons = verify_quintuple_match(cand, tight_text)
+                ok, _ = verify_quintuple_match(cand, tight_text)
                 if ok:
                     return tight_text, idx, []
-                last_reasons = reasons
-                if (not tight_text.strip()) or any("套装不匹配" in r for r in reasons):
-                    need_full_fallback = True
-            if not need_full_fallback:
-                return tight_text, matched_idx, last_reasons
         full_text = str(self.driver.read_detail_card_text() or "")
-        matched_idx = None
-        last_reasons = []
+        matched_idx: int | None = None
+        last_reasons: list[str] = []
         for idx, cand in enumerate(candidates):
             ok, reasons = verify_quintuple_match(cand, full_text)
             if ok:

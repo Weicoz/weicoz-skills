@@ -1496,6 +1496,91 @@ class TestBatchSelector(unittest.TestCase):
             self.assertEqual(ocr_stub.batch_calls, 1)
             self.assertEqual(ocr_stub.batch_sizes, [1])
 
+    def test_redteam_p1_2_tight_fallback_p1_5_ocr_fn_disk_and_p2_discover(self) -> None:
+        from unittest import mock as _mock
+
+        # 1) P1-2: Stage-2 tight ROI 裁切副词条（套装仍在）时必须回退全卡 read_detail_card_text 复核
+        c0 = (189, 196)
+        target = {
+            "slot": 0,
+            "id": "p12-tight",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "Attack", "value": 100},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+                {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+            ],
+        }
+        full_det = "85 | 传说武器 | 速度套装 | 攻击力 | 100 | 速度 | 4 | 攻击力 | 8% | 暴击率 | 5% | 暴击伤害 | 7%"
+        cropped_tight = full_det.replace("暴击伤害 | 7%", "")
+
+        class TightFallbackDriver:
+            def __init__(self) -> None:
+                self.full_calls = 0
+
+            def verify_environment(self) -> None:
+                return None
+
+            def refresh_frame(self) -> str:
+                return "tf.png"
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.2, label: str = "") -> None:
+                return None
+
+            def read_detail_card_tight_text(self) -> str:
+                return cropped_tight
+
+            def read_detail_card_text(self) -> str:
+                self.full_calls += 1
+                return full_det
+
+        drv_tf = TightFallbackDriver()
+        plan = {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [target]}
+        rep = bs.BatchSelectorStateMachine(plan, drv_tf, dry_run=False, grid_cells=[c0]).run()
+        self.assertEqual(rep["selected_count"], 1)
+        self.assertEqual(drv_tf.full_calls, 1)
+
+        # 2) P1-5: 注入 _ocr_fn 时 wait_for_ui_change 走落盘 refresh_frame，绝不把 _frame_path 改为 nemu_ram_*
+        seen_paths: list[str] = []
+        with _mock.patch.object(bs.fd, "discover_adb_and_nemu", return_value={
+            "adb_path": "/mock/adb", "nemu_folder": "/mock/mumu", "nemu_dll": "", "serial": "127.0.0.1:16384",
+            "aes_config_json": "", "sources": {},
+        }) as mock_disc:
+            drv_disk = bs.AdbBatchSelectorDriver(ocr_fn=lambda p, _r: (seen_paths.append(p) or "ok"))
+        mock_disc.assert_called_once()
+        self.assertEqual(drv_disk.adb, "/mock/adb")
+
+        def _fake_refresh() -> str:
+            drv_disk._frame_path = "/tmp/real_disk_frame.png"
+            drv_disk._bgr_cache = [[(50, 50, 50)] * 4 for _ in range(4)]
+            return drv_disk._frame_path
+
+        drv_disk._frame_path = "/tmp/prev_disk_frame.png"
+        drv_disk._bgr_cache = [[(10, 10, 10)] * 4 for _ in range(4)]
+        with _mock.patch.object(drv_disk, "refresh_frame", side_effect=_fake_refresh):
+            drv_disk.wait_for_ui_change((0, 0, 4, 4), drv_disk._bgr_cache, timeout_s=0.2, min_wait_s=0.0)
+        self.assertFalse(drv_disk._frame_path.startswith("nemu_ram_"))
+        self.assertEqual(drv_disk._frame_path, "/tmp/real_disk_frame.png")
+
+        # 3) P2-4: prescan_detail_grid_from_frame 捕获 ValueError/OSError 优雅降级不崩
+        if bs.fd.np is not None:
+            frame = bs.fd.np.full((720, 1280, 3), 38, dtype=bs.fd.np.uint8)
+            frame[141:261, 109:274:2, :] = 180
+
+            class _BrokenOcr:
+                def ocr_lines(self, _crops: list[Any]) -> list[str]:
+                    raise OSError("onnx io error")
+
+            sums = bs.prescan_detail_grid_from_frame(frame, include_score_ocr=True, ocr_engine=_BrokenOcr())
+            self.assertEqual(len(sums), 16)
+            self.assertIsNone(sums[0]["score"])
+
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("batch_selector.py", "test_batch_selector.py"):
             path = os.path.join(SCRIPT_DIR, fname)

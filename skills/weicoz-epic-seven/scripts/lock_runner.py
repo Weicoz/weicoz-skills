@@ -174,6 +174,7 @@ _PCT_STATS: frozenset[str] = frozenset({
 
 _RIGHT_SIDE_SLOTS: frozenset[str] = frozenset({"Necklace", "Ring", "Boots"})
 _LEFT_SIDE_SLOTS: frozenset[str] = frozenset({"Weapon", "Helmet", "Armor"})
+_UNSET: Any = object()
 _THOUSAND_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))")
 _CARD_STAT_PAIR_RE = re.compile(
     r"(攻击力|攻击%|生命值|生命%|防御力|防御%|速度|暴击率|暴击伤害|效果命中|效果抗性)"
@@ -956,7 +957,7 @@ def _detect_card_ranks(stats_text: str) -> list[str]:
 
 
 def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> dict[str, Any]:
-    """装备详情卡五元组精确核验（Origin 8.8 右侧详情卡）：部位 + 套装 + 品质(如有) + 主属性 + 全部副属性 + 强化等级。"""
+    """装备详情卡五元组精确核验（Origin 8.8 右侧详情卡）：部位 + 套装 + 等级 + 品质(如有) + 主属性 + 全部副属性 + 强化等级。"""
     raw_text = str(card_ocr_text or "")
     compact = _compact(raw_text)
     if not compact:
@@ -964,6 +965,7 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
             "matched": False,
             "ok_gear": False,
             "ok_set": False,
+            "ok_level": False,
             "ok_rank": False,
             "ok_main": False,
             "ok_substats": False,
@@ -991,6 +993,19 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
     ok_set = bool(sn) and any(_compact(tok) in compact for tok in set_tokens if tok)
     if not ok_set:
         reasons.append(f"套装不匹配: 预期 {set_tokens}")
+
+    # 2.5 装备等级 Lv{level} 强制核验（杜绝 Lv85 与 Lv88/Lv90 误匹配）
+    raw_lv = target.get("level")
+    try:
+        target_lv = int(raw_lv) if raw_lv is not None else 0
+    except (TypeError, ValueError):
+        target_lv = 0
+    if target_lv > 0:
+        ok_level = bool(re.search(rf"(?:Lv\.?\s*|(?<!\d)){target_lv}(?!\d)", stats_text, re.IGNORECASE))
+        if not ok_level:
+            reasons.append(f"等级不匹配: 未见精确 Lv{target_lv}")
+    else:
+        ok_level = True
 
     # 3. 品质校验（优先「品质+部位」组合词，防装备名含「不屈的蜘蛛英雄」误判）
     rank = str(target.get("rank") or "").strip()
@@ -1068,9 +1083,10 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
         )
 
     return {
-        "matched": bool(ok_gear and ok_set and ok_rank and ok_main and ok_substats and ok_enhance),
+        "matched": bool(ok_gear and ok_set and ok_level and ok_rank and ok_main and ok_substats and ok_enhance),
         "ok_gear": ok_gear,
         "ok_set": ok_set,
+        "ok_level": ok_level,
         "ok_rank": ok_rank,
         "ok_main": ok_main,
         "ok_substats": ok_substats,
@@ -1679,7 +1695,7 @@ class LockStateMachine:
         self._filter_checkbox_state: dict[str, bool] = {"hide_equipped": False, "hide_max": False}
         self._filter_dirty: bool = False
         self._active_filter: dict[str, Any] | None = None
-        self._last_right_main: str | None = None
+        self._last_right_main: Any = _UNSET
         self._scrolled_down: bool = False
         self.filter_reused_count: int = 0
         self.prescan_skipped_cells: int = 0
@@ -1891,7 +1907,7 @@ class LockStateMachine:
             self._run_filter_step(step, default_wait=0.3)
         self._filter_dirty = False
         self._active_filter = None
-        self._last_right_main = None
+        self._last_right_main = _UNSET
         self._scrolled_down = False
 
     def _target_filter_signature(self, target: dict[str, Any]) -> dict[str, Any]:
@@ -1928,7 +1944,8 @@ class LockStateMachine:
         prev = self._active_filter
         if self.reuse_filter_state and prev is not None:
             same_gear = gear == prev["gear"]
-            need_cb = want_hide_max != bool(prev["hide_max"])
+            prev_hide_max = prev.get("hide_max")
+            need_cb = (prev_hide_max is None) or (want_hide_max != bool(prev_hide_max))
             need_set = use_set != prev["set"]
             supports_main = (gear in _RIGHT_SIDE_SLOTS) or (gear in ("", "All"))
             need_main = supports_main and (use_main != self._last_right_main)
@@ -1960,17 +1977,22 @@ class LockStateMachine:
 
             if not (need_cb or need_set or need_main or need_sub):
                 self.filter_reused_count += 1
-                self._active_filter = sig
+                self._active_filter = {**sig, "hide_max": prev_hide_max}
                 if supports_main:
                     self._last_right_main = use_main
                 return
 
             self._ensure_filter_popup(True, label="open_filter", wait_s=0.45)
+            synced_hide_max: bool | None = prev_hide_max
             if need_cb:
-                self._apply_filter_checkboxes_idempotent(
+                cb_res = self._apply_filter_checkboxes_idempotent(
                     want_hide_equipped=True,
                     want_hide_max=want_hide_max,
                 )
+                if cb_res.get("hide_max") in ("check_unconfirmed", "uncheck_unconfirmed", "unknown_skipped"):
+                    synced_hide_max = None
+                else:
+                    synced_hide_max = bool(self._filter_checkbox_state.get("hide_max", False))
             inc_steps: list[dict[str, Any]] = []
             if need_set:
                 inc_steps.append({"step": "open_set_panel", "xy": LOCK_COORDS["set_btn"], "wait_s": 0.35})
@@ -1994,7 +2016,7 @@ class LockStateMachine:
                 self._run_filter_step(step, default_wait=0.25)
             self._ensure_filter_popup(False, label="close_filter", wait_s=0.45)
             self._filter_dirty = True
-            self._active_filter = sig
+            self._active_filter = {**sig, "hide_max": synced_hide_max}
             if supports_main:
                 self._last_right_main = use_main
             self._scrolled_down = False
@@ -2020,9 +2042,14 @@ class LockStateMachine:
         for step in pre_panel_steps:
             self._run_filter_step(step, default_wait=0.25)
 
-        self._apply_filter_checkboxes_idempotent(
+        cb_init_res = self._apply_filter_checkboxes_idempotent(
             want_hide_equipped=True,
             want_hide_max=want_hide_max,
+        )
+        init_hide_max: bool | None = (
+            None
+            if cb_init_res.get("hide_max") in ("check_unconfirmed", "uncheck_unconfirmed", "unknown_skipped")
+            else bool(self._filter_checkbox_state.get("hide_max", False))
         )
 
         for step in panel_steps:
@@ -2034,45 +2061,50 @@ class LockStateMachine:
         else:
             self._ensure_filter_popup(False, label="close_filter", wait_s=0.45)
         self._filter_dirty = True
-        self._active_filter = sig
+        self._active_filter = {**sig, "hide_max": init_hide_max}
         if (gear in _RIGHT_SIDE_SLOTS) or (gear in ("", "All")):
             self._last_right_main = use_main
         self._scrolled_down = False
 
-    def _resolve_page_cell_indices(
+    def _resolve_page_cell_groups(
         self,
         target: dict[str, Any],
         grid_cells: list[tuple[int, int]],
-    ) -> list[int]:
-        """单帧 4x4 预筛：跳过空格(std<22)与红/紫左边框不符格，按单帧批读官分(±4容差)优先排序；全格为空时回退全页防漏检。"""
+    ) -> tuple[list[int], list[int]]:
+        """单帧 4x4 预筛（0 漏检）：返回 (priority_idx, fallback_idx)，命中即停、未命中顺延扫回退格不丢弃。"""
         all_indices = list(range(len(grid_cells)))
         if not self.enable_grid_prescan or self.driver is None:
-            return all_indices
+            return all_indices, []
         prescan_fn = getattr(self.driver, "prescan_detail_grid_cells", None)
         if not callable(prescan_fn):
-            return all_indices
+            return all_indices, []
         self.driver.refresh_frame()
         summaries = [
             s for s in prescan_fn()
             if isinstance(s, dict) and 0 <= int(s.get("cell_index", -1)) < len(grid_cells)
         ]
         if not summaries:
-            return all_indices
+            return all_indices, []
         non_empty = [
             s for s in summaries
             if not bool(s.get("empty", False)) and str(s.get("rank_color") or "") != "empty"
         ]
         # 全格判空时安全回退全页扫描防暗帧/主题色差异导致漏检
         if not non_empty:
-            return all_indices
+            return all_indices, []
+        empty_skipped = max(0, len(grid_cells) - len(non_empty))
         target_rank = str(target.get("rank") or "").strip()
         rank_matched = [
             s for s in non_empty
             if (not target_rank) or str(s.get("rank_color") or "unknown").strip() in (target_rank, "unknown", "")
         ]
+        # 若同品格为空（防品质左边框误判），安全回退全部非空格，绝不返回空列表导致 0 探测漏检
         if not rank_matched:
-            self.prescan_skipped_cells += len(grid_cells)
-            return []
+            self.prescan_skipped_cells += empty_skipped
+            return [int(s["cell_index"]) for s in non_empty], []
+        wrong_rank_skipped = max(0, len(non_empty) - len(rank_matched))
+        self.prescan_skipped_cells += empty_skipped + wrong_rank_skipped
+
         raw_es = target.get("es") if target.get("es") is not None else target.get("official_score")
         target_es = float(raw_es) if raw_es is not None else None
         tol = max(0.0, float(self.quick_score_tolerance))
@@ -2091,13 +2123,12 @@ class LockStateMachine:
                 priority_scored.append((tol * 0.5, idx))
         priority_scored.sort(key=lambda pair: (pair[0], pair[1]))
         priority_idx = [idx for _, idx in priority_scored]
-        # 若单帧官分预筛命中候选格，仅点选精确候选格（首击命中率 ~100%，不盲点其余异分格）；若预筛为空或 OCR 失败则安全回退全部非空同品格
-        ordered = priority_idx if priority_idx else [int(s["cell_index"]) for s in rank_matched]
-        self.prescan_skipped_cells += max(0, len(grid_cells) - len(ordered))
-        return ordered
+        if not priority_idx:
+            return fallback_non_empty, []
+        return priority_idx, fallback_non_empty
 
     def _verify_current_card_two_stage(self, target: dict[str, Any]) -> dict[str, Any]:
-        """两段式详情卡核验：14ms 头栏+官分(±4容差)快拒 -> 仅初筛通过才跑收紧区/全卡 scale=2 完整五元组核验。"""
+        """两段式详情卡核验：14ms 头栏+官分(±4容差)快拒 -> 收紧区 scale=2，任意失配均回退全卡 scale=2 复核防裁切漏检。"""
         assert self.driver is not None
         quick_fn = getattr(self.driver, "read_card_quick_probe", None)
         if callable(quick_fn):
@@ -2125,12 +2156,11 @@ class LockStateMachine:
             check = verify_left_card_quintuple(target, tight_text)
             if check["matched"]:
                 return check
-            if (not tight_text.strip()) or (not check.get("ok_set", True)):
-                full_text = str(
-                    (read_card_fn() if callable(read_card_fn) else self.driver.read_left_card_text()) or ""
-                )
-                return verify_left_card_quintuple(target, full_text)
-            return check
+            # Stage-1 已通过但收紧区任意项失配（含副词条/等级/套装裁切）：统一回退完整详情卡复核一次再判拒
+            full_text = str(
+                (read_card_fn() if callable(read_card_fn) else self.driver.read_left_card_text()) or ""
+            )
+            return verify_left_card_quintuple(target, full_text)
 
         card_text = read_card_fn() if callable(read_card_fn) else self.driver.read_left_card_text()
         return verify_left_card_quintuple(target, card_text)
@@ -2144,25 +2174,28 @@ class LockStateMachine:
         sw = LOCK_COORDS["grid_swipe_down"]
 
         for page in range(self.max_grid_pages):
-            candidate_indices = self._resolve_page_cell_indices(target, grid_cells)
-            for idx in candidate_indices:
-                xy = grid_cells[idx]
-                self._tap_and_wait_roi(
-                    xy,
-                    roi=LOCK_COORDS["card_roi"],
-                    fallback_wait_s=0.12,
-                    label=f"bag_cell_p{page}_i{idx}",
-                    timeout_s=1.2,
-                )
-                check = self._verify_current_card_two_stage(target)
-                if check["matched"]:
-                    return True, mismatch_log
-                mismatch_log.append({
-                    "page": page,
-                    "cell_index": idx,
-                    "quick_rejected": bool(check.get("quick_rejected", False)),
-                    "reasons": check["reasons"],
-                })
+            priority_idx, fallback_idx = self._resolve_page_cell_groups(target, grid_cells)
+            for scan_group in (priority_idx, fallback_idx):
+                for idx in scan_group:
+                    xy = grid_cells[idx]
+                    self._tap_and_wait_roi(
+                        xy,
+                        roi=LOCK_COORDS["card_roi"],
+                        fallback_wait_s=0.12,
+                        label=f"bag_cell_p{page}_i{idx}",
+                        timeout_s=1.2,
+                    )
+                    check = self._verify_current_card_two_stage(target)
+                    if check["matched"]:
+                        if scan_group is priority_idx and fallback_idx:
+                            self.prescan_skipped_cells += len(fallback_idx)
+                        return True, mismatch_log
+                    mismatch_log.append({
+                        "page": page,
+                        "cell_index": idx,
+                        "quick_rejected": bool(check.get("quick_rejected", False)),
+                        "reasons": check["reasons"],
+                    })
             if page + 1 < self.max_grid_pages:
                 wait_fn = getattr(self.driver, "wait_for_ui_change", None)
                 baseline = getattr(self.driver, "last_frame", None)

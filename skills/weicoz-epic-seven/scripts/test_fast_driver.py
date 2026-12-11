@@ -1298,6 +1298,151 @@ class TestFastDriverV180(unittest.TestCase):
         self.assertIn("85 传说头盔", tight)
         self.assertIn("速度套装(0/4)", tight)
 
+    def test_redteam_p1_4_anti_double_tap_nx_device_wait_strict_and_exec_isolation(self) -> None:
+        # 1) P1-4a: tap 在 r1==0 (down已送达) 且 r2!=0 (up失败) 时，尽力补发 touch_up 并抛错，严禁 ADB 重发造成双击！
+        class _FailUpLib:
+            def __init__(self) -> None:
+                self.up_calls = 0
+
+            def nemu_connect(self, _f: str, _i: int) -> int:
+                return 5
+
+            def nemu_disconnect(self, _c: int) -> int:
+                return 0
+
+            def nemu_input_event_touch_down(self, *_a: int) -> int:
+                return 0
+
+            def nemu_input_event_touch_up(self, *_a: int) -> int:
+                self.up_calls += 1
+                return -1 if self.up_calls == 1 else 0
+
+        class _CountShell:
+            def __init__(self) -> None:
+                self.taps: list[tuple[int, int]] = []
+                self.swipes: int = 0
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.05) -> None:
+                self.taps.append(xy)
+
+            def swipe(self, *_a: Any, **_kw: Any) -> None:
+                self.swipes += 1
+
+            def close(self) -> None:
+                return None
+
+        lib_up = _FailUpLib()
+        fb_up = _CountShell()
+        inp_up = fd.NemuIpcInput(
+            adb="adb",
+            serial="127.0.0.1:16384",
+            nemu_folder="/mock/MuMu",
+            dll_path="/mock/MuMu/nx_main/sdk/external_renderer_ipc.dll",
+            lib=lib_up,
+            fallback_shell=fb_up,
+            auto_fallback=True,
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(RuntimeError):
+            inp_up.tap((500, 300), wait_s=0.0)
+        self.assertEqual(fb_up.taps, [], "down 已送达后严禁 ADB 重发造成双击")
+        self.assertGreaterEqual(lib_up.up_calls, 2, "应尽力补发 touch_up 防粘连")
+        self.assertEqual(inp_up.active_backend, "adb_shell")
+
+        # swipe 中途 step>0 失败 -> 尽力补发 touch_up 并抛错，严禁 ADB 重发整段 swipe
+        class _MidSwipeFailLib:
+            def __init__(self) -> None:
+                self.downs = 0
+                self.ups = 0
+
+            def nemu_connect(self, _f: str, _i: int) -> int:
+                return 6
+
+            def nemu_disconnect(self, _c: int) -> int:
+                return 0
+
+            def nemu_input_event_touch_down(self, *_a: int) -> int:
+                self.downs += 1
+                return 0 if self.downs <= 2 else -3
+
+            def nemu_input_event_touch_up(self, *_a: int) -> int:
+                self.ups += 1
+                return 0
+
+        lib_sw = _MidSwipeFailLib()
+        fb_sw = _CountShell()
+        inp_sw = fd.NemuIpcInput(
+            adb="adb",
+            serial="127.0.0.1:16384",
+            nemu_folder="/mock/MuMu",
+            dll_path="/mock/MuMu/nx_main/sdk/external_renderer_ipc.dll",
+            lib=lib_sw,
+            fallback_shell=fb_sw,
+            auto_fallback=True,
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(RuntimeError):
+            inp_sw.swipe((445, 580), (445, 220), duration_ms=160, steps=5)
+        self.assertEqual(fb_sw.swipes, 0)
+        self.assertEqual(lib_sw.ups, 1)
+
+        # 2) P1-4b: resolve_nemu_rotate_touch 同时识别 nx_main 与 nx_device 为 MuMu 15 直传横屏
+        self.assertFalse(fd.resolve_nemu_rotate_touch("/mock/MuMu/nx_device/12.0/shell/sdk/external_renderer_ipc.dll", "auto"))
+        self.assertFalse(fd.resolve_nemu_rotate_touch("/mock/MuMu/nx_main/sdk/external_renderer_ipc.dll", "auto"))
+        self.assertTrue(fd.resolve_nemu_rotate_touch("/mock/MuMu12/shell/sdk/external_renderer_ipc.dll", "auto"))
+
+        # 3) P1-4c: wait_for_frame_change timeout_s<=0 零 sleep；空帧不计入稳定；超时未稳返回 False；混合类型 diff
+        slp_zero: list[float] = []
+        ok_z, fr_z = fd.wait_for_frame_change(
+            lambda: [[(1, 1, 1)]],
+            None,
+            [[(0, 0, 0)]],
+            timeout_s=0.0,
+            min_wait_s=0.04,
+            sleep_fn=slp_zero.append,
+        )
+        self.assertFalse(ok_z)
+        self.assertIsNone(fr_z)
+        self.assertEqual(slp_zero, [])
+
+        # 持续抖动无法在 timeout 内稳定 -> Stage-2 超时必须返回 False
+        vals = iter([50, 90, 140, 200, 250, 10, 80, 160, 230, 30])
+        t_cur = [0.0]
+
+        def _jitter_frame():
+            v = next(vals, 255)
+            return [[(v, 0, 0)] * 4 for _ in range(4)]
+
+        ok_unst, _ = fd.wait_for_frame_change(
+            _jitter_frame,
+            (0, 0, 4, 4),
+            [[(0, 0, 0)] * 4 for _ in range(4)],
+            timeout_s=0.12,
+            poll_s=0.02,
+            min_wait_s=0.02,
+            settle_poll_s=0.03,
+            settle_frames=1,
+            sleep_fn=lambda s: t_cur.__setitem__(0, t_cur[0] + s),
+            clock_fn=lambda: t_cur[0],
+        )
+        self.assertFalse(ok_unst)
+
+        if np is not None:
+            a_np = np.full((4, 4, 3), 10, dtype=np.uint8)
+            b_py = [[(30, 30, 30)] * 4 for _ in range(4)]
+            self.assertAlmostEqual(fd.frame_mean_abs_diff(a_np, b_py), 20.0, places=3)
+
+        # 4) P1-4d: E7FastDriver.exec() 懒创建 _shell 不得屏蔽 NemuIpcInput
+        with mock.patch.object(fd, "discover_adb_and_nemu", return_value={
+            "adb_path": "adb", "nemu_folder": "", "nemu_dll": "", "serial": "127.0.0.1:16384",
+            "aes_config_json": "", "sources": {},
+        }), mock.patch.object(fd, "PersistentAdbShell") as mock_sh_cls:
+            mock_sh_cls.return_value.exec.return_value = "ok"
+            drv = fd.E7FastDriver(serial="127.0.0.1:16384", touch_backend="adb_shell")
+            self.assertEqual(drv.exec("echo hi"), "ok")
+            self.assertIsInstance(drv.get_touch_input(), fd.NemuIpcInput)
+            drv.close()
+
 
 if __name__ == "__main__":
     unittest.main()
