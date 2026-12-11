@@ -312,14 +312,31 @@ class TestBatchSelector(unittest.TestCase):
             ],
         }
         forbidden_xys = {(308, 624), (308, 670), (384, 624), (392, 670), (371, 421)}
-        for sort_mode, expected_sort_xy in (("obtained", (747, 220)), ("score", (767, 444))):
+        # P0-2: 排序仅在整批开始前切换一次（先点另一项再点目标项保降序，每次点排序后守卫弹窗）
+        for sort_mode, prime_xy, target_xy in (
+            ("obtained", (767, 444), (747, 220)),
+            ("score", (747, 220), (767, 444)),
+        ):
+            init_steps = bs.build_batch_sort_init_plan(sort_mode)
+            init_labels = [s["label"] for s in init_steps]
+            init_xys = [tuple(s["xy"]) for s in init_steps]
+            self.assertIn(prime_xy, init_xys)
+            self.assertIn(target_xy, init_xys)
+            self.assertLess(init_xys.index(prime_xy), init_xys.index(target_xy))
+            self.assertIn((609, 218), init_xys)
+            self.assertEqual(init_steps[0]["action"], "ensure_filter_open")
+            self.assertEqual(init_steps[3]["action"], "ensure_filter_open")
+            self.assertEqual(init_steps[-1]["action"], "ensure_filter_closed")
+            self.assertEqual(forbidden_xys.intersection(init_xys), set())
+            self.assertIn(f"sort:{sort_mode}", init_labels)
+
+            # 单件筛选计划严禁包含任何 sort: 点击，且等待时间优化到 0.18..0.25s
             steps = bs.build_select_filter_plan(target, sort_by=sort_mode)
             labels = [s["label"] for s in steps]
             xys = [tuple(s["xy"]) for s in steps]
             self.assertEqual(xys[0], (421, 116))
-            self.assertIn(f"sort:{sort_mode}", labels)
-            self.assertIn(expected_sort_xy, xys)
-            self.assertIn((609, 218), xys)
+            self.assertFalse(any(lbl.startswith("sort") for lbl in labels), labels)
+            self.assertTrue(all(0.18 <= s["wait_s"] <= 0.25 for s in steps))
             # 严禁点击不存在的复选框或主能力值面板
             self.assertEqual(forbidden_xys.intersection(xys), set())
             # 套装与副能力值子面板必须严格配对收起
@@ -342,6 +359,8 @@ class TestBatchSelector(unittest.TestCase):
         self.assertEqual(forbidden_xys.intersection(tuple(s["xy"]) for s in reset_steps), set())
 
     def test_monotonic_count_guard_and_filter_popup_idempotency(self) -> None:
+        sort_xys = set(bs.BATCH_SELECT_COORDS["sort_by"].values())
+
         class CountGuardedDriver:
             def __init__(self, cell_map: dict[tuple[int, int], str], preselected: set[tuple[int, int]]) -> None:
                 self.cell_map = dict(cell_map)
@@ -360,6 +379,9 @@ class TestBatchSelector(unittest.TestCase):
                 self.taps.append((xy, label))
                 if xy == bs.BATCH_SELECT_COORDS["filter_btn"]:
                     self.popup_open = not self.popup_open
+                elif xy in sort_xys:
+                    # 实机规律：点击排序按钮会自动收起筛选弹窗
+                    self.popup_open = False
                 elif xy in self.cell_map:
                     self._last_xy = xy
                     if xy in self.selected:
@@ -393,11 +415,14 @@ class TestBatchSelector(unittest.TestCase):
                 {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
             ],
         }
-        already_picked_detail = "Lv.85 速度套装 武器 攻击力 100 速度 3 攻击力 6% 暴击率 4% 暴击伤害 5%"
-        # 实屏 +0 攻击力显示 100，对比 Fribbels 投影值 500 也必须精准通过
-        target_detail = "Lv.85 速度套装 武器 攻击力 100 速度 4 攻击力 8% 暴击率 5% 暴击伤害 7% 装备分数 30 暴击率 +12%"
+        already_picked_detail = "Lv.85 | 传说武器 | 速度套装 | 攻击力 | 100 | 速度 | 3 | 攻击力 | 6% | 暴击率 | 4% | 暴击伤害 | 5%"
+        # 实屏 fast_ocr 管道串 + +0 攻击力 100 对比 Fribbels 500 + 底部套装说明 +12% 必须精准通过
+        target_detail = (
+            "85 | 传说武器 | 破晓剑 | 攻击力 | 100 | 速度 | 4 | 攻击力 | 8% | 暴击率 | 5% | "
+            "暴击伤害 | 7% | 装备分数 | 30 | 速度套装(0/4) | 暴击率 +12%"
+        )
         drv = CountGuardedDriver({c0: already_picked_detail, c1: target_detail, c2: already_picked_detail}, {c0, c2})
-        # 模拟初始筛选弹窗意外处于展开态，验证 open_filter 幂等不重复点击关掉它
+        # 模拟初始筛选弹窗意外处于展开态，验证第一个 sort_init_open_1 幂等不重复点击关掉它
         drv.popup_open = True
         plan = {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [target_new]}
         sm = bs.BatchSelectorStateMachine(
@@ -415,10 +440,311 @@ class TestBatchSelector(unittest.TestCase):
         self.assertEqual(drv.selected, {c0, c1, c2})
         labels = [lbl for _, lbl in drv.taps]
         self.assertIn("reselect_already_picked:0", labels)
-        # 初始已打开弹窗 -> 第一个 open_filter 应跳过点击；结束复位后弹窗保持关闭
-        self.assertNotIn("open_filter", labels)
+        # 初始已打开弹窗 -> sort_init_open_1 跳过点击；点完 sort_prime 后弹窗被游戏收起 -> sort_init_open_2 自动重开
+        self.assertNotIn("sort_init_open_1", labels)
+        self.assertIn("sort_init_open_2", labels)
+        self.assertEqual(labels.count("sort:score"), 1)
         self.assertFalse(drv.popup_open)
         self.assertIn("reset_slot_all", labels)
+
+    def test_redteam_p0_1_p2_2_pipe_ocr_commas_rank_and_first_row_main(self) -> None:
+        # P0-1: fast_ocr 管道符 " | " 与千分位逗号 (2,700) 精准匹配
+        target_helm = {
+            "set": "ImmunitySet",
+            "gear": "Helmet",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 15,
+            "main": {"type": "Health", "value": 2700},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "DefensePercent", "value": 16, "rolls": 2},
+                {"type": "HealthPercent", "value": 15, "rolls": 2},
+                {"type": "EffectResistancePercent", "value": 14, "rolls": 2},
+            ],
+        }
+        # P2-2: Azimanak 传说头盔品名含「不屈的蜘蛛英雄」绝不可误判为 Heroic
+        pipe_ocr = (
+            "+15 | 85 | 传说头盔 | 不屈的蜘蛛英雄 | 生命值 | 2,700 | 速度 | 4 | "
+            "防御力 | 16% | 生命值 | 15% | 效果抗性 | 14% | 装备分数 | 88 | 免疫套装(0/2)"
+        )
+        ok, reasons = bs.verify_quintuple_match(target_helm, pipe_ocr)
+        self.assertTrue(ok, reasons)
+
+        # P2-2: 红装目标遇紫装实屏详情卡必须拒绝
+        heroic_ocr = pipe_ocr.replace("传说头盔", "英雄头盔")
+        ok_rk, reasons_rk = bs.verify_quintuple_match(target_helm, heroic_ocr)
+        self.assertFalse(ok_rk)
+        self.assertTrue(any("品质不匹配" in r for r in reasons_rk), reasons_rk)
+
+        # P2-2: 首行主属性隔离——主属性与副属性互换（速度主属鞋 vs 攻击力主属鞋）必须拒绝
+        target_swap = {
+            "set": "SpeedSet",
+            "gear": "Boots",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "AttackPercent", "value": 12},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+                {"type": "HealthPercent", "value": 8, "rolls": 1},
+            ],
+        }
+        swapped_ocr = (
+            "85 | 传说鞋子 | 速度套装 | 速度 | 8 | 攻击力 | 12% | "
+            "暴击率 | 5% | 暴击伤害 | 7% | 生命值 | 8% | 装备分数 | 30"
+        )
+        ok_sw, reasons_sw = bs.verify_quintuple_match(target_swap, swapped_ocr)
+        self.assertFalse(ok_sw)
+        self.assertTrue(any("主属性类型不匹配" in r for r in reasons_sw), reasons_sw)
+
+    def test_redteam_p0_3_p1_1_count_parse_fail_closed_and_no_finally_reset(self) -> None:
+        # P0-3: parse_batch_selected_count 严格防误判 0
+        self.assertEqual(bs.parse_batch_selected_count("批量强化 (3)"), 3)
+        self.assertEqual(bs.parse_batch_selected_count("批量强化（0）"), 0)
+        self.assertEqual(bs.parse_batch_selected_count("批量强化"), 0)
+        self.assertIsNone(bs.parse_batch_selected_count("批量强化 (O)"))
+        self.assertIsNone(bs.parse_batch_selected_count("批量强化(l)"))
+        self.assertIsNone(bs.parse_batch_selected_count("批量强化 (?)"))
+        self.assertIsNone(bs.parse_batch_selected_count(""))
+
+        c0 = (189, 196)
+        target = {
+            "slot": 0,
+            "id": "t-1",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "Attack", "value": 100},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+                {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+            ],
+        }
+
+        class FaultyCountDriver:
+            def __init__(self, seq: list[str]) -> None:
+                self._seq = list(seq)
+                self.taps: list[tuple[tuple[int, int], str]] = []
+                self.popup_open = False
+
+            def verify_environment(self) -> None:
+                return None
+
+            def refresh_frame(self) -> str:
+                return "faulty.png"
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+                self.taps.append((xy, label))
+                if xy == bs.BATCH_SELECT_COORDS["filter_btn"]:
+                    self.popup_open = not self.popup_open
+                elif xy in bs.BATCH_SELECT_COORDS["sort_by"].values():
+                    self.popup_open = False
+
+            def read_filter_popup_text(self) -> str:
+                return "显示内容" if self.popup_open else "背包"
+
+            def read_enter_batch_btn_text(self) -> str:
+                return self._seq.pop(0) if self._seq else "批量强化 (O)"
+
+            def read_detail_card_text(self) -> str:
+                return ""
+
+        # 1) 计数读出 (O) -> 重刷重读 1 次仍不可读 -> Fail-Closed SELECTION_COUNT_UNREADABLE，且不盲发 reset 点击(P1-1)
+        drv_nan = FaultyCountDriver(["批量强化 (2)", "批量强化 (O)", "批量强化 (O)"])
+        plan = {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [target]}
+        sm_nan = bs.BatchSelectorStateMachine(plan, drv_nan, dry_run=False, use_filter=True, grid_cells=[c0])
+        with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_nan:
+            sm_nan.run()
+        self.assertEqual(ctx_nan.exception.code, "SELECTION_COUNT_UNREADABLE")
+        labels_nan = [lbl for _, lbl in drv_nan.taps]
+        self.assertNotIn("reselect_already_picked:0", labels_nan)
+        self.assertNotIn("reset_slot_all", labels_nan)
+
+        # 2) 物理不可能跳变 3 -> 1 (|delta|=2) -> 重刷重读 1 次仍异常 -> Fail-Closed SELECTION_COUNT_ANOMALY，绝不补点/复位
+        drv_jump = FaultyCountDriver(["批量强化 (3)", "批量强化 (1)", "批量强化 (1)"])
+        sm_jump = bs.BatchSelectorStateMachine(plan, drv_jump, dry_run=False, use_filter=True, grid_cells=[c0])
+        with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_jump:
+            sm_jump.run()
+        self.assertEqual(ctx_jump.exception.code, "SELECTION_COUNT_ANOMALY")
+        labels_jump = [lbl for _, lbl in drv_jump.taps]
+        self.assertNotIn("reselect_already_picked:0", labels_jump)
+        self.assertNotIn("reset_slot_all", labels_jump)
+
+    def test_redteam_p2_1_and_speedup_ocr_line_and_badge_rescan(self) -> None:
+        from unittest import mock as _mock
+
+        # 提速 3: read_enter_batch_btn_text 优先轻量 ocr_line(13ms)，失败才回退 ocr_full(scale=2)
+        class FakeFastOcr:
+            def __init__(self, line_out: str, full_out: str) -> None:
+                self.line_out = line_out
+                self.full_out = full_out
+                self.line_calls = 0
+                self.full_calls = 0
+
+            def ocr_line(self, _bgr: Any, _roi: Any) -> str:
+                self.line_calls += 1
+                return self.line_out
+
+            def ocr_full(self, _bgr: Any, _roi: Any, scale: int = 1) -> str:
+                self.full_calls += 1
+                return self.full_out
+
+        drv = bs.AdbBatchSelectorDriver(serial="test-dev")
+        drv._frame_path = "fake.png"
+        drv._bgr_cache = object()
+        drv._gray_cache = [[0] * 1280 for _ in range(720)]
+
+        fast_ok = FakeFastOcr("批量强化 (5)", "批量强化 (99)")
+        with _mock.patch.object(bs.fd, "get_shared_fast_ocr", return_value=fast_ok):
+            txt = drv.read_enter_batch_btn_text()
+        self.assertEqual(txt, "批量强化 (5)")
+        self.assertEqual(fast_ok.line_calls, 1)
+        self.assertEqual(fast_ok.full_calls, 0)
+
+        fast_fb = FakeFastOcr("批量强化 (O)", "批量强化 (6)")
+        with _mock.patch.object(bs.fd, "get_shared_fast_ocr", return_value=fast_fb):
+            txt_fb = drv.read_enter_batch_btn_text()
+        self.assertEqual(txt_fb, "批量强化 (6)")
+        self.assertEqual(fast_fb.line_calls, 1)
+        self.assertEqual(fast_fb.full_calls, 1)
+
+        # P2-1: read_batch_screen_cards 空 enh_raw 复用 rescan_enhance_badge_2x(彩色 3x) 不静默落 0
+        drv._rgb_cache = [[(0, 0, 0)] * 1280 for _ in range(720)]
+
+        class FakeEnhDrv:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self.rescan_calls = 0
+
+            def read_card(self, slot: int) -> dict[str, Any]:
+                return {
+                    "slot": slot,
+                    "enhance_text": "",
+                    "score_text": "38",
+                    "sub_rows": [{"row_index": 0, "icon_roi": [[0]], "text": "4"}],
+                }
+
+            def rescan_enhance_badge_2x(self, slot: int) -> str:
+                self.rescan_calls += 1
+                return "+4"
+
+        with _mock.patch.object(bs.be, "AdbBatchEnhanceDriver", FakeEnhDrv), \
+             _mock.patch.object(bs.bf, "load_stat_icons", return_value={}), \
+             _mock.patch.object(bs.bf, "match_stat_icon", return_value=("Speed", 0.99, 0.5)), \
+             _mock.patch.object(bs.bf, "resolve_stat_type", return_value="Speed"):
+            obs = drv.read_batch_screen_cards(1)
+        self.assertEqual(obs[0]["enhance"], 4)
+        self.assertEqual(obs[0]["substats"], [{"type": "Speed", "value": 4.0}])
+
+    def test_speedup_grouping_and_single_frame_grid_prescan(self) -> None:
+        # 1) (gear, set) 分组保序 + 同部位/同套装跳过重复切页签与重开套装子面板
+        def mk_t(cid: str, gear: str, set_name: str, sub_type: str, spd: int, es: float) -> dict[str, Any]:
+            return {
+                "slot": 0,
+                "id": cid,
+                "set": set_name,
+                "gear": gear,
+                "rank": "Epic",
+                "level": 85,
+                "enhance": 0,
+                "main": {"type": "Attack" if gear == "Weapon" else "Defense", "value": 100},
+                "substats": [
+                    {"type": sub_type, "value": spd, "rolls": 1},
+                    {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                    {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+                    {"type": "HealthPercent", "value": 8, "rolls": 1},
+                ],
+                "es": es,
+            }
+
+        t1 = mk_t("w1", "Weapon", "SpeedSet", "Speed", 4, 30.0)
+        t2 = mk_t("a1", "Armor", "ImmunitySet", "Speed", 4, 29.0)
+        t3 = mk_t("w2", "Weapon", "SpeedSet", "AttackPercent", 8, 34.0)
+        grouped = bs.group_targets_by_gear_set([t1, t2, t3])
+        self.assertEqual([c["id"] for c in grouped], ["w1", "w2", "a1"])
+
+        # t3 紧跟 t1（同 Weapon/SpeedSet，仅副词条不同）：应跳过 slot_tab 与 open_set_panel
+        inc_steps = bs.build_select_filter_plan(
+            t3,
+            prev_gear="Weapon",
+            prev_set="SpeedSet",
+            prev_sub="Speed",
+        )
+        inc_labels = [s["label"] for s in inc_steps]
+        self.assertNotIn("slot_tab:Weapon", inc_labels)
+        self.assertNotIn("open_set_panel", inc_labels)
+        self.assertIn("open_sub_panel", inc_labels)
+
+        # 2) 单帧 4x4 预筛：红/紫/空颜色分类 + 官分 ±3 过滤 + 错格 0 点击
+        self.assertEqual(bs.classify_grid_card_rank_color([(195, 55, 50)] * 8), "Epic")
+        self.assertEqual(bs.classify_grid_card_rank_color([(155, 65, 195)] * 8), "Heroic")
+        self.assertEqual(bs.classify_grid_card_rank_color([(18, 20, 24)] * 8), "empty")
+
+        cells = [(189 + (i % 4) * 171, 196 + (i // 4) * 129) for i in range(16)]
+        target_hit = mk_t("hit-11", "Weapon", "SpeedSet", "Speed", 4, 34.0)
+        hit_detail = "85 | 传说武器 | 速度套装 | 攻击力 | 100 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 7% | 生命值 | 8%"
+
+        class PrescanDriver(FakeBatchSelectorDriver):
+            def __init__(self) -> None:
+                super().__init__({cells[11]: hit_detail})
+                self.detail_reads = 0
+
+            def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
+                out = []
+                for idx in range(16):
+                    if idx == 11:
+                        out.append({"cell_index": idx, "empty": False, "rank_color": "Epic", "score": 34.0})
+                    elif idx >= 12:
+                        out.append({"cell_index": idx, "empty": True, "rank_color": "empty", "score": None})
+                    else:
+                        out.append({"cell_index": idx, "empty": False, "rank_color": "Heroic", "score": 21.0})
+                return out
+
+            def read_detail_card_text(self) -> str:
+                self.detail_reads += 1
+                return super().read_detail_card_text()
+
+        drv_ps = PrescanDriver()
+        plan_ps = {
+            "account_stage": "mid_late",
+            "location": "bag",
+            "mode": "ids",
+            "cards": [target_hit],
+            "plan_rows": [{"id": "hit-11", "es": 34.0}],
+        }
+        sm_ps = bs.BatchSelectorStateMachine(
+            plan_ps,
+            drv_ps,
+            dry_run=False,
+            use_filter=True,
+            grid_cells=cells,
+        )
+        rep_ps = sm_ps.run()
+        self.assertEqual(rep_ps["selected_count"], 1)
+        # 16 格中仅第 11 格被点选与读详情卡，前 11 个紫装/低分错格全部 0 点击、0 详情卡 OCR
+        probe_taps = [lbl for _, lbl in drv_ps.taps if lbl.startswith("probe_cell:")]
+        self.assertEqual(probe_taps, ["probe_cell:11"])
+        self.assertEqual(drv_ps.detail_reads, 1)
+        self.assertEqual(rep_ps["prescan_skipped_cells"], 11)
+
+        # 3) 预筛候选格未命中时自动回退扫描其余非空格（确保 0 漏检）
+        prio, fb = bs.prefilter_detail_grid_candidates(
+            target_hit,
+            [
+                {"cell_index": 0, "empty": False, "rank_color": "Heroic", "score": 20.0},
+                {"cell_index": 1, "empty": True, "rank_color": "empty", "score": None},
+                {"cell_index": 2, "empty": False, "rank_color": "Epic", "score": 33.0},
+            ],
+            target_es=34.0,
+        )
+        self.assertEqual(prio, [2])
+        self.assertEqual(fb, [0])
 
     def test_align_registry_to_batch_screen_reorder_and_fail_closed(self) -> None:
         # 模拟 Wave 1 选装顺序 [A, B, C, D] 进入批量强化 4x4 后被游戏重排为槽位 [2, 0, 3, 1]

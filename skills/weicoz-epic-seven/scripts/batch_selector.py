@@ -22,10 +22,13 @@ import e7_fast_driver as fd
 import equip_runner as er
 import gear_eval as ge
 
-AUDIT_SCHEMA_VERSION: str = "1.1"
+AUDIT_SCHEMA_VERSION: str = "1.2"
 MAX_BATCH_SLOTS: int = 16
 FILTER_POPUP_GUARD_KEYWORD: str = "显示内容"
 SUPPORTED_SORT_MODES: tuple[str, ...] = ("obtained", "score")
+DEFAULT_PANEL_WAIT_S: float = 0.22
+DEFAULT_PROBE_WAIT_S: float = 0.22
+DEFAULT_PRESCAN_ES_TOLERANCE: float = 3.0
 
 # 1280x720 国际服简体中文 Origin 8.8 背包「管理 -> 批量强化」选装页实机标定坐标
 # 注意：该页筛选弹窗不存在「隐藏已配戴/隐藏最大强化」复选框，严禁向 (308,624)/(308,670) 发点击
@@ -70,10 +73,28 @@ _SET_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
     "RiposteSet": ("回击套", "反制套", "回击", "反制"),
 }
 _GEAR_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
-    "Armor": ("铠甲", "盔甲"),
-    "Boots": ("靴子", "鞋子"),
+    "Weapon": ("武器",),
     "Helmet": ("头盔", "头饰"),
+    "Armor": ("铠甲", "盔甲"),
+    "Necklace": ("项链",),
+    "Ring": ("戒指",),
+    "Boots": ("鞋子", "靴子"),
 }
+_RANK_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
+    "Epic": ("异界传说", "传说"),
+    "Heroic": ("英雄",),
+    "Rare": ("稀有",),
+}
+_ALL_GEAR_OCR_TOKENS: tuple[str, ...] = tuple(
+    tok for toks in _GEAR_OCR_VARIANTS.values() for tok in toks
+)
+_CARD_STAT_LABEL_PAT: str = (
+    r"(?:攻击力|攻击%|固定攻|生命值|生命%|固定血|防御力|防御%|固定防|"
+    r"速度|暴击率|暴击伤害|效果命中|效果抗性)"
+)
+_CARD_STAT_PAIR_RE = re.compile(
+    rf"({_CARD_STAT_LABEL_PAT})[\s|｜:+：]*(\d+)\s*([%％])?"
+)
 _STAT_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
     "AttackPercent": ("攻击力", "攻击%"),
     "Attack": ("攻击力", "固定攻"),
@@ -186,14 +207,18 @@ def is_filter_popup_open(popup_ocr_text: str) -> bool:
 
 
 def parse_batch_selected_count(btn_text: str) -> int | None:
-    """解析右下角「批量强化 (N)」按钮 OCR 文本中的当前已选数量。"""
+    """解析右下角「批量强化 (N)」按钮 OCR 文本中的当前已选数量。
+
+    仅在明确提取到括号数字 (N) 或纯无括号文本「批量强化」时返回整数；
+    遇含括号/杂字符却未提得数字（如「批量强化 (O)」）一律返回 None（防误判为 0）。
+    """
     raw = str(btn_text or "").strip()
     if not raw:
         return None
     m = _BATCH_COUNT_RE.search(raw)
     if m:
         return int(m.group(1))
-    if "批量强化" in _compact(raw):
+    if _compact(raw) == "批量强化":
         return 0
     return None
 
@@ -216,97 +241,157 @@ def select_substat_for_filter(
     return ""
 
 
-def build_select_filter_plan(
-    target: dict[str, Any],
-    *,
+def group_targets_by_gear_set(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按首次出现的 (gear, set) 保序分组遍历，减少重复切部位页签与重开套装子面板。"""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    order: list[tuple[str, str]] = []
+    for item in targets:
+        key = (str(item.get("gear") or "").strip(), str(item.get("set") or "").strip())
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(item)
+    out: list[dict[str, Any]] = []
+    for key in order:
+        out.extend(groups[key])
+    return out
+
+
+def build_batch_sort_init_plan(
     sort_by: str = "obtained",
-    inventory_items: Iterable[dict[str, Any]] | None = None,
+    *,
+    panel_wait_s: float = DEFAULT_PANEL_WAIT_S,
 ) -> list[dict[str, Any]]:
-    """生成批量强化选装页跨筛选直达动作序列（0 复选框、0 主能力值、套装/副词条子面板严格配对收起）。"""
+    """整批选装开始前一次性切换排序：先点另一排序项再点目标项确保严格降序，每次点击后均做弹窗守卫。"""
     if sort_by not in SUPPORTED_SORT_MODES:
         raise BatchSelectorSafetyError(
             "CONFIG_ERROR",
             f"不支持的排序方式 sort_by={sort_by}，仅支持 {SUPPORTED_SORT_MODES}",
         )
+    w = max(0.0, float(panel_wait_s))
+    other = "score" if sort_by == "obtained" else "obtained"
+    fbtn = BATCH_SELECT_COORDS["filter_btn"]
+    return [
+        {"action": "ensure_filter_open", "label": "sort_init_open_1", "xy": fbtn, "wait_s": w},
+        {"action": "tap", "label": "view:detail", "xy": BATCH_SELECT_COORDS["view_detail"], "wait_s": w},
+        {
+            "action": "tap",
+            "label": f"sort_prime:{other}",
+            "xy": BATCH_SELECT_COORDS["sort_by"][other],
+            "wait_s": w,
+        },
+        {"action": "ensure_filter_open", "label": "sort_init_open_2", "xy": fbtn, "wait_s": w},
+        {
+            "action": "tap",
+            "label": f"sort:{sort_by}",
+            "xy": BATCH_SELECT_COORDS["sort_by"][sort_by],
+            "wait_s": w,
+        },
+        {"action": "ensure_filter_closed", "label": "sort_init_close", "xy": fbtn, "wait_s": w},
+    ]
+
+
+def build_select_filter_plan(
+    target: dict[str, Any],
+    *,
+    sort_by: str = "obtained",
+    inventory_items: Iterable[dict[str, Any]] | None = None,
+    prev_gear: str | None = None,
+    prev_set: str | None = None,
+    prev_sub: str | None = None,
+    include_view_detail: bool = False,
+    panel_wait_s: float = DEFAULT_PANEL_WAIT_S,
+) -> list[dict[str, Any]]:
+    """生成单件跨筛选直达动作序列（0 复选框、0 主能力值、0 重复排序点击，子面板配对收起并支持增量跳步）。"""
+    if sort_by not in SUPPORTED_SORT_MODES:
+        raise BatchSelectorSafetyError(
+            "CONFIG_ERROR",
+            f"不支持的排序方式 sort_by={sort_by}，仅支持 {SUPPORTED_SORT_MODES}",
+        )
+    w = max(0.0, float(panel_wait_s))
     steps: list[dict[str, Any]] = []
     gear = str(target.get("gear") or "").strip()
+    set_name = str(target.get("set") or "").strip()
+    sub_name = select_substat_for_filter(target, inventory_items=inventory_items)
+
     slot_tabs = BATCH_SELECT_COORDS["slot_tabs"]
-    if gear in slot_tabs:
+    need_gear = bool(gear in slot_tabs and gear != prev_gear)
+    need_set = prev_set is None or set_name != prev_set
+    need_sub = prev_sub is None or sub_name != prev_sub
+
+    if need_gear:
         steps.append({
             "action": "tap",
             "label": f"slot_tab:{gear}",
             "xy": slot_tabs[gear],
-            "wait_s": 0.45,
+            "wait_s": w,
         })
+
+    if not (include_view_detail or need_set or need_sub):
+        return steps
 
     steps.append({
         "action": "ensure_filter_open",
         "label": "open_filter",
         "xy": BATCH_SELECT_COORDS["filter_btn"],
-        "wait_s": 0.45,
+        "wait_s": w,
     })
-    steps.append({
-        "action": "tap",
-        "label": "view:detail",
-        "xy": BATCH_SELECT_COORDS["view_detail"],
-        "wait_s": 0.3,
-    })
-    steps.append({
-        "action": "tap",
-        "label": f"sort:{sort_by}",
-        "xy": BATCH_SELECT_COORDS["sort_by"][sort_by],
-        "wait_s": 0.35,
-    })
-
-    # 套装子面板：打开 -> 重置 All -> 选目标套装(若支持) -> 配对收起
-    set_btn = BATCH_SELECT_COORDS["set_btn"]
-    steps.append({"action": "tap", "label": "open_set_panel", "xy": set_btn, "wait_s": 0.35})
-    steps.append({
-        "action": "tap",
-        "label": "reset_set_all",
-        "xy": bf.SET_FILTER_COORDS["All"],
-        "wait_s": 0.3,
-    })
-    set_name = str(target.get("set") or "").strip()
-    if set_name and set_name != "All" and set_name in bf.SET_FILTER_COORDS:
+    if include_view_detail:
         steps.append({
             "action": "tap",
-            "label": f"set:{set_name}",
-            "xy": bf.SET_FILTER_COORDS[set_name],
-            "wait_s": 0.3,
+            "label": "view:detail",
+            "xy": BATCH_SELECT_COORDS["view_detail"],
+            "wait_s": w,
         })
-    steps.append({"action": "tap", "label": "close_set_panel", "xy": set_btn, "wait_s": 0.35})
 
-    # 副能力值子面板：打开 -> 重置 All -> 选最优副词条(若支持) -> 配对收起
-    sub_btn = BATCH_SELECT_COORDS["substat_btn"]
-    steps.append({"action": "tap", "label": "open_sub_panel", "xy": sub_btn, "wait_s": 0.35})
-    steps.append({
-        "action": "tap",
-        "label": "reset_sub_all",
-        "xy": bf.STAT_FILTER_COORDS["All"],
-        "wait_s": 0.3,
-    })
-    sub_name = select_substat_for_filter(target, inventory_items=inventory_items)
-    if sub_name and sub_name in bf.STAT_FILTER_COORDS:
+    if need_set:
+        set_btn = BATCH_SELECT_COORDS["set_btn"]
+        steps.append({"action": "tap", "label": "open_set_panel", "xy": set_btn, "wait_s": w})
         steps.append({
             "action": "tap",
-            "label": f"sub:{sub_name}",
-            "xy": bf.STAT_FILTER_COORDS[sub_name],
-            "wait_s": 0.3,
+            "label": "reset_set_all",
+            "xy": bf.SET_FILTER_COORDS["All"],
+            "wait_s": w,
         })
-    steps.append({"action": "tap", "label": "close_sub_panel", "xy": sub_btn, "wait_s": 0.35})
+        if set_name and set_name != "All" and set_name in bf.SET_FILTER_COORDS:
+            steps.append({
+                "action": "tap",
+                "label": f"set:{set_name}",
+                "xy": bf.SET_FILTER_COORDS[set_name],
+                "wait_s": w,
+            })
+        steps.append({"action": "tap", "label": "close_set_panel", "xy": set_btn, "wait_s": w})
+
+    if need_sub:
+        sub_btn = BATCH_SELECT_COORDS["substat_btn"]
+        steps.append({"action": "tap", "label": "open_sub_panel", "xy": sub_btn, "wait_s": w})
+        steps.append({
+            "action": "tap",
+            "label": "reset_sub_all",
+            "xy": bf.STAT_FILTER_COORDS["All"],
+            "wait_s": w,
+        })
+        if sub_name and sub_name in bf.STAT_FILTER_COORDS:
+            steps.append({
+                "action": "tap",
+                "label": f"sub:{sub_name}",
+                "xy": bf.STAT_FILTER_COORDS[sub_name],
+                "wait_s": w,
+            })
+        steps.append({"action": "tap", "label": "close_sub_panel", "xy": sub_btn, "wait_s": w})
 
     steps.append({
         "action": "ensure_filter_closed",
         "label": "close_filter",
         "xy": BATCH_SELECT_COORDS["filter_btn"],
-        "wait_s": 0.45,
+        "wait_s": w,
     })
     return steps
 
 
-def build_select_filter_reset_plan() -> list[dict[str, Any]]:
+def build_select_filter_reset_plan(*, panel_wait_s: float = DEFAULT_PANEL_WAIT_S) -> list[dict[str, Any]]:
     """选装收尾复位动作：切回 All 部位页签并将套装/副能力值子面板复位为 All（配对收起）。"""
+    w = max(0.0, float(panel_wait_s))
     set_btn = BATCH_SELECT_COORDS["set_btn"]
     sub_btn = BATCH_SELECT_COORDS["substat_btn"]
     return [
@@ -314,27 +399,89 @@ def build_select_filter_reset_plan() -> list[dict[str, Any]]:
             "action": "tap",
             "label": "reset_slot_all",
             "xy": BATCH_SELECT_COORDS["slot_tabs"]["All"],
-            "wait_s": 0.4,
+            "wait_s": w,
         },
         {
             "action": "ensure_filter_open",
             "label": "reset_open_filter",
             "xy": BATCH_SELECT_COORDS["filter_btn"],
-            "wait_s": 0.45,
+            "wait_s": w,
         },
-        {"action": "tap", "label": "reset_open_set_panel", "xy": set_btn, "wait_s": 0.35},
-        {"action": "tap", "label": "reset_set_all", "xy": bf.SET_FILTER_COORDS["All"], "wait_s": 0.3},
-        {"action": "tap", "label": "reset_close_set_panel", "xy": set_btn, "wait_s": 0.35},
-        {"action": "tap", "label": "reset_open_sub_panel", "xy": sub_btn, "wait_s": 0.35},
-        {"action": "tap", "label": "reset_sub_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3},
-        {"action": "tap", "label": "reset_close_sub_panel", "xy": sub_btn, "wait_s": 0.35},
+        {"action": "tap", "label": "reset_open_set_panel", "xy": set_btn, "wait_s": w},
+        {"action": "tap", "label": "reset_set_all", "xy": bf.SET_FILTER_COORDS["All"], "wait_s": w},
+        {"action": "tap", "label": "reset_close_set_panel", "xy": set_btn, "wait_s": w},
+        {"action": "tap", "label": "reset_open_sub_panel", "xy": sub_btn, "wait_s": w},
+        {"action": "tap", "label": "reset_sub_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": w},
+        {"action": "tap", "label": "reset_close_sub_panel", "xy": sub_btn, "wait_s": w},
         {
             "action": "ensure_filter_closed",
             "label": "reset_close_filter",
             "xy": BATCH_SELECT_COORDS["filter_btn"],
-            "wait_s": 0.45,
+            "wait_s": w,
         },
     ]
+
+
+def classify_grid_card_rank_color(rgb_pixels: Iterable[tuple[int, int, int]]) -> str:
+    """依据详细网格卡片左上角边框 RGB 采样判定红装(Epic)/紫装(Heroic)/空槽(empty)/未知(unknown)。"""
+    pts = list(rgb_pixels)
+    if not pts:
+        return "unknown"
+    n = float(len(pts))
+    avg_r = sum(int(p[0]) for p in pts) / n
+    avg_g = sum(int(p[1]) for p in pts) / n
+    avg_b = sum(int(p[2]) for p in pts) / n
+    if max(avg_r, avg_g, avg_b) < 42.0:
+        return "empty"
+    if avg_r >= 140.0 and (avg_r - avg_g) >= 40.0 and (avg_r - avg_b) >= 35.0:
+        return "Epic"
+    if avg_r >= 95.0 and avg_b >= 115.0 and (avg_r - avg_g) >= 22.0 and (avg_b - avg_g) >= 25.0:
+        return "Heroic"
+    return "unknown"
+
+
+def prefilter_detail_grid_candidates(
+    target: dict[str, Any],
+    cell_summaries: list[dict[str, Any]],
+    *,
+    target_es: float | None = None,
+    es_tolerance: float = DEFAULT_PRESCAN_ES_TOLERANCE,
+) -> tuple[list[int], list[int]]:
+    """单帧 4x4 详细网格预筛：按左下官分(target_es±tol)与左上边框红/紫颜色筛选高优候选格，未命中再回退剩余非空格。"""
+    target_rank = str(target.get("rank") or "").strip()
+    if target_es is None:
+        raw_es = target.get("es") if target.get("es") is not None else target.get("official_score")
+        target_es = float(raw_es) if raw_es is not None else None
+    tol = max(0.0, float(es_tolerance))
+
+    priority_scored: list[tuple[float, int]] = []
+    fallback: list[int] = []
+    for item in cell_summaries:
+        idx = int(item["cell_index"])
+        if bool(item.get("empty", False)):
+            continue
+        rank_color = str(item.get("rank_color") or "unknown").strip()
+        if rank_color == "empty":
+            continue
+        score_raw = item.get("score")
+        score_val = float(score_raw) if score_raw is not None else None
+
+        rank_ok = (not target_rank) or (rank_color in (target_rank, "unknown", ""))
+        score_ok = True
+        diff = tol + 1.0
+        if target_es is not None and score_val is not None:
+            diff = abs(score_val - target_es)
+            score_ok = diff <= tol
+        elif target_es is None or score_val is None:
+            diff = tol * 0.5
+
+        if rank_ok and score_ok:
+            priority_scored.append((diff, idx))
+        else:
+            fallback.append(idx)
+
+    priority_scored.sort(key=lambda pair: (pair[0], pair[1]))
+    return [idx for _, idx in priority_scored], fallback
 
 
 def _priority_key(it: dict[str, Any], ev: dict[str, Any]) -> tuple[Any, ...]:
@@ -573,10 +720,98 @@ def select_batch_candidates(
     }
 
 
+def _strip_thousand_commas(text: str) -> str:
+    """清洗千分位逗号（如 2,700 -> 2700），防止大数值主/副属性断字失配。"""
+    return re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", str(text or ""))
+
+
 def _trim_stats_section(text: str) -> str:
-    """截断到「装备分数」之前，避免下方套装效果说明串入副属性匹配。"""
-    pos = text.find("装备分数")
-    return text[:pos] if pos > 0 else text
+    """截断到「装备分数」或属性段之后的套装效果说明之前，防下方套装效果串入副属性匹配。"""
+    cleaned = _strip_thousand_commas(text)
+    pos = cleaned.find("装备分数")
+    if pos > 0:
+        return cleaned[:pos]
+    first_stat = _CARD_STAT_PAIR_RE.search(cleaned)
+    if first_stat is not None:
+        tail_pos = cleaned.find("套装", first_stat.end())
+        if tail_pos > first_stat.end():
+            return cleaned[:tail_pos]
+    return cleaned
+
+
+def _extract_card_stat_pairs(stats_text: str) -> list[dict[str, Any]]:
+    """按出现顺序提取详情卡属性区内的 (属性名, 数值, 是否百分比, 起止位置) 列表；第 0 项即主属性行。"""
+    norm_text = _strip_thousand_commas(stats_text)
+    pairs: list[dict[str, Any]] = []
+    for m in _CARD_STAT_PAIR_RE.finditer(norm_text):
+        label = m.group(1)
+        val = int(m.group(2))
+        is_pct = bool(m.group(3)) or label.endswith("%")
+        pairs.append({
+            "label": label,
+            "value": val,
+            "is_pct": is_pct,
+            "span": m.span(),
+        })
+    return pairs
+
+
+def _detect_card_ranks(stats_text: str) -> list[str]:
+    """精准识别详情卡品质，防品名含「英雄」（如「不屈的蜘蛛英雄」）误判品质。"""
+    text = str(stats_text or "")
+    compact = _compact(text)
+    if not compact:
+        return []
+    combo_ranks: list[str] = []
+    for rk, toks in _RANK_OCR_VARIANTS.items():
+        if any(
+            f"{_compact(tok)}{_compact(g)}" in compact
+            for tok in toks
+            for g in _ALL_GEAR_OCR_TOKENS
+        ):
+            combo_ranks.append(rk)
+    if combo_ranks:
+        return combo_ranks
+
+    pairs = _extract_card_stat_pairs(text)
+    head_raw = text[: pairs[0]["span"][0]] if pairs else text
+    tokens = [seg.strip() for seg in re.split(r"[|｜\r\n]+", head_raw) if seg.strip()]
+    header_parts: list[str] = []
+    for seg in tokens:
+        seg_c = _compact(seg)
+        if re.fullmatch(r"(?:Lv\.?)?\+?\d+", seg_c, re.IGNORECASE):
+            continue
+        header_parts.append(seg_c)
+        if any(g in seg_c for g in _ALL_GEAR_OCR_TOKENS) or len(header_parts) >= 1:
+            break
+    head_compact = "".join(header_parts)
+    if not head_compact:
+        return []
+    return [
+        rk
+        for rk, toks in _RANK_OCR_VARIANTS.items()
+        if any(_compact(tok) in head_compact for tok in toks)
+    ]
+
+
+def _main_stat_value_matches(*, enhance: int, target_val: float | None, actual_val: int) -> bool:
+    """校验主属性数值：+15 严格精确匹配；+0..+14 兼容 Fribbels +15 投影值与游戏实屏基础值。"""
+    if target_val is None or target_val <= 0:
+        return True
+    t_int = int(round(float(target_val)))
+    if enhance >= 15:
+        return actual_val == t_int
+    if actual_val == t_int:
+        return True
+    base_est = float(target_val) / 5.0
+    if base_est < 5.0:
+        return False
+    if enhance == 0:
+        tol = max(2, int(round(base_est * 0.10)))
+        return (base_est - tol) <= actual_val <= (base_est + tol)
+    low = max(1, int(math.floor(base_est * 0.90)))
+    high = int(math.ceil(float(target_val)))
+    return low <= actual_val <= high
 
 
 def _find_adjacent_stat_span(
@@ -588,7 +823,8 @@ def _find_adjacent_stat_span(
     allow_projected_range: bool = False,
     enhance: int = 15,
 ) -> tuple[int, int] | None:
-    """按「属性中文名 + 紧邻精确数字边界（严格区分有无 %）」匹配单条属性并防重复消费。"""
+    """按「属性中文名 + 紧邻精确数字边界（兼容 | 管道符与千分位逗号、严格区分有无 %）」匹配单条属性。"""
+    norm_text = _strip_thousand_commas(text)
     variants = _STAT_OCR_VARIANTS.get(stat_type, (ge.STAT_ZH.get(stat_type, stat_type),))
     names_pat = "|".join(re.escape(v) for v in variants if v)
     if not names_pat:
@@ -597,33 +833,24 @@ def _find_adjacent_stat_span(
     pct_tail = r"\s*[%％]" if is_pct else r"(?!\s*[%％])"
     if value is not None and value > 0:
         ival = int(round(float(value)))
-        pat = re.compile(rf"(?:{names_pat})[\s:+：]*(?<!\d){ival}(?!\d){pct_tail}")
-        for m in pat.finditer(text):
+        pat = re.compile(rf"(?:{names_pat})[\s|｜:+：]*(?<!\d){ival}(?!\d){pct_tail}")
+        for m in pat.finditer(norm_text):
             s, e = m.span()
             if any(not (e <= us or s >= ue) for us, ue in used_spans):
                 continue
             return s, e
         if allow_projected_range and enhance < 15:
-            base_est = float(value) / 5.0
-            if base_est >= 5.0:
-                if enhance == 0:
-                    tol = max(2, int(round(base_est * 0.10)))
-                    low = max(1, int(math.floor(base_est - tol)))
-                    high = int(math.ceil(base_est + tol))
-                else:
-                    low = max(1, int(math.floor(base_est * 0.90)))
-                    high = int(math.ceil(float(value)))
-                pat_any = re.compile(rf"(?:{names_pat})[\s:+：]*(?<!\d)(\d+)(?!\d){pct_tail}")
-                for m in pat_any.finditer(text):
-                    s, e = m.span()
-                    if any(not (e <= us or s >= ue) for us, ue in used_spans):
-                        continue
-                    actual = int(m.group(1))
-                    if low <= actual <= high:
-                        return s, e
+            pat_any = re.compile(rf"(?:{names_pat})[\s|｜:+：]*(?<!\d)(\d+)(?!\d){pct_tail}")
+            for m in pat_any.finditer(norm_text):
+                s, e = m.span()
+                if any(not (e <= us or s >= ue) for us, ue in used_spans):
+                    continue
+                actual = int(m.group(1))
+                if _main_stat_value_matches(enhance=enhance, target_val=value, actual_val=actual):
+                    return s, e
         return None
-    pat = re.compile(rf"(?:{names_pat})(?:[\s:+：]*\d+(?:\.\d+)?{pct_tail})?")
-    for m in pat.finditer(text):
+    pat = re.compile(rf"(?:{names_pat})(?:[\s|｜:+：]*\d+(?:\.\d+)?{pct_tail})?")
+    for m in pat.finditer(norm_text):
         s, e = m.span()
         if any(not (e <= us or s >= ue) for us, ue in used_spans):
             continue
@@ -632,8 +859,8 @@ def _find_adjacent_stat_span(
 
 
 def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tuple[bool, list[str]]:
-    """五元组严格核验（套装 + 部位 + 精确等级/强化 + 主属与副词条邻近精确数值），消除假阳性。"""
-    raw_text = str(detail_ocr_text or "")
+    """五元组严格核验（套装 + 部位 + 品质 + 等级/强化 + 首行主属性隔离 + 副词条精确匹配），兼容 fast_ocr 管道串。"""
+    raw_text = _strip_thousand_commas(str(detail_ocr_text or ""))
     compact = _compact(raw_text)
     if not compact:
         return False, ["右侧详情卡 OCR 为空"]
@@ -654,6 +881,12 @@ def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tupl
         reasons.append(f"等级不匹配: 未见精确 Lv{lv}")
 
     stats_text = _trim_stats_section(raw_text)
+    target_rank = str(target.get("rank") or "").strip()
+    if target_rank in _RANK_OCR_VARIANTS:
+        card_ranks = _detect_card_ranks(stats_text)
+        if card_ranks and (target_rank not in card_ranks or len(card_ranks) > 1):
+            reasons.append(f"品质不匹配: 预期 {target_rank}，实读 {card_ranks}")
+
     enh = int(target.get("enhance", 0))
     has_max_flag = ("最大强化" in _compact(stats_text)) or bool(re.search(r"\bMAX\b", stats_text, re.IGNORECASE))
     if enh == 0:
@@ -672,27 +905,39 @@ def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tupl
     else:
         mt = str(main_obj)
         mv = 0.0
-    main_span = _find_adjacent_stat_span(
-        stats_text,
-        mt,
-        mv if mv > 0 else None,
-        used_spans,
-        allow_projected_range=True,
-        enhance=enh,
-    )
-    if main_span is None:
+
+    # 首行主属性隔离：属性段第 0 项必须匹配目标主属性类型与数值，绝不与下方副词条互串
+    pairs = _extract_card_stat_pairs(stats_text)
+    main_variants = _STAT_OCR_VARIANTS.get(mt, (ge.STAT_ZH.get(mt, mt),))
+    expected_is_pct = mt in _PCT_STATS
+    if not pairs:
         reasons.append(f"主属性不匹配: 预期 {ge.STAT_ZH.get(mt, mt)}" + (f" {int(round(mv))}" if mv > 0 else ""))
     else:
-        used_spans.append(main_span)
+        first = pairs[0]
+        if (first["label"] not in main_variants) or (bool(first["is_pct"]) != expected_is_pct):
+            suf = "%" if first["is_pct"] else ""
+            reasons.append(
+                f"主属性类型不匹配: 预期 {ge.STAT_ZH.get(mt, mt)}({mt})，首行实读 {first['label']} {first['value']}{suf}"
+            )
+        elif not _main_stat_value_matches(enhance=enh, target_val=mv if mv > 0 else None, actual_val=int(first["value"])):
+            suf = "%" if first["is_pct"] else ""
+            reasons.append(
+                f"主属性不匹配: 预期 {ge.STAT_ZH.get(mt, mt)} {int(round(mv))}，首行实读 {first['label']} {first['value']}{suf}"
+            )
+        else:
+            used_spans.append(first["span"])
 
+    sub_start = pairs[0]["span"][1] if pairs else 0
+    sub_region = stats_text[sub_start:]
+    sub_used: list[tuple[int, int]] = []
     subs = list(target.get("substats") or [])
     matched_subs = 0
     for s in subs:
         st_type = str(s.get("type", ""))
         val = float(s.get("value", 0) or 0)
-        sub_span = _find_adjacent_stat_span(stats_text, st_type, val, used_spans)
+        sub_span = _find_adjacent_stat_span(sub_region, st_type, val, sub_used)
         if sub_span is not None:
-            used_spans.append(sub_span)
+            sub_used.append(sub_span)
             matched_subs += 1
     if subs and matched_subs < len(subs):
         reasons.append(f"副词条不完全匹配: 命中 {matched_subs}/{len(subs)}")
@@ -975,10 +1220,92 @@ class AdbBatchSelectorDriver:
         return self._ocr_roi(BATCH_SELECT_COORDS["filter_popup_guard_roi"], scale=1)
 
     def read_enter_batch_btn_text(self) -> str:
-        return self._ocr_roi(BATCH_SELECT_COORDS["enter_batch_btn_roi"], scale=2)
+        """优先轻量 ocr_line(13ms) 读右下角「批量强化 (N)」按钮数字，解析失败才回退 ocr_full(scale=2)。"""
+        if not self._frame_path or self._gray_cache is None:
+            self.refresh_frame()
+        roi = BATCH_SELECT_COORDS["enter_batch_btn_roi"]
+        if self._ocr_fn is not None:
+            return str(self._ocr_fn(self._frame_path, roi) or "").strip()
+        if self._bgr_cache is not None:
+            try:
+                fast_ocr = fd.get_shared_fast_ocr()
+                line_fn = getattr(fast_ocr, "ocr_line", None)
+                if callable(line_fn):
+                    line_txt = str(line_fn(self._bgr_cache, roi) or "").strip()
+                    if parse_batch_selected_count(line_txt) is not None:
+                        return line_txt
+                return str(fast_ocr.ocr_full(self._bgr_cache, roi, scale=2) or "").strip()
+            except (ImportError, RuntimeError):
+                pass
+        assert self._gray_cache is not None
+        engine = be.get_shared_cpu_ocr()
+        return engine.recognize_gray_roi(be._crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
+
+    def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
+        """单帧 4x4 详细网格预筛：1 帧内提取 16 格左上边框红/紫颜色与左下官分（0 点击、0 详情卡 OCR）。"""
+        if not self._frame_path or self._rgb_cache is None or self._gray_cache is None:
+            self.refresh_frame()
+        assert self._rgb_cache is not None and self._gray_cache is not None
+        h = len(self._rgb_cache)
+        w = len(self._rgb_cache[0]) if h else 0
+        summaries: list[dict[str, Any]] = []
+        fast_ocr = None
+        if self._ocr_fn is None and self._bgr_cache is not None:
+            try:
+                fast_ocr = fd.get_shared_fast_ocr()
+            except (ImportError, RuntimeError):
+                fast_ocr = None
+
+        cell_idx = 0
+        for row in bf.DETAIL_GRID["row_y"]:
+            main_y = int(row["main"])
+            score_y = int(row["score"])
+            for cx in bf.DETAIL_GRID["card_x"]:
+                cx_i = int(cx)
+                # 采样卡片左上角品质边框条带像素判断红/紫/空槽
+                border_pts: list[tuple[int, int, int]] = []
+                bx0, bx1 = max(0, cx_i - 54), min(w, cx_i - 10)
+                by0, by1 = max(0, main_y - 12), min(h, main_y - 4)
+                for py in range(by0, by1):
+                    r_line = self._rgb_cache[py]
+                    for px in range(bx0, bx1, 2):
+                        border_pts.append(r_line[px])
+                rank_color = classify_grid_card_rank_color(border_pts)
+                is_empty = rank_color == "empty"
+                score_val: float | None = None
+                if not is_empty:
+                    score_roi = (
+                        max(0, cx_i - 52),
+                        max(0, score_y - 12),
+                        min(w, cx_i + 8),
+                        min(h, score_y + 12),
+                    )
+                    score_txt = ""
+                    if self._ocr_fn is not None:
+                        score_txt = str(self._ocr_fn(self._frame_path, score_roi) or "").strip()
+                    elif fast_ocr is not None and self._bgr_cache is not None:
+                        try:
+                            line_fn = getattr(fast_ocr, "ocr_line", None)
+                            if callable(line_fn):
+                                score_txt = str(line_fn(self._bgr_cache, score_roi) or "").strip()
+                        except (ImportError, RuntimeError):
+                            score_txt = ""
+                    if score_txt:
+                        try:
+                            score_val = be.parse_official_score(score_txt)
+                        except be.BatchEnhanceSafetyError:
+                            score_val = None
+                summaries.append({
+                    "cell_index": cell_idx,
+                    "empty": is_empty,
+                    "rank_color": rank_color,
+                    "score": score_val,
+                })
+                cell_idx += 1
+        return summaries
 
     def read_batch_screen_cards(self, expected_count: int) -> list[dict[str, Any]]:
-        """进入批量强化 4x4 预览页后，复用 batch_enhancer 槽位几何与图标模板读取前 N 张卡片元数据。"""
+        """进入批量强化 4x4 预览页后，复用 batch_enhancer 彩色 ocr_full(scale=2/3) 徽章与图标模板读取前 N 张卡。"""
         if not self._frame_path or self._gray_cache is None or self._rgb_cache is None:
             self.refresh_frame()
         enh_drv = be.AdbBatchEnhanceDriver(
@@ -997,14 +1324,24 @@ class AdbBatchSelectorDriver:
             raw = enh_drv.read_card(slot)
             enh_raw = str(raw.get("enhance_text") or "").strip()
             enh_val: int | None = None
-            if not enh_raw:
-                enh_val = 0
-            else:
-                try:
-                    enh_val = be.parse_enhance_level(enh_raw)
-                except be.BatchEnhanceSafetyError:
-                    retry = enh_drv.rescan_enhance_badge_2x(slot)
-                    enh_val = be.parse_enhance_level(retry) if retry.strip() else 0
+            try:
+                if not enh_raw:
+                    raise be.BatchEnhanceSafetyError("PARSE_ERROR", "empty")
+                enh_val = be.parse_enhance_level(enh_raw)
+            except be.BatchEnhanceSafetyError:
+                # 复用 batch_enhancer 彩色 ocr_full(scale=3) 重扫兜底，避免把橙色 +4/+6 误当 +0
+                retry = str(enh_drv.rescan_enhance_badge_2x(slot) or "").strip()
+                if not retry:
+                    enh_val = 0
+                else:
+                    try:
+                        enh_val = be.parse_enhance_level(retry)
+                    except be.BatchEnhanceSafetyError as exc:
+                        raise BatchSelectorSafetyError(
+                            "SLOT_ALIGN_CONFLICT",
+                            f"4x4 槽位 {slot} 强化徽章 3x 重扫仍无法解析: '{retry}'",
+                            {"slot": slot, "raw": enh_raw, "retry": retry},
+                        ) from exc
             score_val: float | None = None
             score_raw = str(raw.get("score_text") or "").strip()
             if score_raw:
@@ -1060,7 +1397,7 @@ def _default_detail_grid_cells() -> list[tuple[int, int]]:
 
 
 class BatchSelectorStateMachine:
-    """实机五元组核验选装状态机（支持跨筛选直达、单调计数防误反选与 16 槽自动对齐）。"""
+    """实机五元组核验选装状态机（支持跨筛选分组直达、单帧预筛、单调计数防误反选与 16 槽自动对齐）。"""
 
     def __init__(
         self,
@@ -1072,6 +1409,10 @@ class BatchSelectorStateMachine:
         use_filter: bool = False,
         sort_by: str = "obtained",
         max_grid_pages: int = 2,
+        panel_wait_s: float = DEFAULT_PANEL_WAIT_S,
+        probe_wait_s: float = DEFAULT_PROBE_WAIT_S,
+        enable_grid_prescan: bool = True,
+        prescan_es_tolerance: float = DEFAULT_PRESCAN_ES_TOLERANCE,
         inventory_items: Iterable[dict[str, Any]] | None = None,
         out_registry: str = "",
         wave_label: str = "",
@@ -1091,6 +1432,10 @@ class BatchSelectorStateMachine:
         self.use_filter = bool(use_filter)
         self.sort_by = str(sort_by)
         self.max_grid_pages = max(1, int(max_grid_pages))
+        self.panel_wait_s = max(0.0, float(panel_wait_s))
+        self.probe_wait_s = max(0.0, float(probe_wait_s))
+        self.enable_grid_prescan = bool(enable_grid_prescan)
+        self.prescan_es_tolerance = max(0.0, float(prescan_es_tolerance))
         self.inventory_items = list(inventory_items) if inventory_items is not None else None
         self.out_registry = str(out_registry or "").strip()
         self.wave_label = str(wave_label or "").strip()
@@ -1100,10 +1445,15 @@ class BatchSelectorStateMachine:
         self.selected_cards: list[dict[str, Any]] = []
         self.rejected_cells: list[dict[str, Any]] = []
         self.slot_aligned: bool = False
+        self.prescan_skipped_cells: int = 0
         self.last_audit_files: tuple[str, str] | None = None
         self._started_mono: float | None = None
+        self._es_by_id: dict[str, float] = {}
+        for row in self.plan.get("plan_rows") or ():
+            if isinstance(row, dict) and row.get("id") is not None and row.get("es") is not None:
+                self._es_by_id[str(row["id"])] = float(row["es"])
 
-    def _safe_tap(self, xy: tuple[int, int], *, wait_s: float = 0.4, label: str = "") -> None:
+    def _safe_tap(self, xy: tuple[int, int], *, wait_s: float = DEFAULT_PANEL_WAIT_S, label: str = "") -> None:
         if self.dry_run:
             raise BatchSelectorSafetyError(
                 "DRY_RUN_VIOLATION",
@@ -1130,7 +1480,7 @@ class BatchSelectorStateMachine:
         for step in steps:
             action = str(step.get("action", "tap"))
             xy = tuple(step["xy"])
-            wait_s = float(step.get("wait_s", 0.35))
+            wait_s = float(step.get("wait_s", self.panel_wait_s))
             label = str(step.get("label", ""))
             if action == "ensure_filter_open":
                 self._ensure_filter_popup(True, xy=xy, wait_s=wait_s, label=label)
@@ -1146,6 +1496,47 @@ class BatchSelectorStateMachine:
             return None
         return parse_batch_selected_count(str(read_btn() or ""))
 
+    def _read_selected_count_strict(self, *, stage: str) -> int:
+        """读取已选计数；遇 None 时重刷重读 1 次，仍失败则 Fail-Closed 抛异常绝不盲点。"""
+        assert self.driver is not None
+        val = self._read_selected_count()
+        if val is None:
+            self.driver.refresh_frame()
+            val = self._read_selected_count()
+        if val is None:
+            raise BatchSelectorSafetyError(
+                "SELECTION_COUNT_UNREADABLE",
+                f"{stage} 无法解析右下角「批量强化 (N)」已选计数（重刷重读 1 次仍失败），已安全熔断",
+                {"stage": stage},
+            )
+        return val
+
+    def _resolve_page_cell_order(self, target: dict[str, Any] | None) -> tuple[list[int], list[int]]:
+        """若驱动支持单帧 4x4 预筛且已开启，优先返回高优候选格与回退非空格；否则返回全格顺序。"""
+        all_indices = list(range(len(self.grid_cells)))
+        if not self.enable_grid_prescan or target is None:
+            return all_indices, []
+        assert self.driver is not None
+        prescan_fn = getattr(self.driver, "prescan_detail_grid_cells", None)
+        if not callable(prescan_fn):
+            return all_indices, []
+        self.driver.refresh_frame()
+        summaries = [
+            s for s in prescan_fn()
+            if isinstance(s, dict) and 0 <= int(s.get("cell_index", -1)) < len(self.grid_cells)
+        ]
+        if not summaries:
+            return all_indices, []
+        tid = str(target.get("id") or "")
+        target_es = self._es_by_id.get(tid)
+        priority, fallback = prefilter_detail_grid_candidates(
+            target,
+            summaries,
+            target_es=target_es,
+            es_tolerance=self.prescan_es_tolerance,
+        )
+        return priority, fallback
+
     def _probe_cell(
         self,
         cell_idx: int,
@@ -1157,25 +1548,35 @@ class BatchSelectorStateMachine:
         has_count_guard = callable(getattr(self.driver, "read_enter_batch_btn_text", None))
         count_before: int | None = None
         if has_count_guard:
-            count_before = self._read_selected_count()
-            if count_before is None:
-                self.driver.refresh_frame()
-                count_before = self._read_selected_count()
+            count_before = self._read_selected_count_strict(stage=f"probe_before:{cell_idx}")
 
-        self._safe_tap(xy, wait_s=0.35, label=f"probe_cell:{cell_idx}")
+        self._safe_tap(xy, wait_s=self.probe_wait_s, label=f"probe_cell:{cell_idx}")
         self.driver.refresh_frame()
-        count_after = self._read_selected_count() if has_count_guard else None
-
-        if count_before is not None and count_after is not None:
-            if count_after < count_before:
-                # 点中了此前已勾选的装备导致反选：立即补点恢复并校验单调不减
-                self._safe_tap(xy, wait_s=0.35, label=f"reselect_already_picked:{cell_idx}")
+        count_after: int | None = None
+        if has_count_guard:
+            assert count_before is not None
+            count_after = self._read_selected_count_strict(stage=f"probe_after:{cell_idx}")
+            delta = count_after - count_before
+            if abs(delta) > 1:
+                # 物理不可能跳变（单点仅可能 -1 / 0 / +1）：重刷重读 1 次，仍异常 Fail-Closed 熔断
                 self.driver.refresh_frame()
-                count_restored = self._read_selected_count()
-                if count_restored is not None and count_restored < count_before:
+                count_after = self._read_selected_count_strict(stage=f"probe_after_retry:{cell_idx}")
+                delta = count_after - count_before
+                if abs(delta) > 1:
+                    raise BatchSelectorSafetyError(
+                        "SELECTION_COUNT_ANOMALY",
+                        f"单格探测计数发生物理不可能跳变：{count_before} -> {count_after} (delta={delta})",
+                        {"cell_index": cell_idx, "before": count_before, "after": count_after},
+                    )
+            if delta == -1:
+                # 精确单格误反选：立刻补点恢复并严格校验恢复回 count_before
+                self._safe_tap(xy, wait_s=self.probe_wait_s, label=f"reselect_already_picked:{cell_idx}")
+                self.driver.refresh_frame()
+                count_restored = self._read_selected_count_strict(stage=f"restore:{cell_idx}")
+                if count_restored != count_before:
                     raise BatchSelectorSafetyError(
                         "SELECTION_COUNT_REGRESSION",
-                        f"已选数量从 {count_before} 跌落至 {count_after} 且补点后仍为 {count_restored}",
+                        f"已选数量从 {count_before} 跌落至 {count_after} 且补点后实读 {count_restored}",
                         {"before": count_before, "after": count_after, "restored": count_restored},
                     )
                 self.rejected_cells.append({
@@ -1184,7 +1585,7 @@ class BatchSelectorStateMachine:
                     "reasons": ["已勾选装备防误反选自动恢复"],
                 })
                 return None, prev_detail_compact
-            if count_after == count_before:
+            if delta == 0:
                 self.rejected_cells.append({
                     "cell_index": cell_idx,
                     "xy": list(xy),
@@ -1194,10 +1595,10 @@ class BatchSelectorStateMachine:
 
         detail_text = self.driver.read_detail_card_text()
         cur_compact = _compact(detail_text)
-        count_increased = count_before is not None and count_after is not None and count_after > count_before
+        count_increased = count_before is not None and count_after is not None and (count_after - count_before) == 1
         if not cur_compact or (not count_increased and prev_detail_compact is not None and cur_compact == prev_detail_compact):
             if count_increased:
-                self._safe_tap(xy, wait_s=0.35, label=f"deselect_empty_detail:{cell_idx}")
+                self._safe_tap(xy, wait_s=self.probe_wait_s, label=f"deselect_empty_detail:{cell_idx}")
                 self.driver.refresh_frame()
             self.rejected_cells.append({
                 "cell_index": cell_idx,
@@ -1218,11 +1619,12 @@ class BatchSelectorStateMachine:
             return matched_idx, cur_compact
 
         # 严格五元组不匹配：立刻再点一次取消勾选，绝不把错装带入批量强化池
-        self._safe_tap(xy, wait_s=0.35, label=f"deselect_mismatch:{cell_idx}")
+        self._safe_tap(xy, wait_s=self.probe_wait_s, label=f"deselect_mismatch:{cell_idx}")
         if count_increased:
+            assert count_before is not None
             self.driver.refresh_frame()
-            count_after_deselect = self._read_selected_count()
-            if count_after_deselect is not None and count_before is not None and count_after_deselect > count_before:
+            count_after_deselect = self._read_selected_count_strict(stage=f"deselect:{cell_idx}")
+            if count_after_deselect != count_before:
                 raise BatchSelectorSafetyError(
                     "DESELECT_VERIFY_FAILED",
                     f"错装反选后计数未回落：预期 {count_before}，实读 {count_after_deselect}",
@@ -1272,6 +1674,7 @@ class BatchSelectorStateMachine:
             "use_filter": self.use_filter,
             "sort_by": self.sort_by,
             "slot_aligned": self.slot_aligned,
+            "prescan_skipped_cells": self.prescan_skipped_cells,
             "pool_scanned": self.plan.get("pool_scanned", 0),
             "eligible_total": self.plan.get("eligible_total", 0),
             "selected_count": len(final_cards),
@@ -1322,20 +1725,42 @@ class BatchSelectorStateMachine:
         if self.use_filter:
             swipe_fn = getattr(self.driver, "swipe", None)
             sx1, sy1, sx2, sy2, sdur = BATCH_SELECT_COORDS["grid_swipe_down"]
-            try:
-                for target in planned_cards:
-                    if len(self.selected_cards) >= MAX_BATCH_SLOTS:
-                        break
-                    steps = build_select_filter_plan(
-                        target,
-                        sort_by=self.sort_by,
-                        inventory_items=self.inventory_items,
-                    )
+            ordered_targets = group_targets_by_gear_set(planned_cards)
+            # 整批开始前仅执行一次排序初始化（先切另一项再切目标项，确保严格降序且不重复翻转）
+            if ordered_targets:
+                self._execute_filter_steps(
+                    build_batch_sort_init_plan(self.sort_by, panel_wait_s=self.panel_wait_s)
+                )
+            prev_gear: str | None = None
+            prev_set: str | None = None
+            prev_sub: str | None = None
+            for target in ordered_targets:
+                if len(self.selected_cards) >= MAX_BATCH_SLOTS:
+                    break
+                cur_gear = str(target.get("gear") or "").strip()
+                cur_set = str(target.get("set") or "").strip()
+                cur_sub = select_substat_for_filter(target, inventory_items=self.inventory_items)
+                steps = build_select_filter_plan(
+                    target,
+                    sort_by=self.sort_by,
+                    inventory_items=self.inventory_items,
+                    prev_gear=prev_gear,
+                    prev_set=prev_set,
+                    prev_sub=prev_sub,
+                    include_view_detail=False,
+                    panel_wait_s=self.panel_wait_s,
+                )
+                if steps:
                     self._execute_filter_steps(steps)
-                    found = False
-                    prev_detail_compact: str | None = None
-                    for page in range(self.max_grid_pages):
-                        for cell_idx, xy in enumerate(self.grid_cells):
+                prev_gear, prev_set, prev_sub = cur_gear, cur_set, cur_sub
+
+                found = False
+                prev_detail_compact: str | None = None
+                for page in range(self.max_grid_pages):
+                    priority_idx, fallback_idx = self._resolve_page_cell_order(target)
+                    for scan_group in (priority_idx, fallback_idx):
+                        for cell_idx in scan_group:
+                            xy = self.grid_cells[cell_idx]
                             matched_idx, prev_detail_compact = self._probe_cell(
                                 cell_idx,
                                 xy,
@@ -1347,13 +1772,18 @@ class BatchSelectorStateMachine:
                                 picked["slot"] = len(self.selected_cards)
                                 self.selected_cards.append(be.normalize_registry_entry(picked))
                                 found = True
+                                if scan_group is priority_idx and fallback_idx:
+                                    self.prescan_skipped_cells += len(fallback_idx)
                                 break
                         if found:
                             break
-                        if page + 1 < self.max_grid_pages and callable(swipe_fn):
-                            swipe_fn(sx1, sy1, sx2, sy2, duration_ms=sdur, wait_s=0.6, label=f"grid_page:{page + 1}")
-            finally:
-                self._execute_filter_steps(build_select_filter_reset_plan())
+                    if found:
+                        break
+                    if page + 1 < self.max_grid_pages and callable(swipe_fn):
+                        swipe_fn(sx1, sy1, sx2, sy2, duration_ms=sdur, wait_s=0.45, label=f"grid_page:{page + 1}")
+            # 仅在循环正常结束时复位筛选器与 All 页签（安全熔断时不向未知界面盲点）
+            if ordered_targets:
+                self._execute_filter_steps(build_select_filter_reset_plan(panel_wait_s=self.panel_wait_s))
         else:
             remaining = list(planned_cards)
             prev_detail_compact = None
