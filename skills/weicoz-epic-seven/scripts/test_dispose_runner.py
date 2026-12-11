@@ -1000,7 +1000,7 @@ class TestDisposeRunner(unittest.TestCase):
     def test_10_hot_loop_zero_dbnet_coords_and_enh_patch(self) -> None:
         # 1) 实机校准新坐标校验
         self.assertEqual(dr.DISPOSE_COORDS["reset_selection_btn"], (808, 108))
-        self.assertEqual(dr.DISPOSE_COORDS["selected_count_roi"], (740, 92, 788, 120))
+        self.assertEqual(dr.DISPOSE_COORDS["selected_count_roi"], (734, 90, 794, 122))
         self.assertEqual(dr.DISPOSE_COORDS["empty_selection_roi"], (970, 425, 1135, 465))
         self.assertEqual(dr.DISPOSE_COORDS["empty_card_std_roi"], (840, 140, 1265, 360))
 
@@ -1093,6 +1093,16 @@ class TestDisposeRunner(unittest.TestCase):
         drv_c3 = _make_drv(ocr_c3, py_frame)
         self.assertEqual(drv_c3.read_selected_count_text(), "[4]")
         self.assertEqual(ocr_c3.ocr_full.call_count, 1)
+
+        # 两位数 [10] 被 1x/2x CRNN 误读为无括号 '101' 时，绝不短路采信 '101'，必须升级回退 ocr_full(scale=2) -> '[10]'
+        for mis_10 in ("101", "10]", "10"):
+            ocr_10 = _mock.MagicMock()
+            ocr_10.ocr_line.side_effect = [mis_10, mis_10]
+            ocr_10.ocr_full.return_value = "[10]"
+            drv_10 = _make_drv(ocr_10, py_frame)
+            self.assertEqual(drv_10.read_selected_count_text(), "[10]", mis_10)
+            self.assertEqual(ocr_10.ocr_line.call_count, 2, mis_10)
+            self.assertEqual(ocr_10.ocr_full.call_count, 1, mis_10)
 
         # 4) read_card_text 全卡回退缺 +N/MAX/最大强化 时由 3x CRNN enh 安全补齐；+0 背景噪点绝不误补；忽略 +20 噪点
         ocr_f1 = _mock.MagicMock()
