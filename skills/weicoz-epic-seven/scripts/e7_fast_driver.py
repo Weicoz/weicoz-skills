@@ -1791,20 +1791,22 @@ class FastOcrEngine:
         header_roi: tuple[int, int, int, int] = RIGHT_CARD_HEADER_ROI,
         score_roi: tuple[int, int, int, int] = RIGHT_CARD_SCORE_ROI,
     ) -> dict[str, str]:
-        """纯 CRNN 极速快检右侧装备卡头栏与官分（默认 2x enh+rank + score 单次批读 ~35ms；自定义 header_roi 保留两框契约）。"""
+        """纯 CRNN 极速快检右侧装备卡头栏与官分（默认 4 框 2x enh/lv/rank + score 单次批读；自定义 header_roi 保留两框契约）。"""
         if header_roi == RIGHT_CARD_HEADER_ROI:
             enh_crop = _upscale_crop_2x(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["enh"]))
+            lv_crop = _upscale_crop_2x(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["lv"]))
             rank_crop = _upscale_crop_2x(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["rank"]))
             score_crop = crop_roi(img, score_roi)
-            texts = self.ocr_lines([enh_crop, rank_crop, score_crop])
+            texts = self.ocr_lines([enh_crop, lv_crop, rank_crop, score_crop]) or []
             enh_tok = extract_valid_enh_token(texts[0] if len(texts) > 0 else "")
-            rank_txt = normalize_ocr_nfkc(texts[1] if len(texts) > 1 else "")
-            sc = normalize_ocr_nfkc(texts[2] if len(texts) > 2 else "")
-            hdr = f"{enh_tok} {rank_txt}".strip()
+            lv_txt = normalize_ocr_nfkc(texts[1] if len(texts) > 1 else "")
+            rank_txt = normalize_ocr_nfkc(texts[2] if len(texts) > 2 else "")
+            sc = normalize_ocr_nfkc(texts[3] if len(texts) > 3 else "")
+            hdr = " ".join(p for p in (enh_tok, lv_txt, rank_txt) if p)
             return {"header": hdr, "score": sc}
         hdr_crop = crop_roi(img, header_roi)
         score_crop = crop_roi(img, score_roi)
-        texts = self.ocr_lines([hdr_crop, score_crop])
+        texts = self.ocr_lines([hdr_crop, score_crop]) or []
         hdr = normalize_ocr_nfkc(texts[0] if len(texts) > 0 else "")
         sc = normalize_ocr_nfkc(texts[1] if len(texts) > 1 else "")
         return {"header": hdr, "score": sc}
@@ -1846,7 +1848,7 @@ class FastOcrEngine:
                 else crop_roi(img, boxes[k])
                 for k in active_keys
             ]
-            raw_lines = self.ocr_lines(line_crops)
+            raw_lines = self.ocr_lines(line_crops) or []
         except Exception:
             return ""
         fields: dict[str, str] = {}
@@ -1881,30 +1883,32 @@ class FastOcrEngine:
         return " | ".join(p for p in parts if p)
 
 
-_VALID_ENH_BADGE_RE = re.compile(r"(?<!\d)\+\s*([1-9]\d?)(?!\d)(?!\s*[%％])")
+_VALID_ENH_BADGE_RE = re.compile(r"(?<!\d)\+\s*([1-9]\d?)(?!\d)(?!\.\d)(?!\s*[%％])")
 
 
 def _upscale_crop_2x(crop: Any) -> Any:
-    """对有效 NumPy 2D/3D 裁剪图执行 2x INTER_CUBIC 放大（提升小字 CRNN 精度）；无 cv2 或纯 list/mock 帧原样透传。"""
-    if cv2 is None or np is None or not isinstance(crop, np.ndarray) or crop.size == 0 or crop.ndim < 2:
+    """对有效 NumPy 2D/3D 裁剪图执行 2x INTER_CUBIC 放大（提升小字 CRNN 精度）；无 cv2、非法维度或异常原样透传。"""
+    if cv2 is None or np is None or not isinstance(crop, np.ndarray) or crop.size == 0 or crop.ndim not in (2, 3):
         return crop
     h, w = crop.shape[:2]
     if h <= 0 or w <= 0:
         return crop
-    return cv2.resize(crop, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
+    try:
+        return cv2.resize(crop, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
+    except Exception:
+        return crop
 
 
 def extract_valid_enh_token(raw_text: str) -> str:
-    """从强化徽章微裁 OCR 中仅提取合法 +1..+15 或 MAX/最大强化 令牌，过滤 +0 无徽章区背景噪点。"""
+    """从强化徽章微裁 OCR 中仅提取合法 +1..+15 或 MAX/最大强化 令牌，过滤 +0 无徽章区背景噪点与小数百分比。"""
     norm = normalize_ocr_nfkc(raw_text)
     if not norm:
         return ""
     if "最大强化" in norm:
         return "最大强化"
-    if re.search(r"\bMAX\b", norm, re.IGNORECASE):
+    if re.search(r"(?<![A-Za-z])MAX(?![A-Za-z])", norm, re.IGNORECASE):
         return "MAX"
-    m = _VALID_ENH_BADGE_RE.search(norm)
-    if m:
+    for m in _VALID_ENH_BADGE_RE.finditer(norm):
         lv = int(m.group(1))
         if 1 <= lv <= 15:
             return f"+{lv}"

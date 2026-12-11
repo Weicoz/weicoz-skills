@@ -1079,6 +1079,72 @@ class TestDisposeRunner(unittest.TestCase):
             self.assertEqual(drv_f_has.read_card_text(), "+9 | 85 | 传说头盔 | 生命值 | 1600")
             ocr_f_has.ocr_line.assert_not_called()
 
+            # P1-2: 1x CRNN 残读（"未选择道" / "。"）在低 std 空页升级 2x CRNN 自愈；非 ndarray 与小帧优雅返回不崩
+            for partial in ("未选择道", "。"):
+                ocr_part = _mock.MagicMock()
+                ocr_part.ocr_line.side_effect = [partial, "未选择道具。"]
+                drv_part = _make_drv(ocr_part, flat_empty)
+                self.assertEqual(drv_part.read_empty_selection_text(), "未选择道具。")
+                self.assertEqual(ocr_part.ocr_line.call_count, 2)
+                ocr_part.ocr_full.assert_not_called()
+
+            ocr_list = _mock.MagicMock()
+            ocr_list.ocr_line.return_value = "。"
+            drv_list = _make_drv(ocr_list, [[(20, 20, 20)] * 8 for _ in range(8)])
+            self.assertEqual(drv_list.read_empty_selection_text(), "。")
+            ocr_list.ocr_full.assert_not_called()
+
+            ocr_small = _mock.MagicMock()
+            ocr_small.ocr_line.return_value = "。"
+            drv_small = _make_drv(ocr_small, dr.fd.np.zeros((16, 16, 3), dtype=dr.fd.np.uint8))
+            self.assertEqual(drv_small.read_empty_selection_text(), "。")
+            ocr_small.ocr_full.assert_not_called()
+
+            # P1-3: 1x CRNN 无完整成对方括号（"10"/"10]"/"11]"）必升级 2x CRNN 复核且 0 DBNet
+            for bad_1x in ("10", "10]", "11]"):
+                ocr_u = _mock.MagicMock()
+                ocr_u.ocr_line.side_effect = [bad_1x, "[1]"]
+                drv_u = _make_drv(ocr_u, busy_card)
+                self.assertEqual(drv_u.read_selected_count_text(), "[1]", bad_1x)
+                self.assertEqual(ocr_u.ocr_line.call_count, 2, bad_1x)
+                ocr_u.ocr_full.assert_not_called()
+
+            # P1-4: read_card_text 补齐 MAX / 最大强化，且忽略 +20 越界噪点继续补齐
+            for enh_val in ("装MAX", "最大强化"):
+                ocr_mx = _mock.MagicMock()
+                ocr_mx.ocr_full.return_value = "+20 85 | 传说头盔 | 生命值 | 2700"
+                ocr_mx.ocr_line.return_value = enh_val
+                drv_mx = _make_drv(ocr_mx, busy_card)
+                exp_tok = "MAX" if "MAX" in enh_val else "最大强化"
+                self.assertTrue(drv_mx.read_card_text().startswith(f"{exp_tok} | "))
+
+            # P1-1: pre_clear_reset_btn 与 _deselect_cell_verified 的等待 ROI 为 card_roi（非缩窄 empty_selection_roi）
+            waited_rois: list[Any] = []
+            t1 = _make_item("roi_chk_1", gear="Weapon", set_name="SpeedSet", enhance=0, level=85)
+            norm_r = dr.validate_dispose_targets([t1], action="sell")
+
+            class _WaitRoiDriver(FakeDisposeDriver):
+                def __init__(self) -> None:
+                    super().__init__(
+                        cell_cards={0: ({"header": "85 传说武器", "score": "99"}, "85 | 传说武器 | 攻击力 | 100")},
+                        modal_text="",
+                        initial_residual_count=1,
+                        in_arrange=True,
+                    )
+                    self.last_frame = flat_empty
+
+                def wait_for_ui_change(self, roi: Any, _base: Any, *, timeout_s: float = 1.2) -> bool:
+                    waited_rois.append(roi)
+                    return True
+
+            drv_roi = _WaitRoiDriver()
+            with self.assertRaises(dr.DisposeSafetyError):
+                dr.DisposeStateMachine(
+                    norm_r, action="sell", driver=drv_roi, dry_run=False, already_in_arrange=True, max_grid_pages=1
+                ).run()
+            self.assertIn(dr.DISPOSE_COORDS["card_roi"], waited_rois)
+            self.assertNotIn(dr.DISPOSE_COORDS["empty_selection_roi"], waited_rois)
+
 
 if __name__ == "__main__":
     unittest.main()
