@@ -111,7 +111,7 @@ DISPOSE_MODAL_FORBIDDEN_WORDS: tuple[str, ...] = (
 
 # 剥离 | 后仅匹配整理模式计数区或带显式标签的选中计数，严禁匹配 N/M（防背包容量 1017/1200 或套装 0/4 误判）
 _SLASH_RATIO_RE = re.compile(r"\d+\s*/\s*\d+")
-_BRACKET_COUNT_RE = re.compile(r"(?:^|[\s:：])\[\s*(\d{1,3})\s*\](?:$|[\s])")
+_BRACKET_COUNT_RE = re.compile(r"\[\s*(\d{1,3}|[Oo])\s*\]")
 _LABELED_COUNT_RE = re.compile(r"(?:已选|选择|选中|出售|萃取)\s*[（(\[]?\s*(\d{1,3})\s*[）)\]]?(?:\s*(?:个|件))?")
 _PURE_INT_COUNT_RE = re.compile(r"^\s*[\[\(（]?\s*(\d{1,3})\s*[\]\)）]?\s*$")
 
@@ -164,7 +164,8 @@ def is_arrange_mode_top_bar(top_bar_text: str) -> bool:
 def parse_dispose_selected_count(bar_text: str) -> int | None:
     """解析整理模式选中计数区 (710,82,815,130) OCR 文本。
 
-    剥离 | / ｜ 分隔符并屏蔽 N/M 容量/套装比值（如 1017/1200、0/4），仅返回明确可信的 0..199 整数。
+    剥离 | / ｜ 分隔符并屏蔽 N/M 容量/套装比值（如 1017/1200、0/4）；
+    优先匹配方括号形式 [N]（兼容实屏 [0] 误读为 [O]/[o] 归 0），再回退纯数字/带标签安全正则。
     """
     raw = str(bar_text or "").replace("|", " ").replace("｜", " ").strip()
     if not raw:
@@ -173,13 +174,14 @@ def parse_dispose_selected_count(bar_text: str) -> int | None:
     cleaned = _SLASH_RATIO_RE.sub(" ", raw).strip()
     if not cleaned:
         return None
+    m_brk = _BRACKET_COUNT_RE.search(cleaned)
+    if m_brk:
+        tok = m_brk.group(1)
+        val = 0 if tok in ("O", "o") else int(tok)
+        return val if 0 <= val <= 199 else None
     m_pure = _PURE_INT_COUNT_RE.fullmatch(cleaned)
     if m_pure:
         val = int(m_pure.group(1))
-        return val if 0 <= val <= 199 else None
-    m_brk = _BRACKET_COUNT_RE.search(cleaned)
-    if m_brk:
-        val = int(m_brk.group(1))
         return val if 0 <= val <= 199 else None
     m_lbl = _LABELED_COUNT_RE.search(cleaned)
     if m_lbl:
@@ -866,15 +868,12 @@ class DisposeStateMachine:
 
     def _read_selected_count(self) -> int | None:
         assert self.driver is not None
+        # 优先检查右侧 empty_selection_roi：命中「未选择道具」直接判 0，彻底免疫 [0] 误读为 [O] 或 10
+        right_txt = str(self.driver.read_empty_selection_text() or "").strip()
+        if bs.is_empty_selection_hint(right_txt):
+            return 0
         raw_cnt = str(self.driver.read_selected_count_text() or "").strip()
-        parsed = parse_dispose_selected_count(raw_cnt)
-        if parsed is not None:
-            return parsed
-        if not raw_cnt:
-            right_txt = str(self.driver.read_empty_selection_text() or "").strip()
-            if bs.is_empty_selection_hint(right_txt):
-                return 0
-        return None
+        return parse_dispose_selected_count(raw_cnt)
 
     def _read_selected_count_strict(self, *, stage: str) -> int:
         assert self.driver is not None

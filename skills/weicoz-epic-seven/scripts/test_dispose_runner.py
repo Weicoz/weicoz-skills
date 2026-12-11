@@ -673,6 +673,64 @@ class TestDisposeRunner(unittest.TestCase):
         self.assertIn("gear_zh", sm_raw.targets[0])
         self.assertIn("es", sm_raw.targets[0])
 
+    def test_07_real_device_zero_count_ocr_calibration(self) -> None:
+        # 1) parse_dispose_selected_count 优先匹配方括号 [N] 并兼容 [O]/[o] 归 0
+        self.assertEqual(dr.parse_dispose_selected_count("[O]"), 0)
+        self.assertEqual(dr.parse_dispose_selected_count("[o]"), 0)
+        self.assertEqual(dr.parse_dispose_selected_count("| [O] |"), 0)
+        self.assertEqual(dr.parse_dispose_selected_count("噪点 [2]"), 2)
+        self.assertIsNone(dr.parse_dispose_selected_count("[0/4]"))
+        self.assertIsNone(dr.parse_dispose_selected_count("O"))
+
+        # 2) 实机反例：[0] 误读为 "[O]" 或 "10" 且右侧为「未选择道具。」-> 直接判 0，绝不误触发清空/熔断
+        t1 = _make_item("ocr_zero_1", gear="Weapon", set_name="SpeedSet", enhance=0, level=85)
+        norm = dr.validate_dispose_targets([t1], action="sell")
+        es1 = int(round(norm[0]["es"]))
+        cards = {0: ({"header": "85 传说武器", "score": str(es1)}, _card_text_for(t1))}
+
+        class _ZeroMisreadDriver(FakeDisposeDriver):
+            def __init__(self, zero_bar_text: str) -> None:
+                super().__init__(
+                    cell_cards=cards,
+                    modal_text="出售 确定要出售选中的1件道具？",
+                    in_arrange=True,
+                )
+                self._zero_bar_text = zero_bar_text
+
+            def read_selected_count_text(self) -> str:
+                cnt = self.residual_count + len(self.selected_cells)
+                return self._zero_bar_text if cnt == 0 else f"[{cnt}]"
+
+        for misread_txt in ("[O]", "10"):
+            drv_m = _ZeroMisreadDriver(misread_txt)
+            rep = dr.DisposeStateMachine(
+                norm,
+                action="sell",
+                driver=drv_m,
+                dry_run=False,
+                stop_at_confirm=True,
+                already_in_arrange=True,
+                max_grid_pages=1,
+            ).run()
+            self.assertEqual(rep["status"], "stopped_at_confirm", misread_txt)
+            self.assertEqual(rep["pre_cleared_count"], 0, misread_txt)
+            labels = [lbl for _, lbl in drv_m.taps]
+            self.assertNotIn("pre_clear_reset_btn", labels, misread_txt)
+            self.assertNotIn("pre_clear_cancel_arrange", labels, misread_txt)
+
+        # 3) 双空真异常（右侧非「未选择道具。」且计数区为空）仍必须 Fail-Closed 熔断
+        class _BothEmptyDriver(FakeDisposeDriver):
+            def read_empty_selection_text(self) -> str:
+                return ""
+
+            def read_selected_count_text(self) -> str:
+                return ""
+
+        drv_err = _BothEmptyDriver(cell_cards=cards, modal_text="", in_arrange=True)
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_err:
+            dr.DisposeStateMachine(norm, action="sell", driver=drv_err, dry_run=False, already_in_arrange=True).run()
+        self.assertEqual(ctx_err.exception.code, "SELECTION_COUNT_UNREADABLE")
+
 
 if __name__ == "__main__":
     unittest.main()
