@@ -1508,6 +1508,91 @@ class TestEngineeringRefinements(unittest.TestCase):
         parsed4 = sm4._wait_for_stage_settle([0], target_stage=3)
         self.assertEqual(parsed4[0]["enhance"], 4)
 
+    def test_adb_driver_badge_uses_colored_ocr_full_scale2_and_scale3_fallback(self) -> None:
+        # 1) 存在 fast_ocr + bgr 帧时，read_card_enhance_text / read_card 走 ocr_full(scale=2)，
+        #    rescan_enhance_badge_2x 升级 ocr_full(scale=3)，绝不把徽章退回易误识的 ocr_line
+        fake_ocr = mock.MagicMock()
+        fake_ocr.ocr_full.side_effect = ["+6", "+7", "+6", ""]
+        fake_ocr.ocr_line.return_value = "8%"
+
+        with tempfile.TemporaryDirectory() as td:
+            shot_path = os.path.join(td, "frame.png")
+            be.write_gray_png(shot_path, [[12] * 1280 for _ in range(720)])
+            dummy_bgr = object()
+            with mock.patch("adb_cleaner.capture_screen", return_value=(shot_path, "nemu_ipc")):
+                with mock.patch.object(be.fd, "load_bgr_from_file", return_value=dummy_bgr) as m_load:
+                    drv = be.AdbBatchEnhanceDriver(
+                        adb="adb", serial="127.0.0.1:16384", out_dir=td,
+                    )
+                    drv._fast_ocr = fake_ocr
+                    drv.refresh_frame()
+                    m_load.assert_called_once_with(shot_path)
+                    self.assertIs(drv._bgr_cache, dummy_bgr)
+
+                    badge_roi_0 = be.get_slot_geometry(0)["enhance_badge_roi"]
+                    badge_roi_13 = be.get_slot_geometry(13)["enhance_badge_roi"]
+                    # a) read_card_enhance_text -> ocr_full(..., scale=2)
+                    self.assertEqual(drv.read_card_enhance_text(0), "+6")
+                    # b) read_card -> enhance_badge_roi 走 ocr_full(..., scale=2)
+                    card13 = drv.read_card(13)
+                    self.assertEqual(card13["enhance_text"], "+7")
+                    # c) rescan_enhance_badge_2x -> ocr_full(..., scale=3)
+                    self.assertEqual(drv.rescan_enhance_badge_2x(0), "+6")
+                    # d) +0 纯空背景：ocr_full 返回 '' 时直接返回 '' 且绝不回退 ocr_line 误报数字
+                    line_calls_before = fake_ocr.ocr_line.call_count
+                    self.assertEqual(drv.read_card_enhance_text(0), "")
+                    self.assertEqual(fake_ocr.ocr_line.call_count, line_calls_before)
+
+                    self.assertEqual(fake_ocr.ocr_full.call_args_list[0].args, (dummy_bgr, badge_roi_0))
+                    self.assertEqual(fake_ocr.ocr_full.call_args_list[0].kwargs, {"scale": 2})
+                    self.assertEqual(fake_ocr.ocr_full.call_args_list[1].args, (dummy_bgr, badge_roi_13))
+                    self.assertEqual(fake_ocr.ocr_full.call_args_list[1].kwargs, {"scale": 2})
+                    self.assertEqual(fake_ocr.ocr_full.call_args_list[2].args, (dummy_bgr, badge_roi_0))
+                    self.assertEqual(fake_ocr.ocr_full.call_args_list[2].kwargs, {"scale": 3})
+                    self.assertEqual(fake_ocr.ocr_full.call_args_list[3].args, (dummy_bgr, badge_roi_0))
+                    self.assertEqual(fake_ocr.ocr_full.call_args_list[3].kwargs, {"scale": 2})
+
+        # 2) 注入自定义 ocr_fn 时仍走原有路径，不调用 fast_ocr.ocr_full
+        custom_calls: list[tuple[str, tuple[int, int, int, int]]] = []
+
+        def _custom_ocr(path: str, roi: tuple[int, int, int, int]) -> str:
+            custom_calls.append((path, roi))
+            return "+6"
+
+        fake_ocr_unused = mock.MagicMock()
+        with tempfile.TemporaryDirectory() as td2:
+            drv_custom = be.AdbBatchEnhanceDriver(
+                adb="adb", serial="127.0.0.1:16384", out_dir=td2, ocr_fn=_custom_ocr,
+            )
+            drv_custom._fast_ocr = fake_ocr_unused
+            drv_custom._bgr_cache = object()
+            drv_custom._frame_path = "mock_frame.png"
+            drv_custom._gray_cache = [[10] * 1280 for _ in range(720)]
+            self.assertEqual(drv_custom.read_card_enhance_text(0), "+6")
+            self.assertEqual(drv_custom.rescan_enhance_badge_2x(0), "+6")
+            self.assertEqual(fake_ocr_unused.ocr_full.call_count, 0)
+            self.assertEqual(len(custom_calls), 2)
+
+        # 3) 对误读 '由'/'田' 与假倒退 '0'（原 +3 -> 实读 +0）保持严格 Fail-Closed
+        for bad_cjk in ("由", "田"):
+            with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_bad:
+                be.parse_enhance_level(bad_cjk)
+            self.assertEqual(ctx_bad.exception.code, "PARSE_ERROR")
+
+        m10, t10 = _make_good_epic_trajectory(10, drop_at=None)
+        m10["enhance"] = 3
+        m10["substats"] = copy.deepcopy(t10[3]["substats"])
+        drv_reg = FakeBatchEnhanceDriver({10: t10}, templates=self.templates, use_real_icon_rois=False)
+        drv_reg.read_card_enhance_text = lambda _slot: "0"  # type: ignore[method-assign]
+        sm_reg = be.BatchEnhanceStateMachine(
+            [m10], drv_reg, max_stage=6, dry_run=False,
+            templates=self.templates, max_settle_polls=2,
+            poll_interval_s=0.0, post_settle_wait_s=0.0,
+        )
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx_reg:
+            sm_reg._wait_for_stage_settle([10], target_stage=6)
+        self.assertEqual(ctx_reg.exception.code, "STAGE_TRANSITION_ERROR")
+
 
 class TestBatchEnhancerProperties(unittest.TestCase):
     """确定性属性测试：250 组随机正常批次 + 120 组随机故障注入。"""

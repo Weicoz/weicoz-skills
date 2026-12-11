@@ -1004,7 +1004,7 @@ class AdbBatchEnhanceDriver:
                 {"width": w, "height": h, "path": shot_path},
             )
         self._frame_path = shot_path
-        self._bgr_cache = None
+        self._bgr_cache = fd.load_bgr_from_file(shot_path)
         self._rgb_cache = rgb
         self._gray_cache = [
             [int(round(0.299 * r + 0.587 * g + 0.114 * b)) for r, g, b in row]
@@ -1014,6 +1014,32 @@ class AdbBatchEnhanceDriver:
 
     def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
         self._get_shell().tap(xy, wait_s=wait_s)
+
+    def _get_bgr_frame(self) -> Any:
+        if self._bgr_cache is not None:
+            return self._bgr_cache
+        if self._frame_path and os.path.isfile(self._frame_path):
+            loaded = fd.load_bgr_from_file(self._frame_path)
+            if loaded is not None:
+                self._bgr_cache = loaded
+                return loaded
+        return None
+
+    def _ocr_badge_full(self, roi: tuple[int, int, int, int], *, scale: int = 2) -> str | None:
+        """优先用带文本检测器的彩色 ocr_full(scale=2/3) 识别徽章剥离圆角外框；自定义 OCR 钩子或无环境时返回 None 回退。"""
+        if self._ocr_fn is not None or self._ocr_roi_fn is not None or self._ocr_factory is not None:
+            return None
+        bgr = self._get_bgr_frame()
+        if bgr is None:
+            return None
+        try:
+            ocr = self._get_fast_ocr()
+        except (ImportError, RuntimeError):
+            return None
+        ocr_full_fn = getattr(ocr, "ocr_full", None)
+        if not callable(ocr_full_fn):
+            return None
+        return str(ocr_full_fn(bgr, roi, scale=scale) or "").strip()
 
     def _ocr_roi(self, roi: tuple[int, int, int, int]) -> str:
         assert self._gray_cache is not None
@@ -1087,11 +1113,15 @@ class AdbBatchEnhanceDriver:
         return get_card_border_state(self._rgb_cache, slot)
 
     def read_card_enhance_text(self, slot: int) -> str:
-        """从当前已缓存单帧仅读取槽位强化等级徽章文本（供动画轮询期轻量校验）。"""
+        """从当前已缓存单帧仅读取槽位强化等级徽章文本（优先彩色 ocr_full scale=2 剥离圆角外框）。"""
         if not self._frame_path or self._gray_cache is None:
             self.refresh_frame()
         geo = get_slot_geometry(slot)
-        return self._ocr_roi(geo["enhance_badge_roi"])
+        roi = geo["enhance_badge_roi"]
+        full_txt = self._ocr_badge_full(roi, scale=2)
+        if full_txt is not None:
+            return full_txt
+        return self._ocr_roi(roi)
 
     def read_card(self, slot: int) -> dict[str, Any]:
         """从当前已缓存单帧读取指定槽位卡片（不重复抓帧），并保留纯数字 ROI 避开 17x17 图标。"""
@@ -1099,7 +1129,9 @@ class AdbBatchEnhanceDriver:
             self.refresh_frame()
         assert self._rgb_cache is not None and self._gray_cache is not None
         geo = get_slot_geometry(slot)
-        enh_text = self._ocr_roi(geo["enhance_badge_roi"])
+        badge_roi = geo["enhance_badge_roi"]
+        full_enh = self._ocr_badge_full(badge_roi, scale=2)
+        enh_text = full_enh if full_enh is not None else self._ocr_roi(badge_roi)
         score_text = self._ocr_roi(geo["score_roi"])
         sub_rows = []
         for idx, (icon_roi, text_roi) in enumerate(zip(geo["sub_icon_rois"], geo["sub_text_rois"])):
@@ -1118,12 +1150,16 @@ class AdbBatchEnhanceDriver:
         }
 
     def rescan_enhance_badge_2x(self, slot: int) -> str:
-        """从当前缓存帧裁剪强化等级徽章 ROI，做 2x 放大 + 灰阶增强 + 四周留白后复用 CPU OCR 重扫 1 次。"""
+        """从当前缓存帧重扫强化等级徽章（优先彩色 ocr_full scale=3 兜底，无环境或自定义 OCR 回退 2x 灰度留白）。"""
         if self._gray_cache is None:
             self.refresh_frame()
         assert self._gray_cache is not None
         geo = get_slot_geometry(slot)
-        raw_roi = _crop_2d(self._gray_cache, geo["enhance_badge_roi"])
+        roi = geo["enhance_badge_roi"]
+        full_txt = self._ocr_badge_full(roi, scale=3)
+        if full_txt is not None:
+            return full_txt
+        raw_roi = _crop_2d(self._gray_cache, roi)
         upscaled = preprocess_numeric_roi_2x(raw_roi, scale=2, pad=12, bg_value=0)
         return self._ocr_gray_2d(upscaled)
 

@@ -944,7 +944,10 @@ class TestRunnersFastDriverIntegration(unittest.TestCase):
             def close(self):
                 return None
 
-        ts_be = _FakeOcrBackend(single_fn=lambda _c: ("+3", 0.99))
+        ts_be = _FakeOcrBackend(
+            single_fn=lambda _c: ("8%", 0.99),
+            detect_fn=lambda _c: [SimpleNamespace(box=[[0, 0]], ocr_text="+3")],
+        )
         drv_be = be.AdbBatchEnhanceDriver(
             serial="127.0.0.1:16384",
             capturer=_StubCap(),
@@ -954,7 +957,8 @@ class TestRunnersFastDriverIntegration(unittest.TestCase):
         frame = drv_be.refresh_frame()
         self.assertTrue(frame.startswith("nemu_ram_"))
         self.assertEqual(drv_be.read_card_enhance_text(0), "+3")
-        self.assertEqual(ts_be.single_calls, 1)
+        self.assertEqual(ts_be.detect_calls, 1)
+        self.assertEqual(ts_be.single_calls, 0)
         drv_be.tap((106, 673), wait_s=0.0)
         self.assertEqual(be_taps, [(106, 673)])
         drv_be.close()
