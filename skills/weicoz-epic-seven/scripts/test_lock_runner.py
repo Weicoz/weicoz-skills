@@ -939,6 +939,265 @@ class TestLockRunner(unittest.TestCase):
         self.assertEqual(len([t for t in drv_mock.taps if t[0] == lr.LOCK_COORDS["hide_equipped_box"]]), 1)
         self.assertEqual(len([t for t in drv_mock.taps if t[0] == lr.LOCK_COORDS["hide_max_box"]]), 1)
 
+    def test_23_p0_multi_target_filter_all_reset_and_batch_cleanup(self) -> None:
+        # 模拟带真实筛选残留/反选语义的驱动：点击同项会反选关闭，仅点击 All 清空当前子面板
+        class StatefulFilterDriver(FakeLockDriver):
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                self.active_panel: str = ""
+                self.filter_open: bool = False
+                self.selected_set: str | None = None
+                self.selected_main: str | None = None
+                self.selected_sub: str | None = None
+                self.snapshots_at_close: list[dict[str, Any]] = []
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                if xy == lr.LOCK_COORDS["filter_btn"]:
+                    if self.filter_open:
+                        self.snapshots_at_close.append({
+                            "label": label,
+                            "set": self.selected_set,
+                            "main": self.selected_main,
+                            "sub": self.selected_sub,
+                        })
+                    self.filter_open = not self.filter_open
+                    self.active_panel = ""
+                elif xy == lr.LOCK_COORDS["set_btn"]:
+                    self.active_panel = "set"
+                elif xy == lr.LOCK_COORDS["main_stat_btn"]:
+                    self.active_panel = "main"
+                elif xy == lr.LOCK_COORDS["substat_btn"]:
+                    self.active_panel = "sub"
+                elif self.active_panel == "set":
+                    if xy == lr.bf.SET_FILTER_COORDS["All"]:
+                        self.selected_set = None
+                    else:
+                        for k, v in lr.bf.SET_FILTER_COORDS.items():
+                            if k != "All" and v == xy:
+                                self.selected_set = None if self.selected_set == k else k
+                                break
+                elif self.active_panel == "main":
+                    if xy == lr.bf.STAT_FILTER_COORDS["All"]:
+                        self.selected_main = None
+                    else:
+                        for k, v in lr.bf.STAT_FILTER_COORDS.items():
+                            if k != "All" and v == xy:
+                                self.selected_main = None if self.selected_main == k else k
+                                break
+                elif self.active_panel == "sub":
+                    if xy == lr.bf.STAT_FILTER_COORDS["All"]:
+                        self.selected_sub = None
+                    else:
+                        for k, v in lr.bf.STAT_FILTER_COORDS.items():
+                            if k != "All" and v == xy:
+                                self.selected_sub = None if self.selected_sub == k else k
+                                break
+
+            def read_card_text(self) -> str:
+                self._tapped_lock = False
+                return self.read_left_card_text()
+
+            def read_lock_icon_crop(self) -> Any:
+                return _make_origin88_lock_crop(locked=self._tapped_lock)
+
+        t_boots = _make_epic_item("p0_1_boots", gear="Boots", set_name="SpeedSet", main_type="Speed", main_val=9)
+        t_imm = _make_epic_item("p0_2_imm", gear="Armor", set_name="ImmunitySet", main_type="Defense", main_val=60)
+        t_hit1 = _make_epic_item("p0_3_hit1", gear="Weapon", set_name="HitSet", main_type="Attack", main_val=100)
+        t_hit2 = _make_epic_item("p0_4_hit2", gear="Weapon", set_name="HitSet", main_type="Attack", main_val=100)
+        t_unk = _make_epic_item("p0_5_unk", gear="Helmet", set_name="FutureUnknownSet", main_type="Health", main_val=540)
+        raw_items = [t_boots, t_imm, t_hit1, t_hit2, t_unk]
+        targets = [lr._normalize_target_item(x, action="lock") for x in raw_items]
+
+        drv = StatefulFilterDriver(card_texts=[_card_text_for(x) for x in raw_items])
+        sm = lr.LockStateMachine(
+            targets,
+            driver=drv,
+            action="lock",
+            dry_run=False,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep = sm.run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(rep["completed_count"], 5)
+
+        # 前 5 次关闭筛选弹窗为 5 件目标定位，第 6 次为批次结束收尾重置回 All
+        self.assertEqual(len(drv.snapshots_at_close), 6)
+        self.assertEqual(drv.snapshots_at_close[0]["set"], "SpeedSet")
+        self.assertEqual(drv.snapshots_at_close[0]["main"], "Speed")
+        self.assertEqual(drv.snapshots_at_close[0]["sub"], "Speed")
+
+        # 右三速度鞋 -> 左三免疫衣服：main 必须被清空为 None，set 切为 ImmunitySet
+        self.assertEqual(drv.snapshots_at_close[1]["set"], "ImmunitySet")
+        self.assertIsNone(drv.snapshots_at_close[1]["main"])
+        self.assertEqual(drv.snapshots_at_close[1]["sub"], "Speed")
+
+        # 连续两件同套装 HitSet + 同副词条 Speed：先重置 All 再选，绝不被反选关闭！
+        self.assertEqual(drv.snapshots_at_close[2]["set"], "HitSet")
+        self.assertIsNone(drv.snapshots_at_close[2]["main"])
+        self.assertEqual(drv.snapshots_at_close[2]["sub"], "Speed")
+        self.assertEqual(drv.snapshots_at_close[3]["set"], "HitSet")
+        self.assertIsNone(drv.snapshots_at_close[3]["main"])
+        self.assertEqual(drv.snapshots_at_close[3]["sub"], "Speed")
+
+        # 切到未知套装头盔：set 必须重置为 None（无 HitSet 残留）
+        self.assertIsNone(drv.snapshots_at_close[4]["set"])
+        self.assertIsNone(drv.snapshots_at_close[4]["main"])
+        self.assertEqual(drv.snapshots_at_close[4]["sub"], "Speed")
+
+        # 全批次结束收尾：筛选器全部回到 All（set=None, main=None, sub=None）且点回 All 部位页签
+        self.assertEqual(drv.snapshots_at_close[5]["label"], "reset_close_filter")
+        self.assertIsNone(drv.snapshots_at_close[5]["set"])
+        self.assertIsNone(drv.snapshots_at_close[5]["main"])
+        self.assertIsNone(drv.snapshots_at_close[5]["sub"])
+        self.assertIn((lr.LOCK_COORDS["slot_tabs"]["All"], "reset_slot_all"), drv.taps)
+
+    def test_24_p1_1_rank_check_and_set_description_truncation(self) -> None:
+        # 1. 红装 +0 (Epic) 严禁误命中 英雄(Heroic) 卡面
+        epic_target = _make_epic_item("rank_epic_1", rank="Epic", enhance=0)
+        heroic_ocr = (
+            "Lv.85 英雄 武器\n攻击力 100\n速度 4\n暴击率 5%\n暴击伤害 6%\n攻击力 7%\n"
+            "装备分数 30\n速度套装(0/4)"
+        )
+        res_mismatch_rank = lr.verify_card_quintuple(epic_target, heroic_ocr)
+        self.assertFalse(res_mismatch_rank["matched"])
+        self.assertFalse(res_mismatch_rank["ok_rank"])
+
+        # 同品质「传说」正常命中
+        epic_ocr = heroic_ocr.replace("英雄", "传说")
+        res_ok_rank = lr.verify_card_quintuple(epic_target, epic_ocr)
+        self.assertTrue(res_ok_rank["matched"], res_ok_rank["reasons"])
+        self.assertTrue(res_ok_rank["ok_rank"])
+
+        # 2. 紫装 +0 (Heroic) 严禁误命中 传说(Epic) 卡面
+        heroic_target = _make_epic_item(
+            "rank_heroic_1",
+            rank="Heroic",
+            enhance=0,
+            subs=[
+                {"type": "Speed", "value": 4},
+                {"type": "CriticalHitChancePercent", "value": 5},
+                {"type": "AttackPercent", "value": 7},
+            ],
+        )
+        res_h_vs_e = lr.verify_card_quintuple(heroic_target, epic_ocr)
+        self.assertFalse(res_h_vs_e["matched"])
+        self.assertFalse(res_h_vs_e["ok_rank"])
+
+        # 3. 套装效果说明截断：目标要求副词条「暴击率 12%」，卡面副词条无暴击率，但下方套装描述写「暴击率 +12%」-> 必须拒绝！
+        crit_target = _make_epic_item(
+            "set_desc_leak_1",
+            set_name="CriticalSet",
+            rank="Epic",
+            enhance=0,
+            subs=[
+                {"type": "Speed", "value": 4},
+                {"type": "CriticalHitChancePercent", "value": 12},
+                {"type": "CriticalHitDamagePercent", "value": 6},
+                {"type": "AttackPercent", "value": 7},
+            ],
+        )
+        leaky_ocr = (
+            "Lv.85 传说 武器\n攻击力 100\n速度 4\n防御力 8%\n暴击伤害 6%\n攻击力 7%\n"
+            "装备分数 28\n暴击套装(0/2)\n暴击率 +12%"
+        )
+        res_leak = lr.verify_card_quintuple(crit_target, leaky_ocr)
+        self.assertFalse(res_leak["matched"])
+        self.assertFalse(res_leak["ok_substats"])
+
+    def test_25_p1_2_heroic_and_rare_substat_min_required_by_enhance(self) -> None:
+        # 紫装 +3/+6/+9/+11 仅 3 条副词条必须可正常命中；+12/+15 需 4 条
+        subs3 = [
+            {"type": "Speed", "value": 6},
+            {"type": "CriticalHitChancePercent", "value": 8},
+            {"type": "AttackPercent", "value": 12},
+        ]
+        for enh in (0, 3, 6, 9, 11):
+            h_item = _make_epic_item(f"heroic_p{enh}", rank="Heroic", enhance=enh, subs=subs3)
+            res = lr.verify_card_quintuple(h_item, _card_text_for(h_item))
+            self.assertTrue(res["matched"], f"紫+{enh} 3 词条应通过: {res['reasons']}")
+
+        h12_bad = _make_epic_item("heroic_p12_3sub", rank="Heroic", enhance=12, subs=subs3)
+        self.assertFalse(lr.verify_card_quintuple(h12_bad, _card_text_for(h12_bad))["matched"])
+
+        # 稀有装 Rare：<6 为 2 词条，<12 为 3 词条，>=12 为 4 词条
+        subs2 = [
+            {"type": "Speed", "value": 4},
+            {"type": "AttackPercent", "value": 8},
+        ]
+        r3_ok = _make_epic_item("rare_p3", rank="Rare", enhance=3, subs=subs2)
+        self.assertTrue(lr.verify_card_quintuple(r3_ok, _card_text_for(r3_ok))["matched"])
+        r6_bad = _make_epic_item("rare_p6_2sub", rank="Rare", enhance=6, subs=subs2)
+        self.assertFalse(lr.verify_card_quintuple(r6_bad, _card_text_for(r6_bad))["matched"])
+        r9_ok = _make_epic_item("rare_p9_3sub", rank="Rare", enhance=9, subs=subs3)
+        self.assertTrue(lr.verify_card_quintuple(r9_ok, _card_text_for(r9_ok))["matched"])
+
+    def test_26_p2_1_lock_icon_edge_tint_tolerance_and_fail_closed(self) -> None:
+        # 45x35=1575px ROI 边角轻微露色 50px (~3.17% < 8%) 不得脆性误熔断
+        for locked_flag, expected in ((True, "locked"), (False, "unlocked")):
+            crop = _make_origin88_lock_crop(locked=locked_flag, w=45, h=35, as_numpy=False)
+            # 在前两行左上角写入 50px 紫/红卡顶部露色（max_c>=160 且非暖金非亮白）
+            edge_tint = (190, 55, 195)
+            injected = 0
+            for r in range(2):
+                for c in range(25):
+                    crop[r][c] = edge_tint
+                    injected += 1
+            self.assertEqual(injected, 50)
+            res_py = lr.detect_lock_icon_state(crop)
+            self.assertEqual(res_py["state"], expected, f"50px 边角露色不应误熔断: {res_py}")
+            if np is not None:
+                res_np = lr.detect_lock_icon_state(np.array(crop, dtype=np.uint8))
+                self.assertEqual(res_np["state"], expected)
+
+        # 若异常遮挡色块达到 160px (~10.16% >= 8%) -> 必须严格 Fail-Closed 返回 unknown
+        crop_occ = _make_origin88_lock_crop(locked=True, w=45, h=35, as_numpy=False)
+        for r in range(4):
+            for c in range(40):
+                crop_occ[r][c] = CYAN_OVERLAY
+        self.assertEqual(lr.detect_lock_icon_state(crop_occ)["state"], "unknown")
+
+    def test_27_p2_2_checkbox_tap_readback_verification(self) -> None:
+        class ReadbackCheckboxDriver(FakeLockDriver):
+            def __init__(self, *, flip_ok: bool) -> None:
+                super().__init__(card_texts=[], lock_crops=[_make_origin88_lock_crop(locked=True)])
+                self.flip_ok = flip_ok
+                self.cb_state = {"hide_equipped": False, "hide_max": False}
+                self.read_cb_calls: list[str] = []
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                if self.flip_ok:
+                    if xy == lr.LOCK_COORDS["hide_equipped_box"]:
+                        self.cb_state["hide_equipped"] = not self.cb_state["hide_equipped"]
+                    elif xy == lr.LOCK_COORDS["hide_max_box"]:
+                        self.cb_state["hide_max"] = not self.cb_state["hide_max"]
+
+            def read_checkbox_crop(self, name: str) -> Any:
+                self.read_cb_calls.append(name)
+                return _make_checkbox_crop("checked_green" if self.cb_state[name] else "unchecked")
+
+        # 1. 点击后翻转成功 -> 二次回读确认，无告警
+        drv_ok = ReadbackCheckboxDriver(flip_ok=True)
+        sm_ok = lr.LockStateMachine([], driver=drv_ok, dry_run=False)
+        res_ok = sm_ok._apply_filter_checkboxes_idempotent(want_hide_equipped=True, want_hide_max=True)
+        self.assertEqual(res_ok["hide_equipped"], "checked_by_tap_confirmed")
+        self.assertEqual(res_ok["hide_max"], "checked_by_tap_confirmed")
+        self.assertEqual(drv_ok.read_cb_calls.count("hide_equipped"), 2)
+        self.assertEqual(drv_ok.read_cb_calls.count("hide_max"), 2)
+        self.assertEqual(sm_ok.warnings, [])
+
+        # 2. 点击后未翻转 -> 回读捕获并记录告警，不假阳性标记为已勾选
+        drv_stuck = ReadbackCheckboxDriver(flip_ok=False)
+        sm_stuck = lr.LockStateMachine([], driver=drv_stuck, dry_run=False)
+        res_stuck = sm_stuck._apply_filter_checkboxes_idempotent(want_hide_equipped=True, want_hide_max=False)
+        self.assertEqual(res_stuck["hide_equipped"], "check_unconfirmed")
+        self.assertEqual(res_stuck["hide_max"], "already_unchecked_skipped")
+        self.assertFalse(sm_stuck._filter_checkbox_state["hide_equipped"])
+        self.assertEqual(len(sm_stuck.warnings), 1)
+        self.assertIn("未确认翻转", sm_stuck.warnings[0])
+
 
 if __name__ == "__main__":
     unittest.main()

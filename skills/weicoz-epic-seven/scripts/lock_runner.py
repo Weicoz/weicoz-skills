@@ -130,6 +130,12 @@ _GEAR_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
     "Boots": ("鞋子", "靴子"),
 }
 
+_RANK_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
+    "Epic": ("传说", "Epic"),
+    "Heroic": ("英雄", "Heroic"),
+    "Rare": ("稀有", "Rare"),
+}
+
 _STAT_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
     "AttackPercent": ("攻击力", "攻击%"),
     "Attack": ("攻击力", "固定攻"),
@@ -249,8 +255,13 @@ def build_bag_lock_filter_plan(
     inventory_items: Iterable[dict[str, Any]] | None = None,
     hide_equipped: bool = True,
     hide_max: bool | None = None,
+    reset_all: bool = True,
 ) -> list[dict[str, Any]]:
-    """基于 bag_finder 内置筛选坐标与 order_substats 生成最小副属性定位点击计划。"""
+    """基于 bag_finder 内置筛选坐标与 order_substats 生成最小副属性定位点击计划。
+
+    当 reset_all=True（默认）时，无论套装/主属性/副属性是否需要筛选，均先将 3 个子面板
+    重置为 All，彻底避免多目标连续执行时的筛选残留或同项反选关闭。
+    """
     set_key = str(target.get("set") or "").strip()
     gear = str(target.get("gear") or target.get("slot") or "").strip()
     main_obj = target.get("main") if isinstance(target.get("main"), dict) else {}
@@ -268,17 +279,62 @@ def build_bag_lock_filter_plan(
     plan: list[dict[str, Any]] = []
     if gear in LOCK_COORDS["slot_tabs"]:
         plan.append({"step": f"slot_tab:{gear}", "xy": LOCK_COORDS["slot_tabs"][gear], "wait_s": 0.35})
-    plan.extend(
-        bf.build_filter_tap_plan(
-            set_name=use_set,
-            main_stat=use_main,
-            substat=use_sub,
-            view="detail",
-            hide_equipped=hide_equipped,
-            hide_max=eff_hide_max,
+
+    if not reset_all:
+        plan.extend(
+            bf.build_filter_tap_plan(
+                set_name=use_set,
+                main_stat=use_main,
+                substat=use_sub,
+                view="detail",
+                hide_equipped=hide_equipped,
+                hide_max=eff_hide_max,
+            )
         )
-    )
+        return plan
+
+    plan.append({"step": "open_filter", "xy": LOCK_COORDS["filter_btn"], "wait_s": 0.5})
+    plan.append({"step": "view:detail", "xy": LOCK_COORDS["view"]["detail"], "wait_s": 0.35})
+
+    # 1. 套装子面板：先点 All 清空残留，再按需选目标套装
+    plan.append({"step": "open_set_panel", "xy": LOCK_COORDS["set_btn"], "wait_s": 0.4})
+    plan.append({"step": "reset_set_all", "xy": bf.SET_FILTER_COORDS["All"], "wait_s": 0.3})
+    if use_set:
+        plan.append({"step": f"set:{use_set}", "xy": bf.SET_FILTER_COORDS[use_set], "wait_s": 0.35})
+
+    # 2. 主属性子面板：先点 All 清空残留，再按需选右三主属性
+    plan.append({"step": "open_main_panel", "xy": LOCK_COORDS["main_stat_btn"], "wait_s": 0.4})
+    plan.append({"step": "reset_main_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3})
+    if use_main:
+        plan.append({"step": f"main:{use_main}", "xy": bf.STAT_FILTER_COORDS[use_main], "wait_s": 0.35})
+
+    # 3. 副属性子面板：先点 All 清空残留，再按需选最具区分度副属性
+    plan.append({"step": "open_sub_panel", "xy": LOCK_COORDS["substat_btn"], "wait_s": 0.4})
+    plan.append({"step": "reset_sub_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3})
+    if use_sub:
+        plan.append({"step": f"sub:{use_sub}", "xy": bf.STAT_FILTER_COORDS[use_sub], "wait_s": 0.35})
+
+    if hide_equipped:
+        plan.append({"step": "toggle_hide_equipped", "xy": LOCK_COORDS["hide_equipped_box"], "wait_s": 0.35})
+    if eff_hide_max:
+        plan.append({"step": "toggle_hide_max", "xy": LOCK_COORDS["hide_max_box"], "wait_s": 0.35})
+    plan.append({"step": "close_filter", "xy": LOCK_COORDS["filter_btn"], "wait_s": 0.5})
     return plan
+
+
+def build_bag_filter_reset_plan() -> list[dict[str, Any]]:
+    """生成全批次结束收尾重置背包筛选器回 All 的点击计划（避免后续 clean-bag 残留筛选）。"""
+    return [
+        {"step": "reset_slot_all", "xy": LOCK_COORDS["slot_tabs"]["All"], "wait_s": 0.35},
+        {"step": "reset_open_filter", "xy": LOCK_COORDS["filter_btn"], "wait_s": 0.5},
+        {"step": "reset_open_set_panel", "xy": LOCK_COORDS["set_btn"], "wait_s": 0.4},
+        {"step": "reset_set_all", "xy": bf.SET_FILTER_COORDS["All"], "wait_s": 0.3},
+        {"step": "reset_open_main_panel", "xy": LOCK_COORDS["main_stat_btn"], "wait_s": 0.4},
+        {"step": "reset_main_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3},
+        {"step": "reset_open_sub_panel", "xy": LOCK_COORDS["substat_btn"], "wait_s": 0.4},
+        {"step": "reset_sub_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3},
+        {"step": "reset_close_filter", "xy": LOCK_COORDS["filter_btn"], "wait_s": 0.5},
+    ]
 
 
 def _default_grid_cells() -> list[tuple[int, int]]:
@@ -533,8 +589,14 @@ def _validate_target_quintuple_fields(target: dict[str, Any]) -> None:
     if not main_obj.get("type"):
         missing.append("main.type")
     subs = target.get("substats") or []
-    if len(subs) < 3:
-        missing.append("substats(>=3)")
+    rank = str(target.get("rank") or "").strip()
+    try:
+        enh = int(target.get("enhance") or 0)
+    except (TypeError, ValueError):
+        enh = 0
+    min_subs = 2 if (rank == "Rare" and enh < 6) else 3
+    if len(subs) < min_subs:
+        missing.append(f"substats(>={min_subs})")
     if missing:
         raise LockSafetyError(
             "TARGET_INCOMPLETE",
@@ -686,8 +748,24 @@ def _find_adjacent_stat_span(
     return None
 
 
+def _slice_card_stats_section(raw_text: str) -> str:
+    """将详情卡 OCR 截断到「装备分数 / 套装」之前，杜绝下方套装效果说明串入主副属性或强化匹配。"""
+    text = str(raw_text or "")
+    if not text:
+        return ""
+    markers: list[str] = ["装备分数", "套装"]
+    for variants in _SET_OCR_VARIANTS.values():
+        markers.extend(v for v in variants if v)
+    earliest = len(text)
+    for mk in markers:
+        pos = text.find(mk)
+        if 0 < pos < earliest:
+            earliest = pos
+    return text[:earliest] if earliest < len(text) else text
+
+
 def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> dict[str, Any]:
-    """装备详情卡五元组精确核验（Origin 8.8 右侧详情卡）：部位 + 套装 + 主属性 + 全部副属性(4/4 或紫+0 3/3) + 强化等级。"""
+    """装备详情卡五元组精确核验（Origin 8.8 右侧详情卡）：部位 + 套装 + 品质(如有) + 主属性 + 全部副属性 + 强化等级。"""
     raw_text = str(card_ocr_text or "")
     compact = _compact(raw_text)
     if not compact:
@@ -695,6 +773,7 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
             "matched": False,
             "ok_gear": False,
             "ok_set": False,
+            "ok_rank": False,
             "ok_main": False,
             "ok_substats": False,
             "ok_enhance": False,
@@ -703,16 +782,18 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
             "reasons": ["装备详情卡 OCR 为空"],
         }
 
+    stats_text = _slice_card_stats_section(raw_text)
+    stats_compact = _compact(stats_text)
     reasons: list[str] = []
 
     # 1. 部位
     gear = str(target.get("gear") or target.get("slot") or "").strip()
     gear_tokens = _GEAR_OCR_VARIANTS.get(gear, (ge.GEAR_ZH.get(gear, gear),))
-    ok_gear = bool(gear) and any(_compact(tok) in compact for tok in gear_tokens if tok)
+    ok_gear = bool(gear) and any(_compact(tok) in stats_compact or _compact(tok) in compact for tok in gear_tokens if tok)
     if not ok_gear:
         reasons.append(f"部位不匹配: 预期 {gear_tokens}")
 
-    # 2. 套装
+    # 2. 套装（须在完整卡面文本中查找，因套装位于装备分数之后）
     sn = str(target.get("set") or "").strip()
     zh_name = ge.SET_ZH.get(sn, sn)
     set_tokens = _SET_OCR_VARIANTS.get(sn, (zh_name, zh_name.rstrip("套"), sn))
@@ -720,47 +801,65 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
     if not ok_set:
         reasons.append(f"套装不匹配: 预期 {set_tokens}")
 
-    # 3. 强化等级
+    # 3. 品质校验（当目标提供 rank 且详情卡 OCR 出现 传说/英雄/稀有 字样时强制一致）
+    rank = str(target.get("rank") or "").strip()
+    detected_ranks = [
+        rk
+        for rk, toks in _RANK_OCR_VARIANTS.items()
+        if any(_compact(tok) in stats_compact for tok in toks)
+    ]
+    if rank in _RANK_OCR_VARIANTS and detected_ranks:
+        ok_rank = (rank in detected_ranks) and (len(detected_ranks) == 1)
+        if not ok_rank:
+            reasons.append(f"品质不匹配: 预期 {ge.RANK_ZH.get(rank, rank)}({rank}) 实读={detected_ranks}")
+    else:
+        ok_rank = True
+
+    # 4. 强化等级（仅匹配属性区文本，隔离下方套装效果中的 +12% 等文案）
     enh = int(target.get("enhance") or 0)
-    has_max_flag = ("最大强化" in compact) or bool(re.search(r"\bMAX\b", raw_text, re.IGNORECASE))
+    has_max_flag = ("最大强化" in stats_compact) or bool(re.search(r"\bMAX\b", stats_text, re.IGNORECASE))
     if enh == 0:
-        has_nonzero_enh = bool(re.search(r"(?<!\d)\+\s*[1-9]\d?(?!\d)(?!\s*[%％])", raw_text)) or has_max_flag
+        has_nonzero_enh = bool(re.search(r"(?<!\d)\+\s*[1-9]\d?(?!\d)(?!\s*[%％])", stats_text)) or has_max_flag
         ok_enhance = not has_nonzero_enh
         if not ok_enhance:
             reasons.append("强化等级冲突: 预期 +0 但卡面出现已强化标记")
     else:
-        has_exact = bool(re.search(rf"(?<!\d)\+\s*{enh}(?!\d)(?!\s*[%％])", raw_text))
+        has_exact = bool(re.search(rf"(?<!\d)\+\s*{enh}(?!\d)(?!\s*[%％])", stats_text))
         ok_enhance = has_exact or (enh == 15 and has_max_flag)
         if not ok_enhance:
             reasons.append(f"强化等级不匹配: 预期 +{enh}")
 
-    # 4. 主属性（名称 + 数值成对匹配）
+    # 5. 主属性（仅在截断后的属性区匹配，防下方套装效果文案串味）
     used_spans: list[tuple[int, int]] = []
     main_obj = target.get("main") if isinstance(target.get("main"), dict) else {}
     mt = str(main_obj.get("type") or target.get("main_type") or "").strip()
     mv_raw = main_obj.get("value", target.get("main_value"))
     mv = float(mv_raw) if mv_raw is not None else None
-    main_span = _find_adjacent_stat_span(raw_text, mt, mv if (mv is not None and mv > 0) else None, used_spans)
+    main_span = _find_adjacent_stat_span(stats_text, mt, mv if (mv is not None and mv > 0) else None, used_spans)
     ok_main = bool(mt) and (main_span is not None)
     if main_span is not None:
         used_spans.append(main_span)
     else:
         reasons.append(f"主属性不匹配: 预期 {ge.STAT_ZH.get(mt, mt)} {mv_raw}")
 
-    # 5. 副属性（全量匹配：红装/已强紫装 4/4，紫+0 3/3）
+    # 6. 副属性（全量匹配：红装 4/4，紫装 <+12 为 3/3、>=+12 为 4/4，稀有装 <+6 为 2/2、<+12 为 3/3）
     valid_subs = [
         s for s in (target.get("substats") or ())
         if isinstance(s, dict) and str(s.get("type") or "").strip()
     ]
-    rank = str(target.get("rank") or "").strip()
-    min_required = 3 if (rank == "Heroic" and enh == 0) else 4
+    if rank == "Rare":
+        min_required = 2 if enh < 6 else (3 if enh < 12 else 4)
+    elif rank == "Heroic":
+        min_required = 3 if enh < 12 else 4
+    else:
+        min_required = 4
     matched_subs: list[str] = []
     missing_subs: list[str] = []
     for sub in valid_subs:
         st = str(sub["type"]).strip()
         val = float(sub.get("value", 0) or 0)
         label = f"{ge.STAT_ZH.get(st, st)}:{int(round(val))}"
-        span = _find_adjacent_stat_span(raw_text, st, val, used_spans)
+        span = _find_adjacent_stat_span(stats_text, st, val, used_spans)
         if span is not None:
             used_spans.append(span)
             matched_subs.append(label)
@@ -778,9 +877,10 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
         )
 
     return {
-        "matched": bool(ok_gear and ok_set and ok_main and ok_substats and ok_enhance),
+        "matched": bool(ok_gear and ok_set and ok_rank and ok_main and ok_substats and ok_enhance),
         "ok_gear": ok_gear,
         "ok_set": ok_set,
+        "ok_rank": ok_rank,
         "ok_main": ok_main,
         "ok_substats": ok_substats,
         "ok_enhance": ok_enhance,
@@ -1049,7 +1149,8 @@ def detect_lock_icon_state(
     unlocked_px_out = legacy_silver_px if allow_uniform_silver_unlocked else 0
     branch = "unknown_fail_closed"
 
-    if total_px == 0 or other_px >= min_pixels or other_ratio >= 0.10:
+    other_limit = max(min_pixels, int(total_px * 0.08))
+    if total_px == 0 or other_px >= other_limit or other_ratio >= 0.10:
         state = "unknown"
         branch = "occluded_or_empty"
     elif gold_px >= min_pixels and bright_px <= max_noise:
@@ -1301,6 +1402,7 @@ class LockStateMachine:
         self.skipped_not_found: list[dict[str, Any]] = []
         self.warnings: list[str] = []
         self._filter_checkbox_state: dict[str, bool] = {"hide_equipped": False, "hide_max": False}
+        self._filter_dirty: bool = False
         self.last_audit_files: tuple[str, str] | None = None
         self._t0 = self._clock_fn()
 
@@ -1356,7 +1458,7 @@ class LockStateMachine:
         want_hide_equipped: bool,
         want_hide_max: bool,
     ) -> dict[str, str]:
-        """在筛选弹窗打开期间对 hide_equipped / hide_max 复选框做像素幂等检测与按需点击。"""
+        """在筛选弹窗打开期间对 hide_equipped / hide_max 复选框做像素幂等检测、按需点击与回读确认。"""
         assert self.driver is not None
         read_cb = getattr(self.driver, "read_checkbox_crop", None)
         has_live_probe = callable(read_cb)
@@ -1374,20 +1476,51 @@ class LockStateMachine:
             if probe_crop is not None:
                 probe = detect_checkbox_state(probe_crop)
                 cur_state = probe["state"]
+                expected_state = "checked" if want else "unchecked"
                 if cur_state == "checked":
                     self._filter_checkbox_state[name] = True
                     if not want:
                         self.driver.tap(box_xy, wait_s=0.25, label=f"uncheck_{name}")
-                        self._filter_checkbox_state[name] = False
-                        results[name] = "unchecked_by_tap"
+                        self.driver.refresh_frame()
+                        after_crop = read_cb(name)
+                        if after_crop is not None:
+                            after_probe = detect_checkbox_state(after_crop)
+                            if after_probe["state"] == expected_state:
+                                self._filter_checkbox_state[name] = False
+                                results[name] = "unchecked_by_tap_confirmed"
+                            else:
+                                if after_probe["state"] in ("checked", "unchecked"):
+                                    self._filter_checkbox_state[name] = (after_probe["state"] == "checked")
+                                self.warnings.append(
+                                    f"筛选复选框 {name} 点击取消勾选后回读未确认翻转（after={after_probe}）。"
+                                )
+                                results[name] = "uncheck_unconfirmed"
+                        else:
+                            self._filter_checkbox_state[name] = False
+                            results[name] = "unchecked_by_tap"
                     else:
                         results[name] = "already_checked_skipped"
                 elif cur_state == "unchecked":
                     self._filter_checkbox_state[name] = False
                     if want:
                         self.driver.tap(box_xy, wait_s=0.25, label=f"check_{name}")
-                        self._filter_checkbox_state[name] = True
-                        results[name] = "checked_by_tap"
+                        self.driver.refresh_frame()
+                        after_crop = read_cb(name)
+                        if after_crop is not None:
+                            after_probe = detect_checkbox_state(after_crop)
+                            if after_probe["state"] == expected_state:
+                                self._filter_checkbox_state[name] = True
+                                results[name] = "checked_by_tap_confirmed"
+                            else:
+                                if after_probe["state"] in ("checked", "unchecked"):
+                                    self._filter_checkbox_state[name] = (after_probe["state"] == "checked")
+                                self.warnings.append(
+                                    f"筛选复选框 {name} 点击勾选后回读未确认翻转（after={after_probe}）。"
+                                )
+                                results[name] = "check_unconfirmed"
+                        else:
+                            self._filter_checkbox_state[name] = True
+                            results[name] = "checked_by_tap"
                     else:
                         results[name] = "already_unchecked_skipped"
                 else:
@@ -1409,6 +1542,14 @@ class LockStateMachine:
                     results[name] = "assumed_in_state_skipped"
         return results
 
+    def _reset_bag_filter(self) -> None:
+        """全批次结束收尾重置背包筛选器回 All，防止残留筛选干扰后续 clean-bag。"""
+        if not self._filter_dirty or self.dry_run or self.driver is None:
+            return
+        for step in build_bag_filter_reset_plan():
+            self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.3)), label=str(step["step"]))
+        self._filter_dirty = False
+
     def _locate_target_in_bag(self, target: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
         assert self.driver is not None
         want_hide_max = should_hide_max_for_target(target)
@@ -1417,6 +1558,7 @@ class LockStateMachine:
             inventory_items=self.inventory_items,
             hide_equipped=False,
             hide_max=False,
+            reset_all=True,
         )
         pre_close_steps = [s for s in base_plan if s["step"] != "close_filter"]
         close_steps = [s for s in base_plan if s["step"] == "close_filter"]
@@ -1434,6 +1576,7 @@ class LockStateMachine:
                 self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.45)), label=str(step["step"]))
         else:
             self.driver.tap(LOCK_COORDS["filter_btn"], wait_s=0.45, label="close_filter")
+        self._filter_dirty = True
 
         grid_cells = _default_grid_cells()
         mismatch_log: list[dict[str, Any]] = []
@@ -1609,6 +1752,7 @@ class LockStateMachine:
                     "total": total,
                     **res,
                 })
+            self._reset_bag_filter()
         except LockSafetyError as exc:
             err_obj = {"code": exc.code, "message": exc.message, "details": exc.details}
             if self.checkpoint_path:
