@@ -423,7 +423,7 @@ def build_select_filter_reset_plan(*, panel_wait_s: float = DEFAULT_PANEL_WAIT_S
 
 
 def classify_grid_card_rank_color(rgb_pixels: Iterable[tuple[int, int, int]]) -> str:
-    """依据详细网格卡片左上角边框 RGB 采样判定红装(Epic)/紫装(Heroic)/空槽(empty)/未知(unknown)。"""
+    """依据详细网格卡片左上角边框 RGB 采样判定红装(Epic)/紫装(Heroic)/极暗空槽(empty)/未知(unknown)。"""
     pts = list(rgb_pixels)
     if not pts:
         return "unknown"
@@ -431,7 +431,7 @@ def classify_grid_card_rank_color(rgb_pixels: Iterable[tuple[int, int, int]]) ->
     avg_r = sum(int(p[0]) for p in pts) / n
     avg_g = sum(int(p[1]) for p in pts) / n
     avg_b = sum(int(p[2]) for p in pts) / n
-    if max(avg_r, avg_g, avg_b) < 42.0:
+    if max(avg_r, avg_g, avg_b) < 16.0:
         return "empty"
     if avg_r >= 140.0 and (avg_r - avg_g) >= 40.0 and (avg_r - avg_b) >= 35.0:
         return "Epic"
@@ -1220,7 +1220,7 @@ class AdbBatchSelectorDriver:
         return self._ocr_roi(BATCH_SELECT_COORDS["filter_popup_guard_roi"], scale=1)
 
     def read_enter_batch_btn_text(self) -> str:
-        """优先轻量 ocr_line(13ms) 读右下角「批量强化 (N)」按钮数字，解析失败才回退 ocr_full(scale=2)。"""
+        """优先轻量 ocr_line(13ms) 读右下角「批量强化 (N)」按钮数字；仅明确含括号数字才短路，否则交 ocr_full 复核。"""
         if not self._frame_path or self._gray_cache is None:
             self.refresh_frame()
         roi = BATCH_SELECT_COORDS["enter_batch_btn_roi"]
@@ -1232,7 +1232,7 @@ class AdbBatchSelectorDriver:
                 line_fn = getattr(fast_ocr, "ocr_line", None)
                 if callable(line_fn):
                     line_txt = str(line_fn(self._bgr_cache, roi) or "").strip()
-                    if parse_batch_selected_count(line_txt) is not None:
+                    if _BATCH_COUNT_RE.search(line_txt):
                         return line_txt
                 return str(fast_ocr.ocr_full(self._bgr_cache, roi, scale=2) or "").strip()
             except (ImportError, RuntimeError):
@@ -1242,7 +1242,7 @@ class AdbBatchSelectorDriver:
         return engine.recognize_gray_roi(be._crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
 
     def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
-        """单帧 4x4 详细网格预筛：1 帧内提取 16 格左上边框红/紫颜色与左下官分（0 点击、0 详情卡 OCR）。"""
+        """单帧 4x4 详细网格预筛：提取 16 格左上边框红/紫颜色、图标区亮度与左下官分（0 点击、0 详情卡 OCR）。"""
         if not self._frame_path or self._rgb_cache is None or self._gray_cache is None:
             self.refresh_frame()
         assert self._rgb_cache is not None and self._gray_cache is not None
@@ -1262,7 +1262,7 @@ class AdbBatchSelectorDriver:
             score_y = int(row["score"])
             for cx in bf.DETAIL_GRID["card_x"]:
                 cx_i = int(cx)
-                # 采样卡片左上角品质边框条带像素判断红/紫/空槽
+                # 1) 采样卡片左上角品质边框条带判定红/紫品质
                 border_pts: list[tuple[int, int, int]] = []
                 bx0, bx1 = max(0, cx_i - 54), min(w, cx_i - 10)
                 by0, by1 = max(0, main_y - 12), min(h, main_y - 4)
@@ -1271,30 +1271,46 @@ class AdbBatchSelectorDriver:
                     for px in range(bx0, bx1, 2):
                         border_pts.append(r_line[px])
                 rank_color = classify_grid_card_rank_color(border_pts)
-                is_empty = rank_color == "empty"
+
+                # 2) 扩大空槽采样至整个图标区 (cx-35..cx+35, main_y-5..main_y+50) 防止暗色装备被窄带误判为空
+                ix0, ix1 = max(0, cx_i - 35), min(w, cx_i + 35)
+                iy0, iy1 = max(0, main_y - 5), min(h, main_y + 50)
+                luma_sum = 0.0
+                luma_cnt = 0
+                for py in range(iy0, iy1, 3):
+                    g_line = self._gray_cache[py]
+                    for px in range(ix0, ix1, 3):
+                        luma_sum += float(g_line[px])
+                        luma_cnt += 1
+                icon_avg_luma = (luma_sum / luma_cnt) if luma_cnt else 255.0
+
+                # 3) 读取左下官分；综合极暗图标区 (<16.0) 且无官分才判为空槽
                 score_val: float | None = None
-                if not is_empty:
-                    score_roi = (
-                        max(0, cx_i - 52),
-                        max(0, score_y - 12),
-                        min(w, cx_i + 8),
-                        min(h, score_y + 12),
-                    )
-                    score_txt = ""
-                    if self._ocr_fn is not None:
-                        score_txt = str(self._ocr_fn(self._frame_path, score_roi) or "").strip()
-                    elif fast_ocr is not None and self._bgr_cache is not None:
-                        try:
-                            line_fn = getattr(fast_ocr, "ocr_line", None)
-                            if callable(line_fn):
-                                score_txt = str(line_fn(self._bgr_cache, score_roi) or "").strip()
-                        except (ImportError, RuntimeError):
-                            score_txt = ""
-                    if score_txt:
-                        try:
-                            score_val = be.parse_official_score(score_txt)
-                        except be.BatchEnhanceSafetyError:
-                            score_val = None
+                score_roi = (
+                    max(0, cx_i - 52),
+                    max(0, score_y - 12),
+                    min(w, cx_i + 8),
+                    min(h, score_y + 12),
+                )
+                score_txt = ""
+                if self._ocr_fn is not None:
+                    score_txt = str(self._ocr_fn(self._frame_path, score_roi) or "").strip()
+                elif fast_ocr is not None and self._bgr_cache is not None:
+                    try:
+                        line_fn = getattr(fast_ocr, "ocr_line", None)
+                        if callable(line_fn):
+                            score_txt = str(line_fn(self._bgr_cache, score_roi) or "").strip()
+                    except (ImportError, RuntimeError):
+                        score_txt = ""
+                if score_txt:
+                    try:
+                        score_val = be.parse_official_score(score_txt)
+                    except be.BatchEnhanceSafetyError:
+                        score_val = None
+
+                is_empty = bool(icon_avg_luma < 16.0 and score_val is None)
+                if not is_empty and rank_color == "empty":
+                    rank_color = "unknown"
                 summaries.append({
                     "cell_index": cell_idx,
                     "empty": is_empty,
@@ -1535,6 +1551,8 @@ class BatchSelectorStateMachine:
             target_es=target_es,
             es_tolerance=self.prescan_es_tolerance,
         )
+        if not priority and not fallback:
+            return all_indices, []
         return priority, fallback
 
     def _probe_cell(
@@ -1734,6 +1752,7 @@ class BatchSelectorStateMachine:
             prev_gear: str | None = None
             prev_set: str | None = None
             prev_sub: str | None = None
+            scrolled_down = False
             for target in ordered_targets:
                 if len(self.selected_cards) >= MAX_BATCH_SLOTS:
                     break
@@ -1744,14 +1763,24 @@ class BatchSelectorStateMachine:
                     target,
                     sort_by=self.sort_by,
                     inventory_items=self.inventory_items,
-                    prev_gear=prev_gear,
+                    prev_gear=None if scrolled_down else prev_gear,
                     prev_set=prev_set,
                     prev_sub=prev_sub,
                     include_view_detail=False,
                     panel_wait_s=self.panel_wait_s,
                 )
+                if not steps and scrolled_down:
+                    slot_tabs = BATCH_SELECT_COORDS["slot_tabs"]
+                    reset_xy = slot_tabs.get(cur_gear, slot_tabs["All"])
+                    steps = [{
+                        "action": "tap",
+                        "label": f"slot_tab:{cur_gear or 'All'}",
+                        "xy": reset_xy,
+                        "wait_s": self.panel_wait_s,
+                    }]
                 if steps:
                     self._execute_filter_steps(steps)
+                    scrolled_down = False
                 prev_gear, prev_set, prev_sub = cur_gear, cur_set, cur_sub
 
                 found = False
@@ -1781,6 +1810,7 @@ class BatchSelectorStateMachine:
                         break
                     if page + 1 < self.max_grid_pages and callable(swipe_fn):
                         swipe_fn(sx1, sy1, sx2, sy2, duration_ms=sdur, wait_s=0.45, label=f"grid_page:{page + 1}")
+                        scrolled_down = True
             # 仅在循环正常结束时复位筛选器与 All 页签（安全熔断时不向未知界面盲点）
             if ordered_targets:
                 self._execute_filter_steps(build_select_filter_reset_plan(panel_wait_s=self.panel_wait_s))

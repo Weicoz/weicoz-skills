@@ -615,6 +615,14 @@ class TestBatchSelector(unittest.TestCase):
         self.assertEqual(fast_fb.line_calls, 1)
         self.assertEqual(fast_fb.full_calls, 1)
 
+        # P2-1: ocr_line 只读出无括号纯「批量强化」（可能偶发漏读 (1)）严禁短路，必须交 ocr_full(scale=2) 复核
+        fast_bare = FakeFastOcr("批量强化", "批量强化 (1)")
+        with _mock.patch.object(bs.fd, "get_shared_fast_ocr", return_value=fast_bare):
+            txt_bare = drv.read_enter_batch_btn_text()
+        self.assertEqual(txt_bare, "批量强化 (1)")
+        self.assertEqual(fast_bare.line_calls, 1)
+        self.assertEqual(fast_bare.full_calls, 1)
+
         # P2-1: read_batch_screen_cards 空 enh_raw 复用 rescan_enhance_badge_2x(彩色 3x) 不静默落 0
         drv._rgb_cache = [[(0, 0, 0)] * 1280 for _ in range(720)]
 
@@ -681,10 +689,11 @@ class TestBatchSelector(unittest.TestCase):
         self.assertNotIn("open_set_panel", inc_labels)
         self.assertIn("open_sub_panel", inc_labels)
 
-        # 2) 单帧 4x4 预筛：红/紫/空颜色分类 + 官分 ±3 过滤 + 错格 0 点击
+        # 2) 单帧 4x4 预筛：红/紫/极暗空槽(<16)颜色分类 + 官分 ±3 过滤 + 错格 0 点击
         self.assertEqual(bs.classify_grid_card_rank_color([(195, 55, 50)] * 8), "Epic")
         self.assertEqual(bs.classify_grid_card_rank_color([(155, 65, 195)] * 8), "Heroic")
-        self.assertEqual(bs.classify_grid_card_rank_color([(18, 20, 24)] * 8), "empty")
+        self.assertEqual(bs.classify_grid_card_rank_color([(10, 12, 14)] * 8), "empty")
+        self.assertEqual(bs.classify_grid_card_rank_color([(26, 28, 32)] * 8), "unknown")
 
         cells = [(189 + (i % 4) * 171, 196 + (i // 4) * 129) for i in range(16)]
         target_hit = mk_t("hit-11", "Weapon", "SpeedSet", "Speed", 4, 34.0)
@@ -745,6 +754,112 @@ class TestBatchSelector(unittest.TestCase):
         )
         self.assertEqual(prio, [2])
         self.assertEqual(fb, [0])
+
+    def test_redteam_p1_1_p1_2_scroll_top_reset_and_all_empty_fallback(self) -> None:
+        # P1-1: 同 (gear, set, sub) 两件目标，第 1 件翻到第 2 页命中后，第 2 件必须重点击部位页签回顶再扫第 1 页
+        c0 = (189, 196)
+        t_page2 = {
+            "slot": 0,
+            "id": "wpn-p2",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "Attack", "value": 100},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+                {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+            ],
+        }
+        t_page1 = {
+            "slot": 1,
+            "id": "wpn-p1",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "Attack", "value": 100},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "AttackPercent", "value": 6, "rolls": 1},
+                {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+            ],
+        }
+        det_p1 = "85 | 传说武器 | 速度套装 | 攻击力 | 100 | 速度 | 4 | 攻击力 | 6% | 暴击率 | 5% | 暴击伤害 | 7%"
+        det_p2 = "85 | 传说武器 | 速度套装 | 攻击力 | 100 | 速度 | 4 | 攻击力 | 8% | 暴击率 | 5% | 暴击伤害 | 7%"
+
+        class PagedDriver:
+            def __init__(self) -> None:
+                self.page = 0
+                self.taps: list[tuple[tuple[int, int], str]] = []
+                self.swipes = 0
+
+            def verify_environment(self) -> None:
+                return None
+
+            def refresh_frame(self) -> str:
+                return f"p{self.page}.png"
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+                self.taps.append((xy, label))
+                if label == "slot_tab:Weapon":
+                    self.page = 0
+
+            def swipe(self, *args: Any, **kwargs: Any) -> None:
+                self.swipes += 1
+                self.page = 1
+
+            def read_detail_card_text(self) -> str:
+                return det_p1 if self.page == 0 else det_p2
+
+        drv_pg = PagedDriver()
+        plan_pg = {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [t_page2, t_page1]}
+        sm_pg = bs.BatchSelectorStateMachine(
+            plan_pg,
+            drv_pg,
+            dry_run=False,
+            use_filter=True,
+            max_grid_pages=2,
+            grid_cells=[c0],
+        )
+        rep_pg = sm_pg.run()
+        self.assertEqual(rep_pg["selected_count"], 2)
+        self.assertEqual([c["id"] for c in rep_pg["cards"]], ["wpn-p2", "wpn-p1"])
+        # 第 1 件点 slot_tab:Weapon 后翻页命中；第 2 件虽同 (gear,set,sub) 但因翻过页必须再次点 slot_tab:Weapon 回顶
+        wpn_tab_taps = [lbl for _, lbl in drv_pg.taps if lbl == "slot_tab:Weapon"]
+        self.assertEqual(len(wpn_tab_taps), 2)
+
+        # P1-2: 预筛全误判 empty 时，_resolve_page_cell_order 必须回退全页扫描，绝不 0 探测漏选
+        class AllEmptyPrescanDriver(FakeBatchSelectorDriver):
+            def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
+                return [{"cell_index": 0, "empty": True, "rank_color": "empty", "score": None}]
+
+        drv_ae = AllEmptyPrescanDriver({c0: det_p1})
+        sm_ae = bs.BatchSelectorStateMachine(
+            {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [t_page1]},
+            drv_ae,
+            dry_run=False,
+            use_filter=True,
+            grid_cells=[c0],
+        )
+        rep_ae = sm_ae.run()
+        self.assertEqual(rep_ae["selected_count"], 1)
+        self.assertEqual(rep_ae["cards"][0]["id"], "wpn-p1")
+
+        # P1-2: 暗色装备边框 (<42 但图标区 >=16 或有官分) 绝不被 prescan_detail_grid_cells 误判为空槽
+        drv_dark = bs.AdbBatchSelectorDriver(serial="test-dev", ocr_fn=lambda _p, _r: "30")
+        drv_dark._frame_path = "dark.png"
+        drv_dark._rgb_cache = [[(25, 25, 28)] * 1280 for _ in range(720)]
+        drv_dark._gray_cache = [[26] * 1280 for _ in range(720)]
+        dark_summaries = drv_dark.prescan_detail_grid_cells()
+        self.assertEqual(len(dark_summaries), 16)
+        self.assertFalse(dark_summaries[0]["empty"])
+        self.assertEqual(dark_summaries[0]["score"], 30.0)
 
     def test_align_registry_to_batch_screen_reorder_and_fail_closed(self) -> None:
         # 模拟 Wave 1 选装顺序 [A, B, C, D] 进入批量强化 4x4 后被游戏重排为槽位 [2, 0, 3, 1]
