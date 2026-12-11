@@ -200,7 +200,14 @@ def _strip_thousand_commas(text: str) -> str:
     return _THOUSAND_COMMA_RE.sub("", str(text or ""))
 
 
-def _atomic_write_json(path: str, payload: dict[str, Any]) -> str:
+def _atomic_write_json(
+    path: str,
+    payload: dict[str, Any],
+    *,
+    max_retries: int = 5,
+    retry_delay_s: float = 0.05,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> str:
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
     if parent:
@@ -208,8 +215,31 @@ def _atomic_write_json(path: str, payload: dict[str, Any]) -> str:
     tmp_path = f"{abs_path}.tmp.{os.getpid()}"
     with open(tmp_path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, abs_path)
-    return abs_path
+    retries = max(0, int(max_retries))
+    _sleep = time.sleep if sleep_fn is None else sleep_fn
+    last_err: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            os.replace(tmp_path, abs_path)
+            return abs_path
+        except PermissionError as exc:
+            last_err = exc
+            if attempt < retries:
+                _sleep(max(0.0, float(retry_delay_s)))
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+    try:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    except OSError:
+        pass
+    assert last_err is not None
+    raise last_err
 
 
 def append_jsonl_record(path: str, record: dict[str, Any]) -> None:

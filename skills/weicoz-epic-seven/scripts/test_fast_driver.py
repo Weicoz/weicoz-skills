@@ -1462,10 +1462,10 @@ class TestFastDriverV180(unittest.TestCase):
             drv.close()
 
     def test_structured_right_card_nfkc_and_end_of_list_swipe(self) -> None:
-        # 1) 15 框标定坐标完整性与纯 CRNN 2x 微裁 NFKC 零丢字（0 次 ocr_full，复现实机 +7 头盔样本）
+        # 1) 15 框标定坐标完整性与纯 CRNN 3x enh / 2x lv+rank 微裁 NFKC 零丢字（0 次 ocr_full）
         self.assertEqual(len(fd.RIGHT_CARD_STRUCTURED_ROIS), 15)
         self.assertEqual(fd.RIGHT_CARD_STRUCTURED_ROIS["lv"], (883, 177, 916, 199))
-        self.assertEqual(fd.RIGHT_CARD_STRUCTURED_ROIS["enh"], (939, 169, 972, 190))
+        self.assertEqual(fd.RIGHT_CARD_STRUCTURED_ROIS["enh"], (943, 170, 965, 188))
         self.assertEqual(fd.RIGHT_CARD_STRUCTURED_ROIS["rank"], (970, 180, 1085, 208))
         self.assertEqual(fd.END_OF_LIST_GRID_ROI, (105, 135, 785, 660))
         self.assertEqual(fd.normalize_ocr_nfkc("＋７　速度７ ５％"), "+7 速度7 5%")
@@ -1507,8 +1507,8 @@ class TestFastDriverV180(unittest.TestCase):
         self.assertEqual(batch_sizes, [15])
         self.assertEqual(full_calls, [])
         if fd.cv2 is not None and np is not None:
-            # lv(22x33), enh(21x33), rank(28x115) 经 2x 放大 -> (44,66), (42,66), (56,230)
-            self.assertEqual(crop_shapes, [(44, 66), (42, 66), (56, 230)])
+            # lv(22x33)*2 -> (44,66), enh(18x22)*3 -> (54,66), rank(28x115)*2 -> (56,230)
+            self.assertEqual(crop_shapes, [(44, 66), (54, 66), (56, 230)])
         self.assertIn("+7 | 85 | 传说头盔", text)
         self.assertIn("生命值 | 1400", text)
         self.assertIn("速度 | 7 | 攻击力 | 77 | 防御力 | 5% | 暴击伤害 | 4%", text)
@@ -1566,17 +1566,38 @@ class TestFastDriverV180(unittest.TestCase):
         with mock.patch.object(ocr, "ocr_lines", return_value=["85", "+6", "传说头盔"] + [""] * 20):
             self.assertEqual(ocr.read_right_card_structured(frame), "+6 | 85 | 传说头盔")
 
-        if np is not None:
-            empty_c = np.zeros((0, 0, 3), dtype=np.uint8)
-            dim4_c = np.zeros((1, 4, 4, 3), dtype=np.uint8)
-            ok_c = np.zeros((10, 12, 3), dtype=np.uint8)
-            self.assertIs(fd._upscale_crop_2x(empty_c), empty_c)
-            self.assertIs(fd._upscale_crop_2x(dim4_c), dim4_c)
-            with mock.patch.object(fd, "cv2", None):
-                self.assertIs(fd._upscale_crop_2x(ok_c), ok_c)
-            if fd.cv2 is not None:
-                with mock.patch.object(fd.cv2, "resize", side_effect=RuntimeError("cv2 resize boom")):
-                    self.assertIs(fd._upscale_crop_2x(ok_c), ok_c)
+        # 无论宿主机是否装有 numpy/cv2，均真实执行 _upscale_crop(3x/2x/1x) 与空数组/4D/异常兜底校验
+        class _FakeNpArr:
+            def __init__(self, shape: tuple[int, ...]) -> None:
+                self.shape = shape
+                self.ndim = len(shape)
+                tot = 1
+                for d in shape:
+                    tot *= d
+                self.size = tot
+
+        fake_np = mock.MagicMock()
+        fake_np.ndarray = _FakeNpArr
+        resize_args: list[tuple[int, int]] = []
+        fake_cv2 = mock.MagicMock()
+        fake_cv2.INTER_CUBIC = 2
+        fake_cv2.resize.side_effect = lambda _c, dsize, interpolation=2: (
+            resize_args.append(dsize) or _FakeNpArr((dsize[1], dsize[0], 3))
+        )
+        ok_arr = _FakeNpArr((18, 22, 3))
+        empty_arr = _FakeNpArr((0, 0, 3))
+        dim4_arr = _FakeNpArr((1, 4, 4, 3))
+        with mock.patch.object(fd, "np", fake_np), mock.patch.object(fd, "cv2", fake_cv2):
+            self.assertIs(fd._upscale_crop_2x(empty_arr), empty_arr)
+            self.assertIs(fd._upscale_crop_2x(dim4_arr), dim4_arr)
+            self.assertIs(fd._upscale_crop(ok_arr, 1), ok_arr)
+            up3 = fd._upscale_crop(ok_arr, 3)
+            self.assertEqual(up3.shape, (54, 66, 3))
+            self.assertEqual(resize_args, [(66, 54)])
+            fake_cv2.resize.side_effect = RuntimeError("cv2 resize boom")
+            self.assertIs(fd._upscale_crop(ok_arr, 3), ok_arr)
+        with mock.patch.object(fd, "np", fake_np), mock.patch.object(fd, "cv2", None):
+            self.assertIs(fd._upscale_crop(ok_arr, 3), ok_arr)
 
         # 2) is_grid_swipe_at_end 触底停滑判定（空数组、小尺寸占位帧与非二维 str/bytes 均返回 False）
         self.assertFalse(fd.is_grid_swipe_at_end(None, frame))
