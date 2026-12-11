@@ -1319,6 +1319,97 @@ class TestLockRunner(unittest.TestCase):
         self.assertIn("reset_open_main_panel", reset_steps)
         self.assertIn("reset_main_all", reset_steps)
 
+    def test_31_checkboxes_strictly_before_subpanels_and_real_green_bgr(self) -> None:
+        # 1. 真机实测绿色勾选 BGR 识别校验（Python + NumPy 双路径）：
+        #    实测 16x16=256px：mean_bgr=[21.1, 103.0, 48.6], max G=202, G>110 & G>R+20 & G>B+20 约 112px
+        real_green_flat = [(21, 178, 49) if i < 112 else (21, 45, 48) for i in range(256)]
+        real_green_grid = [real_green_flat[r * 16 : (r + 1) * 16] for r in range(16)]
+        mean_green_grid = _make_bgr_crop((21, 103, 49), w=16, h=16, as_numpy=False)
+        for use_np in (False, True):
+            if use_np and np is None:
+                continue
+            g1 = np.array(real_green_grid, dtype=np.uint8) if (use_np and np is not None) else real_green_grid
+            g2 = np.array(mean_green_grid, dtype=np.uint8) if (use_np and np is not None) else mean_green_grid
+            r1 = lr.detect_checkbox_state(g1)
+            r2 = lr.detect_checkbox_state(g2)
+            self.assertEqual(r1["state"], "checked", f"实屏分布绿勾须识别 checked: {r1}")
+            self.assertEqual(r1["checked_pixels"], 112)
+            self.assertEqual(r2["state"], "checked", f"实屏均值绿勾 BGR [21.1,103.0,48.6] 须识别 checked: {r2}")
+
+        # 2. build_bag_lock_filter_plan 顺序校验：复选框在 view:detail 后、所有 open_*_panel 前且 wait_s>=0.75
+        boots = _make_epic_item("ord_boots", gear="Boots", main_type="Speed", main_val=40, enhance=0)
+        plan = lr.build_bag_lock_filter_plan(boots)
+        steps = [s["step"] for s in plan]
+        idx_view = steps.index("view:detail")
+        idx_eq = steps.index("toggle_hide_equipped")
+        idx_max = steps.index("toggle_hide_max")
+        first_panel = min(steps.index("open_set_panel"), steps.index("open_main_panel"), steps.index("open_sub_panel"))
+        self.assertLess(idx_view, idx_eq)
+        self.assertLess(idx_eq, idx_max)
+        self.assertLess(idx_max, first_panel)
+        self.assertGreaterEqual(plan[idx_eq]["wait_s"], 0.75)
+        self.assertGreaterEqual(plan[idx_max]["wait_s"], 0.75)
+
+        # 3. 端到端状态机校验（带子面板模态层吞点击仿真）：复选框必须在任何子面板展开前完成勾选与回读
+        class ModalSubpanelDriver(FakeLockDriver):
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                self.tap_records: list[tuple[tuple[int, int], float, str]] = []
+                self.subpanel_open: bool = False
+                self.cb_state: dict[str, bool] = {"hide_equipped": False, "hide_max": False}
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                self.tap_records.append((xy, wait_s, label))
+                if label in ("open_set_panel", "open_main_panel", "open_sub_panel"):
+                    self.subpanel_open = True
+                elif label in ("close_filter", "reset_close_filter"):
+                    self.subpanel_open = False
+                elif xy == lr.LOCK_COORDS["hide_equipped_box"] and not self.subpanel_open:
+                    self.cb_state["hide_equipped"] = not self.cb_state["hide_equipped"]
+                elif xy == lr.LOCK_COORDS["hide_max_box"] and not self.subpanel_open:
+                    self.cb_state["hide_max"] = not self.cb_state["hide_max"]
+
+            def read_checkbox_crop(self, name: str) -> Any:
+                return real_green_grid if self.cb_state[name] else _make_checkbox_crop("unchecked")
+
+            def read_card_text(self) -> str:
+                self._tapped_lock = False
+                return self.read_left_card_text()
+
+            def read_lock_icon_crop(self) -> Any:
+                return _make_origin88_lock_crop(locked=self._tapped_lock)
+
+        wep = _make_epic_item("ord_wep", gear="Weapon", main_type="Attack", main_val=500, enhance=0)
+        boots_ocr = "85 | 传说鞋子 | 速度 | 8 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | 装备分数 | 30 | 速度套装(0/4)"
+        wep_ocr = "85 | 传说武器 | 攻击力 | 100 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | 装备分数 | 30 | 速度套装(0/4)"
+        drv = ModalSubpanelDriver(card_texts=[boots_ocr, wep_ocr])
+        sm = lr.LockStateMachine(
+            [lr._normalize_target_item(boots, action="lock"), lr._normalize_target_item(wep, action="lock")],
+            driver=drv,
+            action="lock",
+            dry_run=False,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep = sm.run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(rep["completed_count"], 2)
+        self.assertEqual(rep["warnings"], [])
+        self.assertTrue(drv.cb_state["hide_equipped"])
+        self.assertTrue(drv.cb_state["hide_max"])
+
+        labels = [rec[2] for rec in drv.tap_records]
+        i_view = labels.index("view:detail")
+        i_chk_eq = labels.index("check_hide_equipped")
+        i_chk_max = labels.index("check_hide_max")
+        i_first_panel = min(labels.index("open_set_panel"), labels.index("open_main_panel"), labels.index("open_sub_panel"))
+        self.assertLess(i_view, i_chk_eq)
+        self.assertLess(i_chk_eq, i_chk_max)
+        self.assertLess(i_chk_max, i_first_panel)
+        self.assertGreaterEqual(drv.tap_records[i_chk_eq][1], 0.75)
+        self.assertGreaterEqual(drv.tap_records[i_chk_max][1], 0.75)
+
 
 if __name__ == "__main__":
     unittest.main()

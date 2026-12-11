@@ -303,6 +303,12 @@ def build_bag_lock_filter_plan(
     plan.append({"step": "open_filter", "xy": LOCK_COORDS["filter_btn"], "wait_s": 0.5})
     plan.append({"step": "view:detail", "xy": LOCK_COORDS["view"]["detail"], "wait_s": 0.35})
 
+    # 先操作左侧复选框（此时右侧套装/主属/副属子面板均未展开，绝不被子面板模态层吞掉点击）
+    if hide_equipped:
+        plan.append({"step": "toggle_hide_equipped", "xy": LOCK_COORDS["hide_equipped_box"], "wait_s": 0.75})
+    if eff_hide_max:
+        plan.append({"step": "toggle_hide_max", "xy": LOCK_COORDS["hide_max_box"], "wait_s": 0.75})
+
     # 1. 套装子面板：先点 All 清空残留，再按需选目标套装
     plan.append({"step": "open_set_panel", "xy": LOCK_COORDS["set_btn"], "wait_s": 0.4})
     plan.append({"step": "reset_set_all", "xy": bf.SET_FILTER_COORDS["All"], "wait_s": 0.3})
@@ -323,10 +329,6 @@ def build_bag_lock_filter_plan(
     if use_sub:
         plan.append({"step": f"sub:{use_sub}", "xy": bf.STAT_FILTER_COORDS[use_sub], "wait_s": 0.35})
 
-    if hide_equipped:
-        plan.append({"step": "toggle_hide_equipped", "xy": LOCK_COORDS["hide_equipped_box"], "wait_s": 0.35})
-    if eff_hide_max:
-        plan.append({"step": "toggle_hide_max", "xy": LOCK_COORDS["hide_max_box"], "wait_s": 0.35})
     plan.append({"step": "close_filter", "xy": LOCK_COORDS["filter_btn"], "wait_s": 0.5})
     return plan
 
@@ -1012,8 +1014,10 @@ def detect_checkbox_state(crop: Any) -> dict[str, Any]:
         max_r = int(r.max())
         max_ch = np.maximum(np.maximum(r, g), b)
         white_mask = (b >= 140) & (g >= 140) & (r >= 140)
-        green_mask = ((g >= 120) & ((g - b) >= 25) & ((g - r) >= 10)) | (
-            (g >= 145) & ((g - b) >= 20) & (g >= r)
+        green_mask = (
+            ((g > 110) & ((g - b) > 20) & ((g - r) > 20))
+            | ((g >= 95) & ((g - b) >= 35) & ((g - r) >= 35))
+            | ((g >= 145) & ((g - b) >= 20) & (g >= r))
         )
         check_mask = white_mask | green_mask
         other_mask = (max_ch >= 140) & (~check_mask)
@@ -1043,8 +1047,10 @@ def detect_checkbox_state(crop: Any) -> dict[str, Any]:
                 if rv > max_r:
                     max_r = rv
                 is_white = bv >= 140 and gv >= 140 and rv >= 140
-                is_green = (gv >= 120 and (gv - bv) >= 25 and (gv - rv) >= 10) or (
-                    gv >= 145 and (gv - bv) >= 20 and gv >= rv
+                is_green = (
+                    (gv > 110 and (gv - bv) > 20 and (gv - rv) > 20)
+                    or (gv >= 95 and (gv - bv) >= 35 and (gv - rv) >= 35)
+                    or (gv >= 145 and (gv - bv) >= 20 and gv >= rv)
                 )
                 if is_white:
                     white_px += 1
@@ -1450,6 +1456,7 @@ class LockStateMachine:
         max_grid_pages: int = 3,
         poll_timeout_s: float = 2.0,
         poll_interval_s: float = 0.05,
+        checkbox_wait_s: float = 0.75,
         max_verify_polls: int | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -1474,6 +1481,7 @@ class LockStateMachine:
         self.max_grid_pages = max(1, int(max_grid_pages))
         self.poll_timeout_s = max(0.0, float(poll_timeout_s))
         self.poll_interval_s = max(0.0, float(poll_interval_s))
+        self.checkbox_wait_s = max(0.0, float(checkbox_wait_s))
         self.max_verify_polls = max_verify_polls
         self.on_progress = on_progress
         self._sleep_fn = sleep_fn
@@ -1564,7 +1572,7 @@ class LockStateMachine:
                 if cur_state == "checked":
                     self._filter_checkbox_state[name] = True
                     if not want:
-                        self.driver.tap(box_xy, wait_s=0.25, label=f"uncheck_{name}")
+                        self.driver.tap(box_xy, wait_s=self.checkbox_wait_s, label=f"uncheck_{name}")
                         self.driver.refresh_frame()
                         after_crop = read_cb(name)
                         if after_crop is not None:
@@ -1587,7 +1595,7 @@ class LockStateMachine:
                 elif cur_state == "unchecked":
                     self._filter_checkbox_state[name] = False
                     if want:
-                        self.driver.tap(box_xy, wait_s=0.25, label=f"check_{name}")
+                        self.driver.tap(box_xy, wait_s=self.checkbox_wait_s, label=f"check_{name}")
                         self.driver.refresh_frame()
                         after_crop = read_cb(name)
                         if after_crop is not None:
@@ -1617,7 +1625,7 @@ class LockStateMachine:
                 if assumed != want:
                     self.driver.tap(
                         box_xy,
-                        wait_s=0.25,
+                        wait_s=self.checkbox_wait_s,
                         label=f"check_{name}" if want else f"uncheck_{name}",
                     )
                     self._filter_checkbox_state[name] = want
@@ -1644,16 +1652,27 @@ class LockStateMachine:
             hide_max=False,
             reset_all=True,
         )
-        pre_close_steps = [s for s in base_plan if s["step"] != "close_filter"]
-        close_steps = [s for s in base_plan if s["step"] == "close_filter"]
+        # 真机铁证：必须在展开右侧 套装/主属/副属 子面板之前执行复选框幂等检测与点击，
+        # 否则右侧子面板的模态层会吞掉左侧「隐藏已配戴装备 / 隐藏Max强化装备」点击！
+        panel_starts = {"open_set_panel", "open_main_panel", "open_sub_panel", "close_filter"}
+        split_idx = next(
+            (i for i, s in enumerate(base_plan) if s["step"] in panel_starts),
+            len(base_plan),
+        )
+        pre_panel_steps = base_plan[:split_idx]
+        panel_steps = [s for s in base_plan[split_idx:] if s["step"] != "close_filter"]
+        close_steps = [s for s in base_plan[split_idx:] if s["step"] == "close_filter"]
 
-        for step in pre_close_steps:
+        for step in pre_panel_steps:
             self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.25)), label=str(step["step"]))
 
         self._apply_filter_checkboxes_idempotent(
             want_hide_equipped=True,
             want_hide_max=want_hide_max,
         )
+
+        for step in panel_steps:
+            self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.25)), label=str(step["step"]))
 
         if close_steps:
             for step in close_steps:
