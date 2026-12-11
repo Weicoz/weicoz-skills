@@ -97,9 +97,15 @@ def _card_text_for(it: dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
-def _make_lock_crop(*, locked: bool, unknown: bool = False) -> list[list[tuple[int, int, int]]]:
+def _make_lock_crop(
+    *, locked: bool, unknown: bool = False, arrange_dark: bool = False
+) -> list[list[tuple[int, int, int]]]:
+    if arrange_dark:
+        # Origin 8.8 整理模式实测无锁按钮纯暗底背景（mean_bgr ≈ [35.6, 18.1, 42.7]）
+        return [[(36, 18, 43) for _ in range(45)] for _ in range(35)]
     if unknown:
-        return [[(15, 15, 15) for _ in range(45)] for _ in range(35)]
+        # 弹窗遮挡/高亮异色异常区域（other_bright_pixels 满屏 -> unknown）
+        return [[(210, 175, 45) for _ in range(45)] for _ in range(35)]
     total = 45 * 35
     if locked:
         bright_n = int(round(total * 0.71))
@@ -241,6 +247,8 @@ class FakeDisposeDriver:
         return self.cell_cards[self.last_cell][1]
 
     def read_lock_icon_crop(self) -> Any:
+        if self.live_lock_state == "arrange_dark":
+            return _make_lock_crop(locked=False, arrange_dark=True)
         if self.live_lock_state == "locked":
             return _make_lock_crop(locked=True)
         if self.live_lock_state == "unknown":
@@ -730,6 +738,65 @@ class TestDisposeRunner(unittest.TestCase):
         with self.assertRaises(dr.DisposeSafetyError) as ctx_err:
             dr.DisposeStateMachine(norm, action="sell", driver=drv_err, dry_run=False, already_in_arrange=True).run()
         self.assertEqual(ctx_err.exception.code, "SELECTION_COUNT_UNREADABLE")
+
+    def test_08_arrange_dark_no_lock_icon_and_fail_closed_guards(self) -> None:
+        t1 = _make_item("dark_ok_1", gear="Weapon", set_name="SpeedSet", enhance=0, level=85)
+        norm = dr.validate_dispose_targets([t1], action="sell")
+        es1 = int(round(norm[0]["es"]))
+        cards = {0: ({"header": "85 传说武器", "score": str(es1)}, _card_text_for(t1))}
+
+        # 1) 整理模式纯暗底无锁按钮（bright=0, gold=0, other_bright=0, dark_ratio=1.0）安全放行
+        dark_probe = lr.detect_lock_icon_state(_make_lock_crop(locked=False, arrange_dark=True))
+        self.assertEqual(dark_probe["state"], "unknown")
+        self.assertEqual(dark_probe["bright_pixels"], 0)
+        self.assertEqual(dark_probe["dark_ratio"], 1.0)
+        drv_dark = FakeDisposeDriver(
+            cell_cards=cards,
+            modal_text="出售 确定要出售选中的1件道具？",
+            live_lock_state="arrange_dark",
+            in_arrange=True,
+        )
+        rep_dark = dr.DisposeStateMachine(
+            norm,
+            action="sell",
+            driver=drv_dark,
+            dry_run=False,
+            stop_at_confirm=True,
+            already_in_arrange=True,
+            max_grid_pages=1,
+        ).run()
+        self.assertEqual(rep_dark["status"], "stopped_at_confirm")
+        self.assertEqual(rep_dark["selected_count"], 1)
+
+        # 2) 实屏亮白锁图标（locked）与弹窗遮挡（unknown）仍严格 LIVE_LOCKED_ITEM_ABORT 且安全反选
+        for bad_state in ("locked", "unknown"):
+            drv_bad = FakeDisposeDriver(
+                cell_cards=cards,
+                modal_text="出售 确定要出售选中的1件道具？",
+                live_lock_state=bad_state,
+                in_arrange=True,
+            )
+            with self.assertRaises(dr.DisposeSafetyError) as ctx_bad:
+                dr.DisposeStateMachine(
+                    norm, action="sell", driver=drv_bad, dry_run=False, already_in_arrange=True, max_grid_pages=1
+                ).run()
+            self.assertEqual(ctx_bad.exception.code, "LIVE_LOCKED_ITEM_ABORT", bad_state)
+            self.assertEqual(drv_bad.selected_cells, set(), bad_state)
+
+        # 3) 中灰模糊/过渡态（dark_ratio=0.0，非纯暗底）绝不误放行，仍 LIVE_LOCKED_ITEM_ABORT
+        class _MidGrayLockDriver(FakeDisposeDriver):
+            def read_lock_icon_crop(self) -> Any:
+                return [[(110, 110, 110) for _ in range(45)] for _ in range(35)]
+
+        drv_gray = _MidGrayLockDriver(
+            cell_cards=cards, modal_text="出售 确定要出售选中的1件道具？", in_arrange=True
+        )
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_g:
+            dr.DisposeStateMachine(
+                norm, action="sell", driver=drv_gray, dry_run=False, already_in_arrange=True, max_grid_pages=1
+            ).run()
+        self.assertEqual(ctx_g.exception.code, "LIVE_LOCKED_ITEM_ABORT")
+        self.assertEqual(drv_gray.selected_cells, set())
 
 
 if __name__ == "__main__":

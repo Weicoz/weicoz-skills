@@ -1326,13 +1326,21 @@ class DisposeStateMachine:
                     self._has_any_selection = True
                     chk = self._verify_card_two_stage(target)
                     if chk["matched"]:
-                        # 若驱动提供实屏锁图标读取能力，遇 locked 或 unknown 一律 Fail-Closed 熔断
+                        # 若驱动提供实屏锁图标读取能力：仅放行 unlocked 或「整理模式纯暗底无锁图标」；
+                        # 任何 locked、亮白/金色像素或弹窗遮挡导致的 unknown 一律 Fail-Closed 熔断
                         read_lock = getattr(self.driver, "read_lock_icon_crop", None)
                         if callable(read_lock):
                             crop = read_lock()
                             if crop is not None:
                                 probe = lr.detect_lock_icon_state(crop)
-                                if probe["state"] != "unlocked":
+                                is_arrange_dark_no_icon = (
+                                    int(probe.get("total_pixels", 0)) > 0
+                                    and int(probe.get("bright_pixels", 0)) == 0
+                                    and int(probe.get("gold_pixels", 0)) == 0
+                                    and int(probe.get("other_bright_pixels", 0)) == 0
+                                    and float(probe.get("dark_ratio", 0.0)) >= 0.98
+                                )
+                                if probe["state"] != "unlocked" and not is_arrange_dark_no_icon:
                                     self._deselect_cell_verified(
                                         idx,
                                         xy,
