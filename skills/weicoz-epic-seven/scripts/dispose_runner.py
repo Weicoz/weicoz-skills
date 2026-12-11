@@ -12,7 +12,7 @@
    - 整理模式顶栏无 slot_tabs（Armor(421,116) 紧邻出售(424,104)、Ring(577,120) 紧邻萃取(576,103)），
      严禁在整理模式点击普通背包 slot_tabs；仅可在普通背包页（确认顶栏见「管理」且无「出售/萃取」）
      按需切部位后再进管理(1189,107)->整理(1172,170)；整理模式内翻页回顶一律向上滑回。
-   - 进入整理模式后强制 pre_clear_check（计数区 (740,92,788,120) + 右侧「未选择道具。」），非 0 自动清空并回读归 0。
+   - 进入整理模式后强制 pre_clear_check（计数区 (734,90,794,122) + 右侧「未选择道具。」），非 0 自动清空并回读归 0。
 3. 零降质极速管线与二次确认闭环：
    - 复用 4x4 单帧预筛（std<22 判空 + 红/紫边框 + ocr_lines 批读官分，priority 命中即停、未命中顺延回退 0 漏检）；
    - 复用两段式详情卡核验（14ms 头栏+官分 ±4 容差快拒 -> 收紧区 scale=2，任意失配回退全卡复核，强制核验 Lv{level}）；
@@ -56,7 +56,7 @@ DISPOSE_COORDS: dict[str, Any] = {
     "quick_select_btn": (209, 105),
     "sell_btn": (424, 104),
     "extract_btn": (576, 103),
-    "selected_count_roi": (740, 92, 788, 120),
+    "selected_count_roi": (734, 90, 794, 122),
     "reset_selection_btn": (808, 108),
     "filter_btn": (911, 108),
     "cancel_btn": (1189, 108),
@@ -165,7 +165,7 @@ def is_arrange_mode_top_bar(top_bar_text: str) -> bool:
 
 
 def parse_dispose_selected_count(bar_text: str) -> int | None:
-    """解析整理模式选中计数区 (740,92,788,120) OCR 文本。
+    """解析整理模式选中计数区 (734,90,794,122) OCR 文本。
 
     剥离 | / ｜ 分隔符并屏蔽 N/M 容量/套装比值（如 1017/1200、0/4）；
     优先匹配方括号形式 [N]（兼容实屏 [0] 误读为 [O]/[o] 归 0），再回退纯数字/带标签安全正则。
@@ -650,7 +650,7 @@ class AdbDisposeDriver:
         return str(self.ocr.ocr_full(frame, DISPOSE_COORDS["top_bar_guard_roi"], scale=1) or "").strip()
 
     def read_selected_count_text(self) -> str:
-        """读取整理模式实测计数区 (740,92,788,120)：1x 仅成对 [N]/[O] 短路，无成对括号升级 2x CRNN，双失再回退 ocr_full。"""
+        """读取整理模式实测计数区 (734,90,794,122)：1x/2x 均须命中完整成对 [N]/[O] 才短路，否则回退 ocr_full。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
         roi = DISPOSE_COORDS["selected_count_roi"]
         txt1 = fd.normalize_ocr_nfkc(self.ocr.ocr_line(frame, roi))
@@ -658,7 +658,7 @@ class AdbDisposeDriver:
             return txt1
         up_crop = fd._upscale_crop_2x(fd.crop_roi(frame, roi))
         txt_2x = fd.normalize_ocr_nfkc(self.ocr.ocr_line(up_crop))
-        if parse_dispose_selected_count(txt_2x) is not None:
+        if _BRACKET_COUNT_RE.search(txt_2x) and parse_dispose_selected_count(txt_2x) is not None:
             return txt_2x
         txt2 = fd.normalize_ocr_nfkc(self.ocr.ocr_full(frame, roi, scale=2))
         if parse_dispose_selected_count(txt2) is not None:
