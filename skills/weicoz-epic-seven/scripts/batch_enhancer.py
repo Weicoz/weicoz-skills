@@ -92,8 +92,12 @@ BATCH_GRID: dict[str, Any] = {
 
 _SUBSTAT_RE = re.compile(
     r"^\s*(\d+(?:\.\d+)?)\s*([%％])?"
-    r"(?:\s*[（(]\s*\+\s*(\d+(?:\.\d+)?)\s*([%％])?\s*[）)]"
-    r"\s*[（(]\s*(\d+)\s*[）)])?\s*$"
+    r"(?:"
+    r"\s*[（(]\s*\+\s*(\d+(?:\.\d+)?)\s*([%％])?\s*[）)]"
+    r"\s*[（(]\s*(\d+)\s*[）)]"
+    r"|\s*[（(]\s*(new)\s*[）)]"
+    r")?\s*$",
+    re.IGNORECASE,
 )
 _ENHANCE_RE = re.compile(r"^\s*[+＋tT十]?\s*(\d{1,2})\s*$")
 _BADGE_HINT_RE = re.compile(r"[+＋tT十\d]")
@@ -636,7 +640,7 @@ def is_card_unselected(rgb_img: Any, slot: int) -> bool:
 
 
 def parse_substat_line(text: str) -> dict[str, Any]:
-    """解析批量强化页单行副词条纯数字文本，如 '16 (+11) (3)'、'23% (+16%) (2)'、'7%'。"""
+    """解析批量强化页单行副词条文本，如 '16 (+11) (3)'、'23% (+16%) (2)'、'8% (new)'、'7%'。"""
     raw = str(text or "").strip()
     m = _SUBSTAT_RE.match(raw)
     if not m:
@@ -646,8 +650,17 @@ def parse_substat_line(text: str) -> dict[str, Any]:
     delta_s = m.group(3)
     pct_delta = bool(m.group(4))
     extra_s = m.group(5)
+    is_new_tag = bool(m.group(6))
     if val <= 0:
         raise BatchEnhanceSafetyError("PARSE_ERROR", f"副词条数值必须为正数: '{raw}'")
+    if is_new_tag:
+        return {
+            "value": val,
+            "is_percent": pct_main,
+            "delta": None,
+            "extra_rolls": 0,
+            "rolls": 1,
+        }
     if delta_s is None:
         return {
             "value": val,
@@ -662,9 +675,9 @@ def parse_substat_line(text: str) -> dict[str, Any]:
         raise BatchEnhanceSafetyError("PARSE_ERROR", f"副词条数值与增量百分号不一致: '{raw}'")
     if delta < 0 or delta >= val:
         raise BatchEnhanceSafetyError("PARSE_ERROR", f"副词条增量异常 (delta={delta}, value={val}): '{raw}'")
-    if extra_rolls < 0 or extra_rolls > 5:
+    if extra_rolls < 1 or extra_rolls > 5:
         raise BatchEnhanceSafetyError("PARSE_ERROR", f"副词条跳数越界 ({extra_rolls}): '{raw}'")
-    if extra_rolls > 0 and delta <= 0:
+    if delta <= 0:
         raise BatchEnhanceSafetyError("PARSE_ERROR", f"跳数>0但增量为0: '{raw}'")
     return {
         "value": val,

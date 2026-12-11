@@ -466,7 +466,42 @@ class TestBatchGeometryAndSelection(unittest.TestCase):
         self.assertEqual(r4["rolls"], 2)
         self.assertTrue(r4["is_percent"])
 
-        for bad in ("", "abc", "0%", "15% (+7) (1)", "10 (+12) (1)", "10 (+2) (9)", ">12 (+7) (2)"):
+        # FLT-228e8b523163: 紫装 +12 解锁第 4 条新副词条带 (new) / （NEW） 后缀
+        r_new_pct = be.parse_substat_line("8% (new)")
+        self.assertEqual(
+            r_new_pct,
+            {"value": 8.0, "is_percent": True, "delta": None, "extra_rolls": 0, "rolls": 1},
+        )
+        r_new_flat = be.parse_substat_line("4 (new)")
+        self.assertEqual(
+            r_new_flat,
+            {"value": 4.0, "is_percent": False, "delta": None, "extra_rolls": 0, "rolls": 1},
+        )
+        r_new_fullwidth = be.parse_substat_line("8%（NEW）")
+        self.assertEqual(
+            r_new_fullwidth,
+            {"value": 8.0, "is_percent": True, "delta": None, "extra_rolls": 0, "rolls": 1},
+        )
+        r_new_hp = be.parse_substat_line("170 (New)")
+        self.assertEqual(r_new_hp["value"], 170.0)
+        self.assertFalse(r_new_hp["is_percent"])
+        self.assertIsNone(r_new_hp["delta"])
+        self.assertEqual(r_new_hp["rolls"], 1)
+
+        bad_cases = (
+            "",
+            "abc",
+            "0%",
+            "0% (new)",
+            "8% (abc)",
+            "8% (+4%) (0)",
+            "8% (+4%) (1) (new)",
+            "15% (+7) (1)",
+            "10 (+12) (1)",
+            "10 (+2) (9)",
+            ">12 (+7) (2)",
+        )
+        for bad in bad_cases:
             with self.assertRaises(be.BatchEnhanceSafetyError) as ctx:
                 be.parse_substat_line(bad)
             self.assertEqual(ctx.exception.code, "PARSE_ERROR")
@@ -1626,6 +1661,96 @@ class TestEngineeringRefinements(unittest.TestCase):
         self.assertEqual(cpu_calls, 4)
         self.assertGreaterEqual(broken_fast_ocr.ocr_full.call_count, 2)
         self.assertGreaterEqual(broken_fast_ocr.ocr_line.call_count, 2)
+
+    def test_heroic_plus9_to_plus12_new_substat_and_plus15_progression(self) -> None:
+        # 回归 FLT-228e8b523163：紫装 +9 (3条) -> +12 解锁第 4 条 '8% (new)' -> +15（覆盖第 4 条跳与不跳两种场景）
+        def _run_heroic_case(fourth_jumps_at_15: bool) -> dict[str, Any]:
+            meta = {
+                "slot": 13,
+                "id": f"rage-wep-{'jump' if fourth_jumps_at_15 else 'hold'}",
+                "name": "愤怒紫武",
+                "set": "RageSet",
+                "gear": "Weapon",
+                "level": 85,
+                "rank": "Heroic",
+                "enhance": 9,
+                "main": {"type": "Attack", "value": 500},
+                "substats": [
+                    {"type": "CriticalHitChancePercent", "value": 14, "rolls": 3},
+                    {"type": "CriticalHitDamagePercent", "value": 8, "rolls": 1},
+                    {"type": "Speed", "value": 8, "rolls": 2},
+                ],
+            }
+            sub_rows_by_stage = {
+                9: [
+                    {"row_index": 0, "icon_base": "CritChance", "text": "14% (+9%) (2)"},
+                    {"row_index": 1, "icon_base": "CritDamage", "text": "8%"},
+                    {"row_index": 2, "icon_base": "Speed", "text": "8 (+4) (1)"},
+                ],
+                12: [
+                    {"row_index": 0, "icon_base": "CritChance", "text": "14% (+9%) (2)"},
+                    {"row_index": 1, "icon_base": "CritDamage", "text": "8%"},
+                    {"row_index": 2, "icon_base": "Speed", "text": "8 (+4) (1)"},
+                    {"row_index": 3, "icon_base": "Attack", "text": "8% (new)"},
+                ],
+                15: (
+                    [
+                        {"row_index": 0, "icon_base": "CritChance", "text": "14% (+9%) (2)"},
+                        {"row_index": 1, "icon_base": "CritDamage", "text": "8%"},
+                        {"row_index": 2, "icon_base": "Speed", "text": "8 (+4) (1)"},
+                        {"row_index": 3, "icon_base": "Attack", "text": "15% (+7%) (1)"},
+                    ]
+                    if fourth_jumps_at_15
+                    else [
+                        {"row_index": 0, "icon_base": "CritChance", "text": "14% (+9%) (2)"},
+                        {"row_index": 1, "icon_base": "CritDamage", "text": "15% (+7%) (1)"},
+                        {"row_index": 2, "icon_base": "Speed", "text": "8 (+4) (1)"},
+                        {"row_index": 3, "icon_base": "Attack", "text": "8% (new)"},
+                    ]
+                ),
+            }
+            dummy_traj = {
+                9: {"substats": copy.deepcopy(meta["substats"]), "official_score": 52},
+                12: {"substats": copy.deepcopy(meta["substats"]), "official_score": 60},
+                15: {"substats": copy.deepcopy(meta["substats"]), "official_score": 68},
+            }
+
+            class HeroicNewSubDriver(FakeBatchEnhanceDriver):
+                def read_card(self, slot: int) -> dict[str, Any]:
+                    stg = self.current_stage[slot]
+                    return {
+                        "slot": slot,
+                        "selected": self.selected[slot],
+                        "enhance_text": f"+{stg}",
+                        "score_text": str(dummy_traj[stg]["official_score"]),
+                        "sub_rows": copy.deepcopy(sub_rows_by_stage[stg]),
+                    }
+
+            drv = HeroicNewSubDriver({13: dummy_traj}, templates=self.templates, use_real_icon_rois=False)
+            drv.current_stage[13] = 9
+            sm = be.BatchEnhanceStateMachine(
+                [meta], drv, stage="mid_late", max_stage=15, dry_run=False,
+                templates=self.templates, poll_interval_s=0.0, post_settle_wait_s=0.0,
+            )
+            return sm.run()
+
+        rep_jump = _run_heroic_case(fourth_jumps_at_15=True)
+        self.assertEqual(rep_jump["status"], "completed")
+        c_jump = rep_jump["cards"][0]
+        self.assertEqual(c_jump["final_enhance"], 15)
+        self.assertEqual(len(c_jump["substats"]), 4)
+        self.assertEqual(c_jump["substats"][3]["type"], "AttackPercent")
+        self.assertEqual(c_jump["substats"][3]["value"], 15.0)
+        self.assertEqual(c_jump["substats"][3]["rolls"], 2)
+
+        rep_hold = _run_heroic_case(fourth_jumps_at_15=False)
+        self.assertEqual(rep_hold["status"], "completed")
+        c_hold = rep_hold["cards"][0]
+        self.assertEqual(c_hold["final_enhance"], 15)
+        self.assertEqual(len(c_hold["substats"]), 4)
+        self.assertEqual(c_hold["substats"][3]["type"], "AttackPercent")
+        self.assertEqual(c_hold["substats"][3]["value"], 8.0)
+        self.assertEqual(c_hold["substats"][3]["rolls"], 1)
 
 
 class TestBatchEnhancerProperties(unittest.TestCase):
