@@ -23,6 +23,7 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -331,9 +332,11 @@ def cmd_rerank_recall(args: argparse.Namespace) -> dict[str, Any]:
 
     ranked.sort(key=lambda x: (x["relevance_score"], float(x.get("lastTime") or 0)), reverse=True)
     top_items = ranked[: args.top] if args.top > 0 else ranked
+    routed_models = sorted({str(x.get("reranked_by") or target_model) for x in ranked})
     return {
         "query": args.query,
         "model": target_model,
+        "routed_models": routed_models,
         "evaluated": len(ranked),
         "count": len(top_items),
         "items": top_items,
@@ -429,8 +432,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
+        t0 = time.perf_counter()
         result = args.func(args)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         if not (isinstance(result, dict) and result.get("_raw_printed")):
+            if isinstance(result, dict):
+                result.setdefault("client_elapsed_ms", elapsed_ms)
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return EXIT_OK
     except ConfigError as exc:

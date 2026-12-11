@@ -20,6 +20,7 @@ function makeHeaders(hasBody) {
 }
 
 async function callJson(path, payload = null, timeoutMs = 45000) {
+  const t0 = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -30,6 +31,7 @@ async function callJson(path, payload = null, timeoutMs = 45000) {
       signal: controller.signal,
     });
     const text = await res.text();
+    const clientElapsedMs = Date.now() - t0;
     let data = {};
     try {
       data = text ? JSON.parse(text) : {};
@@ -37,14 +39,14 @@ async function callJson(path, payload = null, timeoutMs = 45000) {
       data = { raw: text };
     }
     if (res.status === 502 || res.status === 503 || res.status === 504) {
-      return { ok: false, fallback: true, status: res.status, reason: data.detail || text.slice(0, 240) };
+      return { ok: false, fallback: true, status: res.status, clientElapsedMs, reason: data.detail || text.slice(0, 240) };
     }
     if (!res.ok) {
-      return { ok: false, fallback: false, status: res.status, reason: data.detail || text.slice(0, 240) };
+      return { ok: false, fallback: false, status: res.status, clientElapsedMs, reason: data.detail || text.slice(0, 240) };
     }
-    return { ok: true, fallback: false, data };
+    return { ok: true, fallback: false, clientElapsedMs, data };
   } catch (err) {
-    return { ok: false, fallback: true, status: null, reason: String(err) };
+    return { ok: false, fallback: true, status: null, clientElapsedMs: Date.now() - t0, reason: String(err) };
   } finally {
     clearTimeout(timer);
   }
@@ -66,9 +68,11 @@ export async function ocr(imagePath, timeoutMs = 25000) {
   const items = res.data.items || [];
   return {
     ok: true,
+    model: res.data.model || "rapidocr",
     items,
     fullText: items.map((x) => x.text).filter(Boolean).join("\n"),
-    latencyMs: res.data.latency_ms,
+    latencyMs: res.data.latency_ms ?? null,
+    clientElapsedMs: res.clientElapsedMs,
   };
 }
 
@@ -76,14 +80,30 @@ export async function parseUi(imagePath, { conf = 0.05, caption = false, timeout
   const image = await readImageBase64(imagePath);
   const res = await callJson("/v1/omniparser", { image, conf, caption, draw: false }, timeoutMs);
   if (!res.ok) return res;
-  return { ok: true, elements: res.data.elements || [], count: res.data.count || 0, raw: res.data };
+  return {
+    ok: true,
+    model: res.data.model || "omniparser",
+    elements: res.data.elements || [],
+    count: res.data.count || 0,
+    latencyMs: res.data.latency_ms ?? null,
+    clientElapsedMs: res.clientElapsedMs,
+    raw: res.data,
+  };
 }
 
 export async function locate(imagePath, target, timeoutMs = 60000) {
   const image = await readImageBase64(imagePath);
   const res = await callJson("/v1/vlm/locate", { image, target }, timeoutMs);
   if (!res.ok) return res;
-  return { ok: true, center: res.data.center || null, box: res.data.box || null, raw: res.data };
+  return {
+    ok: true,
+    model: res.data.model || "qwen3-vl-4b",
+    center: res.data.center || null,
+    box: res.data.box || null,
+    latencyMs: res.data.latency_ms ?? null,
+    clientElapsedMs: res.clientElapsedMs,
+    raw: res.data,
+  };
 }
 
 export async function decideChoice(state, criteria, { model = "d3-mini", questionName = "decision", timeoutMs = 45000 } = {}) {
@@ -103,6 +123,8 @@ export async function decideChoice(state, criteria, { model = "d3-mini", questio
     confidence: ans.confidence ?? null,
     probabilities: ans.probabilities || {},
     routedWorker: res.data.routed_worker || model,
+    latencyMs: res.data.latency_ms ?? null,
+    clientElapsedMs: res.clientElapsedMs,
   };
 }
 

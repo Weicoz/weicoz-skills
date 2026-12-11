@@ -124,6 +124,8 @@ class LocalAISuiteTests(unittest.TestCase):
         self.assertEqual(code, mod.EXIT_OK)
         data = json.loads(out)
         self.assertEqual(data["default_decision_model"], "d3-mini")
+        self.assertIsInstance(data.get("client_elapsed_ms"), (int, float))
+        self.assertGreaterEqual(data["client_elapsed_ms"], 0.0)
 
     def test_503_triggers_graceful_fallback_exit_3(self):
         _MockGatewayHandler.mode = "503"
@@ -153,6 +155,8 @@ class LocalAISuiteTests(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual(data["items"][0]["id"], "hit1")
         self.assertGreater(data["items"][0]["relevance_score"], data["items"][1]["relevance_score"])
+        self.assertEqual(data["routed_models"], ["d3-mini"])
+        self.assertIsInstance(data.get("client_elapsed_ms"), (int, float))
 
     def test_rerank_recall_respects_guard_pool_false(self):
         _MockGatewayHandler.mode = "guard_reject"

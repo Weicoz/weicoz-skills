@@ -73,7 +73,11 @@ recall 飞书 收款 --all --limit=10 --json | \
 - 退出码 `0`：直接按返回的 `relevance_score`（0–100）倒序呈现给用户。
 - 退出码 `3`：网关离线或宿主机内存护栏拦截，立刻退回当前 Harness 大模型原生重排。
 
-## 6. 验收与测试
+## 6. 强制调用披露规范
+
+凡是在任务中使用或尝试使用了本 Skill（含 CLI、`ego-bridge` 与 `rerank-recall`），Agent **必须**在给用户的回答中详细列出调用明细，包含：调用场景与输入、命令/路由、实际调用模型（区分推理模型与无推理巡检）、客户端耗时（CLI 自动附带 `client_elapsed_ms`）与网关推理耗时（`latency_ms`）、结果摘要或降级回退说明。完整模板见 [SKILL.md](SKILL.md)。
+
+## 7. 验收与测试
 
 ```bash
 python3 skills/weicoz-local-ai-suite/scripts/test_local_ai_suite.py
