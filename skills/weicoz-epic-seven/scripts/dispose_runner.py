@@ -664,6 +664,10 @@ class AdbDisposeDriver:
             return txt
         return str(self.ocr.ocr_full(frame, roi, scale=2) or "").strip()
 
+    def read_lock_icon_crop(self) -> Any:
+        frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
+        return fd.crop_roi(frame, DISPOSE_COORDS["lock_icon_roi"])
+
     def close(self) -> None:
         if self._touch_input is not None:
             self._touch_input.close()
@@ -738,6 +742,7 @@ class DisposeStateMachine:
         self.quick_rejected_cells: int = 0
         self.full_ocr_calls: int = 0
         self._in_arrange_mode: bool = False
+        self._arrange_slot_tab: str = "All"
         self._has_any_selection: bool = False
         self._filter_checkbox_state: dict[str, bool] = {"hide_equipped": False, "hide_max": False}
         self._active_filter: dict[str, Any] | None = None
@@ -766,7 +771,7 @@ class DisposeStateMachine:
                 f"dry_run 模式严禁点击模拟器: xy={xy}, label={label}",
                 {"xy": list(xy), "label": label},
             )
-        if self._in_arrange_mode and label.startswith("slot_tab"):
+        if self._in_arrange_mode and ("slot_tab" in label):
             raise DisposeSafetyError(
                 "ARRANGE_SLOT_TAB_FORBIDDEN",
                 f"整理模式顶栏无部位页签，严禁点击 slot_tab 坐标 {xy}（紧邻出售/萃取按钮）！",
@@ -799,6 +804,11 @@ class DisposeStateMachine:
         assert self.driver is not None
         self.driver.refresh_frame()
         top_txt = str(self.driver.read_top_bar_text() or "").strip()
+        target_tab = (
+            single_gear
+            if (single_gear and single_gear in DISPOSE_COORDS["bag_slot_tabs"])
+            else "All"
+        )
         if self.already_in_arrange:
             if not is_arrange_mode_top_bar(top_txt):
                 raise DisposeSafetyError(
@@ -807,10 +817,12 @@ class DisposeStateMachine:
                     {"top_bar": top_txt},
                 )
             self._in_arrange_mode = True
+            self._arrange_slot_tab = target_tab
             return
 
         if is_arrange_mode_top_bar(top_txt):
             self._in_arrange_mode = True
+            self._arrange_slot_tab = target_tab
             return
 
         if not is_normal_bag_top_bar(top_txt):
@@ -820,15 +832,15 @@ class DisposeStateMachine:
                 {"top_bar": top_txt},
             )
 
-        # 仅在确认处于普通背包页（见「管理」且无「出售/萃取」）时才切换单部位页签，绝不在整理态点 slot_tabs
-        if single_gear and single_gear in DISPOSE_COORDS["bag_slot_tabs"]:
-            self._tap_and_wait_roi(
-                DISPOSE_COORDS["bag_slot_tabs"][single_gear],
-                roi=DISPOSE_COORDS["grid_roi"],
-                fallback_wait_s=0.35,
-                label=f"bag_slot_tab:{single_gear}",
-                timeout_s=1.2,
-            )
+        # 仅在确认处于普通背包页（见「管理」且无「出售/萃取」）时才切单部位或 All 页签，绝不在整理态点 slot_tabs
+        self._tap_and_wait_roi(
+            DISPOSE_COORDS["bag_slot_tabs"][target_tab],
+            roi=DISPOSE_COORDS["grid_roi"],
+            fallback_wait_s=0.35,
+            label=f"bag_slot_tab:{target_tab}",
+            timeout_s=1.2,
+        )
+        self._arrange_slot_tab = target_tab
         self._tap_and_wait_roi(
             DISPOSE_COORDS["manage_btn"],
             roi=(1050, 90, 1265, 320),
@@ -898,7 +910,7 @@ class DisposeStateMachine:
         if rem == 0:
             self.pre_cleared_count = initial
             return
-        # 尝试 2：取消退出整理再重进（彻底清空残留）
+        # 尝试 2：取消退出整理再重进（彻底清空残留，每步强制顶栏守卫绝不盲点）
         self._tap_and_wait_roi(
             DISPOSE_COORDS["cancel_btn"],
             roi=DISPOSE_COORDS["top_bar_guard_roi"],
@@ -906,6 +918,13 @@ class DisposeStateMachine:
             label="pre_clear_cancel_arrange",
             timeout_s=1.2,
         )
+        top_after_cancel = str(self.driver.read_top_bar_text() or "").strip()
+        if not is_normal_bag_top_bar(top_after_cancel):
+            raise DisposeSafetyError(
+                "PRE_CLEAR_FAILED",
+                f"取消退出整理后顶栏未回到普通背包页（实读={top_after_cancel!r}），拒绝盲点管理/整理。",
+                {"initial": initial, "top_bar": top_after_cancel},
+            )
         self._in_arrange_mode = False
         self._tap_and_wait_roi(
             DISPOSE_COORDS["manage_btn"],
@@ -921,6 +940,13 @@ class DisposeStateMachine:
             label="pre_clear_reenter_arrange",
             timeout_s=1.4,
         )
+        top_after_reenter = str(self.driver.read_top_bar_text() or "").strip()
+        if not is_arrange_mode_top_bar(top_after_reenter):
+            raise DisposeSafetyError(
+                "PRE_CLEAR_FAILED",
+                f"取消重进整理后顶栏未回到整理模式（实读={top_after_reenter!r}），Fail-Closed 熔断。",
+                {"initial": initial, "top_bar": top_after_reenter},
+            )
         self._in_arrange_mode = True
         rem2 = self._read_selected_count_strict(stage="pre_clear_verify_reenter")
         if rem2 == 0:
@@ -1050,7 +1076,8 @@ class DisposeStateMachine:
         )
         use_sub = lr.select_minimal_substat(target, inventory_items=self.inventory_items) or None
         want_hide_max = lr.should_hide_max_for_target(target)
-        supports_main = (gear in lr._RIGHT_SIDE_SLOTS) or (gear in ("", "All"))
+        # 仅当整理模式继承自左三部位页签时禁用主属性筛选；All 与右三页签下允许设置/复位主属性（防右三主属残留）
+        supports_main = self._arrange_slot_tab not in lr._LEFT_SIDE_SLOTS
 
         prev = self._active_filter
         if prev is not None:
@@ -1378,10 +1405,14 @@ class DisposeStateMachine:
                 {"modal_after": modal_after, "top_after": top_after},
             )
 
-        # sell 确认后核验：弹窗不再停留「确定要出售」且出现结算文案 / 退出整理态 / 选中数归 0
-        still_sell_modal = "确定要出售" in modal_comp
+        # sell 确认后核验：弹窗不再停留「确定要出售/出售选中/件道具」且出现结算文案 / 退出整理态 / 选中数归 0
+        still_sell_modal = (
+            ("确定要出售" in modal_comp)
+            or ("出售选中" in modal_comp)
+            or ("件道具" in modal_comp)
+        )
         if not still_sell_modal:
-            if ("已出售" in modal_comp) or ("获得" in modal_comp) or is_normal_bag_top_bar(top_after):
+            if ("已出售" in modal_comp) or ("已获得" in modal_comp) or is_normal_bag_top_bar(top_after):
                 if is_normal_bag_top_bar(top_after):
                     self._in_arrange_mode = False
                 return
@@ -1433,8 +1464,8 @@ class DisposeStateMachine:
         self.last_audit_files = write_dispose_audit_report(report, json_path)
 
     def run(self) -> dict[str, Any]:
-        # 无论 dry-run 还是 execute，先执行不可绕过的全量硬红线复验
-        validate_dispose_targets(
+        # 无论 dry-run 还是 execute，先执行不可绕过的全量硬红线复验并写回规范化目标
+        self.targets = validate_dispose_targets(
             self.targets,
             action=self.action,
             allow_max15=self.allow_max15,

@@ -1803,6 +1803,44 @@ class TestLockRunner(unittest.TestCase):
         self.assertIn("open_main_panel", labels_p13)
         self.assertIn("reset_main_all", labels_p13)
 
+    def test_36_stage2_header_only_level_check_prevents_stat_collision(self) -> None:
+        # P1-3: Lv88 装备固定属性/装备分数为 85 时，绝不可绕过 Lv85 校验
+        it85 = _make_epic_item("p13_lv85", gear="Weapon", set_name="SpeedSet", rank="Epic", enhance=0)
+        it85["level"] = 85
+        it85["main"] = {"type": "Attack", "value": 425}
+        target = lr._normalize_target_item(it85, action="lock")
+
+        lv88_with_85_stat = (
+            "88 | 传说武器 | 攻击力 | 85 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | "
+            "装备分数 | 85 | 速度套(0/4)"
+        )
+        res_bad = lr.verify_left_card_quintuple(target, lv88_with_85_stat)
+        self.assertFalse(res_bad["matched"])
+        self.assertFalse(res_bad["ok_level"])
+
+        # 卡头同时出现 88 与 85 冲突标准等级 -> 必须拒绝
+        conflict_hdr = (
+            "88 | 85 | 传说武器 | 攻击力 | 85 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | "
+            "速度套(0/4)"
+        )
+        res_conf = lr.verify_left_card_quintuple(target, conflict_hdr)
+        self.assertFalse(res_conf["matched"])
+        self.assertFalse(res_conf["ok_level"])
+        self.assertTrue(any("等级冲突" in r for r in res_conf["reasons"]))
+
+        # 正常 +15 Lv85（含 +15 强化数字紧邻或管道分隔）必须通过
+        it85_p15 = _make_epic_item("p13_lv85_15", gear="Weapon", set_name="SpeedSet", rank="Epic", enhance=15)
+        it85_p15["level"] = 85
+        it85_p15["main"] = {"type": "Attack", "value": 500}
+        target_p15 = lr._normalize_target_item(it85_p15, action="lock")
+        good_p15 = (
+            "+15 | 85 | 传说武器 | 攻击力 | 500 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | "
+            "速度套(0/4)"
+        )
+        res_ok = lr.verify_left_card_quintuple(target_p15, good_p15)
+        self.assertTrue(res_ok["matched"], res_ok)
+        self.assertTrue(res_ok["ok_level"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1581,6 +1581,47 @@ class TestBatchSelector(unittest.TestCase):
             self.assertEqual(len(sums), 16)
             self.assertIsNone(sums[0]["score"])
 
+    def test_stage2_header_only_level_check_prevents_stat_collision(self) -> None:
+        # P1-3: Lv88 装备固定属性/装备分数为 85 时，绝不可绕过 Lv85 五元组校验
+        target = {
+            "id": "bs-p13-lv85",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "Attack", "value": 425},
+            "substats": [
+                {"type": "Speed", "value": 4},
+                {"type": "AttackPercent", "value": 7},
+                {"type": "CriticalHitChancePercent", "value": 5},
+                {"type": "CriticalHitDamagePercent", "value": 6},
+            ],
+        }
+        lv88_with_85_stat = (
+            "88 | 传说武器 | 攻击力 | 85 | 速度 | 4 | 攻击力 | 7% | 暴击率 | 5% | 暴击伤害 | 6% | "
+            "装备分数 | 85 | 速度套装(0/4)"
+        )
+        ok_bad, reasons_bad = bs.verify_quintuple_match(target, lv88_with_85_stat)
+        self.assertFalse(ok_bad)
+        self.assertTrue(any("等级不匹配" in r for r in reasons_bad), reasons_bad)
+
+        conflict_hdr = (
+            "Lv.88 85 | 传说武器 | 攻击力 | 85 | 速度 | 4 | 攻击力 | 7% | 暴击率 | 5% | 暴击伤害 | 6% | "
+            "速度套装(0/4)"
+        )
+        ok_conf, reasons_conf = bs.verify_quintuple_match(target, conflict_hdr)
+        self.assertFalse(ok_conf)
+        self.assertTrue(any("等级冲突" in r for r in reasons_conf), reasons_conf)
+
+        target_p15 = dict(target, enhance=15, main={"type": "Attack", "value": 500})
+        good_p15 = (
+            "Lv.85 +15 | 传说武器 | 攻击力 | 500 | 速度 | 4 | 攻击力 | 7% | 暴击率 | 5% | 暴击伤害 | 6% | "
+            "速度套装(0/4)"
+        )
+        ok_good, reasons_good = bs.verify_quintuple_match(target_p15, good_p15)
+        self.assertTrue(ok_good, reasons_good)
+
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("batch_selector.py", "test_batch_selector.py"):
             path = os.path.join(SCRIPT_DIR, fname)

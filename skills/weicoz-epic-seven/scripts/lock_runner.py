@@ -956,6 +956,28 @@ def _detect_card_ranks(stats_text: str) -> list[str]:
     ]
 
 
+_STANDARD_EQUIP_LEVELS: tuple[int, ...] = (70, 71, 75, 78, 80, 85, 88, 90)
+
+
+def _check_card_header_level(stats_text: str, pairs: list[dict[str, Any]], target_lv: int) -> tuple[bool, str]:
+    """仅在首个属性行之前的卡头区核验目标等级，排除 +N 强化数字并拒绝冲突标准装备等级。"""
+    if target_lv <= 0:
+        return True, ""
+    head_raw = stats_text[: pairs[0]["span"][0]] if pairs else stats_text
+    head_no_enh = re.sub(r"[+＋]\s*\d{1,2}(?!\d)", " ", head_raw)
+    has_target = bool(re.search(rf"(?:Lv\.?\s*|(?<!\d)){target_lv}(?!\d)", head_no_enh, re.IGNORECASE))
+    if not has_target:
+        return False, f"等级不匹配: 卡头未见精确 Lv{target_lv}"
+    conflicts = [
+        lv for lv in _STANDARD_EQUIP_LEVELS
+        if lv != target_lv
+        and re.search(rf"(?:Lv\.?\s*|(?<!\d)){lv}(?!\d)", head_no_enh, re.IGNORECASE)
+    ]
+    if conflicts:
+        return False, f"等级冲突: 目标 Lv{target_lv} 但卡头同时出现 Lv{conflicts}"
+    return True, ""
+
+
 def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> dict[str, Any]:
     """装备详情卡五元组精确核验（Origin 8.8 右侧详情卡）：部位 + 套装 + 等级 + 品质(如有) + 主属性 + 全部副属性 + 强化等级。"""
     raw_text = str(card_ocr_text or "")
@@ -994,18 +1016,17 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
     if not ok_set:
         reasons.append(f"套装不匹配: 预期 {set_tokens}")
 
-    # 2.5 装备等级 Lv{level} 强制核验（杜绝 Lv85 与 Lv88/Lv90 误匹配）
+    # 2.5 装备等级 Lv{level} 强制核验（仅查首个属性行之前的卡头区，杜绝固定属性/官分 85 绕过 Lv88 校验）
+    norm_stats_text = _strip_thousand_commas(stats_text)
+    stat_pairs = _extract_card_stat_pairs(norm_stats_text)
     raw_lv = target.get("level")
     try:
         target_lv = int(raw_lv) if raw_lv is not None else 0
     except (TypeError, ValueError):
         target_lv = 0
-    if target_lv > 0:
-        ok_level = bool(re.search(rf"(?:Lv\.?\s*|(?<!\d)){target_lv}(?!\d)", stats_text, re.IGNORECASE))
-        if not ok_level:
-            reasons.append(f"等级不匹配: 未见精确 Lv{target_lv}")
-    else:
-        ok_level = True
+    ok_level, level_err = _check_card_header_level(norm_stats_text, stat_pairs, target_lv)
+    if not ok_level:
+        reasons.append(level_err)
 
     # 3. 品质校验（优先「品质+部位」组合词，防装备名含「不屈的蜘蛛英雄」误判）
     rank = str(target.get("rank") or "").strip()
@@ -1032,7 +1053,6 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
             reasons.append(f"强化等级不匹配: 预期 +{enh}")
 
     # 5. 主属性（属性段第 1 行：类型 + 固定/百分比严格匹配；+15 精确值，+0..+14 兼容 Fribbels +15 投影值与当前强化基础值）
-    norm_stats_text = _strip_thousand_commas(stats_text)
     main_obj = target.get("main") if isinstance(target.get("main"), dict) else {}
     mt = str(main_obj.get("type") or target.get("main_type") or "").strip()
     mv_raw = main_obj.get("value", target.get("main_value"))

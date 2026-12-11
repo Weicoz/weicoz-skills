@@ -13,6 +13,7 @@ import tokenize
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from typing import Any
+from unittest import mock as _mock
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -526,6 +527,151 @@ class TestDisposeRunner(unittest.TestCase):
                 self.assertLessEqual(len(line), 140, f"{fname}:{lineno} 超过 140 字符")
             if not fname.startswith("test_"):
                 self.assertIsNone(re.search(r"[A-Za-z]:\\Users\\|/Users/[A-Za-z0-9_.-]+/", src))
+
+    def test_06_round2_review_p1_p2_regression(self) -> None:
+        # 1) P1-1a: 多部位混跑从普通背包进整理前必点 bag_slot_tabs["All"]，且右三->左三切换必 reset_main_all 防残留
+        t_ring = _make_item("mg_ring", gear="Ring", set_name="SpeedSet", main_type="AttackPercent", main_val=60)
+        t_armor = _make_item("mg_armor", gear="Armor", set_name="SpeedSet", main_type="Defense", main_val=300)
+        norm_mg = dr.validate_dispose_targets([t_ring, t_armor], action="sell")
+        es_r = int(round(norm_mg[0]["es"]))
+        es_a = int(round(norm_mg[1]["es"]))
+        mg_cards = {
+            0: ({"header": "85 传说戒指", "score": str(es_r)}, _card_text_for(t_ring)),
+            1: ({"header": "85 传说铠甲", "score": str(es_a)}, _card_text_for(t_armor)),
+        }
+        drv_mg = FakeDisposeDriver(
+            cell_cards=mg_cards,
+            modal_text="出售 确定要出售选中的2件道具？",
+            post_confirm_modal_text="已出售，已获得 48,000 金币。",
+            in_arrange=False,
+        )
+        sm_mg = dr.DisposeStateMachine(
+            norm_mg, action="sell", driver=drv_mg, dry_run=False, already_in_arrange=False, max_grid_pages=1
+        )
+        rep_mg = sm_mg.run()
+        self.assertEqual(rep_mg["status"], "completed")
+        self.assertEqual(sm_mg._arrange_slot_tab, "All")
+        mg_labels = [lbl for _, lbl in drv_mg.taps]
+        self.assertIn("bag_slot_tab:All", mg_labels)
+        idx_all = mg_labels.index("bag_slot_tab:All")
+        idx_enter = mg_labels.index("enter_arrange_mode")
+        self.assertLess(idx_all, idx_enter)
+        # 进入整理后绝不允许再出现任何 slot_tab 点击
+        self.assertFalse(any("slot_tab" in lbl for lbl in mg_labels[idx_enter:]))
+        # Ring(AttackPercent) 与 Armor(use_main=None) 混跑时，reset_main_all 至少执行 2 次（首件设主属 + 次件清残留）
+        self.assertGreaterEqual(mg_labels.count("reset_main_all"), 2)
+
+        # 2) P1-1b: 单一左三部位（Weapon）从普通背包进整理，记录 _arrange_slot_tab="Weapon" 且禁用 main_stat_btn
+        t_wep = _make_item("sg_wep", gear="Weapon", set_name="SpeedSet", main_type="Attack", main_val=500)
+        norm_wep = dr.validate_dispose_targets([t_wep], action="sell")
+        es_w = int(round(norm_wep[0]["es"]))
+        drv_wep = FakeDisposeDriver(
+            cell_cards={0: ({"header": "85 传说武器", "score": str(es_w)}, _card_text_for(t_wep))},
+            modal_text="出售 确定要出售选中的1件道具？",
+            post_confirm_modal_text="已出售。",
+            in_arrange=False,
+        )
+        sm_wep = dr.DisposeStateMachine(
+            norm_wep, action="sell", driver=drv_wep, dry_run=False, already_in_arrange=False, max_grid_pages=1
+        )
+        rep_wep = sm_wep.run()
+        self.assertEqual(rep_wep["status"], "completed")
+        self.assertEqual(sm_wep._arrange_slot_tab, "Weapon")
+        wep_labels = [lbl for _, lbl in drv_wep.taps]
+        self.assertIn("bag_slot_tab:Weapon", wep_labels)
+        self.assertNotIn("open_main_panel", wep_labels)
+
+        # 3) P1-2: AdbDisposeDriver 具备 read_lock_icon_crop() 且按 lock_icon_roi 裁剪
+        self.assertTrue(hasattr(dr.AdbDisposeDriver, "read_lock_icon_crop"))
+        with _mock.patch.object(dr.fd, "discover_adb_and_nemu", return_value={
+            "adb_path": "/mock/adb", "nemu_folder": "", "nemu_dll": "", "serial": "127.0.0.1:16384",
+            "aes_config_json": "", "sources": {},
+        }):
+            adb_drv = dr.AdbDisposeDriver(capturer=_mock.MagicMock(), ocr_engine=_mock.MagicMock())
+        if dr.fd.np is not None:
+            adb_drv.last_frame = dr.fd.np.zeros((720, 1280, 3), dtype=dr.fd.np.uint8)
+            crop = adb_drv.read_lock_icon_crop()
+            x1, y1, x2, y2 = dr.DISPOSE_COORDS["lock_icon_roi"]
+            self.assertEqual(crop.shape, (y2 - y1, x2 - x1, 3))
+
+        # 4) P2-1: _ensure_clean_arrange_start 尝试 2 取消未回普通背包 -> PRE_CLEAR_FAILED 且绝不盲点管理/整理
+        class _CancelStuckDriver(FakeDisposeDriver):
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                self.taps.append((xy, label))
+                # 故意让 cancel_btn 不生效，仍滞留整理态
+
+        drv_cs = _CancelStuckDriver(
+            cell_cards={0: ({"header": "85 传说武器", "score": str(es_w)}, _card_text_for(t_wep))},
+            modal_text="出售 确定要出售选中的1件道具？",
+            initial_residual_count=2,
+            reset_btn_works=False,
+        )
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_cs:
+            dr.DisposeStateMachine(norm_wep, action="sell", driver=drv_cs, dry_run=False, already_in_arrange=True).run()
+        self.assertEqual(ctx_cs.exception.code, "PRE_CLEAR_FAILED")
+        cs_labels = [lbl for _, lbl in drv_cs.taps]
+        self.assertNotIn("pre_clear_reopen_manage", cs_labels)
+        self.assertNotIn("pre_clear_reenter_arrange", cs_labels)
+
+        # 尝试 2 重进整理后未出现整理顶栏 -> PRE_CLEAR_FAILED 且 _in_arrange_mode 保持 False
+        class _ReenterFailDriver(FakeDisposeDriver):
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                if label == "pre_clear_reenter_arrange":
+                    self.taps.append((xy, label))
+                    self.in_arrange = False
+                    return
+                super().tap(xy, wait_s=wait_s, label=label)
+
+        drv_rf = _ReenterFailDriver(
+            cell_cards={0: ({"header": "85 传说武器", "score": str(es_w)}, _card_text_for(t_wep))},
+            modal_text="出售 确定要出售选中的1件道具？",
+            initial_residual_count=2,
+            reset_btn_works=False,
+        )
+        sm_rf = dr.DisposeStateMachine(norm_wep, action="sell", driver=drv_rf, dry_run=False, already_in_arrange=True)
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_rf:
+            sm_rf.run()
+        self.assertEqual(ctx_rf.exception.code, "PRE_CLEAR_FAILED")
+        self.assertFalse(sm_rf._in_arrange_mode)
+
+        # 5) P2-2: sell 确认后弹窗残留「预计获得」/「出售选中的1件道具」必须判失败（绝不误判已成交）
+        class _SellFakePositiveDriver(FakeDisposeDriver):
+            def __init__(self, stuck_text: str) -> None:
+                super().__init__(
+                    cell_cards={0: ({"header": "85 传说武器", "score": str(es_w)}, _card_text_for(t_wep))},
+                    modal_text="出售 确定要出售选中的1件道具？",
+                    confirm_settles=False,
+                )
+                self._stuck_text = stuck_text
+
+            def read_confirm_modal_text(self) -> str:
+                return self._stuck_text if self.confirmed_tapped else self.modal_text
+
+        for bad_post in ("预计获得 48,000 金币", "出售选中的 1 件道具"):
+            drv_fp = _SellFakePositiveDriver(bad_post)
+            sm_fp = dr.DisposeStateMachine(
+                norm_wep, action="sell", driver=drv_fp, dry_run=False, already_in_arrange=True, max_grid_pages=1
+            )
+            with self.assertRaises(dr.DisposeSafetyError) as ctx_fp:
+                sm_fp.run()
+            self.assertEqual(ctx_fp.exception.code, "CONFIRM_POST_VERIFY_FAILED", bad_post)
+            self.assertFalse(sm_fp.confirmed)
+
+        # 6) P2-3: _safe_tap 拦截 bag_slot_tab:* 且 run() 将 validate_dispose_targets 规范化结果写回 self.targets
+        sm_guard = dr.DisposeStateMachine(norm_wep, action="sell", driver=drv_wep, dry_run=False)
+        sm_guard._in_arrange_mode = True
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_st:
+            sm_guard._safe_tap(dr.DISPOSE_COORDS["bag_slot_tabs"]["Armor"], label="bag_slot_tab:Armor")
+        self.assertEqual(ctx_st.exception.code, "ARRANGE_SLOT_TAB_FORBIDDEN")
+
+        raw_item = _make_item("raw_norm_1", gear="Weapon", set_name="SpeedSet", enhance=0, level=85)
+        self.assertNotIn("set_zh", raw_item)
+        sm_raw = dr.DisposeStateMachine([raw_item], action="sell", dry_run=True)
+        rep_raw = sm_raw.run()
+        self.assertEqual(rep_raw["status"], "dry_run_ok")
+        self.assertIn("set_zh", sm_raw.targets[0])
+        self.assertIn("gear_zh", sm_raw.targets[0])
+        self.assertIn("es", sm_raw.targets[0])
 
 
 if __name__ == "__main__":

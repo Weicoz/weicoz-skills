@@ -1103,6 +1103,28 @@ def _find_adjacent_stat_span(
     return None
 
 
+_STANDARD_EQUIP_LEVELS: tuple[int, ...] = (70, 71, 75, 78, 80, 85, 88, 90)
+
+
+def _check_card_header_level(stats_text: str, pairs: list[dict[str, Any]], target_lv: int) -> tuple[bool, str]:
+    """仅在首个属性行之前的卡头区核验目标等级，排除 +N 强化数字并拒绝冲突标准装备等级。"""
+    if target_lv <= 0:
+        return True, ""
+    head_raw = stats_text[: pairs[0]["span"][0]] if pairs else stats_text
+    head_no_enh = re.sub(r"[+＋]\s*\d{1,2}(?!\d)", " ", head_raw)
+    has_target = bool(re.search(rf"(?:Lv\.?\s*|(?<!\d)){target_lv}(?!\d)", head_no_enh, re.IGNORECASE))
+    if not has_target:
+        return False, f"等级不匹配: 卡头未见精确 Lv{target_lv}"
+    conflicts = [
+        lv for lv in _STANDARD_EQUIP_LEVELS
+        if lv != target_lv
+        and re.search(rf"(?:Lv\.?\s*|(?<!\d)){lv}(?!\d)", head_no_enh, re.IGNORECASE)
+    ]
+    if conflicts:
+        return False, f"等级冲突: 目标 Lv{target_lv} 但卡头同时出现 Lv{conflicts}"
+    return True, ""
+
+
 def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tuple[bool, list[str]]:
     """五元组严格核验（套装 + 部位 + 品质 + 等级/强化 + 首行主属性隔离 + 副词条精确匹配），兼容 fast_ocr 管道串。"""
     raw_text = _strip_thousand_commas(str(detail_ocr_text or ""))
@@ -1121,11 +1143,14 @@ def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tupl
     if not any(_compact(tok) in compact for tok in gear_tokens if tok):
         reasons.append(f"部位不匹配: 预期 {gear_tokens}")
 
-    lv = int(target.get("level", 85))
-    if not re.search(rf"(?:Lv\.?\s*|(?<!\d)){lv}(?!\d)", raw_text, re.IGNORECASE):
-        reasons.append(f"等级不匹配: 未见精确 Lv{lv}")
-
     stats_text = _trim_stats_section(raw_text)
+    pairs = _extract_card_stat_pairs(stats_text)
+
+    lv = int(target.get("level", 85))
+    ok_lv, lv_err = _check_card_header_level(stats_text, pairs, lv)
+    if not ok_lv:
+        reasons.append(lv_err)
+
     target_rank = str(target.get("rank") or "").strip()
     if target_rank in _RANK_OCR_VARIANTS:
         card_ranks = _detect_card_ranks(stats_text)
@@ -1152,7 +1177,6 @@ def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tupl
         mv = 0.0
 
     # 首行主属性隔离：属性段第 0 项必须匹配目标主属性类型与数值，绝不与下方副词条互串
-    pairs = _extract_card_stat_pairs(stats_text)
     main_variants = _STAT_OCR_VARIANTS.get(mt, (ge.STAT_ZH.get(mt, mt),))
     expected_is_pct = mt in _PCT_STATS
     if not pairs:
