@@ -431,6 +431,7 @@ class TestBatchSelector(unittest.TestCase):
             dry_run=False,
             use_filter=True,
             sort_by="score",
+            auto_pre_clear=False,
             grid_cells=[c0, c1],
         )
         rep = sm.run()
@@ -559,7 +560,14 @@ class TestBatchSelector(unittest.TestCase):
         # 1) 计数读出 (O) -> 重刷重读 1 次仍不可读 -> Fail-Closed SELECTION_COUNT_UNREADABLE，且不盲发 reset 点击(P1-1)
         drv_nan = FaultyCountDriver(["批量强化 (2)", "批量强化 (O)", "批量强化 (O)"])
         plan = {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [target]}
-        sm_nan = bs.BatchSelectorStateMachine(plan, drv_nan, dry_run=False, use_filter=True, grid_cells=[c0])
+        sm_nan = bs.BatchSelectorStateMachine(
+            plan,
+            drv_nan,
+            dry_run=False,
+            use_filter=True,
+            auto_pre_clear=False,
+            grid_cells=[c0],
+        )
         with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_nan:
             sm_nan.run()
         self.assertEqual(ctx_nan.exception.code, "SELECTION_COUNT_UNREADABLE")
@@ -569,7 +577,14 @@ class TestBatchSelector(unittest.TestCase):
 
         # 2) 物理不可能跳变 3 -> 1 (|delta|=2) -> 重刷重读 1 次仍异常 -> Fail-Closed SELECTION_COUNT_ANOMALY，绝不补点/复位
         drv_jump = FaultyCountDriver(["批量强化 (3)", "批量强化 (1)", "批量强化 (1)"])
-        sm_jump = bs.BatchSelectorStateMachine(plan, drv_jump, dry_run=False, use_filter=True, grid_cells=[c0])
+        sm_jump = bs.BatchSelectorStateMachine(
+            plan,
+            drv_jump,
+            dry_run=False,
+            use_filter=True,
+            auto_pre_clear=False,
+            grid_cells=[c0],
+        )
         with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_jump:
             sm_jump.run()
         self.assertEqual(ctx_jump.exception.code, "SELECTION_COUNT_ANOMALY")
@@ -860,6 +875,218 @@ class TestBatchSelector(unittest.TestCase):
         self.assertEqual(len(dark_summaries), 16)
         self.assertFalse(dark_summaries[0]["empty"])
         self.assertEqual(dark_summaries[0]["score"], 30.0)
+
+    def test_pre_clear_residual_selection_and_fail_closed(self) -> None:
+        c0 = (189, 196)
+        target = {
+            "slot": 0,
+            "id": "clean-hit",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "Attack", "value": 100},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+                {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+            ],
+        }
+        hit_detail = "85 | 传说武器 | 速度套装 | 攻击力 | 100 | 速度 | 4 | 攻击力 | 8% | 暴击率 | 5% | 暴击伤害 | 7%"
+
+        class ResidualDriver:
+            def __init__(self, initial_count: int, *, clear_works: bool = True) -> None:
+                self.count = initial_count
+                self.clear_works = clear_works
+                self.taps: list[tuple[tuple[int, int], str]] = []
+                self._last_xy: tuple[int, int] | None = None
+
+            def verify_environment(self) -> None:
+                return None
+
+            def refresh_frame(self) -> str:
+                return "residual.png"
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+                self.taps.append((xy, label))
+                if xy == bs.BATCH_SELECT_COORDS["clear_btn"]:
+                    if self.clear_works:
+                        self.count = 0
+                elif xy == c0:
+                    self._last_xy = xy
+                    self.count += 1
+
+            def read_enter_batch_btn_text(self) -> str:
+                return f"批量强化 ({self.count})"
+
+            def read_detail_card_text(self) -> str:
+                return hit_detail if self._last_xy == c0 else ""
+
+        plan = {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [target]}
+        # 1) 启动前残留 2 件 -> 自动点击 clear_btn 归 0 后顺利选装
+        drv_ok = ResidualDriver(2, clear_works=True)
+        sm_ok = bs.BatchSelectorStateMachine(plan, drv_ok, dry_run=False, grid_cells=[c0])
+        rep_ok = sm_ok.run()
+        self.assertEqual(rep_ok["status"], "completed")
+        self.assertEqual(rep_ok["pre_cleared_count"], 2)
+        self.assertEqual(rep_ok["selected_count"], 1)
+        self.assertEqual(drv_ok.count, 1)
+        self.assertEqual(drv_ok.taps[0], (bs.BATCH_SELECT_COORDS["clear_btn"], "pre_clear_selection:0"))
+
+        # 2) 清空重试仍非 0 -> Fail-Closed 抛出 PRE_CLEAR_FAILED 且 0 选装点击
+        drv_fail = ResidualDriver(2, clear_works=False)
+        sm_fail = bs.BatchSelectorStateMachine(plan, drv_fail, dry_run=False, grid_cells=[c0])
+        with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_fail:
+            sm_fail.run()
+        self.assertEqual(ctx_fail.exception.code, "PRE_CLEAR_FAILED")
+        self.assertEqual([lbl for _, lbl in drv_fail.taps], ["pre_clear_selection:0", "pre_clear_selection:1"])
+
+    def test_divergent_zero_spd_heroic_filter_and_explicit_ids_warning(self) -> None:
+        items = [
+            # 1) 22 分命中紫武（es=22.0 擦线绿灯）：攻6% + 抗6% + 血6%，0 速普通套 -> 必须拦截
+            {
+                "id": "bad-hit-heroic",
+                "set": "HitSet",
+                "gear": "Weapon",
+                "rank": "Heroic",
+                "level": 85,
+                "enhance": 0,
+                "storage": False,
+                "main": {"type": "Attack", "value": 500},
+                "substats": [
+                    {"type": "AttackPercent", "value": 6, "rolls": 1},
+                    {"type": "EffectResistancePercent", "value": 6, "rolls": 1},
+                    {"type": "HealthPercent", "value": 6, "rolls": 1},
+                ],
+            },
+            # 2) 命中/抗性双冲 0 速普通套紫头（es=22.0 擦线绿灯）-> 必须拦截
+            {
+                "id": "bad-eff-res-heroic",
+                "set": "HitSet",
+                "gear": "Helmet",
+                "rank": "Heroic",
+                "level": 85,
+                "enhance": 0,
+                "storage": False,
+                "main": {"type": "Health", "value": 2700},
+                "substats": [
+                    {"type": "EffectivenessPercent", "value": 6, "rolls": 1},
+                    {"type": "EffectResistancePercent", "value": 6, "rolls": 1},
+                    {"type": "HealthPercent", "value": 6, "rolls": 1},
+                ],
+            },
+            # 3) 4 速赌速紫胚 -> 必须放行
+            {
+                "id": "good-4spd-heroic",
+                "set": "HitSet",
+                "gear": "Weapon",
+                "rank": "Heroic",
+                "level": 85,
+                "enhance": 0,
+                "storage": False,
+                "main": {"type": "Attack", "value": 500},
+                "substats": [
+                    {"type": "Speed", "value": 4, "rolls": 1},
+                    {"type": "EffectResistancePercent", "value": 7, "rolls": 1},
+                    {"type": "AttackPercent", "value": 7, "rolls": 1},
+                ],
+            },
+            # 4) 纯输出协同紫胚（攻% + 暴击 + 爆伤，0 速 22 分）-> 必须放行
+            {
+                "id": "good-dps-heroic",
+                "set": "HitSet",
+                "gear": "Weapon",
+                "rank": "Heroic",
+                "level": 85,
+                "enhance": 0,
+                "storage": False,
+                "main": {"type": "Attack", "value": 500},
+                "substats": [
+                    {"type": "AttackPercent", "value": 8, "rolls": 1},
+                    {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                    {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+                ],
+            },
+            # 5) 纯肉协同紫胚（血% + 防% + 抗%，0 速 23 分）-> 必须放行
+            {
+                "id": "good-tank-heroic",
+                "set": "HealthSet",
+                "gear": "Armor",
+                "rank": "Heroic",
+                "level": 85,
+                "enhance": 0,
+                "storage": False,
+                "main": {"type": "Defense", "value": 300},
+                "substats": [
+                    {"type": "HealthPercent", "value": 8, "rolls": 1},
+                    {"type": "DefensePercent", "value": 8, "rolls": 1},
+                    {"type": "EffectResistancePercent", "value": 7, "rolls": 1},
+                ],
+            },
+            # 6) Lv88 紫胚 -> 必须放行
+            {
+                "id": "good-lv88-heroic",
+                "set": "HitSet",
+                "gear": "Weapon",
+                "rank": "Heroic",
+                "level": 88,
+                "enhance": 0,
+                "storage": False,
+                "main": {"type": "Attack", "value": 515},
+                "substats": [
+                    {"type": "AttackPercent", "value": 8, "rolls": 1},
+                    {"type": "EffectResistancePercent", "value": 7, "rolls": 1},
+                    {"type": "HealthPercent", "value": 8, "rolls": 1},
+                ],
+            },
+        ]
+        # 纯函数直测（覆盖三向分散 + 命中/抗性双冲拦截，及 4 速/纯输出/纯肉/Lv88 放行）
+        bad_hit, bad_reason = bs._is_divergent_zero_spd_heroic(
+            items[0],
+            {"effective_level": 85, "spd": 0, "es": 22.0, "scarcity": "normal"},
+        )
+        self.assertTrue(bad_hit, bad_reason)
+        bad_er, bad_er_reason = bs._is_divergent_zero_spd_heroic(
+            items[1],
+            {"effective_level": 85, "spd": 0, "es": 22.0, "scarcity": "normal"},
+        )
+        self.assertTrue(bad_er, bad_er_reason)
+        self.assertFalse(bs._is_divergent_zero_spd_heroic(
+            items[2], {"effective_level": 85, "spd": 4, "es": 22.0, "scarcity": "normal"},
+        )[0])
+        self.assertFalse(bs._is_divergent_zero_spd_heroic(
+            items[3], {"effective_level": 85, "spd": 0, "es": 22.0, "scarcity": "normal"},
+        )[0])
+        self.assertFalse(bs._is_divergent_zero_spd_heroic(
+            items[4], {"effective_level": 85, "spd": 0, "es": 23.0, "scarcity": "normal"},
+        )[0])
+        self.assertFalse(bs._is_divergent_zero_spd_heroic(
+            items[5], {"effective_level": 88, "spd": 0, "es": 23.0, "scarcity": "normal"},
+        )[0])
+
+        with tempfile.TemporaryDirectory() as td:
+            exp = os.path.join(td, "div_exp.json")
+            with open(exp, "w", encoding="utf-8") as f:
+                json.dump({"heroes": [], "items": items}, f, ensure_ascii=False)
+
+            auto_plan = bs.select_batch_candidates(exp, location="bag", stage="mid_late", include_yellow=True)
+            auto_ids = {c["id"] for c in auto_plan["cards"]}
+            self.assertNotIn("bad-hit-heroic", auto_ids)
+            self.assertNotIn("bad-eff-res-heroic", auto_ids)
+            self.assertIn("good-4spd-heroic", auto_ids)
+            self.assertIn("good-dps-heroic", auto_ids)
+            self.assertIn("good-tank-heroic", auto_ids)
+            self.assertIn("good-lv88-heroic", auto_ids)
+            self.assertEqual(auto_plan["excluded_low_value"], 1)
+
+            # 显式 --ids 指定不静默吞掉，保留入池并记录 warning
+            ids_plan = bs.select_batch_candidates(exp, ids="bad-hit-heroic,good-4spd-heroic", stage="mid_late")
+            self.assertEqual([c["id"] for c in ids_plan["cards"]], ["bad-hit-heroic", "good-4spd-heroic"])
+            self.assertEqual(len(ids_plan["warnings"]), 1)
+            self.assertEqual(ids_plan["warnings"][0]["id"], "bad-hit-heroic")
+            self.assertIn("warning", ids_plan["plan_rows"][0])
 
     def test_align_registry_to_batch_screen_reorder_and_fail_closed(self) -> None:
         # 模拟 Wave 1 选装顺序 [A, B, C, D] 进入批量强化 4x4 后被游戏重排为槽位 [2, 0, 3, 1]

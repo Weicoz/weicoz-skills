@@ -498,6 +498,68 @@ def _priority_key(it: dict[str, Any], ev: dict[str, Any]) -> tuple[Any, ...]:
     return (is_lv88_5spd, is_lv88_high, is_semi_fast, is_lv85_fast, lv, verdict_tier, spd, es, -enh)
 
 
+_OFFENSE_SUBSTATS = frozenset({
+    "AttackPercent",
+    "CriticalHitChancePercent",
+    "CriticalHitDamagePercent",
+    "Attack",
+})
+_SURV_OR_EFF_SUBSTATS = frozenset({
+    "HealthPercent",
+    "DefensePercent",
+    "Health",
+    "Defense",
+    "EffectivenessPercent",
+})
+
+
+def _is_divergent_zero_spd_heroic(
+    it: dict[str, Any],
+    ev: dict[str, Any],
+    *,
+    scarce_sets: frozenset[str] | set[str] | None = None,
+) -> tuple[bool, str]:
+    """判定是否为「0 速 + 三向分散 / 命中抗性双冲 + 低分(<25) 普通套 Lv<=85 紫+0」低价值胚。"""
+    if str(it.get("rank") or "") != "Heroic":
+        return False, ""
+    if int(it.get("enhance", 0)) != 0:
+        return False, ""
+    eff_lv = int(ev.get("effective_level", ge.effective_level(it)))
+    if eff_lv > 85:
+        return False, ""
+    es = float(ev.get("es", 0.0))
+    if es >= 25.0:
+        return False, ""
+
+    sub_types = {
+        str(s.get("type") or "").strip()
+        for s in (it.get("substats") or ())
+        if isinstance(s, dict) and str(s.get("type") or "").strip()
+    }
+    spd = int(ev.get("spd", 0) or 0)
+    if spd > 0 or "Speed" in sub_types:
+        return False, ""
+
+    set_name = str(it.get("set") or "").strip()
+    protected = scarce_sets if scarce_sets is not None else ge.DEFAULT_SCARCE_SETS
+    if (
+        set_name in protected
+        or str(ev.get("scarcity") or "") == "unknown"
+        or (set_name and set_name not in ge.SET_ZH)
+    ):
+        return False, ""
+
+    has_eff = "EffectivenessPercent" in sub_types
+    has_res = "EffectResistancePercent" in sub_types
+    if has_eff and has_res:
+        return True, "0速低分普通套紫+0命中/抗性双冲"
+    has_offense = bool(sub_types & _OFFENSE_SUBSTATS)
+    has_surv_or_eff = bool(sub_types & _SURV_OR_EFF_SUBSTATS)
+    if has_offense and has_res and has_surv_or_eff:
+        return True, "0速低分普通套紫+0三向分散"
+    return False, ""
+
+
 def _matches_mode(mode: str, it: dict[str, Any], ev: dict[str, Any]) -> bool:
     enh = int(it.get("enhance", 0))
     lv = int(ev.get("effective_level", it.get("level", 85)))
@@ -568,6 +630,12 @@ def select_batch_candidates(
     )
     explicit_ids = parse_explicit_ids(ids=ids, ids_file=ids_file)
     set_filter = _parse_sets_filter(sets)
+    scarce_sets = frozenset(
+        ((rules_obj.get("scarcity") or {}).get("default_scarce"))
+        or ge.DEFAULT_SCARCE_SETS
+    )
+    excluded_low_value = 0
+    low_value_warnings: dict[str, str] = {}
 
     if explicit_ids:
         item_by_id: dict[str, dict[str, Any]] = {}
@@ -616,7 +684,12 @@ def select_batch_candidates(
                 )
             pool.append(it)
         evals = ge.evaluate_batch(pool, profile=prof, rules=rules_obj, include_mod_potential=False) if pool else []
-        chosen = [(_priority_key(it, ev), it, ev) for it, ev in zip(pool, evals)]
+        chosen = []
+        for it, ev in zip(pool, evals):
+            is_low, reason = _is_divergent_zero_spd_heroic(it, ev, scarce_sets=scarce_sets)
+            if is_low:
+                low_value_warnings[str(it.get("id") or "")] = reason
+            chosen.append((_priority_key(it, ev), it, ev))
         eligible_total = len(chosen)
     else:
         pool = []
@@ -655,6 +728,10 @@ def select_batch_candidates(
                 continue
             if not _matches_mode(mode, it, ev):
                 continue
+            is_low, _ = _is_divergent_zero_spd_heroic(it, ev, scarce_sets=scarce_sets)
+            if is_low:
+                excluded_low_value += 1
+                continue
             eligible.append((_priority_key(it, ev), it, ev))
 
         eligible.sort(key=lambda row: row[0], reverse=True)
@@ -663,6 +740,7 @@ def select_batch_candidates(
 
     cards: list[dict[str, Any]] = []
     plan_rows: list[dict[str, Any]] = []
+    warnings_list: list[dict[str, str]] = []
     for idx, (_, it, ev) in enumerate(chosen):
         sn = str(it.get("set", ""))
         gear = str(it.get("gear", ""))
@@ -692,7 +770,8 @@ def select_batch_candidates(
         if idx < MAX_BATCH_SLOTS:
             card_entry = be.normalize_registry_entry(card_entry)
         cards.append(card_entry)
-        plan_rows.append({
+        warn_reason = low_value_warnings.get(card_entry["id"], "")
+        row_obj: dict[str, Any] = {
             **card_entry,
             "location": "vault" if ge.is_in_storage(it) else "bag",
             "set_zh": ge.SET_ZH.get(sn, sn),
@@ -702,7 +781,11 @@ def select_batch_candidates(
             "gs": ev["gs"],
             "spd": ev["spd"],
             "verdict": ev["verdict"],
-        })
+        }
+        if warn_reason:
+            row_obj["warning"] = warn_reason
+            warnings_list.append({"id": card_entry["id"], "reason": warn_reason})
+        plan_rows.append(row_obj)
 
     return {
         "account_stage": prof.stage,
@@ -714,6 +797,8 @@ def select_batch_candidates(
         "include_yellow": bool(include_yellow),
         "pool_scanned": len(pool),
         "eligible_total": eligible_total,
+        "excluded_low_value": excluded_low_value,
+        "warnings": warnings_list,
         "selected_count": len(cards),
         "cards": cards,
         "plan_rows": plan_rows,
@@ -1429,6 +1514,7 @@ class BatchSelectorStateMachine:
         probe_wait_s: float = DEFAULT_PROBE_WAIT_S,
         enable_grid_prescan: bool = True,
         prescan_es_tolerance: float = DEFAULT_PRESCAN_ES_TOLERANCE,
+        auto_pre_clear: bool = True,
         inventory_items: Iterable[dict[str, Any]] | None = None,
         out_registry: str = "",
         wave_label: str = "",
@@ -1452,6 +1538,7 @@ class BatchSelectorStateMachine:
         self.probe_wait_s = max(0.0, float(probe_wait_s))
         self.enable_grid_prescan = bool(enable_grid_prescan)
         self.prescan_es_tolerance = max(0.0, float(prescan_es_tolerance))
+        self.auto_pre_clear = bool(auto_pre_clear)
         self.inventory_items = list(inventory_items) if inventory_items is not None else None
         self.out_registry = str(out_registry or "").strip()
         self.wave_label = str(wave_label or "").strip()
@@ -1462,6 +1549,7 @@ class BatchSelectorStateMachine:
         self.rejected_cells: list[dict[str, Any]] = []
         self.slot_aligned: bool = False
         self.prescan_skipped_cells: int = 0
+        self.pre_cleared_count: int = 0
         self.last_audit_files: tuple[str, str] | None = None
         self._started_mono: float | None = None
         self._es_by_id: dict[str, float] = {}
@@ -1526,6 +1614,36 @@ class BatchSelectorStateMachine:
                 {"stage": stage},
             )
         return val
+
+    def _ensure_clean_selection_start(self) -> None:
+        """FLT-23810f06869c 根治：开选前检测右下角残留已选装，非 0 时自动点击清空并回读确认归 0。"""
+        if not self.auto_pre_clear:
+            return
+        assert self.driver is not None
+        if not callable(getattr(self.driver, "read_enter_batch_btn_text", None)):
+            return
+        self.driver.refresh_frame()
+        cur = self._read_selected_count_strict(stage="pre_clear_check")
+        if cur <= 0:
+            return
+        initial = cur
+        remaining = cur
+        for attempt in range(2):
+            self._safe_tap(
+                BATCH_SELECT_COORDS["clear_btn"],
+                wait_s=0.4,
+                label=f"pre_clear_selection:{attempt}",
+            )
+            self.driver.refresh_frame()
+            remaining = self._read_selected_count_strict(stage=f"pre_clear_verify:{attempt}")
+            if remaining == 0:
+                self.pre_cleared_count = initial
+                return
+        raise BatchSelectorSafetyError(
+            "PRE_CLEAR_FAILED",
+            f"启动前清空残留已选装失败（原 {initial} 件，清空重试后仍残留 {remaining} 件），已安全熔断",
+            {"initial": initial, "remaining": remaining},
+        )
 
     def _resolve_page_cell_order(self, target: dict[str, Any] | None) -> tuple[list[int], list[int]]:
         """若驱动支持单帧 4x4 预筛且已开启，优先返回高优候选格与回退非空格；否则返回全格顺序。"""
@@ -1693,8 +1811,11 @@ class BatchSelectorStateMachine:
             "sort_by": self.sort_by,
             "slot_aligned": self.slot_aligned,
             "prescan_skipped_cells": self.prescan_skipped_cells,
+            "pre_cleared_count": self.pre_cleared_count,
             "pool_scanned": self.plan.get("pool_scanned", 0),
             "eligible_total": self.plan.get("eligible_total", 0),
+            "excluded_low_value": self.plan.get("excluded_low_value", 0),
+            "warnings": list(self.plan.get("warnings") or []),
             "selected_count": len(final_cards),
             "rejected_count": len(self.rejected_cells),
             "out_registry": self.out_registry,
@@ -1739,6 +1860,7 @@ class BatchSelectorStateMachine:
         if self.driver is None:
             raise BatchSelectorSafetyError("ENVIRONMENT_ERROR", "execute 模式必须提供 BatchSelectorDriver")
         self.driver.verify_environment()
+        self._ensure_clean_selection_start()
 
         if self.use_filter:
             swipe_fn = getattr(self.driver, "swipe", None)
