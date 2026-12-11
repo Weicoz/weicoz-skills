@@ -417,11 +417,21 @@ class TestDisposeRunner(unittest.TestCase):
             modal_text="萃取装备：要萃取装备以获得装备根源吗？",
             confirm_settles=False,
         )
-        sm_stuck = dr.DisposeStateMachine(norm, action="extract", driver=drv_stuck, dry_run=False, already_in_arrange=True)
+        t_stuck = [0.0]
+        sm_stuck = dr.DisposeStateMachine(
+            norm,
+            action="extract",
+            driver=drv_stuck,
+            dry_run=False,
+            already_in_arrange=True,
+            clock_fn=lambda: t_stuck[0],
+            sleep_fn=lambda s: t_stuck.__setitem__(0, t_stuck[0] + s),
+        )
         with self.assertRaises(dr.DisposeSafetyError) as ctx_post:
             sm_stuck.run()
         self.assertEqual(ctx_post.exception.code, "CONFIRM_POST_VERIFY_FAILED")
         self.assertFalse(sm_stuck.confirmed)
+        self.assertGreaterEqual(t_stuck[0], 3.5)
 
         # 正常萃取确认后提示「已获得装备根源。」 -> completed & confirmed=True
         drv_ok = FakeDisposeDriver(
@@ -657,8 +667,16 @@ class TestDisposeRunner(unittest.TestCase):
 
         for bad_post in ("预计获得 48,000 金币", "出售选中的 1 件道具"):
             drv_fp = _SellFakePositiveDriver(bad_post)
+            t_fp = [0.0]
             sm_fp = dr.DisposeStateMachine(
-                norm_wep, action="sell", driver=drv_fp, dry_run=False, already_in_arrange=True, max_grid_pages=1
+                norm_wep,
+                action="sell",
+                driver=drv_fp,
+                dry_run=False,
+                already_in_arrange=True,
+                max_grid_pages=1,
+                clock_fn=lambda: t_fp[0],
+                sleep_fn=lambda s: t_fp.__setitem__(0, t_fp[0] + s),
             )
             with self.assertRaises(dr.DisposeSafetyError) as ctx_fp:
                 sm_fp.run()
@@ -797,6 +815,140 @@ class TestDisposeRunner(unittest.TestCase):
             ).run()
         self.assertEqual(ctx_g.exception.code, "LIVE_LOCKED_ITEM_ABORT")
         self.assertEqual(drv_gray.selected_cells, set())
+
+    def test_09_page_outer_loop_end_of_list_post_confirm_poll_and_abort_guard(self) -> None:
+        # 1) Page-Outer-Loop: 同 (Helm, SpeedSet) 3 件位于同页 -> 仅开 1 次筛选、0 次翻页一次全中！
+        h1 = _make_item(
+            "pol_h1", gear="Helm", set_name="SpeedSet", main_type="Health", main_val=2700,
+            subs=[
+                {"type": "Speed", "value": 2}, {"type": "AttackPercent", "value": 4},
+                {"type": "DefensePercent", "value": 4}, {"type": "HealthPercent", "value": 4},
+            ],
+        )
+        h2 = _make_item(
+            "pol_h2", gear="Helm", set_name="SpeedSet", main_type="Health", main_val=2700,
+            subs=[
+                {"type": "Speed", "value": 3}, {"type": "CriticalHitChancePercent", "value": 4},
+                {"type": "CriticalHitDamagePercent", "value": 5}, {"type": "EffectivenessPercent", "value": 6},
+            ],
+        )
+        h3 = _make_item(
+            "pol_h3", gear="Helm", set_name="SpeedSet", main_type="Health", main_val=2700,
+            subs=[
+                {"type": "Attack", "value": 35}, {"type": "Defense", "value": 30},
+                {"type": "Health", "value": 160}, {"type": "EffectResistancePercent", "value": 5},
+            ],
+        )
+        norm_pol = dr.validate_dispose_targets([h1, h2, h3], action="sell")
+        pol_cards = {
+            0: ({"header": "85 传说头盔", "score": str(int(round(norm_pol[0]["es"])))}, _card_text_for(h1)),
+            2: ({"header": "85 传说头盔", "score": str(int(round(norm_pol[1]["es"])))}, _card_text_for(h2)),
+            5: ({"header": "85 传说头盔", "score": str(int(round(norm_pol[2]["es"])))}, _card_text_for(h3)),
+        }
+        drv_pol = FakeDisposeDriver(
+            cell_cards=pol_cards,
+            modal_text="出售 确定要出售选中的3件道具？",
+            post_confirm_modal_text="已出售，已获得 120,000 金币。",
+            in_arrange=True,
+        )
+        rep_pol = dr.DisposeStateMachine(
+            norm_pol,
+            action="sell",
+            driver=drv_pol,
+            dry_run=False,
+            already_in_arrange=True,
+            max_grid_pages=3,
+        ).run()
+        self.assertEqual(rep_pol["status"], "completed")
+        self.assertEqual(rep_pol["selected_count"], 3)
+        self.assertEqual(len(drv_pol.swipes), 0)
+        pol_labels = [lbl for _, lbl in drv_pol.taps]
+        self.assertEqual(pol_labels.count("open_filter"), 1)
+        self.assertGreaterEqual(rep_pol["filter_reused_count"], 2)
+
+        # 2) 触底翻页停滑（End-of-List Swipe Stop）：翻页前后网格区 diff < 2.0 立刻停滑，不重扫 3 遍
+        class _StaticFrameDriver(FakeDisposeDriver):
+            def __init__(self) -> None:
+                super().__init__(cell_cards={}, modal_text="", in_arrange=True)
+                self.last_frame = (
+                    dr.fd.np.full((720, 1280, 3), 40, dtype=dr.fd.np.uint8)
+                    if dr.fd.np is not None
+                    else [[(40, 40, 40)] * 1280 for _ in range(720)]
+                )
+
+            def refresh_frame(self) -> Any:
+                return self.last_frame
+
+        drv_eol = _StaticFrameDriver()
+        with self.assertRaises(dr.DisposeSafetyError) as ctx_eol:
+            dr.DisposeStateMachine(
+                [norm_pol[0]],
+                action="sell",
+                driver=drv_eol,
+                dry_run=False,
+                already_in_arrange=True,
+                max_grid_pages=3,
+            ).run()
+        self.assertEqual(ctx_eol.exception.code, "NO_ITEMS_SELECTED")
+        self.assertEqual(len(drv_eol.swipes), 1)
+
+        # 3) 确认后结算轮询（默认 4.0s >= 3.5s, 步长 0.25s）：模拟 1.8s（第 8 次轮询）才结算 -> 成功不误报
+        class _DelayedSettleDriver(FakeDisposeDriver):
+            def __init__(self) -> None:
+                super().__init__(
+                    cell_cards={0: pol_cards[0]},
+                    modal_text="萃取装备：要萃取装备以获得装备根源吗？",
+                    post_confirm_modal_text="已获得装备根源。",
+                    confirm_btn_text="萃取",
+                    confirm_settles=False,
+                    in_arrange=True,
+                )
+                self.post_polls = 0
+
+            def read_confirm_modal_text(self) -> str:
+                if self.confirmed_tapped:
+                    self.post_polls += 1
+                    if self.post_polls >= 8:
+                        self.in_arrange = False
+                        return self.post_confirm_modal_text
+                return self.modal_text
+
+        drv_delay = _DelayedSettleDriver()
+        t_now = [0.0]
+        sm_delay = dr.DisposeStateMachine(
+            [norm_pol[0]],
+            action="extract",
+            driver=drv_delay,
+            dry_run=False,
+            already_in_arrange=True,
+            max_grid_pages=1,
+            clock_fn=lambda: t_now[0],
+            sleep_fn=lambda s: t_now.__setitem__(0, t_now[0] + s),
+        )
+        self.assertGreaterEqual(sm_delay.post_confirm_timeout_s, 3.5)
+        self.assertAlmostEqual(sm_delay.post_confirm_poll_s, 0.25, places=3)
+        rep_delay = sm_delay.run()
+        self.assertEqual(rep_delay["status"], "completed")
+        self.assertTrue(rep_delay["confirmed"])
+        self.assertGreaterEqual(drv_delay.post_polls, 8)
+        self.assertAlmostEqual(t_now[0], 1.75, places=2)
+
+        # 4) abort_cleanup_reset 顶栏守卫：已退回普通背包页时严禁再点 reset_selection_btn (762,106) 防误开「推荐整理」
+        drv_exited = FakeDisposeDriver(cell_cards={0: pol_cards[0]}, modal_text="", in_arrange=False)
+        sm_exited = dr.DisposeStateMachine([norm_pol[0]], action="extract", driver=drv_exited, dry_run=False)
+        sm_exited._in_arrange_mode = True
+        sm_exited._has_any_selection = True
+        sm_exited._best_effort_abort_cleanup()
+        self.assertNotIn("abort_cleanup_reset", [lbl for _, lbl in drv_exited.taps])
+        self.assertFalse(sm_exited._in_arrange_mode)
+
+        # 仍在整理模式时才允许点击 abort_cleanup_reset
+        drv_still = FakeDisposeDriver(cell_cards={0: pol_cards[0]}, modal_text="", in_arrange=True)
+        sm_still = dr.DisposeStateMachine([norm_pol[0]], action="extract", driver=drv_still, dry_run=False)
+        sm_still._in_arrange_mode = True
+        sm_still._has_any_selection = True
+        sm_still._best_effort_abort_cleanup()
+        self.assertIn("abort_cleanup_reset", [lbl for _, lbl in drv_still.taps])
 
 
 if __name__ == "__main__":

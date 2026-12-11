@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import zlib
 from typing import Any, Callable, Iterator
 
@@ -46,6 +47,41 @@ RIGHT_CARD_TIGHT_ROI: tuple[int, int, int, int] = (840, 120, 1270, 475)
 RIGHT_CARD_SCORE_ROI: tuple[int, int, int, int] = (1155, 462, 1250, 505)
 RIGHT_CARD_HEADER_ROI: tuple[int, int, int, int] = (875, 158, 1095, 212)
 RIGHT_CARD_SET_ROI: tuple[int, int, int, int] = (875, 505, 1255, 565)
+RIGHT_CARD_STRUCTURED_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "lv": (875, 174, 922, 202),
+    "enh": (925, 165, 978, 195),
+    "rank": (972, 178, 1085, 208),
+    "m_lbl": (880, 328, 1030, 356),
+    "m_val": (1130, 328, 1245, 356),
+    "s1_lbl": (880, 370, 1030, 394),
+    "s1_val": (1145, 370, 1245, 394),
+    "s2_lbl": (880, 393, 1030, 417),
+    "s2_val": (1145, 393, 1245, 417),
+    "s3_lbl": (880, 415, 1030, 439),
+    "s3_val": (1145, 415, 1245, 439),
+    "s4_lbl": (880, 438, 1030, 462),
+    "s4_val": (1145, 438, 1245, 462),
+    "score": (1155, 466, 1245, 500),
+    "set": (880, 550, 1140, 586),
+}
+_STRUCTURED_LINE_KEYS: tuple[str, ...] = (
+    "lv",
+    "rank",
+    "m_lbl",
+    "m_val",
+    "s1_lbl",
+    "s1_val",
+    "s2_lbl",
+    "s2_val",
+    "s3_lbl",
+    "s3_val",
+    "s4_lbl",
+    "s4_val",
+    "score",
+    "set",
+)
+END_OF_LIST_GRID_ROI: tuple[int, int, int, int] = (105, 135, 785, 660)
+END_OF_LIST_DIFF_THRESHOLD: float = 2.0
 DEFAULT_TOUCH_HOLD_MS_RANGE: tuple[int, int] = (18, 30)
 DEFAULT_TOUCH_JITTER_PX: int = 1
 _SENTINEL: str = "__E7DONE__"
@@ -1777,6 +1813,77 @@ class FastOcrEngine:
             return f"{base} | {set_line}" if base else set_line
         return base
 
+    def read_right_card_structured(
+        self,
+        img: Any,
+        *,
+        rois: dict[str, tuple[int, int, int, int]] | None = None,
+    ) -> str:
+        """固定行微裁 15 框批读（热态 ~150ms、零丢字）：14 行单次 ocr_lines + 橙色 +N 徽章 ocr_full(scale=2) + NFKC。"""
+        if img is None:
+            return ""
+        boxes = RIGHT_CARD_STRUCTURED_ROIS if rois is None else rois
+        line_crops = [crop_roi(img, boxes[k]) for k in _STRUCTURED_LINE_KEYS]
+        raw_lines = self.ocr_lines(line_crops)
+        fields: dict[str, str] = {}
+        for i, key in enumerate(_STRUCTURED_LINE_KEYS):
+            val = raw_lines[i] if i < len(raw_lines) else ""
+            fields[key] = normalize_ocr_nfkc(val)
+
+        enh_raw = ""
+        if "enh" in boxes:
+            enh_raw = normalize_ocr_nfkc(self.ocr_full(img, boxes["enh"], scale=2))
+
+        parts: list[str] = []
+        if enh_raw:
+            parts.append(enh_raw)
+        if fields.get("lv"):
+            parts.append(fields["lv"])
+        if fields.get("rank"):
+            parts.append(fields["rank"])
+        for lbl_k, val_k in (
+            ("m_lbl", "m_val"),
+            ("s1_lbl", "s1_val"),
+            ("s2_lbl", "s2_val"),
+            ("s3_lbl", "s3_val"),
+            ("s4_lbl", "s4_val"),
+        ):
+            lbl = fields.get(lbl_k, "")
+            val = fields.get(val_k, "")
+            if lbl and val:
+                parts.append(f"{lbl} | {val}")
+            elif lbl:
+                parts.append(lbl)
+            elif val:
+                parts.append(val)
+        if fields.get("score"):
+            parts.append(f"装备分数 | {fields['score']}")
+        if fields.get("set"):
+            parts.append(fields["set"])
+        return " | ".join(p for p in parts if p)
+
+
+def normalize_ocr_nfkc(text: str) -> str:
+    """将全角数字/符号（如 ７、＋、％）规范化为 ASCII 半角并去首尾空白。"""
+    return unicodedata.normalize("NFKC", str(text or "")).strip()
+
+
+def is_grid_swipe_at_end(
+    before_frame: Any,
+    after_frame: Any,
+    *,
+    roi: tuple[int, int, int, int] = END_OF_LIST_GRID_ROI,
+    threshold: float = END_OF_LIST_DIFF_THRESHOLD,
+) -> bool:
+    """对比翻页前后网格区 (105,135,785,660) 帧差；diff < 2.0 判定列表触底，立即停滑防重扫。"""
+    if before_frame is None or after_frame is None:
+        return False
+    b_crop = crop_roi(before_frame, roi)
+    a_crop = crop_roi(after_frame, roi)
+    if b_crop is None or a_crop is None:
+        return False
+    return frame_mean_abs_diff(b_crop, a_crop) < float(threshold)
+
 
 _QUICK_SCORE_RE = re.compile(r"(?<!\d)(\d{1,3})(?!\d)")
 _QUICK_ENH_RE = re.compile(r"(?<!\d)\+\s*(\d{1,2})(?!\d)(?!\s*[%％])")
@@ -2216,6 +2323,12 @@ class E7FastDriver:
         if frame is None:
             frame = self.snap()
         return self.ocr.read_card_tight(frame, scale=scale)
+
+    def read_right_card_structured(self, img: Any = None) -> str:
+        frame = self.last_frame if img is None else img
+        if frame is None:
+            frame = self.snap()
+        return self.ocr.read_right_card_structured(frame)
 
     def ocr_line(self, box: tuple[int, int, int, int] | None = None, img: Any = None) -> str:
         frame = self.last_frame if img is None else img

@@ -1622,6 +1622,47 @@ class TestBatchSelector(unittest.TestCase):
         ok_good, reasons_good = bs.verify_quintuple_match(target_p15, good_p15)
         self.assertTrue(ok_good, reasons_good)
 
+    def test_end_of_list_swipe_stop_in_batch_selector(self) -> None:
+        # 触底翻页停滑：翻页前后网格区 (105,135,785,660) diff < 2.0 立即停止翻页
+        c0 = (189, 196)
+        target = be.normalize_registry_entry({
+            "slot": 0,
+            "id": "bs-eol-1",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "Attack", "value": 100},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+                {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+            ],
+        })
+
+        class _StaticBatchDriver(FakeBatchSelectorDriver):
+            def __init__(self) -> None:
+                super().__init__({c0: "Lv.85 速度套装 武器 攻击力 100 速度 1 攻击力 4% 暴击率 3% 暴击伤害 4%"})
+                self._bgr_cache = (
+                    bs.fd.np.full((720, 1280, 3), 35, dtype=bs.fd.np.uint8)
+                    if bs.fd.np is not None
+                    else [[(35, 35, 35)] * 1280 for _ in range(720)]
+                )
+                self.swipes: list[str] = []
+
+            def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 350, wait_s: float = 0.3, label: str = "") -> None:
+                self.swipes.append(label)
+
+        drv = _StaticBatchDriver()
+        plan = {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [target]}
+        rep = bs.BatchSelectorStateMachine(
+            plan, drv, dry_run=False, use_filter=True, grid_cells=[c0], max_grid_pages=3
+        ).run()
+        self.assertEqual(rep["selected_count"], 0)
+        self.assertEqual(len(drv.swipes), 1)
+
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("batch_selector.py", "test_batch_selector.py"):
             path = os.path.join(SCRIPT_DIR, fname)

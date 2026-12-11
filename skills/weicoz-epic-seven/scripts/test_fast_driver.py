@@ -1443,6 +1443,62 @@ class TestFastDriverV180(unittest.TestCase):
             self.assertIsInstance(drv.get_touch_input(), fd.NemuIpcInput)
             drv.close()
 
+    def test_structured_right_card_nfkc_and_end_of_list_swipe(self) -> None:
+        # 1) 15 框标定坐标完整性与固定行微裁 NFKC 零丢字（复现 12962126082 实机全角数字７与橙色 +7 徽章）
+        self.assertEqual(len(fd.RIGHT_CARD_STRUCTURED_ROIS), 15)
+        self.assertEqual(fd.RIGHT_CARD_STRUCTURED_ROIS["enh"], (925, 165, 978, 195))
+        self.assertEqual(fd.END_OF_LIST_GRID_ROI, (105, 135, 785, 660))
+        self.assertEqual(fd.normalize_ocr_nfkc("＋７　速度７ ５％"), "+7 速度7 5%")
+
+        ocr = fd.FastOcrEngine()
+        batch_sizes: list[int] = []
+        full_calls: list[tuple[Any, int]] = []
+
+        def _fake_lines(crops: list[Any]) -> list[str]:
+            batch_sizes.append(len(crops))
+            return [
+                "８５",
+                "传说头盔",
+                "生命值",
+                "１４００",
+                "速度",
+                "７",
+                "攻击力",
+                "７７",
+                "防御力",
+                "５％",
+                "暴击伤害",
+                "４％",
+                "４３",
+                "速度套装（０／４）",
+            ]
+
+        def _fake_full(_img: Any, box: Any = None, scale: int = 1) -> str:
+            full_calls.append((box, scale))
+            return "＋７"
+
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8) if np is not None else [[(0, 0, 0)] * 1280 for _ in range(720)]
+        with mock.patch.object(ocr, "ocr_lines", side_effect=_fake_lines), \
+             mock.patch.object(ocr, "ocr_full", side_effect=_fake_full):
+            text = ocr.read_right_card_structured(frame)
+
+        self.assertEqual(batch_sizes, [14])
+        self.assertEqual(full_calls, [(fd.RIGHT_CARD_STRUCTURED_ROIS["enh"], 2)])
+        self.assertIn("+7 | 85 | 传说头盔", text)
+        self.assertIn("生命值 | 1400", text)
+        self.assertIn("速度 | 7 | 攻击力 | 77 | 防御力 | 5% | 暴击伤害 | 4%", text)
+        self.assertIn("装备分数 | 43 | 速度套装(0/4)", text)
+
+        # 2) is_grid_swipe_at_end 触底停滑判定（diff < 2.0 触底，>= 2.0 未触底，None 兼容返回 False）
+        self.assertFalse(fd.is_grid_swipe_at_end(None, frame))
+        self.assertFalse(fd.is_grid_swipe_at_end(frame, None))
+        if np is not None:
+            same_fr = np.full((720, 1280, 3), 25, dtype=np.uint8)
+            near_fr = np.full((720, 1280, 3), 26, dtype=np.uint8)
+            diff_fr = np.full((720, 1280, 3), 50, dtype=np.uint8)
+            self.assertTrue(fd.is_grid_swipe_at_end(same_fr, near_fr))
+            self.assertFalse(fd.is_grid_swipe_at_end(same_fr, diff_fr))
+
 
 if __name__ == "__main__":
     unittest.main()

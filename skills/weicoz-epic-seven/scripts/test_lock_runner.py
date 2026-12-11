@@ -1841,6 +1841,38 @@ class TestLockRunner(unittest.TestCase):
         self.assertTrue(res_ok["matched"], res_ok)
         self.assertTrue(res_ok["ok_level"])
 
+    def test_37_end_of_list_swipe_stop_in_lock_runner(self) -> None:
+        # 触底翻页停滑：翻页前后网格区 (105,135,785,660) diff < 2.0 立即停止翻页，不重扫 3 遍
+        it = _make_epic_item("eol_lock_1", gear="Weapon", set_name="SpeedSet", rank="Epic", enhance=0)
+        target = lr._normalize_target_item(it, action="lock")
+
+        class _StaticLockDriver(FakeLockDriver):
+            def __init__(self) -> None:
+                super().__init__(card_texts=["Lv.85 武器 攻击力 100 速度 2 速度套"])
+                self.last_frame = (
+                    lr.fd.np.full((720, 1280, 3), 30, dtype=lr.fd.np.uint8)
+                    if lr.fd.np is not None
+                    else [[(30, 30, 30)] * 1280 for _ in range(720)]
+                )
+
+            def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
+                return [{"cell_index": 0, "empty": False, "rank_color": "Epic", "score": None}]
+
+            def refresh_frame(self) -> Any:
+                return self.last_frame
+
+        drv = _StaticLockDriver()
+        rep = lr.LockStateMachine(
+            [target],
+            driver=drv,
+            action="lock",
+            dry_run=False,
+            max_grid_pages=3,
+            poll_interval_s=0.0,
+        ).run()
+        self.assertEqual(rep["completed_count"], 0)
+        self.assertEqual(len(drv.swipes), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

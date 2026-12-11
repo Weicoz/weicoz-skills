@@ -44,6 +44,8 @@ import lock_runner as lr
 DISPOSE_SCHEMA_VERSION: str = "1.1"
 EXPECTED_RESOLUTION: tuple[int, int] = fd.EXPECTED_RESOLUTION
 DEFAULT_QUICK_SCORE_TOLERANCE: float = 4.0
+DEFAULT_POST_CONFIRM_TIMEOUT_S: float = 4.0
+DEFAULT_POST_CONFIRM_POLL_S: float = 0.25
 _UNSET: Any = object()
 
 # Origin 8.8 1280x720 国际服简中背包整理模式实机标定坐标
@@ -615,7 +617,7 @@ class AdbDisposeDriver:
 
     def read_card_tight_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
-        return self.ocr.read_card_tight(frame, scale=2)
+        return self.ocr.read_right_card_structured(frame)
 
     def read_card_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
@@ -694,10 +696,13 @@ class DisposeStateMachine:
         inventory_items: Iterable[dict[str, Any]] | None = None,
         max_grid_pages: int = 3,
         quick_score_tolerance: float = DEFAULT_QUICK_SCORE_TOLERANCE,
+        post_confirm_timeout_s: float = DEFAULT_POST_CONFIRM_TIMEOUT_S,
+        post_confirm_poll_s: float = DEFAULT_POST_CONFIRM_POLL_S,
         rule_version: str = "",
         audit_log: str = "",
         out_dir: str = "",
         clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         act = str(action or "").strip().lower()
         if act not in ("sell", "extract"):
@@ -725,10 +730,13 @@ class DisposeStateMachine:
         self.inventory_items = list(inventory_items or ())
         self.max_grid_pages = max(1, int(max_grid_pages))
         self.quick_score_tolerance = max(0.0, float(quick_score_tolerance))
+        self.post_confirm_timeout_s = max(0.0, float(post_confirm_timeout_s))
+        self.post_confirm_poll_s = max(0.01, float(post_confirm_poll_s))
         self.rule_version = str(rule_version or ge.RULE_VERSION)
         self.audit_log = str(audit_log or "").strip()
         self.out_dir = str(out_dir or "").strip()
         self._clock_fn = clock_fn
+        self._sleep_fn = sleep_fn
         self._t0 = self._clock_fn()
 
         self.selected_items: list[dict[str, Any]] = []
@@ -958,7 +966,7 @@ class DisposeStateMachine:
         )
 
     def _best_effort_abort_cleanup(self) -> None:
-        """中途熔断时尽力清空/退出整理模式，防止残留已选装留在界面。"""
+        """中途熔断时尽力清空已选装；点击前必须实读顶栏确认仍在整理模式，已回普通背包严禁盲点 reset/cancel。"""
         if self.dry_run or self.driver is None or not self._in_arrange_mode:
             return
         if self.stop_at_confirm or self.confirmed:
@@ -966,6 +974,11 @@ class DisposeStateMachine:
         if not (self.selected_items or self._has_any_selection):
             return
         try:
+            self.driver.refresh_frame()
+            top_txt = str(self.driver.read_top_bar_text() or "").strip()
+            if is_normal_bag_top_bar(top_txt) or (not is_arrange_mode_top_bar(top_txt)):
+                self._in_arrange_mode = False
+                return
             self.driver.tap(DISPOSE_COORDS["reset_selection_btn"], wait_s=0.25, label="abort_cleanup_reset")
         except Exception:
             pass
@@ -1060,21 +1073,52 @@ class DisposeStateMachine:
                 )
         self._scrolled_pages = 0
 
-    def _apply_filter_for_target(self, target: dict[str, Any]) -> None:
-        """整理模式内增量筛选复用（0 次 slot_tabs 点击，_UNSET 哨兵防主属残留，复选框以回读态为准）。"""
+    def _select_common_group_substat(self, group_targets: list[dict[str, Any]]) -> str | None:
+        """为同 (gear, set) 多目标组选取交集副词条（单目标沿用最稀缺副词条，多目标无交集则不设副属防误藏目标）。"""
+        if not group_targets:
+            return None
+        if len(group_targets) == 1:
+            return lr.select_minimal_substat(group_targets[0], inventory_items=self.inventory_items) or None
+        common: set[str] | None = None
+        for t in group_targets:
+            subs = {
+                str(s.get("type") or "").strip()
+                for s in (t.get("substats") or ())
+                if isinstance(s, dict) and str(s.get("type") or "").strip() in bf.STAT_FILTER_COORDS
+            }
+            common = subs if common is None else (common & subs)
+            if not common:
+                return None
+        if not common:
+            return None
+        synth = dict(group_targets[0])
+        synth["substats"] = [{"type": st, "value": 1} for st in sorted(common)]
+        return lr.select_minimal_substat(synth, inventory_items=self.inventory_items) or None
+
+    def _apply_filter_for_group(self, group_targets: list[dict[str, Any]]) -> None:
+        """整理模式内增量筛选复用（支持同 (gear, set) 整组共享筛选，0 次 slot_tabs 点击，_UNSET 防主属残留）。"""
         assert self.driver is not None
-        gear = str(target.get("gear") or target.get("slot") or "").strip()
-        set_key = str(target.get("set") or "").strip()
-        main_obj = target.get("main") if isinstance(target.get("main"), dict) else {}
-        main_type = str(main_obj.get("type") or target.get("main_type") or "").strip()
+        if not group_targets:
+            return
+        rep_target = group_targets[0]
+        gear = str(rep_target.get("gear") or rep_target.get("slot") or "").strip()
+        set_key = str(rep_target.get("set") or "").strip()
         use_set = set_key if set_key in bf.SET_FILTER_COORDS else None
-        use_main = (
-            main_type
-            if (gear in lr._RIGHT_SIDE_SLOTS and main_type in bf.STAT_FILTER_COORDS)
-            else None
-        )
-        use_sub = lr.select_minimal_substat(target, inventory_items=self.inventory_items) or None
-        want_hide_max = lr.should_hide_max_for_target(target)
+        if gear in lr._RIGHT_SIDE_SLOTS:
+            main_types = {
+                str(
+                    (t.get("main") if isinstance(t.get("main"), dict) else {}).get("type")
+                    or t.get("main_type")
+                    or ""
+                ).strip()
+                for t in group_targets
+            }
+            single_main = next(iter(main_types)) if len(main_types) == 1 else ""
+            use_main = single_main if single_main in bf.STAT_FILTER_COORDS else None
+        else:
+            use_main = None
+        use_sub = self._select_common_group_substat(group_targets)
+        want_hide_max = all(lr.should_hide_max_for_target(t) for t in group_targets)
         # 仅当整理模式继承自左三部位页签时禁用主属性筛选；All 与右三页签下允许设置/复位主属性（防右三主属残留）
         supports_main = self._arrange_slot_tab not in lr._LEFT_SIDE_SLOTS
 
@@ -1159,12 +1203,15 @@ class DisposeStateMachine:
         }
         self._scrolled_pages = 0
 
-    def _resolve_page_cell_groups(
+    def _apply_filter_for_target(self, target: dict[str, Any]) -> None:
+        self._apply_filter_for_group([target])
+
+    def _resolve_page_cell_groups_multi(
         self,
-        target: dict[str, Any],
+        remaining: list[dict[str, Any]],
         grid_cells: list[tuple[int, int]],
     ) -> tuple[list[int], list[int]]:
-        """单帧 4x4 预筛（0 漏检）：返回 (priority_idx, fallback_idx)，命中即停、未命中顺延扫回退格不丢弃。"""
+        """单帧 4x4 预筛（支持同组多目标，0 漏检）：官分落在任意剩余目标 es±4 内优先，其余非空格顺延回退。"""
         all_indices = list(range(len(grid_cells)))
         assert self.driver is not None
         prescan_fn = getattr(self.driver, "prescan_detail_grid_cells", None)
@@ -1184,29 +1231,35 @@ class DisposeStateMachine:
         if not non_empty:
             return all_indices, []
         empty_skipped = max(0, len(grid_cells) - len(non_empty))
-        target_rank = str(target.get("rank") or "").strip()
-        rank_matched = [
-            s for s in non_empty
-            if (not target_rank) or str(s.get("rank_color") or "unknown").strip() in (target_rank, "unknown", "")
-        ]
+        target_ranks = {str(t.get("rank") or "").strip() for t in remaining}
+        if "" in target_ranks or not target_ranks:
+            rank_matched = non_empty
+        else:
+            rank_matched = [
+                s for s in non_empty
+                if str(s.get("rank_color") or "unknown").strip() in (target_ranks | {"unknown", ""})
+            ]
         if not rank_matched:
             self.prescan_skipped_cells += empty_skipped
             return [int(s["cell_index"]) for s in non_empty], []
         wrong_rank_skipped = max(0, len(non_empty) - len(rank_matched))
         self.prescan_skipped_cells += empty_skipped + wrong_rank_skipped
 
-        raw_es = target.get("es") if target.get("es") is not None else target.get("official_score")
-        target_es = float(raw_es) if raw_es is not None else None
+        target_es_vals: list[float] = []
+        for t in remaining:
+            raw_es = t.get("es") if t.get("es") is not None else t.get("official_score")
+            if raw_es is not None:
+                target_es_vals.append(float(raw_es))
         tol = max(0.0, float(self.quick_score_tolerance))
         priority_scored: list[tuple[float, int]] = []
         fallback_non_empty: list[int] = []
         for s in rank_matched:
             idx = int(s["cell_index"])
             sc_raw = s.get("score")
-            if target_es is not None and sc_raw is not None:
-                diff = abs(float(sc_raw) - target_es)
-                if diff <= tol:
-                    priority_scored.append((diff, idx))
+            if target_es_vals and sc_raw is not None:
+                min_diff = min(abs(float(sc_raw) - tes) for tes in target_es_vals)
+                if min_diff <= tol:
+                    priority_scored.append((min_diff, idx))
                 else:
                     fallback_non_empty.append(idx)
             else:
@@ -1217,33 +1270,71 @@ class DisposeStateMachine:
             return fallback_non_empty, []
         return priority_idx, fallback_non_empty
 
-    def _verify_card_two_stage(self, target: dict[str, Any]) -> dict[str, Any]:
-        """两段式详情卡核验：Stage-1 14ms 快拒 -> Stage-2 收紧区，任意失配回退全卡复核（强制含 Lv{level}）。"""
+    def _resolve_page_cell_groups(
+        self,
+        target: dict[str, Any],
+        grid_cells: list[tuple[int, int]],
+    ) -> tuple[list[int], list[int]]:
+        return self._resolve_page_cell_groups_multi([target], grid_cells)
+
+    def _verify_card_two_stage_multi(
+        self,
+        remaining: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """两段式详情卡多目标核验：14ms 头栏+官分快拒 -> 固定行微裁批读（失配回退全卡），命中任一剩余目标即返回。"""
         assert self.driver is not None
+        candidates = list(remaining)
         quick_fn = getattr(self.driver, "read_card_quick_probe", None)
         if callable(quick_fn):
             probe = quick_fn()
             if isinstance(probe, dict):
-                q_ok, q_reason = fd.quick_check_card_header_score(
-                    target,
-                    str(probe.get("header") or ""),
-                    str(probe.get("score") or ""),
-                    score_tolerance=self.quick_score_tolerance,
-                )
-                if not q_ok:
+                hdr = str(probe.get("header") or "")
+                sc = str(probe.get("score") or "")
+                passed: list[dict[str, Any]] = []
+                last_reason = "quick_rejected"
+                for t in candidates:
+                    q_ok, q_reason = fd.quick_check_card_header_score(
+                        t, hdr, sc, score_tolerance=self.quick_score_tolerance
+                    )
+                    if q_ok:
+                        passed.append(t)
+                    else:
+                        last_reason = q_reason
+                if not passed:
                     self.quick_rejected_cells += 1
-                    return {"matched": False, "quick_rejected": True, "reasons": [q_reason]}
+                    return None, {"matched": False, "quick_rejected": True, "reasons": [last_reason]}
+                candidates = passed
 
         self.full_ocr_calls += 1
         tight_fn = getattr(self.driver, "read_card_tight_text", None)
+        last_chk: dict[str, Any] = {"matched": False, "reasons": ["未匹配任何剩余目标"]}
         if callable(tight_fn):
             tight_text = str(tight_fn() or "")
-            chk = lr.verify_left_card_quintuple(target, tight_text)
+            for t in candidates:
+                chk = lr.verify_left_card_quintuple(t, tight_text)
+                if chk["matched"]:
+                    return t, chk
+                last_chk = chk
+            # Stage-1 通过但固定行微裁失配：统一回退全卡复核一次防漏检
+            full_text = str(self.driver.read_card_text() or "")
+            for t in candidates:
+                chk = lr.verify_left_card_quintuple(t, full_text)
+                if chk["matched"]:
+                    return t, chk
+                last_chk = chk
+            return None, last_chk
+
+        full_text = str(self.driver.read_card_text() or "")
+        for t in candidates:
+            chk = lr.verify_left_card_quintuple(t, full_text)
             if chk["matched"]:
-                return chk
-            # Stage-1 通过但收紧区任意项失配（副词条/等级/套装裁切）：统一回退全卡复核一次
-            return lr.verify_left_card_quintuple(target, str(self.driver.read_card_text() or ""))
-        return lr.verify_left_card_quintuple(target, str(self.driver.read_card_text() or ""))
+                return t, chk
+            last_chk = chk
+        return None, last_chk
+
+    def _verify_card_two_stage(self, target: dict[str, Any]) -> dict[str, Any]:
+        _, chk = self._verify_card_two_stage_multi([target])
+        return chk
 
     def _deselect_cell_verified(
         self,
@@ -1273,16 +1364,39 @@ class DisposeStateMachine:
             {"expected": count_before, "actual": last_cnt, "xy": list(xy)},
         )
 
-    def _locate_and_select_target(self, target: dict[str, Any]) -> bool:
+    def _locate_and_select_group(
+        self,
+        group_targets: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """页面外层循环（Page-Outer-Loop）：同 (gear, set) 组按页单次扫描同时匹配全部剩余目标 + 触底停滑。"""
         assert self.driver is not None
-        self._apply_filter_for_target(target)
+        if not group_targets:
+            return [], []
+        self._apply_filter_for_group(group_targets)
+        if len(group_targets) > 1:
+            self.filter_reused_count += len(group_targets) - 1
         grid_cells = lr._default_grid_cells()
         sw = DISPOSE_COORDS["grid_swipe_down"]
 
+        remaining: list[dict[str, Any]] = list(group_targets)
+        matched_items: list[dict[str, Any]] = []
+
         for page in range(self.max_grid_pages):
-            priority_idx, fallback_idx = self._resolve_page_cell_groups(target, grid_cells)
+            if not remaining:
+                break
+            priority_idx, fallback_idx = self._resolve_page_cell_groups_multi(remaining, grid_cells)
+            probed_on_page: set[int] = set()
             for scan_group in (priority_idx, fallback_idx):
+                if not remaining:
+                    if scan_group is fallback_idx and fallback_idx:
+                        self.prescan_skipped_cells += len(fallback_idx)
+                    break
                 for idx in scan_group:
+                    if not remaining:
+                        break
+                    if idx in probed_on_page:
+                        continue
+                    probed_on_page.add(idx)
                     xy = grid_cells[idx]
                     count_before = self._read_selected_count_strict(stage=f"dispose_before:{idx}")
                     self._tap_and_wait_roi(
@@ -1324,8 +1438,8 @@ class DisposeStateMachine:
                         continue
 
                     self._has_any_selection = True
-                    chk = self._verify_card_two_stage(target)
-                    if chk["matched"]:
+                    matched_t, chk = self._verify_card_two_stage_multi(remaining)
+                    if matched_t is not None:
                         # 若驱动提供实屏锁图标读取能力：仅放行 unlocked 或「整理模式纯暗底无锁图标」；
                         # 任何 locked、亮白/金色像素或弹窗遮挡导致的 unknown 一律 Fail-Closed 熔断
                         read_lock = getattr(self.driver, "read_lock_icon_crop", None)
@@ -1349,12 +1463,12 @@ class DisposeStateMachine:
                                     )
                                     raise DisposeSafetyError(
                                         "LIVE_LOCKED_ITEM_ABORT",
-                                        f"装备 {target['id']} 实屏锁态为 {probe['state']}（非 unlocked），Fail-Closed 熔断。",
-                                        {"id": target["id"], "pixel_probe": probe},
+                                        f"装备 {matched_t['id']} 实屏锁态为 {probe['state']}（非 unlocked），Fail-Closed 熔断。",
+                                        {"id": matched_t["id"], "pixel_probe": probe},
                                     )
-                        if scan_group is priority_idx and fallback_idx:
-                            self.prescan_skipped_cells += len(fallback_idx)
-                        return True
+                        matched_items.append(matched_t)
+                        remaining.remove(matched_t)
+                        continue
 
                     self._deselect_cell_verified(
                         idx,
@@ -1368,6 +1482,8 @@ class DisposeStateMachine:
                         "reasons": chk.get("reasons", []),
                     })
 
+            if not remaining:
+                break
             if page + 1 < self.max_grid_pages:
                 wait_fn = getattr(self.driver, "wait_for_ui_change", None)
                 baseline = getattr(self.driver, "last_frame", None)
@@ -1379,7 +1495,7 @@ class DisposeStateMachine:
                         wait_s=0.0,
                         label="dispose_next_page",
                     )
-                    wait_fn(DISPOSE_COORDS["grid_roi"], baseline, timeout_s=1.4)
+                    wait_fn(fd.END_OF_LIST_GRID_ROI, baseline, timeout_s=1.4)
                 else:
                     self.driver.swipe(
                         (sw[0], sw[1]),
@@ -1388,11 +1504,20 @@ class DisposeStateMachine:
                         wait_s=0.35,
                         label="dispose_next_page",
                     )
+                    if baseline is not None:
+                        self.driver.refresh_frame()
+                after_frame = getattr(self.driver, "last_frame", None)
+                if fd.is_grid_swipe_at_end(baseline, after_frame):
+                    break
                 self._scrolled_pages += 1
-        return False
+        return matched_items, remaining
 
-    def _verify_post_confirm_settled(self) -> None:
-        """点击确认后必须核验弹窗关闭/结算文案或退出整理态，绝不无条件置 confirmed=True。"""
+    def _locate_and_select_target(self, target: dict[str, Any]) -> bool:
+        matched, _ = self._locate_and_select_group([target])
+        return bool(matched)
+
+    def _check_post_confirm_once(self) -> tuple[bool, str, str]:
+        """单次检查确认后弹窗关闭/结算文案或退出整理态，返回 (settled, modal_after, top_after)。"""
         assert self.driver is not None
         modal_after = str(self.driver.read_confirm_modal_text() or "").strip()
         modal_comp = _compact(modal_after)
@@ -1401,16 +1526,12 @@ class DisposeStateMachine:
         if self.action == "extract":
             if "已获得装备根源" in modal_comp:
                 self._in_arrange_mode = False
-                return
+                return True, modal_after, top_after
             still_modal = ("要萃取装备" in modal_comp) or ("萃取装备" in modal_comp)
             if (not still_modal) and is_normal_bag_top_bar(top_after):
                 self._in_arrange_mode = False
-                return
-            raise DisposeSafetyError(
-                "CONFIRM_POST_VERIFY_FAILED",
-                f"点击萃取确认后未见「已获得装备根源」或退出整理态（modal={modal_after!r}, top={top_after!r}）。",
-                {"modal_after": modal_after, "top_after": top_after},
-            )
+                return True, modal_after, top_after
+            return False, modal_after, top_after
 
         # sell 确认后核验：弹窗不再停留「确定要出售/出售选中/件道具」且出现结算文案 / 退出整理态 / 选中数归 0
         still_sell_modal = (
@@ -1422,10 +1543,37 @@ class DisposeStateMachine:
             if ("已出售" in modal_comp) or ("已获得" in modal_comp) or is_normal_bag_top_bar(top_after):
                 if is_normal_bag_top_bar(top_after):
                     self._in_arrange_mode = False
-                return
+                return True, modal_after, top_after
             post_cnt = self._read_selected_count()
             if post_cnt == 0:
+                return True, modal_after, top_after
+        return False, modal_after, top_after
+
+    def _verify_post_confirm_settled(self) -> None:
+        """点击确认后轮询核验结算（默认超时 4.0s >= 3.5s，步长 0.25s），绝不无条件置 confirmed=True。"""
+        assert self.driver is not None
+        deadline = self._clock_fn() + max(0.0, float(self.post_confirm_timeout_s))
+        poll_s = max(0.01, float(self.post_confirm_poll_s))
+        modal_after = ""
+        top_after = ""
+        attempt = 0
+        while True:
+            if attempt > 0:
+                self.driver.refresh_frame()
+            settled, modal_after, top_after = self._check_post_confirm_once()
+            if settled:
                 return
+            now = self._clock_fn()
+            if now >= deadline:
+                break
+            self._sleep_fn(min(poll_s, max(0.0, deadline - now)))
+            attempt += 1
+        if self.action == "extract":
+            raise DisposeSafetyError(
+                "CONFIRM_POST_VERIFY_FAILED",
+                f"点击萃取确认后未见「已获得装备根源」或退出整理态（modal={modal_after!r}, top={top_after!r}）。",
+                {"modal_after": modal_after, "top_after": top_after},
+            )
         raise DisposeSafetyError(
             "CONFIRM_POST_VERIFY_FAILED",
             f"点击出售确认后未确认弹窗关闭或归 0 结算（modal={modal_after!r}, top={top_after!r}）。",
@@ -1493,14 +1641,24 @@ class DisposeStateMachine:
             self._ensure_clean_arrange_start()
 
             ordered = lr.group_lock_targets(self.targets, inventory_items=self.inventory_items)
-            for target in ordered:
-                if self._locate_and_select_target(target):
-                    self.selected_items.append(target)
-                else:
+            grouped_batches: list[list[dict[str, Any]]] = []
+            for t in ordered:
+                g_key = (str(t.get("gear") or ""), str(t.get("set") or ""))
+                if grouped_batches:
+                    p_key = (str(grouped_batches[-1][0].get("gear") or ""), str(grouped_batches[-1][0].get("set") or ""))
+                    if g_key == p_key:
+                        grouped_batches[-1].append(t)
+                        continue
+                grouped_batches.append([t])
+
+            for group in grouped_batches:
+                picked_list, missed_list = self._locate_and_select_group(group)
+                self.selected_items.extend(picked_list)
+                for miss in missed_list:
                     self.missing_items.append({
-                        "id": target["id"],
-                        "set_zh": target["set_zh"],
-                        "gear_zh": target["gear_zh"],
+                        "id": miss["id"],
+                        "set_zh": miss["set_zh"],
+                        "gear_zh": miss["gear_zh"],
                     })
 
             if not self.selected_items:

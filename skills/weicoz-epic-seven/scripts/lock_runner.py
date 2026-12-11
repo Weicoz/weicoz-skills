@@ -1613,9 +1613,9 @@ class AdbLockDriver:
         return self.ocr.read_card_quick_probe(frame)
 
     def read_card_tight_text(self) -> str:
-        """两段式核验第二段收紧属性区 ocr_full(scale=2) + 14ms 单行套装栏（~334ms）。"""
+        """两段式核验第二段固定行微裁 15 框批读（热态 ~150ms、NFKC 零丢字，失配由状态机回退全卡）。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
-        return self.ocr.read_card_tight(frame, scale=2)
+        return self.ocr.read_right_card_structured(frame)
 
     def read_card_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
@@ -2227,7 +2227,7 @@ class LockStateMachine:
                         wait_s=0.0,
                         label="bag_next_page",
                     )
-                    wait_fn(LOCK_COORDS["grid_roi"], baseline, timeout_s=1.4)
+                    wait_fn(fd.END_OF_LIST_GRID_ROI, baseline, timeout_s=1.4)
                 else:
                     self.driver.swipe(
                         (sw[0], sw[1]),
@@ -2236,6 +2236,11 @@ class LockStateMachine:
                         wait_s=0.25,
                         label="bag_next_page",
                     )
+                    if baseline is not None:
+                        self.driver.refresh_frame()
+                after_frame = getattr(self.driver, "last_frame", None)
+                if fd.is_grid_swipe_at_end(baseline, after_frame):
+                    break
                 self._scrolled_down = True
         return False, mismatch_log
 

@@ -1625,11 +1625,7 @@ class AdbBatchSelectorDriver:
         if self._bgr_cache is not None and self._ocr_fn is None:
             try:
                 return str(
-                    self._get_fast_ocr().read_card_tight(
-                        self._bgr_cache,
-                        roi=BATCH_SELECT_COORDS["detail_card_tight_roi"],
-                        scale=2,
-                    )
+                    self._get_fast_ocr().read_right_card_structured(self._bgr_cache)
                     or ""
                 ).strip()
             except (ImportError, RuntimeError, ValueError, OSError):
@@ -2391,11 +2387,20 @@ class BatchSelectorStateMachine:
                     if page + 1 < self.max_grid_pages and callable(swipe_fn):
                         wait_fn = getattr(self.driver, "wait_for_ui_change", None)
                         baseline = getattr(self.driver, "_bgr_cache", None)
+                        if baseline is None:
+                            baseline = getattr(self.driver, "last_frame", None)
                         if callable(wait_fn) and baseline is not None:
                             swipe_fn(sx1, sy1, sx2, sy2, duration_ms=sdur, wait_s=0.0, label=f"grid_page:{page + 1}")
-                            wait_fn(BATCH_SELECT_COORDS["grid_roi"], baseline, timeout_s=1.4)
+                            wait_fn(fd.END_OF_LIST_GRID_ROI, baseline, timeout_s=1.4)
                         else:
                             swipe_fn(sx1, sy1, sx2, sy2, duration_ms=sdur, wait_s=0.45, label=f"grid_page:{page + 1}")
+                            if baseline is not None:
+                                self.driver.refresh_frame()
+                        after_frame = getattr(self.driver, "_bgr_cache", None)
+                        if after_frame is None:
+                            after_frame = getattr(self.driver, "last_frame", None)
+                        if fd.is_grid_swipe_at_end(baseline, after_frame):
+                            break
                         scrolled_down = True
             # 仅在循环正常结束时复位筛选器与 All 页签（安全熔断时不向未知界面盲点）
             if ordered_targets:
