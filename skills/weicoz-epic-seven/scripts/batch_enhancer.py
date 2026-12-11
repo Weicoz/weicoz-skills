@@ -1034,12 +1034,12 @@ class AdbBatchEnhanceDriver:
             return None
         try:
             ocr = self._get_fast_ocr()
+            ocr_full_fn = getattr(ocr, "ocr_full", None)
+            if not callable(ocr_full_fn):
+                return None
+            return str(ocr_full_fn(bgr, roi, scale=scale) or "").strip()
         except (ImportError, RuntimeError):
             return None
-        ocr_full_fn = getattr(ocr, "ocr_full", None)
-        if not callable(ocr_full_fn):
-            return None
-        return str(ocr_full_fn(bgr, roi, scale=scale) or "").strip()
 
     def _ocr_roi(self, roi: tuple[int, int, int, int]) -> str:
         assert self._gray_cache is not None
@@ -1051,11 +1051,14 @@ class AdbBatchEnhanceDriver:
             engine = get_shared_cpu_ocr(factory=self._ocr_factory)
             return engine.recognize_gray_roi(_crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
         if self._bgr_cache is not None:
-            ocr = self._get_fast_ocr()
-            txt = ocr.ocr_line(self._bgr_cache, roi)
-            if txt:
-                return txt
-            return ocr.ocr_full(self._bgr_cache, roi)
+            try:
+                ocr = self._get_fast_ocr()
+                txt = ocr.ocr_line(self._bgr_cache, roi)
+                if txt:
+                    return txt
+                return ocr.ocr_full(self._bgr_cache, roi)
+            except (ImportError, RuntimeError):
+                pass
         engine = get_shared_cpu_ocr()
         return engine.recognize_gray_roi(_crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
 
@@ -1080,13 +1083,16 @@ class AdbBatchEnhanceDriver:
             engine = get_shared_cpu_ocr(factory=self._ocr_factory)
             return engine.recognize_gray_roi(gray_2d, work_dir=self.out_dir)
         if np is not None and (self._bgr_cache is not None or self._fast_ocr is not None):
-            arr = np.asarray(gray_2d, dtype=np.uint8)
-            bgr_crop = np.stack([arr, arr, arr], axis=-1)
-            ocr = self._get_fast_ocr()
-            txt = ocr.ocr_line(bgr_crop)
-            if txt:
-                return txt
-            return ocr.ocr_full(bgr_crop)
+            try:
+                arr = np.asarray(gray_2d, dtype=np.uint8)
+                bgr_crop = np.stack([arr, arr, arr], axis=-1)
+                ocr = self._get_fast_ocr()
+                txt = ocr.ocr_line(bgr_crop)
+                if txt:
+                    return txt
+                return ocr.ocr_full(bgr_crop)
+            except (ImportError, RuntimeError):
+                pass
         engine = get_shared_cpu_ocr()
         return engine.recognize_gray_roi(gray_2d, work_dir=self.out_dir)
 

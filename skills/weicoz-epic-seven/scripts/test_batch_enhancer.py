@@ -1593,6 +1593,40 @@ class TestEngineeringRefinements(unittest.TestCase):
             sm_reg._wait_for_stage_settle([10], target_stage=6)
         self.assertEqual(ctx_reg.exception.code, "STAGE_TRANSITION_ERROR")
 
+    def test_fast_ocr_runtime_unavailable_falls_back_to_cpu_ocr(self) -> None:
+        # 回归 P1-1：fast_ocr 惰性加载在 ocr_full / ocr_line 时抛 RuntimeError("OCR_UNAVAILABLE")，
+        # read_card_enhance_text / rescan_enhance_badge_2x / _ocr_roi / _ocr_gray_2d 须平滑回退 get_shared_cpu_ocr
+        broken_fast_ocr = mock.MagicMock()
+        broken_fast_ocr.ocr_full.side_effect = RuntimeError("OCR_UNAVAILABLE: pponnxcr missing")
+        broken_fast_ocr.ocr_line.side_effect = RuntimeError("OCR_UNAVAILABLE: pponnxcr missing")
+
+        cpu_calls = 0
+
+        def _cpu_rec(_path: str) -> str:
+            nonlocal cpu_calls
+            cpu_calls += 1
+            return "+6"
+
+        fake_cpu_engine = be.CpuOcrEngine("fallback-cpu", _cpu_rec)
+        with tempfile.TemporaryDirectory() as td:
+            drv = be.AdbBatchEnhanceDriver(
+                adb="adb", serial="127.0.0.1:16384", out_dir=td, ocr_engine=broken_fast_ocr,
+            )
+            drv._bgr_cache = object()
+            drv._frame_path = "mock_frame.png"
+            drv._gray_cache = [[15] * 1280 for _ in range(720)]
+            badge_roi = be.get_slot_geometry(0)["enhance_badge_roi"]
+
+            with mock.patch.object(be, "get_shared_cpu_ocr", return_value=fake_cpu_engine):
+                self.assertEqual(drv.read_card_enhance_text(0), "+6")
+                self.assertEqual(drv.rescan_enhance_badge_2x(0), "+6")
+                self.assertEqual(drv._ocr_roi(badge_roi), "+6")
+                self.assertEqual(drv._ocr_gray_2d([[10, 20], [30, 40]]), "+6")
+
+        self.assertEqual(cpu_calls, 4)
+        self.assertGreaterEqual(broken_fast_ocr.ocr_full.call_count, 2)
+        self.assertGreaterEqual(broken_fast_ocr.ocr_line.call_count, 2)
+
 
 class TestBatchEnhancerProperties(unittest.TestCase):
     """确定性属性测试：250 组随机正常批次 + 120 组随机故障注入。"""
