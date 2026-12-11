@@ -296,6 +296,8 @@ def collect_driver_status(*, rules_path: str = "", probe_live: bool = False) -> 
     nemu_folder = str(disc.get("nemu_folder") or "").strip()
     nemu_dll = str(disc.get("nemu_dll") or "").strip()
     nemu_ready = bool(nemu_dll and os.path.isfile(nemu_dll))
+    touch_backend_cfg = _env("E7_TOUCH_BACKEND") or "auto"
+    nemu_touch_rotate_auto = fd.resolve_nemu_rotate_touch(nemu_dll, "auto") if nemu_dll else True
     try:
         from PIL import Image as _P  # noqa: F401
         pil_ok = True
@@ -305,7 +307,8 @@ def collect_driver_status(*, rules_path: str = "", probe_live: bool = False) -> 
     adb_info: dict[str, Any] = {
         "env_vars": [
             "E7_ADB_PATH", "E7_ADB_SERIAL", "E7_NEMU_FOLDER",
-            "E7_NEMU_INSTANCE_ID", "E7_CAPTURE_BACKEND", "E7_AES_CONFIG_JSON",
+            "E7_NEMU_INSTANCE_ID", "E7_CAPTURE_BACKEND", "E7_TOUCH_BACKEND",
+            "E7_NEMU_ROTATE_TOUCH", "E7_AES_CONFIG_JSON",
         ],
         "adb_ready": adb_ready,
         "adb_path": _redact_path(adb_bin),
@@ -316,6 +319,9 @@ def collect_driver_status(*, rules_path: str = "", probe_live: bool = False) -> 
         "pillow_ready": pil_ok,
         "nemu_configured": bool(nemu_folder),
         "nemu_ready": nemu_ready,
+        "nemu_touch_preferred": nemu_ready and touch_backend_cfg.lower() != "adb_shell",
+        "nemu_touch_rotate_auto": nemu_touch_rotate_auto,
+        "touch_backend": touch_backend_cfg,
         "nemu_folder": _redact_path(nemu_folder),
         "nemu_dll": _redact_path(nemu_dll),
         "nemu_source": str(disc_sources.get("nemu_folder") or "none"),
@@ -359,6 +365,32 @@ def run_driver_status(args) -> int:
     print(
         f"[{'OK' if adb['ready'] else 'WARN'}] ADB/nemu_ipc : "
         f"adb={adb['adb_ready']} | serial={adb['serial_configured']} | "
-        f"nemu={adb['nemu_ready']} | Pillow={adb['pillow_ready']}"
+        f"nemu={adb['nemu_ready']} | nemu_touch={adb['nemu_touch_preferred']} | Pillow={adb['pillow_ready']}"
     )
     return 0 if rep["overall_ready"] else 1
+
+
+def create_fast_driver(
+    *,
+    adb: str = "",
+    serial: str = "",
+    nemu_folder: str = "",
+    nemu_instance_id: int | None = None,
+    aes_config_json: str = "",
+    capture_backend: str = "",
+    touch_backend: str = "",
+    rotate_touch: str | bool = "auto",
+    out_dir: str = "",
+) -> fd.E7FastDriver:
+    """统一创建优先启用 nemu_ipc 截屏与 NemuIpcInput 原生触控（自动回退 ADB）的高速驱动。"""
+    return fd.E7FastDriver(
+        adb=adb,
+        serial=serial,
+        nemu_folder=nemu_folder,
+        nemu_instance_id=nemu_instance_id,
+        aes_config_json=aes_config_json,
+        backend=capture_backend,
+        touch_backend=touch_backend,
+        rotate_touch=rotate_touch,
+        out_dir=out_dir,
+    )

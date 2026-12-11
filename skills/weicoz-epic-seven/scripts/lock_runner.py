@@ -32,6 +32,7 @@ if SCRIPT_DIR not in sys.path:
 
 import adb_cleaner as ac
 import bag_finder as bf
+import batch_selector as bs
 import e7_fast_driver as fd
 import equip_runner as er
 import gear_eval as ge
@@ -83,6 +84,8 @@ LOCK_COORDS: dict[str, Any] = {
     # Origin 8.8 实屏校准背包右侧装备详情卡与锁图标（left_card_roi 保留作兼容别名，均指向右侧详情卡）
     "card_roi": (840, 120, 1270, 680),
     "left_card_roi": (840, 120, 1270, 680),
+    "card_tight_roi": fd.RIGHT_CARD_TIGHT_ROI,
+    "grid_roi": (120, 140, 820, 680),
     "lock_btn": (1192, 182),
     "lock_icon_roi": (1170, 165, 1215, 200),
     "grid_swipe_down": (445, 580, 445, 220, 350),
@@ -261,6 +264,48 @@ def should_hide_max_for_target(target: dict[str, Any]) -> bool:
     except (TypeError, ValueError):
         enh = 0
     return enh == 0
+
+
+def group_lock_targets(
+    targets: list[dict[str, Any]],
+    *,
+    inventory_items: Iterable[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """按首次出现的 (gear, set) 保序分组，组内再按 (hide_max, main, minimal_substat) 聚合以最大化复用筛选态。"""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    order: list[tuple[str, str]] = []
+    for item in targets:
+        gear = str(item.get("gear") or item.get("slot") or "").strip()
+        sn = str(item.get("set") or "").strip()
+        key = (gear, sn)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(item)
+
+    inv_list = list(inventory_items) if inventory_items is not None else None
+    out: list[dict[str, Any]] = []
+    for key in order:
+        grp = groups[key]
+        if len(grp) <= 1:
+            out.extend(grp)
+            continue
+        sub_groups: dict[tuple[bool, str, str], list[dict[str, Any]]] = {}
+        sub_order: list[tuple[bool, str, str]] = []
+        for item in grp:
+            gear = str(item.get("gear") or item.get("slot") or "").strip()
+            main_obj = item.get("main") if isinstance(item.get("main"), dict) else {}
+            main_t = str(main_obj.get("type") or item.get("main_type") or "").strip()
+            use_main = main_t if (gear in _RIGHT_SIDE_SLOTS and main_t in bf.STAT_FILTER_COORDS) else ""
+            use_sub = select_minimal_substat(item, inventory_items=inv_list)
+            skey = (should_hide_max_for_target(item), use_main, use_sub)
+            if skey not in sub_groups:
+                sub_groups[skey] = []
+                sub_order.append(skey)
+            sub_groups[skey].append(item)
+        for skey in sub_order:
+            out.extend(sub_groups[skey])
+    return out
 
 
 def build_bag_lock_filter_plan(
@@ -1403,7 +1448,7 @@ class LockDriver(Protocol):
 
 
 class AdbLockDriver:
-    """1280x720 实机上锁/解锁驱动：全面复用 e7_fast_driver（nemu_ipc + 持久 ADB + FastOcrEngine）。"""
+    """1280x720 实机上锁/解锁驱动：复用 e7_fast_driver（nemu_ipc 截屏 + NemuIpcInput 原生触控 + 双阶段帧差 + 分级 OCR）。"""
 
     def __init__(
         self,
@@ -1412,9 +1457,11 @@ class AdbLockDriver:
         serial: str = "",
         nemu_folder: str = "",
         nemu_instance_id: int | None = None,
+        rotate_touch: str | bool = "auto",
         out_dir: str = "",
         capturer: fd.FastScreenCapture | None = None,
         shell: fd.PersistentAdbShell | None = None,
+        touch_input: Any | None = None,
         ocr_engine: fd.FastOcrEngine | None = None,
     ) -> None:
         disc = fd.discover_adb_and_nemu(adb_path=adb, nemu_folder=nemu_folder, serial=serial)
@@ -1422,6 +1469,7 @@ class AdbLockDriver:
         self.serial = str(disc["serial"] or "")
         self.nemu_folder = str(disc["nemu_folder"] or "") or fd.resolve_nemu_folder(nemu_folder, self.adb)
         self.nemu_instance_id = nemu_instance_id
+        self.rotate_touch = rotate_touch
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self.capturer = capturer or fd.FastScreenCapture(
             adb=self.adb,
@@ -1432,8 +1480,24 @@ class AdbLockDriver:
             fallback_name="lock_fallback.png",
         )
         self._shell = shell
+        self._touch_input = touch_input
         self.ocr = ocr_engine or fd.get_shared_fast_ocr()
         self.last_frame: Any = None
+
+    def _get_touch_input(self) -> Any:
+        if self._touch_input is not None:
+            return self._touch_input
+        if self._shell is not None:
+            return self._shell
+        self._touch_input = fd.NemuIpcInput(
+            adb=self.adb,
+            serial=self.serial,
+            nemu_folder=self.nemu_folder,
+            instance_id=self.nemu_instance_id,
+            rotate_touch=self.rotate_touch,
+            auto_fallback=True,
+        )
+        return self._touch_input
 
     def _get_shell(self) -> fd.PersistentAdbShell:
         if self._shell is None:
@@ -1461,7 +1525,7 @@ class AdbLockDriver:
         return frame
 
     def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
-        self._get_shell().tap(xy, wait_s=wait_s)
+        self._get_touch_input().tap(xy, wait_s=wait_s)
 
     def swipe(
         self,
@@ -1471,7 +1535,51 @@ class AdbLockDriver:
         wait_s: float = 0.25,
         label: str = "",
     ) -> None:
-        self._get_shell().swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s)
+        self._get_touch_input().swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s)
+
+    def wait_for_ui_change(
+        self,
+        roi: tuple[int, int, int, int] | None,
+        baseline: Any,
+        *,
+        timeout_s: float = 1.2,
+        diff_threshold: float = 6.0,
+        min_wait_s: float = 0.04,
+    ) -> bool:
+        """双阶段动态帧差等待（变化确认 + 稳定帧确认），防止动画过渡半帧或旧帧误读。"""
+        if baseline is None:
+            self.refresh_frame()
+            return True
+        changed, latest = fd.wait_for_frame_change(
+            self.refresh_frame,
+            roi,
+            baseline,
+            timeout_s=timeout_s,
+            poll_s=0.025,
+            diff_threshold=diff_threshold,
+            min_wait_s=min_wait_s,
+            settle_threshold=1.5,
+            settle_poll_s=0.03,
+            settle_frames=1,
+        )
+        if latest is None:
+            self.refresh_frame()
+        return changed
+
+    def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
+        """零点击单帧 4x4 详细视图预筛：std<22 跳过空格 + 品质左边框色 + 非空格单次 ocr_lines 批读官分。"""
+        frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
+        return bs.prescan_detail_grid_from_frame(frame, include_score_ocr=True, ocr_engine=self.ocr)
+
+    def read_card_quick_probe(self) -> dict[str, str]:
+        """两段式核验第一段（~14-27ms）：单行快检右侧详情卡头栏与官分。"""
+        frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
+        return self.ocr.read_card_quick_probe(frame)
+
+    def read_card_tight_text(self) -> str:
+        """两段式核验第二段收紧属性区 ocr_full(scale=2) + 14ms 单行套装栏（~334ms）。"""
+        frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
+        return self.ocr.read_card_tight(frame, scale=2)
 
     def read_card_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
@@ -1496,6 +1604,9 @@ class AdbLockDriver:
         return fd.crop_roi(frame, LOCK_COORDS[roi_key])
 
     def close(self) -> None:
+        if self._touch_input is not None:
+            self._touch_input.close()
+            self._touch_input = None
         if self._shell is not None:
             self._shell.close()
             self._shell = None
@@ -1522,6 +1633,10 @@ class LockStateMachine:
         poll_interval_s: float = 0.05,
         checkbox_wait_s: float = 0.75,
         max_verify_polls: int | None = None,
+        group_by_gear_set: bool = True,
+        reuse_filter_state: bool = True,
+        enable_grid_prescan: bool = True,
+        quick_score_tolerance: float = 4.0,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -1547,6 +1662,10 @@ class LockStateMachine:
         self.poll_interval_s = max(0.0, float(poll_interval_s))
         self.checkbox_wait_s = max(0.0, float(checkbox_wait_s))
         self.max_verify_polls = max_verify_polls
+        self.group_by_gear_set = bool(group_by_gear_set)
+        self.reuse_filter_state = bool(reuse_filter_state)
+        self.enable_grid_prescan = bool(enable_grid_prescan)
+        self.quick_score_tolerance = max(0.0, float(quick_score_tolerance))
         self.on_progress = on_progress
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
@@ -1559,6 +1678,13 @@ class LockStateMachine:
         self.warnings: list[str] = []
         self._filter_checkbox_state: dict[str, bool] = {"hide_equipped": False, "hide_max": False}
         self._filter_dirty: bool = False
+        self._active_filter: dict[str, Any] | None = None
+        self._last_right_main: str | None = None
+        self._scrolled_down: bool = False
+        self.filter_reused_count: int = 0
+        self.prescan_skipped_cells: int = 0
+        self.quick_rejected_cells: int = 0
+        self.full_ocr_calls: int = 0
         self.last_audit_files: tuple[str, str] | None = None
         self._t0 = self._clock_fn()
 
@@ -1588,6 +1714,10 @@ class LockStateMachine:
             "already_in_state_count": len(self.already_in_state),
             "skipped_checkpoint_count": len(self.skipped_checkpoint),
             "skipped_not_found_count": len(self.skipped_not_found),
+            "filter_reused_count": self.filter_reused_count,
+            "prescan_skipped_cells": self.prescan_skipped_cells,
+            "quick_rejected_cells": self.quick_rejected_cells,
+            "full_ocr_calls": self.full_ocr_calls,
             "i8_summary": self.i8_summary,
             "targets": self.targets,
             "completed": self.completed,
@@ -1698,6 +1828,26 @@ class LockStateMachine:
                     results[name] = "assumed_in_state_skipped"
         return results
 
+    def _tap_and_wait_roi(
+        self,
+        xy: tuple[int, int],
+        *,
+        roi: tuple[int, int, int, int] | None,
+        fallback_wait_s: float,
+        label: str,
+        timeout_s: float = 1.2,
+    ) -> None:
+        """点击后优先走双阶段变化+稳定帧确认（防止半帧残影与盲短 sleep 抢跑），无实屏帧时安全回退。"""
+        assert self.driver is not None
+        wait_fn = getattr(self.driver, "wait_for_ui_change", None)
+        baseline = getattr(self.driver, "last_frame", None)
+        if callable(wait_fn) and baseline is not None:
+            self.driver.tap(xy, wait_s=0.0, label=label)
+            wait_fn(roi, baseline, timeout_s=timeout_s)
+            return
+        self.driver.tap(xy, wait_s=fallback_wait_s, label=label)
+        self.driver.refresh_frame()
+
     def _ensure_filter_popup(self, want_open: bool, *, label: str, wait_s: float = 0.5) -> str:
         """主筛选弹窗开合幂等 OCR 守卫（检查 (250,140,680,260) 是否含「显示内容」；无 OCR 能力时安全回退直点）。"""
         assert self.driver is not None
@@ -1711,7 +1861,13 @@ class LockStateMachine:
                     return "already_open_skipped"
                 if (not want_open) and (not currently_open):
                     return "already_closed_skipped"
-                self.driver.tap(LOCK_COORDS["filter_btn"], wait_s=wait_s, label=label)
+                self._tap_and_wait_roi(
+                    LOCK_COORDS["filter_btn"],
+                    roi=LOCK_COORDS["filter_popup_guard_roi"],
+                    fallback_wait_s=wait_s,
+                    label=label,
+                    timeout_s=1.2,
+                )
                 return "opened_by_tap" if want_open else "closed_by_tap"
         self.driver.tap(LOCK_COORDS["filter_btn"], wait_s=wait_s, label=label)
         return "tapped_fallback"
@@ -1734,10 +1890,117 @@ class LockStateMachine:
         for step in build_bag_filter_reset_plan():
             self._run_filter_step(step, default_wait=0.3)
         self._filter_dirty = False
+        self._active_filter = None
+        self._last_right_main = None
+        self._scrolled_down = False
 
-    def _locate_target_in_bag(self, target: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
-        assert self.driver is not None
+    def _target_filter_signature(self, target: dict[str, Any]) -> dict[str, Any]:
+        gear = str(target.get("gear") or target.get("slot") or "").strip()
+        set_key = str(target.get("set") or "").strip()
+        main_obj = target.get("main") if isinstance(target.get("main"), dict) else {}
+        main_type = str(main_obj.get("type") or target.get("main_type") or "").strip()
+        use_set = set_key if set_key in bf.SET_FILTER_COORDS else None
+        use_main = (
+            main_type
+            if (gear in _RIGHT_SIDE_SLOTS and main_type in bf.STAT_FILTER_COORDS)
+            else None
+        )
+        use_sub = select_minimal_substat(target, inventory_items=self.inventory_items) or None
         want_hide_max = should_hide_max_for_target(target)
+        return {
+            "gear": gear,
+            "set": use_set,
+            "main": use_main,
+            "sub": use_sub,
+            "hide_max": want_hide_max,
+        }
+
+    def _apply_filter_for_target(self, target: dict[str, Any]) -> None:
+        """同 (gear, set) 增量复用筛选态，不重复开关 15 步筛选面板；仅在翻页后同组回顶。"""
+        assert self.driver is not None
+        sig = self._target_filter_signature(target)
+        gear = sig["gear"]
+        use_set = sig["set"]
+        use_main = sig["main"]
+        use_sub = sig["sub"]
+        want_hide_max = bool(sig["hide_max"])
+
+        prev = self._active_filter
+        if self.reuse_filter_state and prev is not None:
+            same_gear = gear == prev["gear"]
+            need_cb = want_hide_max != bool(prev["hide_max"])
+            need_set = use_set != prev["set"]
+            supports_main = (gear in _RIGHT_SIDE_SLOTS) or (gear in ("", "All"))
+            need_main = supports_main and (use_main != self._last_right_main)
+            need_sub = use_sub != prev["sub"]
+
+            if same_gear and not (need_cb or need_set or need_main or need_sub):
+                self.filter_reused_count += 1
+                if self._scrolled_down:
+                    reset_xy = LOCK_COORDS["slot_tabs"].get(gear, LOCK_COORDS["slot_tabs"]["All"])
+                    self._tap_and_wait_roi(
+                        reset_xy,
+                        roi=LOCK_COORDS["grid_roi"],
+                        fallback_wait_s=0.35,
+                        label=f"slot_tab_top:{gear or 'All'}",
+                        timeout_s=1.2,
+                    )
+                    self._scrolled_down = False
+                return
+
+            if not same_gear and gear in LOCK_COORDS["slot_tabs"]:
+                self._tap_and_wait_roi(
+                    LOCK_COORDS["slot_tabs"][gear],
+                    roi=LOCK_COORDS["grid_roi"],
+                    fallback_wait_s=0.35,
+                    label=f"slot_tab:{gear}",
+                    timeout_s=1.2,
+                )
+                self._scrolled_down = False
+
+            if not (need_cb or need_set or need_main or need_sub):
+                self.filter_reused_count += 1
+                self._active_filter = sig
+                if supports_main:
+                    self._last_right_main = use_main
+                return
+
+            self._ensure_filter_popup(True, label="open_filter", wait_s=0.45)
+            if need_cb:
+                self._apply_filter_checkboxes_idempotent(
+                    want_hide_equipped=True,
+                    want_hide_max=want_hide_max,
+                )
+            inc_steps: list[dict[str, Any]] = []
+            if need_set:
+                inc_steps.append({"step": "open_set_panel", "xy": LOCK_COORDS["set_btn"], "wait_s": 0.35})
+                inc_steps.append({"step": "reset_set_all", "xy": bf.SET_FILTER_COORDS["All"], "wait_s": 0.25})
+                if use_set:
+                    inc_steps.append({"step": f"set:{use_set}", "xy": bf.SET_FILTER_COORDS[use_set], "wait_s": 0.3})
+                inc_steps.append({"step": "close_set_panel", "xy": LOCK_COORDS["set_btn"], "wait_s": 0.3})
+            if need_main:
+                inc_steps.append({"step": "open_main_panel", "xy": LOCK_COORDS["main_stat_btn"], "wait_s": 0.35})
+                inc_steps.append({"step": "reset_main_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.25})
+                if use_main:
+                    inc_steps.append({"step": f"main:{use_main}", "xy": bf.STAT_FILTER_COORDS[use_main], "wait_s": 0.3})
+                inc_steps.append({"step": "close_main_panel", "xy": LOCK_COORDS["main_stat_btn"], "wait_s": 0.3})
+            if need_sub:
+                inc_steps.append({"step": "open_sub_panel", "xy": LOCK_COORDS["substat_btn"], "wait_s": 0.35})
+                inc_steps.append({"step": "reset_sub_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.25})
+                if use_sub:
+                    inc_steps.append({"step": f"sub:{use_sub}", "xy": bf.STAT_FILTER_COORDS[use_sub], "wait_s": 0.3})
+                inc_steps.append({"step": "close_sub_panel", "xy": LOCK_COORDS["substat_btn"], "wait_s": 0.3})
+            for step in inc_steps:
+                self._run_filter_step(step, default_wait=0.25)
+            self._ensure_filter_popup(False, label="close_filter", wait_s=0.45)
+            self._filter_dirty = True
+            self._active_filter = sig
+            if supports_main:
+                self._last_right_main = use_main
+            self._scrolled_down = False
+            return
+
+        # 首次初始化（或显式关闭复用）：执行完整筛选计划，复选框严格置于子面板展开之前
         base_plan = build_bag_lock_filter_plan(
             target,
             inventory_items=self.inventory_items,
@@ -1745,8 +2008,6 @@ class LockStateMachine:
             hide_max=False,
             reset_all=True,
         )
-        # 真机铁证：必须在展开右侧 套装/主属/副属 子面板之前执行复选框幂等检测与点击，
-        # 否则右侧子面板的模态层会吞掉左侧「隐藏已配戴装备 / 隐藏Max强化装备」点击！
         panel_starts = {"open_set_panel", "open_main_panel", "open_sub_panel", "close_filter"}
         split_idx = next(
             (i for i, s in enumerate(base_plan) if s["step"] in panel_starts),
@@ -1773,27 +2034,156 @@ class LockStateMachine:
         else:
             self._ensure_filter_popup(False, label="close_filter", wait_s=0.45)
         self._filter_dirty = True
+        self._active_filter = sig
+        if (gear in _RIGHT_SIDE_SLOTS) or (gear in ("", "All")):
+            self._last_right_main = use_main
+        self._scrolled_down = False
+
+    def _resolve_page_cell_indices(
+        self,
+        target: dict[str, Any],
+        grid_cells: list[tuple[int, int]],
+    ) -> list[int]:
+        """单帧 4x4 预筛：跳过空格(std<22)与红/紫左边框不符格，按单帧批读官分(±4容差)优先排序；全格为空时回退全页防漏检。"""
+        all_indices = list(range(len(grid_cells)))
+        if not self.enable_grid_prescan or self.driver is None:
+            return all_indices
+        prescan_fn = getattr(self.driver, "prescan_detail_grid_cells", None)
+        if not callable(prescan_fn):
+            return all_indices
+        self.driver.refresh_frame()
+        summaries = [
+            s for s in prescan_fn()
+            if isinstance(s, dict) and 0 <= int(s.get("cell_index", -1)) < len(grid_cells)
+        ]
+        if not summaries:
+            return all_indices
+        non_empty = [
+            s for s in summaries
+            if not bool(s.get("empty", False)) and str(s.get("rank_color") or "") != "empty"
+        ]
+        # 全格判空时安全回退全页扫描防暗帧/主题色差异导致漏检
+        if not non_empty:
+            return all_indices
+        target_rank = str(target.get("rank") or "").strip()
+        rank_matched = [
+            s for s in non_empty
+            if (not target_rank) or str(s.get("rank_color") or "unknown").strip() in (target_rank, "unknown", "")
+        ]
+        if not rank_matched:
+            self.prescan_skipped_cells += len(grid_cells)
+            return []
+        raw_es = target.get("es") if target.get("es") is not None else target.get("official_score")
+        target_es = float(raw_es) if raw_es is not None else None
+        tol = max(0.0, float(self.quick_score_tolerance))
+        priority_scored: list[tuple[float, int]] = []
+        fallback_non_empty: list[int] = []
+        for s in rank_matched:
+            idx = int(s["cell_index"])
+            sc_raw = s.get("score")
+            if target_es is not None and sc_raw is not None:
+                diff = abs(float(sc_raw) - target_es)
+                if diff <= tol:
+                    priority_scored.append((diff, idx))
+                else:
+                    fallback_non_empty.append(idx)
+            else:
+                priority_scored.append((tol * 0.5, idx))
+        priority_scored.sort(key=lambda pair: (pair[0], pair[1]))
+        priority_idx = [idx for _, idx in priority_scored]
+        # 若单帧官分预筛命中候选格，仅点选精确候选格（首击命中率 ~100%，不盲点其余异分格）；若预筛为空或 OCR 失败则安全回退全部非空同品格
+        ordered = priority_idx if priority_idx else [int(s["cell_index"]) for s in rank_matched]
+        self.prescan_skipped_cells += max(0, len(grid_cells) - len(ordered))
+        return ordered
+
+    def _verify_current_card_two_stage(self, target: dict[str, Any]) -> dict[str, Any]:
+        """两段式详情卡核验：14ms 头栏+官分(±4容差)快拒 -> 仅初筛通过才跑收紧区/全卡 scale=2 完整五元组核验。"""
+        assert self.driver is not None
+        quick_fn = getattr(self.driver, "read_card_quick_probe", None)
+        if callable(quick_fn):
+            probe = quick_fn()
+            if isinstance(probe, dict):
+                q_ok, q_reason = fd.quick_check_card_header_score(
+                    target,
+                    str(probe.get("header") or ""),
+                    str(probe.get("score") or ""),
+                    score_tolerance=self.quick_score_tolerance,
+                )
+                if not q_ok:
+                    self.quick_rejected_cells += 1
+                    return {
+                        "matched": False,
+                        "quick_rejected": True,
+                        "reasons": [q_reason],
+                    }
+
+        self.full_ocr_calls += 1
+        tight_fn = getattr(self.driver, "read_card_tight_text", None)
+        read_card_fn = getattr(self.driver, "read_card_text", None)
+        if callable(tight_fn):
+            tight_text = str(tight_fn() or "")
+            check = verify_left_card_quintuple(target, tight_text)
+            if check["matched"]:
+                return check
+            if (not tight_text.strip()) or (not check.get("ok_set", True)):
+                full_text = str(
+                    (read_card_fn() if callable(read_card_fn) else self.driver.read_left_card_text()) or ""
+                )
+                return verify_left_card_quintuple(target, full_text)
+            return check
+
+        card_text = read_card_fn() if callable(read_card_fn) else self.driver.read_left_card_text()
+        return verify_left_card_quintuple(target, card_text)
+
+    def _locate_target_in_bag(self, target: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
+        assert self.driver is not None
+        self._apply_filter_for_target(target)
 
         grid_cells = _default_grid_cells()
         mismatch_log: list[dict[str, Any]] = []
         sw = LOCK_COORDS["grid_swipe_down"]
-        read_card_fn = getattr(self.driver, "read_card_text", None)
 
         for page in range(self.max_grid_pages):
-            for idx, xy in enumerate(grid_cells):
-                self.driver.tap(xy, wait_s=0.12, label=f"bag_cell_p{page}_i{idx}")
-                self.driver.refresh_frame()
-                card_text = read_card_fn() if callable(read_card_fn) else self.driver.read_left_card_text()
-                check = verify_left_card_quintuple(target, card_text)
+            candidate_indices = self._resolve_page_cell_indices(target, grid_cells)
+            for idx in candidate_indices:
+                xy = grid_cells[idx]
+                self._tap_and_wait_roi(
+                    xy,
+                    roi=LOCK_COORDS["card_roi"],
+                    fallback_wait_s=0.12,
+                    label=f"bag_cell_p{page}_i{idx}",
+                    timeout_s=1.2,
+                )
+                check = self._verify_current_card_two_stage(target)
                 if check["matched"]:
                     return True, mismatch_log
                 mismatch_log.append({
                     "page": page,
                     "cell_index": idx,
+                    "quick_rejected": bool(check.get("quick_rejected", False)),
                     "reasons": check["reasons"],
                 })
             if page + 1 < self.max_grid_pages:
-                self.driver.swipe((sw[0], sw[1]), (sw[2], sw[3]), duration_ms=sw[4], wait_s=0.25, label="bag_next_page")
+                wait_fn = getattr(self.driver, "wait_for_ui_change", None)
+                baseline = getattr(self.driver, "last_frame", None)
+                if callable(wait_fn) and baseline is not None:
+                    self.driver.swipe(
+                        (sw[0], sw[1]),
+                        (sw[2], sw[3]),
+                        duration_ms=sw[4],
+                        wait_s=0.0,
+                        label="bag_next_page",
+                    )
+                    wait_fn(LOCK_COORDS["grid_roi"], baseline, timeout_s=1.4)
+                else:
+                    self.driver.swipe(
+                        (sw[0], sw[1]),
+                        (sw[2], sw[3]),
+                        duration_ms=sw[4],
+                        wait_s=0.25,
+                        label="bag_next_page",
+                    )
+                self._scrolled_down = True
         return False, mismatch_log
 
     def _verify_and_toggle_lock(self, target: dict[str, Any]) -> dict[str, Any]:
@@ -1893,8 +2283,13 @@ class LockStateMachine:
 
         try:
             self.driver.verify_environment()
-            total = len(self.targets)
-            for idx, target in enumerate(self.targets, 1):
+            ordered_targets = (
+                group_lock_targets(self.targets, inventory_items=self.inventory_items)
+                if self.group_by_gear_set
+                else list(self.targets)
+            )
+            total = len(ordered_targets)
+            for idx, target in enumerate(ordered_targets, 1):
                 tid = str(target["id"])
                 if tid in done_ids:
                     self.skipped_checkpoint.append(tid)

@@ -1019,6 +1019,7 @@ class TestCapturePktmonDefaultsAndCodeQuality(unittest.TestCase):
             "adb_cleaner.py",
             "capture_pktmon.py",
             "e7_cli.py",
+            "dispose_runner.py",
         ):
             fpath = os.path.join(SCRIPT_DIR, fname)
             with open(fpath, "r", encoding="utf-8") as fh:
@@ -1038,6 +1039,264 @@ class TestCapturePktmonDefaultsAndCodeQuality(unittest.TestCase):
                         self.fail(f"{fname}:{node.lineno} 存在单行 def: {node.name}")
             if not fname.startswith("test_"):
                 self.assertIsNone(forbidden_path_re.search(src), f"{fname} 含硬编码个人路径")
+
+
+class TestFastDriverV180(unittest.TestCase):
+    def test_nemu_ipc_input_mumu15_mumu12_coords_hold_and_swipe(self) -> None:
+        class _FakeNemuLib:
+            def __init__(self, *, fail_on_down: bool = False) -> None:
+                self.events: list[tuple[str, tuple[int, ...]]] = []
+                self.disconnected: list[int] = []
+                self.fail_on_down = fail_on_down
+
+            def nemu_connect(self, _folder: str, _inst: int) -> int:
+                return 7
+
+            def nemu_disconnect(self, cid: int) -> int:
+                self.disconnected.append(cid)
+                return 0
+
+            def nemu_input_event_touch_down(self, cid: int, disp: int, x: int, y: int) -> int:
+                self.events.append(("down", (cid, disp, x, y)))
+                return -1 if self.fail_on_down else 0
+
+            def nemu_input_event_touch_up(self, cid: int, disp: int) -> int:
+                self.events.append(("up", (cid, disp)))
+                return 0
+
+        # 1) MuMu 15 (nx_main) auto -> 直传横屏 (1188, 108)，按压停留 18-30ms
+        lib15 = _FakeNemuLib()
+        sleeps15: list[float] = []
+        inp15 = fd.NemuIpcInput(
+            adb="adb",
+            serial="127.0.0.1:16384",
+            nemu_folder="/mock/MuMu",
+            dll_path="/mock/MuMu/nx_main/sdk/external_renderer_ipc.dll",
+            rotate_touch="auto",
+            jitter_px=0,
+            lib=lib15,
+            sleep_fn=sleeps15.append,
+        )
+        self.assertEqual(inp15.active_backend, "nemu_ipc")
+        self.assertFalse(inp15.rotate_touch)
+        inp15.tap((1188, 108), wait_s=0.05)
+        self.assertEqual(lib15.events, [("down", (7, 0, 1188, 108)), ("up", (7, 0))])
+        self.assertEqual(len(sleeps15), 2)
+        self.assertGreaterEqual(sleeps15[0], 0.018)
+        self.assertLessEqual(sleeps15[0], 0.030)
+        self.assertEqual(sleeps15[1], 0.05)
+
+        # 平滑多点 swipe
+        lib15.events.clear()
+        inp15.swipe((445, 580), (445, 220), duration_ms=160, wait_s=0.04, steps=6)
+        downs = [ev for ev in lib15.events if ev[0] == "down"]
+        ups = [ev for ev in lib15.events if ev[0] == "up"]
+        self.assertEqual(len(downs), 7)
+        self.assertEqual(len(ups), 1)
+        self.assertEqual(downs[0][1][2:], (445, 580))
+        self.assertEqual(downs[-1][1][2:], (445, 220))
+        inp15.close()
+        self.assertEqual(lib15.disconnected, [7])
+
+        # 2) 旧版 MuMu 12 (shell/sdk，非 nx_main) auto -> 旋转 (h-y, x) = (720-108, 1188) = (612, 1188)
+        lib12 = _FakeNemuLib()
+        inp12 = fd.NemuIpcInput(
+            adb="adb",
+            serial="127.0.0.1:16384",
+            nemu_folder="/mock/MuMu12",
+            dll_path="/mock/MuMu12/shell/sdk/external_renderer_ipc.dll",
+            rotate_touch="auto",
+            jitter_px=0,
+            lib=lib12,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(inp12.rotate_touch)
+        inp12.tap((1188, 108), wait_s=0.0)
+        self.assertEqual(lib12.events[0], ("down", (7, 0, 612, 1188)))
+        inp12.close()
+
+        # 3) 显式 rotate_touch=true/false 覆盖自动检测
+        self.assertTrue(fd.resolve_nemu_rotate_touch("/mock/nx_main/sdk/external_renderer_ipc.dll", "true"))
+        self.assertFalse(fd.resolve_nemu_rotate_touch("/mock/shell/sdk/external_renderer_ipc.dll", "false"))
+
+    def test_nemu_ipc_input_seamless_adb_fallback_and_driver_preference(self) -> None:
+        class _StubFallbackShell:
+            def __init__(self) -> None:
+                self.taps: list[tuple[tuple[int, int], float]] = []
+                self.swipes: list[tuple[tuple[int, int], tuple[int, int], int]] = []
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08) -> None:
+                self.taps.append((xy, wait_s))
+
+            def swipe(
+                self,
+                s_xy: tuple[int, int],
+                e_xy: tuple[int, int],
+                duration_ms: int = 300,
+                wait_s: float = 0.25,
+            ) -> None:
+                self.swipes.append((s_xy, e_xy, duration_ms))
+
+            def close(self) -> None:
+                return None
+
+        # 1) 缺 DLL 时初始化自动无缝回退 PersistentAdbShell
+        fb1 = _StubFallbackShell()
+        with mock.patch.dict(os.environ, {"E7_NEMU_FOLDER": "", "E7_TOUCH_BACKEND": "auto"}, clear=False), \
+             mock.patch.object(fd, "discover_adb_and_nemu", return_value={
+                 "adb_path": "adb", "nemu_folder": "", "nemu_dll": "", "serial": "127.0.0.1:16384",
+                 "aes_config_json": "", "sources": {},
+             }):
+            inp = fd.NemuIpcInput(fallback_shell=fb1, auto_fallback=True)
+        self.assertEqual(inp.active_backend, "adb_shell")
+        inp.tap((100, 200), wait_s=0.04)
+        self.assertEqual(fb1.taps, [((100, 200), 0.04)])
+
+        # 2) 运行时 touch_down 报错 -> 即时降级 ADB 并补发点击，不漏点
+        class _BrokenRuntimeLib:
+            def nemu_connect(self, _f: str, _i: int) -> int:
+                return 9
+
+            def nemu_disconnect(self, _c: int) -> int:
+                return 0
+
+            def nemu_input_event_touch_down(self, *_a: int) -> int:
+                return -2
+
+            def nemu_input_event_touch_up(self, *_a: int) -> int:
+                return 0
+
+        fb2 = _StubFallbackShell()
+        inp_rt = fd.NemuIpcInput(
+            adb="adb",
+            serial="127.0.0.1:16384",
+            nemu_folder="/mock/MuMu",
+            dll_path="/mock/MuMu/nx_main/sdk/external_renderer_ipc.dll",
+            lib=_BrokenRuntimeLib(),
+            fallback_shell=fb2,
+            auto_fallback=True,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(inp_rt.active_backend, "nemu_ipc")
+        inp_rt.tap((300, 400), wait_s=0.05)
+        self.assertEqual(inp_rt.active_backend, "adb_shell")
+        self.assertEqual(fb2.taps, [((300, 400), 0.05)])
+
+        # 3) 显式 backend=nemu_ipc 且缺失 DLL -> Fail-Closed 抛出异常（完全离线 mock，绝不触碰宿主机 DLL）
+        with mock.patch.dict(os.environ, {"E7_NEMU_FOLDER": ""}, clear=False), mock.patch.object(
+            fd,
+            "discover_adb_and_nemu",
+            return_value={
+                "adb_path": "adb",
+                "nemu_folder": "",
+                "nemu_dll": "",
+                "serial": "127.0.0.1:16384",
+                "aes_config_json": "",
+                "sources": {},
+            },
+        ):
+            with self.assertRaises(FileNotFoundError):
+                fd.NemuIpcInput(
+                    adb="adb",
+                    serial="127.0.0.1:16384",
+                    nemu_folder="",
+                    dll_path="",
+                    backend="nemu_ipc",
+                    auto_fallback=True,
+                )
+
+        # 4) E7FastDriver 优先使用 NemuIpcInput，unified_driver.create_fast_driver 透传
+        with mock.patch.object(fd, "discover_adb_and_nemu", return_value={
+            "adb_path": "adb", "nemu_folder": "", "nemu_dll": "", "serial": "127.0.0.1:16384",
+            "aes_config_json": "", "sources": {},
+        }):
+            drv = ud.create_fast_driver(serial="127.0.0.1:16384", touch_backend="adb_shell")
+        self.assertIsInstance(drv.get_touch_input(), fd.NemuIpcInput)
+        drv.close()
+
+    def test_wait_for_frame_change_two_phase_and_quick_card_probe(self) -> None:
+        # 1) 双阶段帧差等待：先等 ROI 相对 baseline 变化，再跳过动画过渡半帧等到连续稳定帧
+        def _mk_frame(val: int):
+            return [[(val, val, val) for _ in range(10)] for _ in range(10)]
+
+        base = _mk_frame(20)
+        # 帧序：旧帧(20) -> 动画半帧(60) -> 动画半帧(100) -> 稳定帧(150) -> 稳定帧(150)
+        seq = [_mk_frame(20), _mk_frame(60), _mk_frame(100), _mk_frame(150), _mk_frame(150)]
+        now = [0.0]
+        sleeps: list[float] = []
+
+        def _sleep(s: float) -> None:
+            sleeps.append(s)
+            now[0] += s
+
+        changed, final_frame = fd.wait_for_frame_change(
+            lambda: seq.pop(0) if seq else _mk_frame(150),
+            (0, 0, 10, 10),
+            base,
+            timeout_s=1.2,
+            poll_s=0.025,
+            diff_threshold=6.0,
+            min_wait_s=0.04,
+            settle_threshold=1.5,
+            settle_poll_s=0.03,
+            settle_frames=1,
+            sleep_fn=_sleep,
+            clock_fn=lambda: now[0],
+        )
+        self.assertTrue(changed)
+        # 绝不在动画半帧(60/100)提前返回，必须等到稳定帧(150)
+        self.assertEqual(final_frame[0][0], (150, 150, 150))
+        self.assertEqual(sleeps[0], 0.04)
+
+        # 超时无变化返回 False
+        now_t = [0.0]
+        ok_to, _ = fd.wait_for_frame_change(
+            lambda: _mk_frame(20),
+            (0, 0, 10, 10),
+            base,
+            timeout_s=0.1,
+            poll_s=0.03,
+            diff_threshold=6.0,
+            min_wait_s=0.04,
+            sleep_fn=lambda s: now_t.__setitem__(0, now_t[0] + s),
+            clock_fn=lambda: now_t[0],
+        )
+        self.assertFalse(ok_to)
+
+        # 2) Stage-1 两段式快检：±4 容差防误漏（27.8 vs 26 放行；27.8 vs 65 快拒；空读/模糊 Fail-Safe 放行）
+        target = {
+            "gear": "Helmet",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "es": 27.8,
+        }
+        self.assertTrue(fd.quick_check_card_header_score(target, "85 传说头盔 不屈的蜘蛛英雄", "26")[0])
+        ok_far, reason_far = fd.quick_check_card_header_score(target, "85 传说头盔", "65")
+        self.assertFalse(ok_far)
+        self.assertIn("官分不符", reason_far)
+        # OCR 读不到数字时必须 Fail-Safe 放行进入 Stage-2
+        self.assertTrue(fd.quick_check_card_header_score(target, "", "")[0])
+        self.assertTrue(fd.quick_check_card_header_score(target, "", "???")[0])
+        # 强化/品质/部位/等级明确不符时快拒
+        self.assertFalse(fd.quick_check_card_header_score(target, "+9 85 传说头盔", "27")[0])
+        self.assertFalse(fd.quick_check_card_header_score(target, "85 英雄头盔", "27")[0])
+        self.assertFalse(fd.quick_check_card_header_score(target, "85 传说武器", "27")[0])
+        self.assertFalse(fd.quick_check_card_header_score(target, "Lv.88 传说头盔", "27")[0])
+
+        # 3) FastOcrEngine.read_card_quick_probe & read_card_tight 调用精确 ROI
+        ts = _FakeOcrBackend(
+            single_fn=lambda _c: ("速度套装(0/4)", 0.99),
+            lines_fn=lambda crops: [("85 传说头盔", 0.99), ("26", 0.99)],
+            detect_fn=lambda _c: [SimpleNamespace(box=[[0, 0]], ocr_text="85 传说头盔 生命值 540")],
+        )
+        ocr = fd.FastOcrEngine(text_system=ts)
+        img = _make_1280x720_bgr_with_bands([])
+        probe = ocr.read_card_quick_probe(img)
+        self.assertEqual(probe, {"header": "85 传说头盔", "score": "26"})
+        tight = ocr.read_card_tight(img, scale=2)
+        self.assertIn("85 传说头盔", tight)
+        self.assertIn("速度套装(0/4)", tight)
 
 
 if __name__ == "__main__":

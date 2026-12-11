@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""《第七史诗》公共高速实机驱动模块（v1.7.0，开源零硬编码）。
+"""《第七史诗》公共高速实机驱动模块（v1.8.0，开源零硬编码）。
 
-统一为 equip_runner / reforge_runner / batch_enhancer / adb_cleaner 提供：
-1. 高速截屏：优先 MuMu 12/15 nemu_ipc 共享内存直读（~11ms，OpenGL bottom-up 自动翻转 + RGBA2BGR），
+统一为 equip_runner / reforge_runner / batch_enhancer / lock_runner / batch_selector / dispose_runner 提供：
+1. 高速截屏：优先 MuMu 12/15 nemu_ipc 共享内存直读（~5.3ms，OpenGL bottom-up 自动翻转 + RGBA2BGR），
    不可用或异常时自动平滑降级 adb_stream / adb_pull；snap() 默认零落盘返回内存 BGR ndarray。
-2. 高速触控：持久 adb shell 管道（PersistentAdbShell，~36ms/tap，断线自动重连，0% 漏点；
-   严禁默认使用 MuMu 15 nemu_ipc 触控）。
-3. 分级快速 OCR（FastOcrEngine）：懒加载 pponnxcr / OCR_MODEL.zhs（强制 CPUExecutionProvider），
-   提供 ocr_line / ocr_lines / find_bright_bands / ocr_full / wait_until。
-4. 视觉金币守卫：has_gold_coin_pixels(crop)。
+2. 高速触控：优先 NemuIpcInput 原生 IPC 触控（MuMu 15 nx_main 自动直传横屏坐标，旧 MuMu 12 自动旋转，
+   内置 18-30ms 拟人按压微抖动与平滑多点 swipe），不可用时无缝回退持久 adb shell（PersistentAdbShell）。
+3. 动态帧差等待（wait_for_frame_change）：按 ROI 像素帧差替代漫长固定 sleep，保留防检测安全下限。
+4. 分级快速 OCR（FastOcrEngine）：懒加载 pponnxcr / OCR_MODEL.zhs（强制 CPUExecutionProvider），
+   提供 ocr_line / ocr_lines / find_bright_bands / ocr_full / 右侧详情卡快检与收紧区读取 / wait_until。
+5. 视觉金币守卫：has_gold_coin_pixels(crop)。
 """
 from __future__ import annotations
 
@@ -16,6 +17,8 @@ import contextlib
 import ctypes
 import json
 import os
+import random
+import re
 import shutil
 import struct
 import subprocess
@@ -38,6 +41,13 @@ except ImportError:
 EXPECTED_RESOLUTION: tuple[int, int] = (1280, 720)
 PNG_SIG: bytes = b"\x89PNG\r\n\x1a\n"
 GOLD_COIN_MIN_PIXELS: int = 45
+RIGHT_CARD_FULL_ROI: tuple[int, int, int, int] = (840, 120, 1270, 680)
+RIGHT_CARD_TIGHT_ROI: tuple[int, int, int, int] = (840, 120, 1270, 475)
+RIGHT_CARD_SCORE_ROI: tuple[int, int, int, int] = (1155, 462, 1250, 505)
+RIGHT_CARD_HEADER_ROI: tuple[int, int, int, int] = (875, 158, 1095, 212)
+RIGHT_CARD_SET_ROI: tuple[int, int, int, int] = (875, 505, 1255, 565)
+DEFAULT_TOUCH_HOLD_MS_RANGE: tuple[int, int] = (18, 30)
+DEFAULT_TOUCH_JITTER_PX: int = 1
 _SENTINEL: str = "__E7DONE__"
 _NEMU_DLL_RELS: tuple[str, ...] = (
     os.path.join("shell", "sdk", "external_renderer_ipc.dll"),
@@ -1094,6 +1104,346 @@ def close_shared_adb_shells() -> None:
     _SHARED_ADB_SHELLS.clear()
 
 
+def resolve_nemu_rotate_touch(dll_path: str, rotate_touch: str | bool = "auto") -> bool:
+    """判定 MuMu nemu_ipc 触控是否需要坐标旋转。
+
+    - MuMu 15（路径含 nx_main）DLL 内部已按 rotation=90 转换，默认直传横屏 (x, y)（返回 False）。
+    - 旧版 MuMu 12（非 nx_main）需将横屏 (x, y) 转为 (h - y, x)（返回 True）。
+    - 支持显式传 bool 或 'auto' | 'true' | 'false'（或环境变量 E7_NEMU_ROTATE_TOUCH）。
+    """
+    if isinstance(rotate_touch, bool):
+        return rotate_touch
+    raw = str(rotate_touch or "").strip().lower()
+    if not raw or raw == "auto":
+        env_raw = os.environ.get("E7_NEMU_ROTATE_TOUCH", "").strip().lower()
+        if env_raw in ("true", "1", "yes", "on"):
+            return True
+        if env_raw in ("false", "0", "no", "off"):
+            return False
+        norm = str(dll_path or "").replace("\\", "/").lower()
+        return not ("/nx_main/" in norm or norm.startswith("nx_main/"))
+    if raw in ("true", "1", "yes", "on"):
+        return True
+    if raw in ("false", "0", "no", "off"):
+        return False
+    raise ValueError(f"非法的 rotate_touch 参数: {rotate_touch!r}（仅支持 auto|true|false）")
+
+
+def convert_nemu_touch_xy(
+    x: int,
+    y: int,
+    *,
+    rotate_touch: bool = False,
+    width: int = EXPECTED_RESOLUTION[0],
+    height: int = EXPECTED_RESOLUTION[1],
+) -> tuple[int, int]:
+    """将横屏逻辑坐标 (x, y) 转为 nemu_input_event_touch_down 所需坐标。"""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    cx = max(0, min(w - 1, int(round(x))))
+    cy = max(0, min(h - 1, int(round(y))))
+    if not rotate_touch:
+        return cx, cy
+    return max(0, min(h - 1, h - cy)), cx
+
+
+class NemuIpcInput:
+    """MuMu 12/15 原生 nemu_ipc 触控驱动（含拟人微抖动按压、平滑多点 swipe 与 PersistentAdbShell 自动回退）。"""
+
+    def __init__(
+        self,
+        *,
+        adb: str = "",
+        serial: str = "",
+        nemu_folder: str = "",
+        instance_id: int | None = None,
+        display_id: int = 0,
+        rotate_touch: str | bool = "auto",
+        width: int = EXPECTED_RESOLUTION[0],
+        height: int = EXPECTED_RESOLUTION[1],
+        hold_ms_range: tuple[int, int] = DEFAULT_TOUCH_HOLD_MS_RANGE,
+        jitter_px: int = DEFAULT_TOUCH_JITTER_PX,
+        backend: str = "",
+        auto_fallback: bool = True,
+        fallback_shell: PersistentAdbShell | None = None,
+        aes_config_json: str = "",
+        lib: Any = None,
+        cid: int | None = None,
+        dll_path: str = "",
+        sleep_fn: Callable[[float], None] = time.sleep,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.requested_backend = (backend or os.environ.get("E7_TOUCH_BACKEND", "auto")).strip().lower()
+        if self.requested_backend not in ("auto", "nemu_ipc", "adb_shell"):
+            raise ValueError(f"非法的触控后端: {self.requested_backend!r}（仅支持 auto|nemu_ipc|adb_shell）")
+        if adb and serial and (nemu_folder or dll_path or lib is not None or self.requested_backend == "adb_shell"):
+            self.adb = adb.strip()
+            self.serial = serial.strip()
+            self.nemu_folder = nemu_folder.strip()
+        else:
+            disc = discover_adb_and_nemu(
+                adb_path=adb,
+                nemu_folder=nemu_folder,
+                serial=serial,
+                aes_config_json=aes_config_json,
+            )
+            self.adb = str(disc["adb_path"] or "adb")
+            self.serial = str(disc["serial"] or "")
+            self.nemu_folder = str(disc["nemu_folder"] or "")
+
+        inst_raw = (
+            os.environ.get("E7_NEMU_INSTANCE_ID", "0").strip()
+            if instance_id is None
+            else str(instance_id)
+        )
+        self.instance_id = int(inst_raw or 0)
+        self.display_id = int(display_id)
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
+        lo_ms, hi_ms = int(hold_ms_range[0]), int(hold_ms_range[1])
+        self.hold_ms_range = (max(0, min(lo_ms, hi_ms)), max(0, max(lo_ms, hi_ms)))
+        self.jitter_px = max(0, int(jitter_px))
+        self.auto_fallback = bool(auto_fallback)
+        self._fallback_shell = fallback_shell
+        self._owns_fallback_shell = fallback_shell is None
+        self._sleep_fn = sleep_fn
+        self._rng = rng or random.Random()
+        self._lib: Any = None
+        self._cid: int = 0
+        self._owns_cid: bool = False
+        self.dll_path: str = (dll_path or "").strip() or (
+            resolve_nemu_dll(self.nemu_folder) if self.nemu_folder else ""
+        )
+        self.rotate_touch: bool = resolve_nemu_rotate_touch(self.dll_path, rotate_touch)
+        self.active_backend: str = "adb_shell"
+        self.fallback_reason: str = ""
+
+        if self.requested_backend == "adb_shell":
+            self.fallback_reason = "requested_adb_shell"
+            return
+
+        try:
+            self._init_nemu_touch(lib=lib, cid=cid)
+            self.active_backend = "nemu_ipc"
+        except Exception as exc:
+            self.fallback_reason = str(exc)
+            if not self.auto_fallback or self.requested_backend == "nemu_ipc":
+                raise
+            self.active_backend = "adb_shell"
+
+    def _init_nemu_touch(self, *, lib: Any = None, cid: int | None = None) -> None:
+        if lib is not None:
+            self._lib = lib
+            if not hasattr(self._lib, "nemu_input_event_touch_down") or not hasattr(
+                self._lib, "nemu_input_event_touch_up"
+            ):
+                raise RuntimeError("注入的 nemu 库缺少 nemu_input_event_touch_down/up 导出符号")
+            if cid is not None:
+                if int(cid) <= 0:
+                    raise RuntimeError(f"无效的 nemu cid: {cid}")
+                self._cid = int(cid)
+                self._owns_cid = False
+            else:
+                conn_cid = int(self._lib.nemu_connect(self.nemu_folder, self.instance_id))
+                if conn_cid <= 0:
+                    raise RuntimeError(f"nemu_connect 失败 (instance_id={self.instance_id})")
+                self._cid = conn_cid
+                self._owns_cid = True
+            return
+
+        if not self.dll_path:
+            raise FileNotFoundError("未找到 external_renderer_ipc.dll（请设 E7_NEMU_FOLDER）")
+        with _suppress_c_stdout():
+            loaded = ctypes.CDLL(self.dll_path)
+        for sym in ("nemu_connect", "nemu_disconnect", "nemu_input_event_touch_down", "nemu_input_event_touch_up"):
+            if not hasattr(loaded, sym):
+                raise RuntimeError(f"external_renderer_ipc.dll 缺少导出符号: {sym}")
+        loaded.nemu_connect.argtypes = [ctypes.c_wchar_p, ctypes.c_int]
+        loaded.nemu_connect.restype = ctypes.c_int
+        loaded.nemu_disconnect.argtypes = [ctypes.c_int]
+        loaded.nemu_input_event_touch_down.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        loaded.nemu_input_event_touch_down.restype = ctypes.c_int
+        loaded.nemu_input_event_touch_up.argtypes = [ctypes.c_int, ctypes.c_int]
+        loaded.nemu_input_event_touch_up.restype = ctypes.c_int
+        with _suppress_c_stdout():
+            conn_cid = int(loaded.nemu_connect(self.nemu_folder, self.instance_id))
+        if conn_cid <= 0:
+            raise RuntimeError(f"nemu_connect 失败 (instance_id={self.instance_id})")
+        self._lib = loaded
+        self._cid = conn_cid
+        self._owns_cid = True
+
+    def _get_fallback_shell(self) -> PersistentAdbShell:
+        if self._fallback_shell is None:
+            self._fallback_shell = PersistentAdbShell(self.adb, self.serial)
+            self._owns_fallback_shell = True
+        return self._fallback_shell
+
+    def _demote_to_adb(self, reason: str) -> None:
+        self.fallback_reason = reason
+        self._close_nemu_handle()
+        self.active_backend = "adb_shell"
+
+    def _close_nemu_handle(self) -> None:
+        if self._owns_cid and self._cid > 0 and self._lib is not None:
+            try:
+                with _suppress_c_stdout():
+                    self._lib.nemu_disconnect(self._cid)
+            except Exception:
+                pass
+        self._cid = 0
+        self._owns_cid = False
+
+    def _jitter_xy(self, xy: tuple[int, int]) -> tuple[int, int]:
+        x, y = int(xy[0]), int(xy[1])
+        if self.jitter_px > 0:
+            x += self._rng.randint(-self.jitter_px, self.jitter_px)
+            y += self._rng.randint(-self.jitter_px, self.jitter_px)
+        return max(0, min(self.width - 1, x)), max(0, min(self.height - 1, y))
+
+    def _sample_hold_s(self) -> float:
+        lo, hi = self.hold_ms_range
+        if hi <= 0:
+            return 0.0
+        if lo == hi:
+            return lo / 1000.0
+        return self._rng.uniform(lo, hi) / 1000.0
+
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.05) -> None:
+        if self.active_backend == "nemu_ipc" and self._lib is not None and self._cid > 0:
+            jx, jy = self._jitter_xy(xy)
+            tx, ty = convert_nemu_touch_xy(
+                jx,
+                jy,
+                rotate_touch=self.rotate_touch,
+                width=self.width,
+                height=self.height,
+            )
+            try:
+                r1 = int(self._lib.nemu_input_event_touch_down(self._cid, self.display_id, tx, ty))
+                hold_s = self._sample_hold_s()
+                if hold_s > 0:
+                    self._sleep_fn(hold_s)
+                r2 = int(self._lib.nemu_input_event_touch_up(self._cid, self.display_id))
+                if r1 != 0 or r2 != 0:
+                    raise RuntimeError(f"nemu_ipc tap 返回异常 (r1={r1}, r2={r2})")
+            except Exception as exc:
+                if not self.auto_fallback or self.requested_backend == "nemu_ipc":
+                    raise
+                self._demote_to_adb(str(exc))
+                self._get_fallback_shell().tap(xy, wait_s=wait_s)
+                return
+            if wait_s > 0:
+                self._sleep_fn(wait_s)
+            return
+        self._get_fallback_shell().tap(xy, wait_s=wait_s)
+
+    def swipe(
+        self,
+        start_xy: tuple[int, int],
+        end_xy: tuple[int, int],
+        duration_ms: int = 300,
+        wait_s: float = 0.15,
+        steps: int | None = None,
+    ) -> None:
+        if self.active_backend == "nemu_ipc" and self._lib is not None and self._cid > 0:
+            dur_ms = max(80, int(duration_ms))
+            n_steps = max(4, int(steps)) if steps is not None else max(6, min(28, dur_ms // 16))
+            sx, sy = self._jitter_xy(start_xy)
+            ex, ey = self._jitter_xy(end_xy)
+            step_s = (dur_ms / 1000.0) / float(n_steps)
+            try:
+                for idx in range(n_steps + 1):
+                    t = idx / float(n_steps)
+                    eased = t * t * (3.0 - 2.0 * t)
+                    px = int(round(sx + (ex - sx) * eased))
+                    py = int(round(sy + (ey - sy) * eased))
+                    tx, ty = convert_nemu_touch_xy(
+                        px,
+                        py,
+                        rotate_touch=self.rotate_touch,
+                        width=self.width,
+                        height=self.height,
+                    )
+                    rc = int(self._lib.nemu_input_event_touch_down(self._cid, self.display_id, tx, ty))
+                    if rc != 0:
+                        raise RuntimeError(f"nemu_ipc swipe step={idx} 返回异常 (rc={rc})")
+                    if idx < n_steps and step_s > 0:
+                        self._sleep_fn(step_s)
+                r_up = int(self._lib.nemu_input_event_touch_up(self._cid, self.display_id))
+                if r_up != 0:
+                    raise RuntimeError(f"nemu_ipc swipe touch_up 返回异常 (rc={r_up})")
+            except Exception as exc:
+                if not self.auto_fallback or self.requested_backend == "nemu_ipc":
+                    raise
+                self._demote_to_adb(str(exc))
+                self._get_fallback_shell().swipe(start_xy, end_xy, duration_ms=dur_ms, wait_s=wait_s)
+                return
+            if wait_s > 0:
+                self._sleep_fn(wait_s)
+            return
+        self._get_fallback_shell().swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s)
+
+    def exec(self, cmd: str) -> str:
+        return self._get_fallback_shell().exec(cmd)
+
+    def exec_cmd(self, cmd: str) -> str:
+        return self.exec(cmd)
+
+    def close(self) -> None:
+        self._close_nemu_handle()
+        if self._owns_fallback_shell and self._fallback_shell is not None:
+            self._fallback_shell.close()
+            self._fallback_shell = None
+
+    def __enter__(self) -> NemuIpcInput:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+
+_SHARED_TOUCH_INPUTS: dict[tuple[str, str, str, int | None, str, str], NemuIpcInput] = {}
+
+
+def get_shared_touch_input(
+    adb: str = "",
+    serial: str = "",
+    *,
+    nemu_folder: str = "",
+    instance_id: int | None = None,
+    rotate_touch: str | bool = "auto",
+    backend: str = "",
+) -> NemuIpcInput:
+    """获取进程内复用的优先 nemu_ipc 触控句柄（不可用时自动无缝回退 PersistentAdbShell）。"""
+    rot_key = str(rotate_touch).strip().lower()
+    b_key = (backend or os.environ.get("E7_TOUCH_BACKEND", "auto")).strip().lower()
+    key = (adb or "adb", serial or "", nemu_folder or "", instance_id, rot_key, b_key)
+    inst = _SHARED_TOUCH_INPUTS.get(key)
+    if inst is None:
+        inst = NemuIpcInput(
+            adb=adb,
+            serial=serial,
+            nemu_folder=nemu_folder,
+            instance_id=instance_id,
+            rotate_touch=rotate_touch,
+            backend=backend,
+            auto_fallback=(b_key != "nemu_ipc"),
+        )
+        _SHARED_TOUCH_INPUTS[key] = inst
+    return inst
+
+
+def close_shared_touch_inputs() -> None:
+    """关闭并清空全部共享触控驱动实例。"""
+    for inst in list(_SHARED_TOUCH_INPUTS.values()):
+        inst.close()
+    _SHARED_TOUCH_INPUTS.clear()
+
+
+reset_shared_touch_inputs = close_shared_touch_inputs
+
+
 def crop_roi(img: Any, box: tuple[int, int, int, int]) -> Any:
     """按 (x1, y1, x2, y2) 安全裁剪 BGR/RGB ndarray 或 2D 像素列表。"""
     x1, y1, x2, y2 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
@@ -1343,6 +1693,158 @@ class FastOcrEngine:
         parts = [self._unwrap_text(b) for b in res_sorted]
         return " | ".join(p for p in parts if p)
 
+    def read_card_score_line(
+        self,
+        img: Any,
+        roi: tuple[int, int, int, int] = RIGHT_CARD_SCORE_ROI,
+    ) -> str:
+        """13.8ms 单行读取右侧装备卡官分数字区。"""
+        return self.ocr_line(img, roi)
+
+    def read_card_header_line(
+        self,
+        img: Any,
+        roi: tuple[int, int, int, int] = RIGHT_CARD_HEADER_ROI,
+    ) -> str:
+        """13.8ms 单行读取右侧装备卡头栏（等级/强化/品质/部位）。"""
+        return self.ocr_line(img, roi)
+
+    def read_card_quick_probe(
+        self,
+        img: Any,
+        *,
+        header_roi: tuple[int, int, int, int] = RIGHT_CARD_HEADER_ROI,
+        score_roi: tuple[int, int, int, int] = RIGHT_CARD_SCORE_ROI,
+    ) -> dict[str, str]:
+        """双行极速快检右侧装备卡头栏与官分（用于两段式核验第一段快拒）。"""
+        hdr_crop = crop_roi(img, header_roi)
+        score_crop = crop_roi(img, score_roi)
+        texts = self.ocr_lines([hdr_crop, score_crop])
+        hdr = texts[0] if len(texts) > 0 else ""
+        sc = texts[1] if len(texts) > 1 else ""
+        return {"header": hdr, "score": sc}
+
+    def read_card_tight(
+        self,
+        img: Any,
+        *,
+        roi: tuple[int, int, int, int] = RIGHT_CARD_TIGHT_ROI,
+        set_roi: tuple[int, int, int, int] | None = RIGHT_CARD_SET_ROI,
+        scale: int = 2,
+    ) -> str:
+        """收紧属性区 ocr_full(scale=2)（~320ms）并可选拼接 14ms 单行套装栏，跳过下方无用背景文案。"""
+        base = self.ocr_full(img, roi, scale=scale)
+        if set_roi is None:
+            return base
+        set_line = self.ocr_line(img, set_roi)
+        if set_line and set_line not in base:
+            return f"{base} | {set_line}" if base else set_line
+        return base
+
+
+_QUICK_SCORE_RE = re.compile(r"(?<!\d)(\d{1,3})(?!\d)")
+_QUICK_ENH_RE = re.compile(r"(?<!\d)\+\s*(\d{1,2})(?!\d)(?!\s*[%％])")
+_QUICK_LEVEL_RE = re.compile(r"(?:Lv\.?\s*|(?<!\d))(70|71|75|78|80|85|88|90)(?!\d)", re.IGNORECASE)
+_QUICK_GEAR_TOKENS: dict[str, tuple[str, ...]] = {
+    "Weapon": ("武器",),
+    "Helmet": ("头盔", "头饰"),
+    "Armor": ("铠甲", "盔甲", "衣服"),
+    "Necklace": ("项链",),
+    "Ring": ("戒指",),
+    "Boots": ("鞋子", "靴子"),
+}
+_QUICK_RANK_TOKENS: dict[str, tuple[str, ...]] = {
+    "Epic": ("异界传说", "传说"),
+    "Heroic": ("英雄",),
+    "Rare": ("稀有",),
+}
+_QUICK_ALL_GEARS: tuple[str, ...] = tuple(tok for toks in _QUICK_GEAR_TOKENS.values() for tok in toks)
+
+
+def parse_quick_score_int(score_text: str) -> int | None:
+    """解析右侧官分单行 ROI 内的整数装备分数（合法区间 5..140，失败返回 None）。"""
+    txt = str(score_text or "").strip()
+    if not txt:
+        return None
+    nums = [int(m.group(1)) for m in _QUICK_SCORE_RE.finditer(txt)]
+    valid = [n for n in nums if 5 <= n <= 140]
+    if len(valid) == 1:
+        return valid[0]
+    if valid and len(nums) == len(valid):
+        return valid[-1]
+    return None
+
+
+def quick_check_card_header_score(
+    target: dict[str, Any],
+    header_text: str,
+    score_text: str,
+    *,
+    score_tolerance: float = 4.0,
+) -> tuple[bool, str]:
+    """两段式详情卡核验第一段（~14-27ms）：仅在有明确不符证据时快拒；模糊/空读一律放行至完整核验防漏检。"""
+    hdr = str(header_text or "").strip()
+    hdr_compact = re.sub(r"\s+", "", hdr)
+
+    # 1. 官分快检（仅目标有明确 ES 且单行官分可读出明确整数时校验）
+    obs_score = parse_quick_score_int(score_text)
+    raw_es = target.get("es") if target.get("es") is not None else target.get("official_score")
+    if obs_score is not None and raw_es is not None:
+        try:
+            target_es = float(raw_es)
+        except (TypeError, ValueError):
+            target_es = -1.0
+        if target_es > 0 and abs(float(obs_score) - target_es) > max(0.0, float(score_tolerance)):
+            return False, f"快检官分不符: 实读={obs_score}, 预期≈{target_es:.1f}"
+
+    if not hdr_compact:
+        return True, "header_empty_proceed_full"
+
+    # 2. 强化等级快检（+0 严禁出现 +1..+15/MAX；+N 严禁出现不同的 +M）
+    try:
+        enh = int(target.get("enhance") or 0)
+    except (TypeError, ValueError):
+        enh = 0
+    has_max = ("最大强化" in hdr_compact) or bool(re.search(r"\bMAX\b", hdr, re.IGNORECASE))
+    enh_hits = [int(m.group(1)) for m in _QUICK_ENH_RE.finditer(hdr)]
+    if enh == 0:
+        if any(v > 0 for v in enh_hits) or has_max:
+            return False, f"快检强化不符: 预期+0, 头栏={hdr}"
+    elif enh_hits and (enh not in enh_hits) and not (enh == 15 and has_max):
+        return False, f"快检强化不符: 预期+{enh}, 头栏={hdr}"
+
+    # 3. 品质+部位组合词快检（防装备名含「英雄」误判）
+    target_rank = str(target.get("rank") or "").strip()
+    if target_rank in _QUICK_RANK_TOKENS:
+        combo_ranks: list[str] = []
+        for rk, rtoks in _QUICK_RANK_TOKENS.items():
+            if any(f"{rt}{gt}" in hdr_compact for rt in rtoks for gt in _QUICK_ALL_GEARS):
+                combo_ranks.append(rk)
+        if combo_ranks and (target_rank not in combo_ranks or len(combo_ranks) > 1):
+            return False, f"快检品质不符: 预期={target_rank}, 实读={combo_ranks}"
+
+    # 4. 部位快检（头栏出现明确部位词却不匹配目标部位）
+    target_gear = str(target.get("gear") or target.get("slot") or "").strip()
+    if target_gear in _QUICK_GEAR_TOKENS:
+        found_gears = [
+            gk for gk, gtoks in _QUICK_GEAR_TOKENS.items() if any(gt in hdr_compact for gt in gtoks)
+        ]
+        if found_gears and target_gear not in found_gears:
+            return False, f"快检部位不符: 预期={target_gear}, 实读={found_gears}"
+
+    # 5. 装备等级快检（仅在读出明确标准装备等级 70..90 且与目标不符时快拒）
+    raw_lv = target.get("level")
+    if raw_lv is not None:
+        try:
+            target_lv = int(raw_lv)
+        except (TypeError, ValueError):
+            target_lv = 0
+        lv_hits = [int(m.group(1)) for m in _QUICK_LEVEL_RE.finditer(hdr)]
+        if target_lv > 0 and lv_hits and target_lv not in lv_hits:
+            return False, f"快检等级不符: 预期Lv{target_lv}, 实读={lv_hits}"
+
+    return True, "quick_pass"
+
 
 _SHARED_FAST_OCR: FastOcrEngine | None = None
 
@@ -1393,6 +1895,120 @@ def wait_until(
     return False
 
 
+def frame_mean_abs_diff(frame_a: Any, frame_b: Any) -> float:
+    """计算两帧（或同尺寸 ROI 裁剪区）像素平均绝对差，兼容 NumPy ndarray 与纯 Python 2D 像素列表。"""
+    if frame_a is None or frame_b is None:
+        return 0.0
+    if np is not None and isinstance(frame_a, np.ndarray) and isinstance(frame_b, np.ndarray):
+        if frame_a.size == 0 or frame_b.size == 0:
+            return 0.0
+        if frame_a.shape != frame_b.shape:
+            return 255.0
+        diff = np.abs(frame_a.astype(np.int16) - frame_b.astype(np.int16))
+        return float(diff.mean())
+    if not frame_a or not frame_b:
+        return 0.0
+    if len(frame_a) != len(frame_b) or len(frame_a[0]) != len(frame_b[0]):
+        return 255.0
+    total = 0.0
+    cnt = 0
+    for row_a, row_b in zip(frame_a, frame_b):
+        for pa, pb in zip(row_a, row_b):
+            if isinstance(pa, (tuple, list)) and isinstance(pb, (tuple, list)):
+                for ca, cb in zip(pa, pb):
+                    total += abs(int(ca) - int(cb))
+                    cnt += 1
+            else:
+                total += abs(int(pa) - int(pb))
+                cnt += 1
+    return (total / cnt) if cnt > 0 else 0.0
+
+
+def wait_for_frame_change(
+    capture_fn: Callable[[], Any],
+    roi: tuple[int, int, int, int] | None,
+    baseline: Any,
+    timeout_s: float = 1.2,
+    poll_s: float = 0.025,
+    diff_threshold: float = 6.0,
+    min_wait_s: float = 0.04,
+    *,
+    settle_threshold: float = 1.5,
+    settle_poll_s: float = 0.03,
+    settle_frames: int = 1,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> tuple[bool, Any]:
+    """双阶段动态帧差等待（防抢跑半帧）：
+    1) 阶段一（变化确认）：先等待 min_wait_s，再轮询直至 ROI 相对点击前 baseline 发生真实像素变化；
+    2) 阶段二（稳定帧确认）：检测到变化后连续读取相邻帧，直至相邻帧 diff < settle_threshold 达到 settle_frames 次，
+       流畅时 ~80-120ms 通过，卡顿时自动等待至渲染完毕（上限 timeout_s，默认 1.2s），杜绝读到过渡半帧或旧帧。
+    """
+    t_start = clock_fn()
+    min_w = max(0.0, float(min_wait_s))
+    if min_w > 0:
+        sleep_fn(min_w)
+
+    base_crop = crop_roi(baseline, roi) if (baseline is not None and roi is not None) else baseline
+    deadline = t_start + max(min_w, float(timeout_s))
+    step = max(0.0, float(poll_s))
+    settle_step = max(0.0, float(settle_poll_s))
+    thresh = max(0.0, float(diff_threshold))
+    settle_thr = max(0.0, float(settle_threshold))
+    need_settle = max(0, int(settle_frames))
+
+    last_frame: Any = None
+    changed_crop: Any = None
+    changed = False
+
+    # 阶段一：等待 ROI 相对点击前快照发生真实像素变化
+    while True:
+        frame = capture_fn()
+        if frame is not None:
+            last_frame = frame
+            cur_crop = crop_roi(frame, roi) if roi is not None else frame
+            if base_crop is None:
+                changed = True
+                changed_crop = cur_crop
+                break
+            if frame_mean_abs_diff(base_crop, cur_crop) >= thresh:
+                changed = True
+                changed_crop = cur_crop
+                break
+        now = clock_fn()
+        if now >= deadline or step <= 0:
+            return False, last_frame
+        sleep_fn(min(step, max(0.0, deadline - now)))
+
+    if not changed or need_settle <= 0:
+        return True, last_frame
+
+    # 阶段二：连续稳定帧确认（防止动画过渡半帧/残影被误读）
+    prev_crop = changed_crop
+    stable_hits = 0
+    while stable_hits < need_settle:
+        now = clock_fn()
+        if now >= deadline:
+            return True, last_frame
+        if settle_step > 0:
+            sleep_fn(min(settle_step, max(0.0, deadline - now)))
+        frame = capture_fn()
+        if frame is None:
+            if clock_fn() >= deadline or settle_step <= 0:
+                return True, last_frame
+            continue
+        last_frame = frame
+        cur_crop = crop_roi(frame, roi) if roi is not None else frame
+        if frame_mean_abs_diff(prev_crop, cur_crop) < settle_thr:
+            stable_hits += 1
+        else:
+            stable_hits = 0
+        prev_crop = cur_crop
+        if settle_step <= 0 and stable_hits < need_settle:
+            break
+    return True, last_frame
+
+
 def has_gold_coin_pixels(crop: Any, *, min_pixels: int = GOLD_COIN_MIN_PIXELS) -> bool:
     """非 OCR 视觉金币守卫：检测 BGR 裁剪区内黄橙色金币图标像素（R>190, G>135, B<85）。"""
     if crop is None:
@@ -1427,10 +2043,13 @@ class E7FastDriver:
         nemu_instance_id: int | None = None,
         aes_config_json: str = "",
         backend: str = "",
+        touch_backend: str = "",
+        rotate_touch: str | bool = "auto",
         out_dir: str = "",
         ocr_engine: FastOcrEngine | None = None,
         capturer: FastScreenCapture | None = None,
         shell: PersistentAdbShell | None = None,
+        touch_input: Any | None = None,
     ) -> None:
         disc = discover_adb_and_nemu(
             adb_path=adb,
@@ -1443,6 +2062,8 @@ class E7FastDriver:
         self.nemu_folder = disc["nemu_folder"]
         self.discovery = disc
         self.nemu_instance_id = nemu_instance_id
+        self.touch_backend = touch_backend
+        self.rotate_touch = rotate_touch
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self.capturer = capturer or FastScreenCapture(
             adb=self.adb,
@@ -1454,6 +2075,7 @@ class E7FastDriver:
             out_dir=self.out_dir,
         )
         self._shell = shell
+        self._touch_input = touch_input
         self.ocr = ocr_engine or get_shared_fast_ocr()
         self.last_frame: Any = None
 
@@ -1462,24 +2084,79 @@ class E7FastDriver:
             self._shell = PersistentAdbShell(self.adb, self.serial)
         return self._shell
 
+    def get_touch_input(self) -> Any:
+        if self._touch_input is not None:
+            return self._touch_input
+        if self._shell is not None:
+            return self._shell
+        self._touch_input = NemuIpcInput(
+            adb=self.adb,
+            serial=self.serial,
+            nemu_folder=self.nemu_folder,
+            instance_id=self.nemu_instance_id,
+            rotate_touch=self.rotate_touch,
+            backend=self.touch_backend,
+            auto_fallback=(self.touch_backend.strip().lower() != "nemu_ipc"),
+        )
+        return self._touch_input
+
     def snap(self, *, save_fallback_path: str = "") -> Any:
         self.last_frame = self.capturer.snap(save_fallback_path=save_fallback_path)
         return self.last_frame
 
-    def tap(self, xy: tuple[int, int], wait_s: float = 0.08) -> None:
-        self.get_shell().tap(xy, wait_s=wait_s)
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.05) -> None:
+        self.get_touch_input().tap(xy, wait_s=wait_s)
 
     def swipe(
         self,
         start_xy: tuple[int, int],
         end_xy: tuple[int, int],
         duration_ms: int = 300,
-        wait_s: float = 0.25,
+        wait_s: float = 0.15,
     ) -> None:
-        self.get_shell().swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s)
+        self.get_touch_input().swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s)
 
     def exec(self, cmd: str) -> str:
         return self.get_shell().exec(cmd)
+
+    def wait_for_frame_change(
+        self,
+        roi: tuple[int, int, int, int] | None = None,
+        baseline: Any = None,
+        *,
+        timeout_s: float = 1.2,
+        poll_s: float = 0.025,
+        diff_threshold: float = 6.0,
+        min_wait_s: float = 0.04,
+        settle_threshold: float = 1.5,
+        settle_poll_s: float = 0.03,
+        settle_frames: int = 1,
+    ) -> tuple[bool, Any]:
+        base = self.last_frame if baseline is None else baseline
+        return wait_for_frame_change(
+            self.snap,
+            roi,
+            base,
+            timeout_s=timeout_s,
+            poll_s=poll_s,
+            diff_threshold=diff_threshold,
+            min_wait_s=min_wait_s,
+            settle_threshold=settle_threshold,
+            settle_poll_s=settle_poll_s,
+            settle_frames=settle_frames,
+        )
+
+    def read_card_quick_probe(self, img: Any = None) -> dict[str, str]:
+        frame = self.last_frame if img is None else img
+        if frame is None:
+            frame = self.snap()
+        return self.ocr.read_card_quick_probe(frame)
+
+    def read_card_tight(self, img: Any = None, *, scale: int = 2) -> str:
+        frame = self.last_frame if img is None else img
+        if frame is None:
+            frame = self.snap()
+        return self.ocr.read_card_tight(frame, scale=scale)
 
     def ocr_line(self, box: tuple[int, int, int, int] | None = None, img: Any = None) -> str:
         frame = self.last_frame if img is None else img
@@ -1541,6 +2218,9 @@ class E7FastDriver:
         return has_gold_coin_pixels(crop, min_pixels=min_pixels)
 
     def close(self) -> None:
+        if self._touch_input is not None:
+            self._touch_input.close()
+            self._touch_input = None
         if self._shell is not None:
             self._shell.close()
             self._shell = None

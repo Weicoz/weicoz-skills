@@ -22,13 +22,16 @@ import e7_fast_driver as fd
 import equip_runner as er
 import gear_eval as ge
 
-AUDIT_SCHEMA_VERSION: str = "1.2"
+AUDIT_SCHEMA_VERSION: str = "1.3"
 MAX_BATCH_SLOTS: int = 16
 FILTER_POPUP_GUARD_KEYWORD: str = "显示内容"
+EMPTY_SELECTION_HINTS: tuple[str, ...] = ("未选择道具", "未选择装备", "尚未选择")
 SUPPORTED_SORT_MODES: tuple[str, ...] = ("obtained", "score")
 DEFAULT_PANEL_WAIT_S: float = 0.22
 DEFAULT_PROBE_WAIT_S: float = 0.22
-DEFAULT_PRESCAN_ES_TOLERANCE: float = 3.0
+DEFAULT_PRESCAN_ES_TOLERANCE: float = 4.0
+DEFAULT_QUICK_SCORE_TOLERANCE: float = 4.0
+EMPTY_CELL_STD_THRESHOLD: float = 22.0
 
 # 1280x720 国际服简体中文 Origin 8.8 背包「管理 -> 批量强化」选装页实机标定坐标
 # 注意：该页筛选弹窗不存在「隐藏已配戴/隐藏最大强化」复选框，严禁向 (308,624)/(308,670) 发点击
@@ -38,7 +41,10 @@ BATCH_SELECT_COORDS: dict[str, Any] = {
     "clear_btn": (941, 673),
     "enter_batch_btn": (1114, 672),
     "enter_batch_btn_roi": (1035, 650, 1210, 695),
+    "empty_selection_roi": (830, 120, 1275, 715),
     "detail_card_roi": (860, 110, 1265, 640),
+    "detail_card_tight_roi": fd.RIGHT_CARD_TIGHT_ROI,
+    "grid_roi": (120, 140, 820, 680),
     "filter_btn": (910, 108),
     "filter_popup_guard_roi": (250, 140, 680, 260),
     "view_detail": (609, 218),
@@ -204,6 +210,14 @@ def parse_explicit_ids(
 def is_filter_popup_open(popup_ocr_text: str) -> bool:
     """依据筛选弹窗守卫 ROI (250,140,680,260) OCR 是否含「显示内容」判断弹窗是否展开。"""
     return FILTER_POPUP_GUARD_KEYWORD in _compact(popup_ocr_text)
+
+
+def is_empty_selection_hint(right_panel_text: str) -> bool:
+    """判定右侧详情区 OCR 是否为 0 选中态提示（如 Origin 8.8「未选择道具。」）。"""
+    comp = _compact(right_panel_text)
+    if not comp:
+        return False
+    return any(hint in comp for hint in EMPTY_SELECTION_HINTS)
 
 
 def parse_batch_selected_count(btn_text: str) -> int | None:
@@ -438,6 +452,150 @@ def classify_grid_card_rank_color(rgb_pixels: Iterable[tuple[int, int, int]]) ->
     if avg_r >= 95.0 and avg_b >= 115.0 and (avg_r - avg_g) >= 22.0 and (avg_b - avg_g) >= 25.0:
         return "Heroic"
     return "unknown"
+
+
+def prescan_detail_grid_from_frame(
+    bgr_frame: Any = None,
+    *,
+    rgb_cache: list[list[tuple[int, int, int]]] | None = None,
+    gray_cache: list[list[int]] | None = None,
+    include_score_ocr: bool = False,
+    ocr_engine: Any | None = None,
+    ocr_fn: Callable[[str, tuple[int, int, int, int]], str] | None = None,
+    frame_path: str = "",
+    empty_std_threshold: float = EMPTY_CELL_STD_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """公共单帧 4x4 详细网格零点击预筛（供 batch_selector / lock_runner / dispose_runner 共享）。
+
+    Origin 8.8 实机标定铁律：
+    1) 空格判定：格子中心 (cx=189+col*171, cy=196+row*129) 裁剪 [cy-55:cy+65, cx-80:cx+85]，
+       非空格 std=43.7..63.0，空格(含亮底纹 mean=38) std=9.9..16.8；统一以 std < 22.0 判空；
+    2) 零点击批读官分：对全部非空格按左下官分精确区 [sy-15:sy+15, sx-26:sx+26] (sx=cx, sy=249+row*129)
+       单次调用 ocr_lines 批量识别（整页 ~0.7s，0 点击），结合品质左边框 RGB（红/紫）直达目标格。
+    """
+    np_mod = fd.np
+    use_np_bgr = (
+        np_mod is not None
+        and bgr_frame is not None
+        and isinstance(bgr_frame, np_mod.ndarray)
+        and bgr_frame.ndim >= 3
+        and bgr_frame.shape[2] >= 3
+    )
+    if use_np_bgr:
+        h, w = int(bgr_frame.shape[0]), int(bgr_frame.shape[1])
+    elif rgb_cache is not None and gray_cache is not None and rgb_cache:
+        h = len(rgb_cache)
+        w = len(rgb_cache[0]) if h else 0
+    else:
+        return []
+
+    std_thr = max(0.0, float(empty_std_threshold))
+    summaries: list[dict[str, Any]] = []
+    batch_ocr_indices: list[int] = []
+    batch_ocr_crops: list[Any] = []
+    cell_idx = 0
+
+    for row_i, row in enumerate(bf.DETAIL_GRID["row_y"]):
+        main_y = int(row["main"])
+        cy = 196 + row_i * 129
+        sy = 249 + row_i * 129
+        for col_i, cx in enumerate(bf.DETAIL_GRID["card_x"]):
+            cx_i = int(cx)
+            sx = 189 + col_i * 171
+            bx0, bx1 = max(0, cx_i - 54), min(w, cx_i - 10)
+            by0, by1 = max(0, main_y - 12), min(h, main_y - 4)
+            px0, px1 = max(0, cx_i - 80), min(w, cx_i + 85)
+            py0, py1 = max(0, cy - 55), min(h, cy + 65)
+
+            if use_np_bgr:
+                b_strip = bgr_frame[by0:by1, bx0:bx1:2]
+                if b_strip.size > 0:
+                    avg_b = float(b_strip[:, :, 0].mean())
+                    avg_g = float(b_strip[:, :, 1].mean())
+                    avg_r = float(b_strip[:, :, 2].mean())
+                    rank_color = classify_grid_card_rank_color(
+                        [(int(round(avg_r)), int(round(avg_g)), int(round(avg_b)))]
+                    )
+                else:
+                    rank_color = "unknown"
+                cell_patch = bgr_frame[py0:py1, px0:px1]
+                cell_std = float(cell_patch.std()) if cell_patch.size > 0 else 0.0
+                visually_empty = cell_std < std_thr
+            else:
+                assert rgb_cache is not None and gray_cache is not None
+                border_pts: list[tuple[int, int, int]] = []
+                for py in range(by0, by1):
+                    r_line = rgb_cache[py]
+                    for px in range(bx0, bx1, 2):
+                        border_pts.append(r_line[px])
+                rank_color = classify_grid_card_rank_color(border_pts)
+                vals: list[float] = []
+                for py in range(py0, py1, 4):
+                    g_line = gray_cache[py]
+                    for px in range(px0, px1, 4):
+                        vals.append(float(g_line[px]))
+                if vals:
+                    mean_v = sum(vals) / len(vals)
+                    var_v = sum((v - mean_v) * (v - mean_v) for v in vals) / len(vals)
+                    cell_std = math.sqrt(var_v)
+                else:
+                    cell_std = 0.0
+                visually_empty = cell_std < std_thr
+
+            score_roi = (
+                max(0, sx - 26),
+                max(0, sy - 15),
+                min(w, sx + 26),
+                min(h, sy + 15),
+            )
+            score_val: float | None = None
+            if include_score_ocr:
+                if ocr_fn is not None:
+                    score_txt = str(ocr_fn(frame_path, score_roi) or "").strip()
+                    if score_txt:
+                        try:
+                            score_val = be.parse_official_score(score_txt)
+                        except be.BatchEnhanceSafetyError:
+                            score_val = None
+                elif (not visually_empty) and ocr_engine is not None and bgr_frame is not None:
+                    batch_ocr_indices.append(cell_idx)
+                    batch_ocr_crops.append(fd.crop_roi(bgr_frame, score_roi))
+
+            is_empty = bool(visually_empty and score_val is None)
+            if not is_empty and rank_color == "empty":
+                rank_color = "unknown"
+            summaries.append({
+                "cell_index": cell_idx,
+                "empty": is_empty,
+                "cell_std": round(cell_std, 2),
+                "rank_color": rank_color,
+                "score": score_val,
+            })
+            cell_idx += 1
+
+    # 单次批量 ocr_lines 读全页全部非空格官分（0 模拟器点击）
+    if batch_ocr_crops and ocr_engine is not None:
+        batch_texts: list[str] = []
+        try:
+            lines_fn = getattr(ocr_engine, "ocr_lines", None)
+            if callable(lines_fn):
+                batch_texts = [str(t or "").strip() for t in lines_fn(batch_ocr_crops)]
+            else:
+                line_fn = getattr(ocr_engine, "ocr_single_line", None)
+                if callable(line_fn):
+                    batch_texts = [str(line_fn(c) or "").strip() for c in batch_ocr_crops]
+        except (ImportError, RuntimeError):
+            batch_texts = []
+        for idx_pos, target_cell in enumerate(batch_ocr_indices):
+            if idx_pos >= len(batch_texts) or not batch_texts[idx_pos]:
+                continue
+            try:
+                summaries[target_cell]["score"] = be.parse_official_score(batch_texts[idx_pos])
+            except be.BatchEnhanceSafetyError:
+                parsed_int = fd.parse_quick_score_int(batch_texts[idx_pos])
+                if parsed_int is not None:
+                    summaries[target_cell]["score"] = float(parsed_int)
+    return summaries
 
 
 def prefilter_detail_grid_candidates(
@@ -1204,25 +1362,86 @@ class BatchSelectorDriver(Protocol):
 
 
 class AdbBatchSelectorDriver:
-    """复用 adb_cleaner、e7_fast_driver 与 batch_enhancer OCR 单例的实机批量选装驱动。"""
+    """复用 e7_fast_driver（nemu_ipc 截屏 + NemuIpcInput 原生触控 + 双阶段帧差等待 + 分级 OCR）的实机批量选装驱动。"""
 
     def __init__(
         self,
         *,
         adb: str = "",
         serial: str = "",
+        nemu_folder: str = "",
+        nemu_instance_id: int | None = None,
+        rotate_touch: str | bool = "auto",
         out_dir: str = "",
         ocr_fn: Callable[[str, tuple[int, int, int, int]], str] | None = None,
+        capturer: fd.FastScreenCapture | None = None,
+        touch_input: Any | None = None,
+        ocr_engine: fd.FastOcrEngine | None = None,
     ) -> None:
         self.adb = adb or os.environ.get("E7_ADB_PATH", "").strip() or "adb"
         self.serial = serial or os.environ.get("E7_ADB_SERIAL", "").strip()
+        self.nemu_folder = nemu_folder or os.environ.get("E7_NEMU_FOLDER", "").strip()
+        self.nemu_instance_id = nemu_instance_id
+        self.rotate_touch = rotate_touch
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self._ocr_fn = ocr_fn
+        self._capturer = capturer
+        self._touch_input = touch_input
+        self._ocr_engine = ocr_engine
         self._frame_path = ""
         self._bgr_cache: Any = None
         self._rgb_cache: list[list[tuple[int, int, int]]] | None = None
         self._gray_cache: list[list[int]] | None = None
         self._frame_seq = 0
+
+    def _get_capturer(self) -> fd.FastScreenCapture:
+        if self._capturer is None:
+            self._capturer = fd.FastScreenCapture(
+                adb=self.adb,
+                serial=self.serial,
+                nemu_folder=self.nemu_folder,
+                nemu_instance_id=self.nemu_instance_id,
+                out_dir=self.out_dir,
+                fallback_name="select_batch_fallback.png",
+            )
+        return self._capturer
+
+    def _get_touch_input(self) -> Any:
+        if self._touch_input is None:
+            self._touch_input = fd.NemuIpcInput(
+                adb=self.adb,
+                serial=self.serial,
+                nemu_folder=self.nemu_folder,
+                instance_id=self.nemu_instance_id,
+                rotate_touch=self.rotate_touch,
+                auto_fallback=True,
+            )
+        return self._touch_input
+
+    def _get_fast_ocr(self) -> fd.FastOcrEngine:
+        return self._ocr_engine if self._ocr_engine is not None else fd.get_shared_fast_ocr()
+
+    def _ensure_rgb_gray_caches(self) -> None:
+        if self._rgb_cache is not None and self._gray_cache is not None:
+            return
+        if self._bgr_cache is not None and fd.np is not None and isinstance(self._bgr_cache, fd.np.ndarray):
+            arr = self._bgr_cache
+            rgb_arr = arr[:, :, ::-1]
+            self._rgb_cache = [[(int(px[0]), int(px[1]), int(px[2])) for px in row] for row in rgb_arr.tolist()]
+            gray_arr = (
+                0.114 * arr[:, :, 0].astype(fd.np.float32)
+                + 0.587 * arr[:, :, 1].astype(fd.np.float32)
+                + 0.299 * arr[:, :, 2].astype(fd.np.float32)
+            ).round().astype(fd.np.uint8)
+            self._gray_cache = gray_arr.tolist()
+            return
+        if self._frame_path and os.path.isfile(self._frame_path):
+            rgb = be.decode_png_rgb(self._frame_path)
+            self._rgb_cache = rgb
+            self._gray_cache = [
+                [int(round(0.299 * r + 0.587 * g + 0.114 * b)) for r, g, b in row]
+                for row in rgb
+            ]
 
     def verify_environment(self) -> None:
         if not self.serial:
@@ -1233,7 +1452,25 @@ class AdbBatchSelectorDriver:
         if not ok:
             raise BatchSelectorSafetyError("ENVIRONMENT_ERROR", f"分辨率为 {res}，非 1280x720，已中止")
 
+    def _snap_bgr_raw(self) -> Any:
+        frame = self._get_capturer().snap()
+        if frame is not None:
+            w, h = fd.frame_size(frame)
+            if (w, h) != ac.EXPECTED_RESOLUTION:
+                raise BatchSelectorSafetyError("ENVIRONMENT_ERROR", f"截屏实际尺寸为 {w}x{h}，非 1280x720，已中止")
+            self._frame_seq += 1
+            self._bgr_cache = frame
+            self._rgb_cache = None
+            self._gray_cache = None
+            self._frame_path = f"nemu_ram_{self._frame_seq:04d}"
+            return frame
+        return None
+
     def refresh_frame(self) -> str:
+        if self._ocr_fn is None:
+            bgr = self._snap_bgr_raw()
+            if bgr is not None:
+                return self._frame_path
         os.makedirs(self.out_dir, exist_ok=True)
         self._frame_seq += 1
         shot = os.path.join(self.out_dir, f"select_batch_{self._frame_seq:04d}.png")
@@ -1255,8 +1492,8 @@ class AdbBatchSelectorDriver:
             self._bgr_cache = None
         return shot_path
 
-    def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
-        ac._tap(self.adb, self.serial, xy, wait_s)
+    def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+        self._get_touch_input().tap(xy, wait_s=wait_s)
 
     def swipe(
         self,
@@ -1265,55 +1502,114 @@ class AdbBatchSelectorDriver:
         x2: int,
         y2: int,
         duration_ms: int = 350,
-        wait_s: float = 0.6,
+        wait_s: float = 0.25,
         label: str = "",
     ) -> None:
-        ac._run_adb(
-            self.adb,
-            self.serial,
-            "shell",
-            "input",
-            "swipe",
-            str(int(x1)),
-            str(int(y1)),
-            str(int(x2)),
-            str(int(y2)),
-            str(int(duration_ms)),
+        self._get_touch_input().swipe((int(x1), int(y1)), (int(x2), int(y2)), duration_ms=int(duration_ms), wait_s=wait_s)
+
+    def wait_for_ui_change(
+        self,
+        roi: tuple[int, int, int, int] | None,
+        baseline: Any,
+        *,
+        timeout_s: float = 1.2,
+        diff_threshold: float = 6.0,
+        min_wait_s: float = 0.04,
+    ) -> bool:
+        """双阶段动态帧差等待（变化确认 + 稳定帧确认），更新 _bgr_cache 并防止读到过渡半帧。"""
+        if baseline is None:
+            self.refresh_frame()
+            return True
+        changed, latest = fd.wait_for_frame_change(
+            self._snap_bgr_raw,
+            roi,
+            baseline,
+            timeout_s=timeout_s,
+            poll_s=0.025,
+            diff_threshold=diff_threshold,
+            min_wait_s=min_wait_s,
+            settle_threshold=1.5,
+            settle_poll_s=0.03,
+            settle_frames=1,
         )
-        if wait_s > 0:
-            time.sleep(wait_s)
+        if latest is None:
+            self.refresh_frame()
+        return changed
 
     def _ocr_roi(self, roi: tuple[int, int, int, int], *, scale: int = 1) -> str:
-        if not self._frame_path or self._gray_cache is None:
+        if not self._frame_path and self._bgr_cache is None and self._gray_cache is None:
             self.refresh_frame()
-        assert self._gray_cache is not None
         if self._ocr_fn is not None:
             return str(self._ocr_fn(self._frame_path, roi) or "").strip()
         if self._bgr_cache is not None:
             try:
-                fast_ocr = fd.get_shared_fast_ocr()
+                fast_ocr = self._get_fast_ocr()
                 return str(fast_ocr.ocr_full(self._bgr_cache, roi, scale=scale) or "").strip()
             except (ImportError, RuntimeError):
                 pass
+        self._ensure_rgb_gray_caches()
+        assert self._gray_cache is not None
         engine = be.get_shared_cpu_ocr()
         return engine.recognize_gray_roi(be._crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
 
+    def read_detail_card_quick_probe(self) -> dict[str, str]:
+        """两段式核验第一段（~14-27ms）：单行快读右侧详情卡头栏 + 官分。"""
+        if self._bgr_cache is None:
+            self.refresh_frame()
+        if self._bgr_cache is not None and self._ocr_fn is None:
+            try:
+                return self._get_fast_ocr().read_card_quick_probe(self._bgr_cache)
+            except (ImportError, RuntimeError):
+                pass
+        return {"header": "", "score": ""}
+
+    def read_detail_card_tight_text(self) -> str:
+        """收紧属性区 ocr_full(scale=2) + 14ms 单行套装栏（~334ms）。"""
+        if self._bgr_cache is None and self._gray_cache is None:
+            self.refresh_frame()
+        if self._bgr_cache is not None and self._ocr_fn is None:
+            try:
+                return str(self._get_fast_ocr().read_card_tight(self._bgr_cache, scale=2) or "").strip()
+            except (ImportError, RuntimeError):
+                pass
+        return self.read_detail_card_text()
+
     def read_detail_card_text(self) -> str:
         return self._ocr_roi(BATCH_SELECT_COORDS["detail_card_roi"], scale=2)
+
+    def read_empty_selection_text(self) -> str:
+        """0 选中态核验：快速读取右侧 (830,120,1275,715) 是否显示「未选择道具。」。"""
+        if not self._frame_path and self._bgr_cache is None and self._gray_cache is None:
+            self.refresh_frame()
+        roi = BATCH_SELECT_COORDS["empty_selection_roi"]
+        if self._ocr_fn is not None:
+            return str(self._ocr_fn(self._frame_path, roi) or "").strip()
+        if self._bgr_cache is not None:
+            try:
+                fast_ocr = self._get_fast_ocr()
+                line_fn = getattr(fast_ocr, "ocr_line", None)
+                if callable(line_fn):
+                    txt = str(line_fn(self._bgr_cache, roi) or "").strip()
+                    if is_empty_selection_hint(txt):
+                        return txt
+                return str(fast_ocr.ocr_full(self._bgr_cache, roi, scale=1) or "").strip()
+            except (ImportError, RuntimeError):
+                pass
+        return self._ocr_roi(roi, scale=1)
 
     def read_filter_popup_text(self) -> str:
         return self._ocr_roi(BATCH_SELECT_COORDS["filter_popup_guard_roi"], scale=1)
 
     def read_enter_batch_btn_text(self) -> str:
         """优先轻量 ocr_line(13ms) 读右下角「批量强化 (N)」按钮数字；仅明确含括号数字才短路，否则交 ocr_full 复核。"""
-        if not self._frame_path or self._gray_cache is None:
+        if not self._frame_path and self._bgr_cache is None and self._gray_cache is None:
             self.refresh_frame()
         roi = BATCH_SELECT_COORDS["enter_batch_btn_roi"]
         if self._ocr_fn is not None:
             return str(self._ocr_fn(self._frame_path, roi) or "").strip()
         if self._bgr_cache is not None:
             try:
-                fast_ocr = fd.get_shared_fast_ocr()
+                fast_ocr = self._get_fast_ocr()
                 line_fn = getattr(fast_ocr, "ocr_line", None)
                 if callable(line_fn):
                     line_txt = str(line_fn(self._bgr_cache, roi) or "").strip()
@@ -1322,93 +1618,36 @@ class AdbBatchSelectorDriver:
                 return str(fast_ocr.ocr_full(self._bgr_cache, roi, scale=2) or "").strip()
             except (ImportError, RuntimeError):
                 pass
+        self._ensure_rgb_gray_caches()
         assert self._gray_cache is not None
         engine = be.get_shared_cpu_ocr()
         return engine.recognize_gray_roi(be._crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
 
     def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
         """单帧 4x4 详细网格预筛：提取 16 格左上边框红/紫颜色、图标区亮度与左下官分（0 点击、0 详情卡 OCR）。"""
-        if not self._frame_path or self._rgb_cache is None or self._gray_cache is None:
+        if self._bgr_cache is None and (self._rgb_cache is None or self._gray_cache is None):
             self.refresh_frame()
-        assert self._rgb_cache is not None and self._gray_cache is not None
-        h = len(self._rgb_cache)
-        w = len(self._rgb_cache[0]) if h else 0
-        summaries: list[dict[str, Any]] = []
         fast_ocr = None
         if self._ocr_fn is None and self._bgr_cache is not None:
             try:
-                fast_ocr = fd.get_shared_fast_ocr()
+                fast_ocr = self._get_fast_ocr()
             except (ImportError, RuntimeError):
                 fast_ocr = None
-
-        cell_idx = 0
-        for row in bf.DETAIL_GRID["row_y"]:
-            main_y = int(row["main"])
-            score_y = int(row["score"])
-            for cx in bf.DETAIL_GRID["card_x"]:
-                cx_i = int(cx)
-                # 1) 采样卡片左上角品质边框条带判定红/紫品质
-                border_pts: list[tuple[int, int, int]] = []
-                bx0, bx1 = max(0, cx_i - 54), min(w, cx_i - 10)
-                by0, by1 = max(0, main_y - 12), min(h, main_y - 4)
-                for py in range(by0, by1):
-                    r_line = self._rgb_cache[py]
-                    for px in range(bx0, bx1, 2):
-                        border_pts.append(r_line[px])
-                rank_color = classify_grid_card_rank_color(border_pts)
-
-                # 2) 扩大空槽采样至整个图标区 (cx-35..cx+35, main_y-5..main_y+50) 防止暗色装备被窄带误判为空
-                ix0, ix1 = max(0, cx_i - 35), min(w, cx_i + 35)
-                iy0, iy1 = max(0, main_y - 5), min(h, main_y + 50)
-                luma_sum = 0.0
-                luma_cnt = 0
-                for py in range(iy0, iy1, 3):
-                    g_line = self._gray_cache[py]
-                    for px in range(ix0, ix1, 3):
-                        luma_sum += float(g_line[px])
-                        luma_cnt += 1
-                icon_avg_luma = (luma_sum / luma_cnt) if luma_cnt else 255.0
-
-                # 3) 读取左下官分；综合极暗图标区 (<16.0) 且无官分才判为空槽
-                score_val: float | None = None
-                score_roi = (
-                    max(0, cx_i - 52),
-                    max(0, score_y - 12),
-                    min(w, cx_i + 8),
-                    min(h, score_y + 12),
-                )
-                score_txt = ""
-                if self._ocr_fn is not None:
-                    score_txt = str(self._ocr_fn(self._frame_path, score_roi) or "").strip()
-                elif fast_ocr is not None and self._bgr_cache is not None:
-                    try:
-                        line_fn = getattr(fast_ocr, "ocr_line", None)
-                        if callable(line_fn):
-                            score_txt = str(line_fn(self._bgr_cache, score_roi) or "").strip()
-                    except (ImportError, RuntimeError):
-                        score_txt = ""
-                if score_txt:
-                    try:
-                        score_val = be.parse_official_score(score_txt)
-                    except be.BatchEnhanceSafetyError:
-                        score_val = None
-
-                is_empty = bool(icon_avg_luma < 16.0 and score_val is None)
-                if not is_empty and rank_color == "empty":
-                    rank_color = "unknown"
-                summaries.append({
-                    "cell_index": cell_idx,
-                    "empty": is_empty,
-                    "rank_color": rank_color,
-                    "score": score_val,
-                })
-                cell_idx += 1
-        return summaries
+        return prescan_detail_grid_from_frame(
+            self._bgr_cache,
+            rgb_cache=self._rgb_cache,
+            gray_cache=self._gray_cache,
+            include_score_ocr=True,
+            ocr_engine=fast_ocr,
+            ocr_fn=self._ocr_fn,
+            frame_path=self._frame_path,
+        )
 
     def read_batch_screen_cards(self, expected_count: int) -> list[dict[str, Any]]:
         """进入批量强化 4x4 预览页后，复用 batch_enhancer 彩色 ocr_full(scale=2/3) 徽章与图标模板读取前 N 张卡。"""
-        if not self._frame_path or self._gray_cache is None or self._rgb_cache is None:
+        if self._bgr_cache is None and (self._gray_cache is None or self._rgb_cache is None):
             self.refresh_frame()
+        self._ensure_rgb_gray_caches()
         enh_drv = be.AdbBatchEnhanceDriver(
             adb=self.adb,
             serial=self.serial,
@@ -1487,6 +1726,11 @@ class AdbBatchSelectorDriver:
             })
         return observed
 
+    def close(self) -> None:
+        if self._touch_input is not None:
+            self._touch_input.close()
+            self._touch_input = None
+
 
 def _default_detail_grid_cells() -> list[tuple[int, int]]:
     cells: list[tuple[int, int]] = []
@@ -1549,6 +1793,7 @@ class BatchSelectorStateMachine:
         self.rejected_cells: list[dict[str, Any]] = []
         self.slot_aligned: bool = False
         self.prescan_skipped_cells: int = 0
+        self.quick_rejected_cells: int = 0
         self.pre_cleared_count: int = 0
         self.last_audit_files: tuple[str, str] | None = None
         self._started_mono: float | None = None
@@ -1567,6 +1812,26 @@ class BatchSelectorStateMachine:
         assert self.driver is not None
         self.driver.tap(xy, wait_s=wait_s, label=label)
 
+    def _tap_and_wait_roi(
+        self,
+        xy: tuple[int, int],
+        *,
+        roi: tuple[int, int, int, int] | None,
+        fallback_wait_s: float,
+        label: str,
+        timeout_s: float = 1.2,
+    ) -> None:
+        """点击后优先走双阶段帧变化+稳定帧等待（流畅秒过、卡顿自动等渲染完毕）；无 BGR 帧时安全回退常规等待+刷帧。"""
+        assert self.driver is not None
+        wait_fn = getattr(self.driver, "wait_for_ui_change", None)
+        baseline = getattr(self.driver, "_bgr_cache", None)
+        if callable(wait_fn) and baseline is not None:
+            self._safe_tap(xy, wait_s=0.0, label=label)
+            wait_fn(roi, baseline, timeout_s=timeout_s)
+            return
+        self._safe_tap(xy, wait_s=fallback_wait_s, label=label)
+        self.driver.refresh_frame()
+
     def _ensure_filter_popup(self, want_open: bool, *, xy: tuple[int, int], wait_s: float, label: str) -> None:
         assert self.driver is not None
         read_popup = getattr(self.driver, "read_filter_popup_text", None)
@@ -1577,8 +1842,13 @@ class BatchSelectorStateMachine:
         cur_open = is_filter_popup_open(str(read_popup() or ""))
         if cur_open == want_open:
             return
-        self._safe_tap(xy, wait_s=wait_s, label=label)
-        self.driver.refresh_frame()
+        self._tap_and_wait_roi(
+            xy,
+            roi=BATCH_SELECT_COORDS["filter_popup_guard_roi"],
+            fallback_wait_s=wait_s,
+            label=label,
+            timeout_s=1.2,
+        )
 
     def _execute_filter_steps(self, steps: list[dict[str, Any]]) -> None:
         for step in steps:
@@ -1593,12 +1863,32 @@ class BatchSelectorStateMachine:
             else:
                 self._safe_tap(xy, wait_s=wait_s, label=label)
 
+    def _read_empty_selection_panel_text(self) -> str:
+        assert self.driver is not None
+        read_empty = getattr(self.driver, "read_empty_selection_text", None)
+        if callable(read_empty):
+            return str(read_empty() or "").strip()
+        read_detail = getattr(self.driver, "read_detail_card_text", None)
+        if callable(read_detail):
+            return str(read_detail() or "").strip()
+        return ""
+
     def _read_selected_count(self) -> int | None:
         assert self.driver is not None
         read_btn = getattr(self.driver, "read_enter_batch_btn_text", None)
         if not callable(read_btn):
             return None
-        return parse_batch_selected_count(str(read_btn() or ""))
+        raw_btn = str(read_btn() or "").strip()
+        parsed = parse_batch_selected_count(raw_btn)
+        if parsed is not None:
+            return parsed
+        # Origin 8.8 实机铁证：0 选中态时右下角「批量强化 (N)」按钮完全隐藏（OCR 为空），
+        # 同时右侧整区显示「未选择道具。」；仅在此双条件满足时判 0，双空或非空错码一律 Fail-Closed 返回 None。
+        if not raw_btn:
+            right_txt = self._read_empty_selection_panel_text()
+            if is_empty_selection_hint(right_txt):
+                return 0
+        return None
 
     def _read_selected_count_strict(self, *, stage: str) -> int:
         """读取已选计数；遇 None 时重刷重读 1 次，仍失败则 Fail-Closed 抛异常绝不盲点。"""
@@ -1673,6 +1963,97 @@ class BatchSelectorStateMachine:
             return all_indices, []
         return priority, fallback
 
+    def _deselect_cell_verified(
+        self,
+        cell_idx: int,
+        xy: tuple[int, int],
+        *,
+        count_before: int | None,
+        count_increased: bool,
+        label: str,
+    ) -> None:
+        """取消勾选错装并严查选中计数回落至 count_before（防 UI 防抖吞点击，吞掉则重试 1 次，仍失败 Fail-Closed）。"""
+        assert self.driver is not None
+        if not count_increased:
+            self._safe_tap(xy, wait_s=self.probe_wait_s, label=label)
+            return
+        assert count_before is not None
+        last_count = count_before + 1
+        for attempt in range(2):
+            tap_lbl = label if attempt == 0 else f"{label}_retry"
+            self._tap_and_wait_roi(
+                xy,
+                roi=BATCH_SELECT_COORDS["empty_selection_roi"],
+                fallback_wait_s=self.probe_wait_s,
+                label=tap_lbl,
+                timeout_s=1.2,
+            )
+            last_count = self._read_selected_count_strict(stage=f"deselect:{cell_idx}:{attempt}")
+            if last_count == count_before:
+                return
+        raise BatchSelectorSafetyError(
+            "DESELECT_VERIFY_FAILED",
+            f"错装反选后计数未回落：预期 {count_before}，实读 {last_count}",
+            {"expected": count_before, "actual": last_count, "xy": list(xy)},
+        )
+
+    def _quick_probe_matches_any(self, candidates: list[dict[str, Any]]) -> tuple[bool, list[str]]:
+        """两段式核验第一段（14ms 单行头栏+官分 ±4 容差）：全候选明确不符才快拒；缺读/模糊一律放行至完整核验。"""
+        assert self.driver is not None
+        quick_fn = getattr(self.driver, "read_detail_card_quick_probe", None)
+        if not callable(quick_fn):
+            return True, []
+        probe = quick_fn()
+        if not isinstance(probe, dict):
+            return True, []
+        hdr = str(probe.get("header") or "")
+        sc = str(probe.get("score") or "")
+        reasons: list[str] = []
+        for cand in candidates:
+            cid = str(cand.get("id") or "")
+            cand_with_es = cand
+            if cand.get("es") is None and cid in self._es_by_id:
+                cand_with_es = {**cand, "es": self._es_by_id[cid]}
+            ok, reason = fd.quick_check_card_header_score(
+                cand_with_es,
+                hdr,
+                sc,
+                score_tolerance=DEFAULT_QUICK_SCORE_TOLERANCE,
+            )
+            if ok:
+                return True, []
+            reasons.append(reason)
+        return False, reasons
+
+    def _read_detail_card_for_verify(self, candidates: list[dict[str, Any]]) -> tuple[str, int | None, list[str]]:
+        """两段式核验第二段：优先收紧属性区 scale=2，若因套装缺失未命中则回退全卡 scale=2 零降质核验。"""
+        assert self.driver is not None
+        tight_fn = getattr(self.driver, "read_detail_card_tight_text", None)
+        if callable(tight_fn):
+            tight_text = str(tight_fn() or "")
+            matched_idx: int | None = None
+            last_reasons: list[str] = []
+            need_full_fallback = False
+            for idx, cand in enumerate(candidates):
+                ok, reasons = verify_quintuple_match(cand, tight_text)
+                if ok:
+                    return tight_text, idx, []
+                last_reasons = reasons
+                if (not tight_text.strip()) or any("套装不匹配" in r for r in reasons):
+                    need_full_fallback = True
+            if not need_full_fallback:
+                return tight_text, matched_idx, last_reasons
+        full_text = str(self.driver.read_detail_card_text() or "")
+        matched_idx = None
+        last_reasons = []
+        for idx, cand in enumerate(candidates):
+            ok, reasons = verify_quintuple_match(cand, full_text)
+            if ok:
+                matched_idx = idx
+                break
+            last_reasons = reasons
+        return full_text, matched_idx, last_reasons
+
     def _probe_cell(
         self,
         cell_idx: int,
@@ -1686,8 +2067,13 @@ class BatchSelectorStateMachine:
         if has_count_guard:
             count_before = self._read_selected_count_strict(stage=f"probe_before:{cell_idx}")
 
-        self._safe_tap(xy, wait_s=self.probe_wait_s, label=f"probe_cell:{cell_idx}")
-        self.driver.refresh_frame()
+        self._tap_and_wait_roi(
+            xy,
+            roi=BATCH_SELECT_COORDS["detail_card_roi"],
+            fallback_wait_s=self.probe_wait_s,
+            label=f"probe_cell:{cell_idx}",
+            timeout_s=1.2,
+        )
         count_after: int | None = None
         if has_count_guard:
             assert count_before is not None
@@ -1706,8 +2092,13 @@ class BatchSelectorStateMachine:
                     )
             if delta == -1:
                 # 精确单格误反选：立刻补点恢复并严格校验恢复回 count_before
-                self._safe_tap(xy, wait_s=self.probe_wait_s, label=f"reselect_already_picked:{cell_idx}")
-                self.driver.refresh_frame()
+                self._tap_and_wait_roi(
+                    xy,
+                    roi=BATCH_SELECT_COORDS["empty_selection_roi"],
+                    fallback_wait_s=self.probe_wait_s,
+                    label=f"reselect_already_picked:{cell_idx}",
+                    timeout_s=1.2,
+                )
                 count_restored = self._read_selected_count_strict(stage=f"restore:{cell_idx}")
                 if count_restored != count_before:
                     raise BatchSelectorSafetyError(
@@ -1729,13 +2120,37 @@ class BatchSelectorStateMachine:
                 })
                 return None, prev_detail_compact
 
-        detail_text = self.driver.read_detail_card_text()
-        cur_compact = _compact(detail_text)
         count_increased = count_before is not None and count_after is not None and (count_after - count_before) == 1
+
+        # 两段式核验第一段：14ms 官分(±4容差)+头栏快拒，命中全部不符直接反选跳过，省去 90% 重 OCR
+        quick_ok, quick_reasons = self._quick_probe_matches_any(candidates)
+        if not quick_ok:
+            self.quick_rejected_cells += 1
+            self._deselect_cell_verified(
+                cell_idx,
+                xy,
+                count_before=count_before,
+                count_increased=count_increased,
+                label=f"deselect_mismatch:{cell_idx}",
+            )
+            self.rejected_cells.append({
+                "cell_index": cell_idx,
+                "xy": list(xy),
+                "reasons": quick_reasons,
+            })
+            return None, prev_detail_compact
+
+        detail_text, matched_idx, last_reasons = self._read_detail_card_for_verify(candidates)
+        cur_compact = _compact(detail_text)
         if not cur_compact or (not count_increased and prev_detail_compact is not None and cur_compact == prev_detail_compact):
             if count_increased:
-                self._safe_tap(xy, wait_s=self.probe_wait_s, label=f"deselect_empty_detail:{cell_idx}")
-                self.driver.refresh_frame()
+                self._deselect_cell_verified(
+                    cell_idx,
+                    xy,
+                    count_before=count_before,
+                    count_increased=True,
+                    label=f"deselect_empty_detail:{cell_idx}",
+                )
             self.rejected_cells.append({
                 "cell_index": cell_idx,
                 "xy": list(xy),
@@ -1743,29 +2158,17 @@ class BatchSelectorStateMachine:
             })
             return None, prev_detail_compact
 
-        matched_idx: int | None = None
-        last_reasons: list[str] = []
-        for idx, cand in enumerate(candidates):
-            ok, reasons = verify_quintuple_match(cand, detail_text)
-            if ok:
-                matched_idx = idx
-                break
-            last_reasons = reasons
         if matched_idx is not None:
             return matched_idx, cur_compact
 
-        # 严格五元组不匹配：立刻再点一次取消勾选，绝不把错装带入批量强化池
-        self._safe_tap(xy, wait_s=self.probe_wait_s, label=f"deselect_mismatch:{cell_idx}")
-        if count_increased:
-            assert count_before is not None
-            self.driver.refresh_frame()
-            count_after_deselect = self._read_selected_count_strict(stage=f"deselect:{cell_idx}")
-            if count_after_deselect != count_before:
-                raise BatchSelectorSafetyError(
-                    "DESELECT_VERIFY_FAILED",
-                    f"错装反选后计数未回落：预期 {count_before}，实读 {count_after_deselect}",
-                    {"expected": count_before, "actual": count_after_deselect, "xy": list(xy)},
-                )
+        # 严格五元组不匹配：立刻再点一次取消勾选并严查计数回落，绝不把错装带入批量强化池
+        self._deselect_cell_verified(
+            cell_idx,
+            xy,
+            count_before=count_before,
+            count_increased=count_increased,
+            label=f"deselect_mismatch:{cell_idx}",
+        )
         self.rejected_cells.append({
             "cell_index": cell_idx,
             "xy": list(xy),
@@ -1811,6 +2214,7 @@ class BatchSelectorStateMachine:
             "sort_by": self.sort_by,
             "slot_aligned": self.slot_aligned,
             "prescan_skipped_cells": self.prescan_skipped_cells,
+            "quick_rejected_cells": self.quick_rejected_cells,
             "pre_cleared_count": self.pre_cleared_count,
             "pool_scanned": self.plan.get("pool_scanned", 0),
             "eligible_total": self.plan.get("eligible_total", 0),
@@ -1931,7 +2335,13 @@ class BatchSelectorStateMachine:
                     if found:
                         break
                     if page + 1 < self.max_grid_pages and callable(swipe_fn):
-                        swipe_fn(sx1, sy1, sx2, sy2, duration_ms=sdur, wait_s=0.45, label=f"grid_page:{page + 1}")
+                        wait_fn = getattr(self.driver, "wait_for_ui_change", None)
+                        baseline = getattr(self.driver, "_bgr_cache", None)
+                        if callable(wait_fn) and baseline is not None:
+                            swipe_fn(sx1, sy1, sx2, sy2, duration_ms=sdur, wait_s=0.0, label=f"grid_page:{page + 1}")
+                            wait_fn(BATCH_SELECT_COORDS["grid_roi"], baseline, timeout_s=1.4)
+                        else:
+                            swipe_fn(sx1, sy1, sx2, sy2, duration_ms=sdur, wait_s=0.45, label=f"grid_page:{page + 1}")
                         scrolled_down = True
             # 仅在循环正常结束时复位筛选器与 All 页签（安全熔断时不向未知界面盲点）
             if ordered_targets:
@@ -1939,7 +2349,23 @@ class BatchSelectorStateMachine:
         else:
             remaining = list(planned_cards)
             prev_detail_compact = None
-            for cell_idx, xy in enumerate(self.grid_cells):
+            non_empty_indices = list(range(len(self.grid_cells)))
+            if self.enable_grid_prescan and callable(getattr(self.driver, "prescan_detail_grid_cells", None)):
+                self.driver.refresh_frame()
+                raw_summaries = [
+                    s for s in self.driver.prescan_detail_grid_cells()
+                    if isinstance(s, dict) and 0 <= int(s.get("cell_index", -1)) < len(self.grid_cells)
+                ]
+                filtered_non_empty = [
+                    int(s["cell_index"])
+                    for s in raw_summaries
+                    if not bool(s.get("empty", False)) and str(s.get("rank_color") or "") != "empty"
+                ]
+                if filtered_non_empty:
+                    self.prescan_skipped_cells += max(0, len(self.grid_cells) - len(filtered_non_empty))
+                    non_empty_indices = filtered_non_empty
+            for cell_idx in non_empty_indices:
+                xy = self.grid_cells[cell_idx]
                 if not remaining or len(self.selected_cards) >= MAX_BATCH_SLOTS:
                     break
                 matched_idx, prev_detail_compact = self._probe_cell(
@@ -2063,9 +2489,12 @@ def run_select_batch(args: Any) -> int:
         )
         driver: BatchSelectorDriver | None = None
         if not dry_run:
+            inst_raw = getattr(args, "nemu_instance_id", None)
             driver = AdbBatchSelectorDriver(
                 adb=str(getattr(args, "adb", "") or ""),
                 serial=str(getattr(args, "serial", "") or ""),
+                nemu_folder=str(getattr(args, "nemu_folder", "") or ""),
+                nemu_instance_id=int(inst_raw) if inst_raw is not None and str(inst_raw).strip() != "" else None,
                 out_dir=out_dir,
             )
         sm = BatchSelectorStateMachine(
@@ -2080,7 +2509,12 @@ def run_select_batch(args: Any) -> int:
             audit_log=audit_log,
             out_dir=out_dir,
         )
-        report = sm.run()
+        try:
+            report = sm.run()
+        finally:
+            close_fn = getattr(driver, "close", None)
+            if callable(close_fn):
+                close_fn()
     except (
         BatchSelectorSafetyError,
         be.BatchEnhanceSafetyError,

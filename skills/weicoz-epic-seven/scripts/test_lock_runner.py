@@ -881,6 +881,8 @@ class TestLockRunner(unittest.TestCase):
             driver=drv,
             action="lock",
             dry_run=False,
+            group_by_gear_set=False,
+            reuse_filter_state=False,
             poll_interval_s=0.0,
             max_verify_polls=3,
         )
@@ -1055,8 +1057,10 @@ class TestLockRunner(unittest.TestCase):
         self.assertEqual(rep["status"], "completed")
         self.assertEqual(rep["completed_count"], 5)
 
-        # 前 5 次关闭筛选弹窗为 5 件目标定位，第 6 次为批次结束收尾重置回 All
-        self.assertEqual(len(drv.snapshots_at_close), 6)
+        # t_hit1 与 t_hit2 同为 (Weapon, HitSet, sub=Speed, hide_max=True) 复用筛选态，
+        # 因此仅开关 4 次定位筛选 + 1 次批次结束收尾重置 = 5 次（0 次重复开关 15 步筛选面板）
+        self.assertEqual(rep["filter_reused_count"], 1)
+        self.assertEqual(len(drv.snapshots_at_close), 5)
         self.assertEqual(drv.snapshots_at_close[0]["set"], "SpeedSet")
         self.assertEqual(drv.snapshots_at_close[0]["main"], "Speed")
         self.assertEqual(drv.snapshots_at_close[0]["sub"], "Speed")
@@ -1066,24 +1070,21 @@ class TestLockRunner(unittest.TestCase):
         self.assertIsNone(drv.snapshots_at_close[1]["main"])
         self.assertEqual(drv.snapshots_at_close[1]["sub"], "Speed")
 
-        # 连续两件同套装 HitSet + 同副词条 Speed：先重置 All 再选，绝不被反选关闭！
+        # 同组 HitSet 武器（t_hit1 与 t_hit2）共用第 3 次筛选快照，不重复开关
         self.assertEqual(drv.snapshots_at_close[2]["set"], "HitSet")
         self.assertIsNone(drv.snapshots_at_close[2]["main"])
         self.assertEqual(drv.snapshots_at_close[2]["sub"], "Speed")
-        self.assertEqual(drv.snapshots_at_close[3]["set"], "HitSet")
+
+        # 切到未知套装头盔：set 必须重置为 None（无 HitSet 残留）
+        self.assertIsNone(drv.snapshots_at_close[3]["set"])
         self.assertIsNone(drv.snapshots_at_close[3]["main"])
         self.assertEqual(drv.snapshots_at_close[3]["sub"], "Speed")
 
-        # 切到未知套装头盔：set 必须重置为 None（无 HitSet 残留）
+        # 全批次结束收尾：筛选器全部回到 All（set=None, main=None, sub=None）且点回 All 部位页签
+        self.assertEqual(drv.snapshots_at_close[4]["label"], "reset_close_filter")
         self.assertIsNone(drv.snapshots_at_close[4]["set"])
         self.assertIsNone(drv.snapshots_at_close[4]["main"])
-        self.assertEqual(drv.snapshots_at_close[4]["sub"], "Speed")
-
-        # 全批次结束收尾：筛选器全部回到 All（set=None, main=None, sub=None）且点回 All 部位页签
-        self.assertEqual(drv.snapshots_at_close[5]["label"], "reset_close_filter")
-        self.assertIsNone(drv.snapshots_at_close[5]["set"])
-        self.assertIsNone(drv.snapshots_at_close[5]["main"])
-        self.assertIsNone(drv.snapshots_at_close[5]["sub"])
+        self.assertIsNone(drv.snapshots_at_close[4]["sub"])
         self.assertIn((lr.LOCK_COORDS["slot_tabs"]["All"], "reset_slot_all"), drv.taps)
         self.assertFalse(drv.sort_corrupted, "左三禁用主能力值下不得误触右侧排序栏")
         self.assertFalse(drv.modal_collision, "切下一个子面板前必须先收起上一个子面板")
@@ -1557,6 +1558,171 @@ class TestLockRunner(unittest.TestCase):
         self.assertFalse(any(t[1] == "open_filter" for t in drv_guard.taps))
         self.assertFalse(any(t[1] == "close_filter" for t in drv_guard.taps))
         self.assertFalse(drv_guard.popup_open)
+
+    def test_33_group_by_gear_set_filter_reuse_and_scroll_back_to_top(self) -> None:
+        w1 = _make_epic_item("g_w1", gear="Weapon", set_name="SpeedSet", enhance=0)
+        h1 = _make_epic_item("g_h1", gear="Helmet", set_name="HitSet", enhance=0, main_type="Health", main_val=540)
+        w2 = _make_epic_item(
+            "g_w2",
+            gear="Weapon",
+            set_name="SpeedSet",
+            enhance=0,
+            subs=[
+                {"type": "Speed", "value": 4},
+                {"type": "CriticalHitChancePercent", "value": 5},
+                {"type": "CriticalHitDamagePercent", "value": 6},
+                {"type": "AttackPercent", "value": 8},
+            ],
+        )
+        targets = [lr._normalize_target_item(x, action="lock") for x in (w1, h1, w2)]
+        grouped = lr.group_lock_targets(targets)
+        self.assertEqual([t["id"] for t in grouped], ["g_w1", "g_w2", "g_h1"])
+
+        # 模拟 g_w1 在第 2 页才命中（触发翻页），随后同组 g_w2 仅点一次 slot_tab_top:Weapon 回顶，绝不重开筛选面板
+        class ScrollReuseDriver(FakeLockDriver):
+            def __init__(self) -> None:
+                super().__init__(lock_crops=[_make_origin88_lock_crop(locked=False)])
+                self.page = 0
+                self.item_stage = 0
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                if label.startswith("slot_tab"):
+                    self.page = 0
+                elif xy == lr.LOCK_COORDS["lock_btn"]:
+                    self._tapped_lock = True
+
+            def swipe(self, s_xy, e_xy, duration_ms=300, wait_s=0.25, label="") -> None:
+                super().swipe(s_xy, e_xy, duration_ms=duration_ms, wait_s=wait_s, label=label)
+                self.page += 1
+
+            def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
+                return [{"cell_index": 0, "empty": False, "rank_color": "Epic", "score": None}]
+
+            def read_card_text(self) -> str:
+                self._tapped_lock = False
+                if self.item_stage == 0:
+                    if self.page == 1:
+                        self.item_stage = 1
+                        return _card_text_for(w1)
+                    return _card_text_for(h1)
+                if self.item_stage == 1:
+                    self.item_stage = 2
+                    return _card_text_for(w2)
+                return _card_text_for(h1)
+
+            def read_lock_icon_crop(self) -> Any:
+                return _make_origin88_lock_crop(locked=self._tapped_lock)
+
+        drv = ScrollReuseDriver()
+        sm = lr.LockStateMachine(
+            targets,
+            driver=drv,
+            action="lock",
+            dry_run=False,
+            max_grid_pages=2,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep = sm.run()
+        self.assertEqual(rep["completed_count"], 3)
+        self.assertEqual(rep["filter_reused_count"], 1)
+        labels = [lbl for _, lbl in drv.taps]
+        self.assertIn("slot_tab_top:Weapon", labels)
+        # 仅 2 次 open_filter（g_w1 初始 + g_h1 切组）+ 1 次 reset_open_filter，同组 g_w2 为 0 次 open_filter
+        self.assertEqual(labels.count("open_filter"), 2)
+
+    def test_34_prescan_score_prefilter_and_all_empty_fallback_and_two_stage_quick_reject(self) -> None:
+        target_it = _make_epic_item("fast_hit_1", gear="Weapon", set_name="SpeedSet", rank="Epic", enhance=0)
+        target = lr._normalize_target_item(target_it, action="lock")
+        wrong_it = _make_epic_item("wrong_65", gear="Weapon", set_name="SpeedSet", rank="Epic", enhance=15)
+
+        # 1) 单帧预筛跳过 14 个空格/紫装/异分格，直达精确候选格；两段式快拒 65 分装(0 次重 OCR)，±4 容差内放行完整核验
+        class FastPipelineDriver(FakeLockDriver):
+            def __init__(self, *, all_empty: bool = False) -> None:
+                super().__init__(lock_crops=[_make_origin88_lock_crop(locked=False)])
+                self.all_empty = all_empty
+                self.last_cell = -1
+                self.tight_calls = 0
+                self.full_calls = 0
+
+            def prescan_detail_grid_cells(self) -> list[dict[str, Any]]:
+                if self.all_empty:
+                    return [{"cell_index": i, "empty": True, "rank_color": "empty", "score": None} for i in range(16)]
+                out = [{"cell_index": i, "empty": True, "rank_color": "empty", "score": None} for i in range(16)]
+                out[0] = {"cell_index": 0, "empty": False, "rank_color": "Heroic", "score": float(target["es"])}
+                out[1] = {"cell_index": 1, "empty": False, "rank_color": "Epic", "score": 65.0}
+                out[2] = {"cell_index": 2, "empty": False, "rank_color": "Epic", "score": float(target["es"]) - 0.5}
+                out[3] = {"cell_index": 3, "empty": False, "rank_color": "Epic", "score": float(target["es"]) - 1.5}
+                return out
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                if label.startswith("bag_cell_p0_i"):
+                    self.last_cell = int(label.split("_i")[-1])
+                elif xy == lr.LOCK_COORDS["lock_btn"]:
+                    self._tapped_lock = True
+
+            def read_card_quick_probe(self) -> dict[str, str]:
+                if self.all_empty:
+                    return {"header": "", "score": ""}
+                if self.last_cell == 2:
+                    # 模拟官分实读 65 与目标偏差 >4 -> 第一段 14ms 直接快拒
+                    return {"header": "+15 85 传说武器", "score": "65"}
+                return {"header": "85 传说武器", "score": str(int(round(target["es"])) - 2)}
+
+            def read_card_tight_text(self) -> str:
+                self.tight_calls += 1
+                self._tapped_lock = False
+                if self.last_cell == 3 or (self.all_empty and self.last_cell == 0):
+                    # 模拟收紧区未含套装名 -> 验证自动回退 full card 不漏检
+                    return _card_text_for(target_it).replace("速度套", "")
+                return _card_text_for(wrong_it)
+
+            def read_card_text(self) -> str:
+                self.full_calls += 1
+                self._tapped_lock = False
+                if self.last_cell == 3 or (self.all_empty and self.last_cell == 0):
+                    return _card_text_for(target_it)
+                return _card_text_for(wrong_it)
+
+            def read_lock_icon_crop(self) -> Any:
+                return _make_origin88_lock_crop(locked=self._tapped_lock)
+
+        drv_fast = FastPipelineDriver(all_empty=False)
+        sm_fast = lr.LockStateMachine(
+            [target],
+            driver=drv_fast,
+            action="lock",
+            dry_run=False,
+            max_grid_pages=1,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep_fast = sm_fast.run()
+        self.assertEqual(rep_fast["completed_count"], 1)
+        self.assertEqual(rep_fast["prescan_skipped_cells"], 14)
+        self.assertEqual(rep_fast["quick_rejected_cells"], 1)
+        # 格 2 被 Stage-1 快拒，仅格 3 触发了 tight OCR + 缺套装兜底 full OCR
+        self.assertEqual(drv_fast.tight_calls, 1)
+        self.assertEqual(drv_fast.full_calls, 1)
+        cell_taps = [lbl for _, lbl in drv_fast.taps if lbl.startswith("bag_cell_")]
+        self.assertEqual(cell_taps, ["bag_cell_p0_i2", "bag_cell_p0_i3"])
+
+        # 2) 全 16 格均判空时必须安全回退全页扫描，绝不漏检
+        drv_empty = FastPipelineDriver(all_empty=True)
+        sm_empty = lr.LockStateMachine(
+            [target],
+            driver=drv_empty,
+            action="lock",
+            dry_run=False,
+            max_grid_pages=1,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep_empty = sm_empty.run()
+        self.assertEqual(rep_empty["completed_count"], 1)
+        self.assertEqual(rep_empty["prescan_skipped_cells"], 0)
 
 
 if __name__ == "__main__":

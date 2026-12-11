@@ -1295,6 +1295,207 @@ class TestBatchSelector(unittest.TestCase):
             self.assertEqual(ab_data["status"], "aborted")
             self.assertEqual(ab_data["error"]["code"], "CONFIG_ERROR")
 
+    def test_zero_selected_hidden_button_empty_hint_and_double_empty_fail_closed(self) -> None:
+        c0, c1 = (189, 196), (360, 196)
+        target = {
+            "slot": 0,
+            "id": "zero-sel-hit",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "Attack", "value": 100},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+                {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+            ],
+        }
+        wrong_det = "85 | 传说武器 | 速度套装 | 攻击力 | 100 | 速度 | 2 | 攻击力 | 4% | 暴击率 | 3% | 暴击伤害 | 4%"
+        hit_det = "85 | 传说武器 | 速度套装 | 攻击力 | 100 | 速度 | 4 | 攻击力 | 8% | 暴击率 | 5% | 暴击伤害 | 7%"
+
+        class Origin88HiddenZeroDriver:
+            def __init__(self, *, empty_right_text: str, garble_btn: str = "") -> None:
+                self.count = 0
+                self.empty_right_text = empty_right_text
+                self.garble_btn = garble_btn
+                self.selected: set[tuple[int, int]] = set()
+                self.last_xy: tuple[int, int] | None = None
+                self.taps: list[tuple[tuple[int, int], str]] = []
+
+            def verify_environment(self) -> None:
+                return None
+
+            def refresh_frame(self) -> str:
+                return "o88_zero.png"
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.2, label: str = "") -> None:
+                self.taps.append((xy, label))
+                if xy in (c0, c1):
+                    self.last_xy = xy
+                    if xy in self.selected:
+                        self.selected.remove(xy)
+                    else:
+                        self.selected.add(xy)
+                    self.count = len(self.selected)
+
+            def read_enter_batch_btn_text(self) -> str:
+                if self.garble_btn:
+                    return self.garble_btn
+                # Origin 8.8 实机铁证：0 选中态时右下角按钮完全隐藏（OCR 返回空串）
+                return "" if self.count == 0 else f"批量强化 ({self.count})"
+
+            def read_empty_selection_text(self) -> str:
+                return self.empty_right_text if self.count == 0 else self.read_detail_card_text()
+
+            def read_detail_card_text(self) -> str:
+                if self.count == 0:
+                    return self.empty_right_text
+                return wrong_det if self.last_xy == c0 else hit_det
+
+        plan = {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [target]}
+
+        # 1) 真 0 选中态：按钮空串 + 右侧「未选择道具。」-> pre_clear_check/probe/反选归 0 全部放行且 0 次点击清空按钮
+        drv_ok = Origin88HiddenZeroDriver(empty_right_text="未选择道具。")
+        sm_ok = bs.BatchSelectorStateMachine(plan, drv_ok, dry_run=False, grid_cells=[c0, c1])
+        rep_ok = sm_ok.run()
+        self.assertEqual(rep_ok["status"], "completed")
+        self.assertEqual(rep_ok["selected_count"], 1)
+        self.assertEqual(rep_ok["pre_cleared_count"], 0)
+        self.assertNotIn(bs.BATCH_SELECT_COORDS["clear_btn"], [xy for xy, _ in drv_ok.taps])
+
+        # 2) 双空真异常（按钮空串 + 右侧也是空串）-> 必须继续 Fail-Closed 熔断 SELECTION_COUNT_UNREADABLE
+        drv_double_empty = Origin88HiddenZeroDriver(empty_right_text="")
+        with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_de:
+            bs.BatchSelectorStateMachine(plan, drv_double_empty, dry_run=False, grid_cells=[c0]).run()
+        self.assertEqual(ctx_de.exception.code, "SELECTION_COUNT_UNREADABLE")
+
+        # 3) 按钮空串但右侧非空选提示（如误切到铁匠铺）-> 仍须 Fail-Closed 熔断
+        drv_wrong_page = Origin88HiddenZeroDriver(empty_right_text="钢铁工坊 重铸装备")
+        with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_wp:
+            bs.BatchSelectorStateMachine(plan, drv_wrong_page, dry_run=False, grid_cells=[c0]).run()
+        self.assertEqual(ctx_wp.exception.code, "SELECTION_COUNT_UNREADABLE")
+
+        # 4) 按钮非空但错码（批量强化 (O)）即使右侧有提示也必须 Fail-Closed 熔断
+        drv_garble = Origin88HiddenZeroDriver(empty_right_text="未选择道具。", garble_btn="批量强化 (O)")
+        with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_gb:
+            bs.BatchSelectorStateMachine(plan, drv_garble, dry_run=False, grid_cells=[c0]).run()
+        self.assertEqual(ctx_gb.exception.code, "SELECTION_COUNT_UNREADABLE")
+
+    def test_two_stage_quick_reject_deselect_retry_and_std_empty_prescan(self) -> None:
+        c0, c1 = (189, 196), (360, 196)
+        target = {
+            "slot": 0,
+            "id": "qs-hit",
+            "set": "SpeedSet",
+            "gear": "Helmet",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "Health", "value": 540},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+                {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+            ],
+        }
+        hit_det = "85 | 传说头盔 | 速度套装 | 生命值 | 540 | 速度 | 4 | 攻击力 | 8% | 暴击率 | 5% | 暴击伤害 | 7%"
+
+        class QuickAndRetryDriver:
+            def __init__(self, *, swallow_deselect_times: int) -> None:
+                self.swallow_left = swallow_deselect_times
+                self.selected: set[tuple[int, int]] = set()
+                self.last_xy: tuple[int, int] | None = None
+                self.full_calls = 0
+                self.taps: list[tuple[tuple[int, int], str]] = []
+
+            def verify_environment(self) -> None:
+                return None
+
+            def refresh_frame(self) -> str:
+                return "qr.png"
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.2, label: str = "") -> None:
+                self.taps.append((xy, label))
+                if xy in (c0, c1):
+                    self.last_xy = xy
+                    if xy in self.selected:
+                        if self.swallow_left > 0:
+                            self.swallow_left -= 1
+                            return
+                        self.selected.remove(xy)
+                    else:
+                        self.selected.add(xy)
+
+            def read_enter_batch_btn_text(self) -> str:
+                return "" if not self.selected else f"批量强化 ({len(self.selected)})"
+
+            def read_empty_selection_text(self) -> str:
+                return "未选择道具。" if not self.selected else hit_det
+
+            def read_detail_card_quick_probe(self) -> dict[str, str]:
+                if self.last_xy == c0:
+                    return {"header": "+15 85 传说头盔", "score": "68"}
+                # ±4 容差内（目标 es=27.8，实读 26）必须放行至 Stage-2
+                return {"header": "85 传说头盔", "score": "26"}
+
+            def read_detail_card_text(self) -> str:
+                self.full_calls += 1
+                return hit_det if self.last_xy == c1 else ""
+
+        plan = {
+            "account_stage": "mid_late",
+            "location": "bag",
+            "mode": "ids",
+            "cards": [target],
+            "plan_rows": [{"id": "qs-hit", "es": 27.8}],
+        }
+
+        # 1) c0 被 Stage-1 14ms 快拒（0 次重 OCR），首次反选被 UI 防抖吞掉 -> 自动重试 1 次成功归 0，随后命中 c1
+        drv_retry = QuickAndRetryDriver(swallow_deselect_times=1)
+        rep = bs.BatchSelectorStateMachine(plan, drv_retry, dry_run=False, grid_cells=[c0, c1]).run()
+        self.assertEqual(rep["selected_count"], 1)
+        self.assertEqual(rep["quick_rejected_cells"], 1)
+        self.assertEqual(drv_retry.full_calls, 1)
+        self.assertIn("deselect_mismatch:0_retry", [lbl for _, lbl in drv_retry.taps])
+
+        # 2) 反选连吞 2 次仍未归 0 -> Fail-Closed DESELECT_VERIFY_FAILED
+        drv_stuck = QuickAndRetryDriver(swallow_deselect_times=3)
+        with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_st:
+            bs.BatchSelectorStateMachine(plan, drv_stuck, dry_run=False, grid_cells=[c0, c1]).run()
+        self.assertEqual(ctx_st.exception.code, "DESELECT_VERIFY_FAILED")
+
+        # 3) std < 22 空格判定 + 单次 ocr_lines 批量官分预筛（亮背景 mean=38, std<22 判空跳过 OCR）
+        if bs.fd.np is not None:
+            np_m = bs.fd.np
+            frame = np_m.full((720, 1280, 3), 38, dtype=np_m.uint8)
+            # 在格 0 绘制高对比度卡片纹理（std > 40）+ 红色左上边框 (BGR: 20, 20, 210)
+            frame[141:261, 109:274:2, :] = 180
+            frame[156:164, 135:179, :] = (20, 20, 210)
+
+            class _BatchScoreOcr:
+                def __init__(self) -> None:
+                    self.batch_calls = 0
+                    self.batch_sizes: list[int] = []
+
+                def ocr_lines(self, crops: list[Any]) -> list[str]:
+                    self.batch_calls += 1
+                    self.batch_sizes.append(len(crops))
+                    return ["26" for _ in crops]
+
+            ocr_stub = _BatchScoreOcr()
+            sums = bs.prescan_detail_grid_from_frame(frame, include_score_ocr=True, ocr_engine=ocr_stub)
+            self.assertEqual(len(sums), 16)
+            self.assertFalse(sums[0]["empty"])
+            self.assertEqual(sums[0]["rank_color"], "Epic")
+            self.assertEqual(sums[0]["score"], 26.0)
+            self.assertTrue(all(sums[i]["empty"] for i in range(1, 16)))
+            self.assertEqual(ocr_stub.batch_calls, 1)
+            self.assertEqual(ocr_stub.batch_sizes, [1])
+
     def test_code_quality_and_hygiene(self) -> None:
         for fname in ("batch_selector.py", "test_batch_selector.py"):
             path = os.path.join(SCRIPT_DIR, fname)

@@ -44,6 +44,7 @@ from craft_runner import register_craft_subparser, run_craft_cli
 from daily_audit import register_daily_audit_subparser, run_daily_audit_cli
 from delegate_runner import register_subparser as register_delegate_subparser
 from delegate_runner import run_cli as run_delegate_cli
+from dispose_runner import register_dispose_subparser, run_dispose_cli
 from e7_recovery import register_subparser as register_recover_subparser
 from e7_recovery import run_cli as run_recover_cli
 from equip_runner import run_equip_cli
@@ -367,7 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     psb.add_argument("--out-registry", default="", help="输出 batch_enhancer 兼容登记表 JSON 路径")
     psb.add_argument("--enter-batch", action="store_true", help="--execute 选完后点击 批量强化(N) 并自动对齐 16 槽")
-    for f in ("--adb", "--serial", "--out-dir", "--rules", "--audit-log", "--wave-label"):
+    for f in ("--adb", "--serial", "--nemu-folder", "--nemu-instance-id", "--out-dir", "--rules", "--audit-log", "--wave-label"):
         psb.add_argument(f, default="")
     psb.add_argument("--dry-run", action="store_true")
     psb.add_argument("--execute", action="store_true")
@@ -424,6 +425,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_inspect_subparser(sub)
     register_fact_check_subparser(sub)
     register_lock_subparser(sub)
+    register_dispose_subparser(sub)
     register_craft_subparser(sub)
     register_mod_runner_subparser(sub)
     register_daily_audit_subparser(sub)
@@ -465,6 +467,7 @@ def _build_dispatch(a: argparse.Namespace) -> dict[str, Callable[[], int]]:
         "inspect": lambda: run_inspect_cli(a),
         "fact-check": lambda: run_fact_check_cli(a),
         "lock": lambda: run_lock_cli(a),
+        "dispose": lambda: run_dispose_cli(a),
         "craft": lambda: run_craft_cli(a),
         "apply-mod": lambda: run_apply_mod_cli(a),
         "daily-audit": lambda: run_daily_audit_cli(a),
