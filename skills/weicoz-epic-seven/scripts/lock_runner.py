@@ -4,10 +4,12 @@
 核心能力与安全门禁：
 1. 输入来源：支持 --ids、--ids-file 或 --export + --auto-i8（调用 gear_eval.evaluate_batch 自动筛出
    I8 四类必锁未锁边界件：紫+0 绿灯、大后期紫武/头 3 速、稀缺容差边缘、未知新套）。
-2. 定位与五元组核验：复用 e7_fast_driver + bag_finder 内置筛选坐标与 order_substats 最小副属性排序；
-   点击卡片后对左卡执行「部位 + 套装 + 主属性 + 全部副属性(4/4 或紫+0 3/3) + 强化等级」五元组精确核验，
+2. 定位与五元组核验：复用 e7_fast_driver + bag_finder 内置筛选坐标与 order_substats 最小副属性排序，
+   并在筛选弹窗内对「隐藏已配戴装备 / 隐藏Max强化装备」复选框做像素幂等检测防多件反选；
+   点击卡片后对右侧详情卡执行「部位 + 套装 + 主属性 + 全部副属性(4/4 或紫+0 3/3) + 强化等级」五元组精确核验，
    任一项失配立即跳过，绝不误操作。
-3. 三态锁像素守卫与回读确认：通过锁图标 BGR 像素分布区分 locked / unlocked / unknown 三态；
+3. 三态锁像素守卫与回读确认：通过右侧详情卡锁图标 BGR 像素分布区分 Origin 8.8 locked(实心亮白填充) /
+   unlocked(深暗底细灰开锁) / unknown(纯黑/纯灰/过曝/遮挡/歧义)三态；
    unknown 态严格 Fail-Closed 熔断不盲点；点击锁按钮后轮询像素回读确认状态翻转。
 4. 默认 --dry-run 严格 0 点击；--unlock 必须额外携带 --confirm-unlock 双重确认；
    支持原子 --checkpoint 断点续跑、实时 on_progress 回调与每件 JSONL 审计日志。
@@ -61,7 +63,7 @@ I8_BOUNDARY_CATEGORIES: dict[str, dict[str, str]] = {
     },
 }
 
-# 1280x720 国际服简体中文背包上锁/解锁坐标（复用 bag_finder 筛选与 4x4 详细网格）
+# 1280x720 国际服简体中文 Origin 8.8 实屏校准背包上锁/解锁坐标（复用 bag_finder 筛选与 4x4 详细网格）
 LOCK_COORDS: dict[str, Any] = {
     "filter_btn": bf.FILTER_COORDS["filter_btn"],
     "view": dict(bf.FILTER_COORDS["view"]),
@@ -70,9 +72,16 @@ LOCK_COORDS: dict[str, Any] = {
     "substat_btn": bf.FILTER_COORDS["substat_btn"],
     "hide_equipped": bf.FILTER_COORDS["hide_equipped"],
     "hide_max": bf.FILTER_COORDS["hide_max"],
-    "left_card_roi": (20, 120, 380, 620),
-    "lock_btn": (334, 174),
-    "lock_icon_roi": (316, 156, 352, 192),
+    # Origin 8.8 实屏校准复选框方框中心与 16x16 幂等像素检测 ROI
+    "hide_equipped_box": (308, 624),
+    "hide_equipped_box_roi": (300, 616, 316, 632),
+    "hide_max_box": (308, 670),
+    "hide_max_box_roi": (300, 662, 316, 678),
+    # Origin 8.8 实屏校准背包右侧装备详情卡与锁图标（left_card_roi 保留作兼容别名，均指向右侧详情卡）
+    "card_roi": (840, 120, 1270, 680),
+    "left_card_roi": (840, 120, 1270, 680),
+    "lock_btn": (1192, 182),
+    "lock_icon_roi": (1170, 165, 1215, 200),
     "grid_swipe_down": (445, 580, 445, 220, 350),
     "slot_tabs": {
         "All": (189, 108),
@@ -225,12 +234,21 @@ def select_minimal_substat(
     return ""
 
 
+def should_hide_max_for_target(target: dict[str, Any]) -> bool:
+    """对 +0 目标（含全部 I8 边界件）启用隐藏Max强化装备(+15)，减少候选格数；非 +0 目标关闭以免误隐藏。"""
+    try:
+        enh = int(target.get("enhance") or 0)
+    except (TypeError, ValueError):
+        enh = 0
+    return enh == 0
+
+
 def build_bag_lock_filter_plan(
     target: dict[str, Any],
     *,
     inventory_items: Iterable[dict[str, Any]] | None = None,
     hide_equipped: bool = True,
-    hide_max: bool = False,
+    hide_max: bool | None = None,
 ) -> list[dict[str, Any]]:
     """基于 bag_finder 内置筛选坐标与 order_substats 生成最小副属性定位点击计划。"""
     set_key = str(target.get("set") or "").strip()
@@ -245,6 +263,7 @@ def build_bag_lock_filter_plan(
         else None
     )
     use_sub = select_minimal_substat(target, inventory_items=inventory_items) or None
+    eff_hide_max = should_hide_max_for_target(target) if hide_max is None else bool(hide_max)
 
     plan: list[dict[str, Any]] = []
     if gear in LOCK_COORDS["slot_tabs"]:
@@ -256,7 +275,7 @@ def build_bag_lock_filter_plan(
             substat=use_sub,
             view="detail",
             hide_equipped=hide_equipped,
-            hide_max=hide_max,
+            hide_max=eff_hide_max,
         )
     )
     return plan
@@ -668,7 +687,7 @@ def _find_adjacent_stat_span(
 
 
 def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> dict[str, Any]:
-    """左卡五元组精确核验：部位 + 套装 + 主属性 + 全部副属性(4/4 或紫+0 3/3) + 强化等级。"""
+    """装备详情卡五元组精确核验（Origin 8.8 右侧详情卡）：部位 + 套装 + 主属性 + 全部副属性(4/4 或紫+0 3/3) + 强化等级。"""
     raw_text = str(card_ocr_text or "")
     compact = _compact(raw_text)
     if not compact:
@@ -681,7 +700,7 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
             "ok_enhance": False,
             "matched_substats": [],
             "missing_substats": [],
-            "reasons": ["左侧详情卡 OCR 为空"],
+            "reasons": ["装备详情卡 OCR 为空"],
         }
 
     reasons: list[str] = []
@@ -705,12 +724,12 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
     enh = int(target.get("enhance") or 0)
     has_max_flag = ("最大强化" in compact) or bool(re.search(r"\bMAX\b", raw_text, re.IGNORECASE))
     if enh == 0:
-        has_nonzero_enh = bool(re.search(r"(?<!\d)\+\s*[1-9]\d?(?!\d)", raw_text)) or has_max_flag
+        has_nonzero_enh = bool(re.search(r"(?<!\d)\+\s*[1-9]\d?(?!\d)(?!\s*[%％])", raw_text)) or has_max_flag
         ok_enhance = not has_nonzero_enh
         if not ok_enhance:
             reasons.append("强化等级冲突: 预期 +0 但卡面出现已强化标记")
     else:
-        has_exact = bool(re.search(rf"(?<!\d)\+\s*{enh}(?!\d)", raw_text))
+        has_exact = bool(re.search(rf"(?<!\d)\+\s*{enh}(?!\d)(?!\s*[%％])", raw_text))
         ok_enhance = has_exact or (enh == 15 and has_max_flag)
         if not ok_enhance:
             reasons.append(f"强化等级不匹配: 预期 +{enh}")
@@ -771,41 +790,183 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
     }
 
 
+verify_card_quintuple = verify_left_card_quintuple
+
+
+def detect_checkbox_state(crop: Any) -> dict[str, Any]:
+    """Origin 8.8 筛选器复选框 16x16 BGR 像素三态检测：checked / unchecked / unknown。
+
+    实屏真源（复选框方框中心 (308,624) 与 (308,670)，16x16=256px）：
+    - unchecked：深蓝黑底，mean_bgr ≈ [40.7, 26.2, 9.7]（max R <= 31, max G <= 53）；
+    - checked：内部出现高亮勾选像素（亮白/亮绿对勾）；
+    - unknown：空帧、纯黑、纯白过曝或异常高饱和遮挡，调用方严禁盲点。
+    """
+    empty: dict[str, Any] = {
+        "state": "unknown",
+        "checked_pixels": 0,
+        "checked_ratio": 0.0,
+        "other_bright_pixels": 0,
+        "total_pixels": 0,
+        "mean_bgr": [0.0, 0.0, 0.0],
+    }
+    if crop is None:
+        return empty
+
+    if np is not None and isinstance(crop, np.ndarray):
+        if crop.ndim < 3 or crop.size == 0 or crop.shape[2] < 3:
+            return empty
+        b = crop[:, :, 0].astype(np.int32)
+        g = crop[:, :, 1].astype(np.int32)
+        r = crop[:, :, 2].astype(np.int32)
+        total_px = int(b.size)
+        if total_px == 0:
+            return empty
+        mean_b = float(b.mean())
+        mean_g = float(g.mean())
+        mean_r = float(r.mean())
+        max_g = int(g.max())
+        max_r = int(r.max())
+        max_ch = np.maximum(np.maximum(r, g), b)
+        white_mask = (b >= 140) & (g >= 140) & (r >= 140)
+        green_mask = ((g >= 120) & ((g - b) >= 25) & ((g - r) >= 10)) | (
+            (g >= 145) & ((g - b) >= 20) & (g >= r)
+        )
+        check_mask = white_mask | green_mask
+        other_mask = (max_ch >= 140) & (~check_mask)
+        white_px = int(white_mask.sum())
+        checked_px = int(check_mask.sum())
+        other_px = int(other_mask.sum())
+    else:
+        if not crop or not crop[0]:
+            return empty
+        total_px = 0
+        sum_b = sum_g = sum_r = 0
+        max_g = max_r = 0
+        white_px = checked_px = other_px = 0
+        for row in crop:
+            if not isinstance(row, (list, tuple)):
+                continue
+            for px in row:
+                if not isinstance(px, (tuple, list)) or len(px) < 3:
+                    continue
+                bv, gv, rv = int(px[0]), int(px[1]), int(px[2])
+                total_px += 1
+                sum_b += bv
+                sum_g += gv
+                sum_r += rv
+                if gv > max_g:
+                    max_g = gv
+                if rv > max_r:
+                    max_r = rv
+                is_white = bv >= 140 and gv >= 140 and rv >= 140
+                is_green = (gv >= 120 and (gv - bv) >= 25 and (gv - rv) >= 10) or (
+                    gv >= 145 and (gv - bv) >= 20 and gv >= rv
+                )
+                if is_white:
+                    white_px += 1
+                    checked_px += 1
+                elif is_green:
+                    checked_px += 1
+                elif max(bv, gv, rv) >= 140:
+                    other_px += 1
+        if total_px == 0:
+            return empty
+        mean_b = sum_b / total_px
+        mean_g = sum_g / total_px
+        mean_r = sum_r / total_px
+
+    checked_ratio = checked_px / total_px
+    white_ratio = white_px / total_px
+    other_ratio = other_px / total_px
+
+    if other_ratio >= 0.15:
+        state = "unknown"
+    elif checked_ratio >= 0.04:
+        if white_ratio >= 0.95 and mean_b >= 220.0 and mean_g >= 220.0 and mean_r >= 220.0:
+            state = "unknown"
+        else:
+            state = "checked"
+    elif checked_ratio < 0.02:
+        if (
+            12.0 <= mean_b <= 95.0
+            and mean_g <= 70.0
+            and mean_r <= 48.0
+            and max_r <= 80
+            and max_g <= 100
+            and mean_b >= mean_r
+        ):
+            state = "unchecked"
+        else:
+            state = "unknown"
+    else:
+        state = "unknown"
+
+    return {
+        "state": state,
+        "checked_pixels": checked_px,
+        "checked_ratio": round(checked_ratio, 4),
+        "other_bright_pixels": other_px,
+        "total_pixels": total_px,
+        "mean_bgr": [round(mean_b, 1), round(mean_g, 1), round(mean_r, 1)],
+    }
+
+
 def detect_lock_icon_state(
     crop: Any,
     *,
     min_pixels: int = 20,
     max_noise: int = 8,
+    allow_uniform_silver_unlocked: bool = False,
 ) -> dict[str, Any]:
-    """三态锁图标 BGR 像素守卫：区分 locked(暖金) / unlocked(冷银灰) / unknown(暗帧/遮挡/歧义)。
+    """三态锁图标 BGR 像素守卫（Origin 8.8 实屏校准 + 暖金兼容，严格 Fail-Closed）。
+
+    Origin 8.8 背包右侧详情卡锁图标真源（ROI (1170,165,1215,200), 45x35=1575px）：
+    - locked：实心亮白填充按钮，mean_bgr ≈ [177.6, 177.6, 181.0]，bright_px (B/G/R>120) ≈ 1120（占比 > 55%）且含深色锁轮廓/边距；
+    - unlocked：深暗底 + 细灰开锁图标，mean_bgr ≈ [29.7, 29.6, 42.1]，bright_px ≈ 155（占比 ~10%）；
+    - unknown：纯黑屏、纯灰屏、纯白过曝、过渡模糊态、高饱和遮挡弹窗或空帧，调用方必须 Fail-Closed 熔断严禁盲点。
 
     兼容 NumPy BGR ndarray 与纯 Python 2D BGR 像素列表 [(b,g,r), ...]。
-    未知态必须由调用方 Fail-Closed 熔断，严禁盲点。
     """
+    empty: dict[str, Any] = {
+        "state": "unknown",
+        "locked_pixels": 0,
+        "unlocked_pixels": 0,
+        "other_bright_pixels": 0,
+        "total_pixels": 0,
+        "bright_pixels": 0,
+        "bright_ratio": 0.0,
+        "dark_pixels": 0,
+        "dark_ratio": 0.0,
+        "gold_pixels": 0,
+        "mean_bgr": [0.0, 0.0, 0.0],
+        "detector_branch": "empty",
+    }
     if crop is None:
-        return {
-            "state": "unknown",
-            "locked_pixels": 0,
-            "unlocked_pixels": 0,
-            "other_bright_pixels": 0,
-            "total_pixels": 0,
-        }
+        return empty
 
     if np is not None and isinstance(crop, np.ndarray):
         if crop.ndim < 3 or crop.size == 0 or crop.shape[2] < 3:
-            return {
-                "state": "unknown",
-                "locked_pixels": 0,
-                "unlocked_pixels": 0,
-                "other_bright_pixels": 0,
-                "total_pixels": 0,
-            }
+            return empty
         b = crop[:, :, 0].astype(np.int32)
         g = crop[:, :, 1].astype(np.int32)
         r = crop[:, :, 2].astype(np.int32)
         total_px = int(b.size)
-        locked_mask = (r >= 185) & (g >= 135) & (b <= 95) & ((r - b) >= 95)
-        unlocked_mask = (
+        if total_px == 0:
+            return empty
+        max_ch = np.maximum(np.maximum(r, g), b)
+        min_ch = np.minimum(np.minimum(r, g), b)
+        chroma = max_ch - min_ch
+        luma = (b + g + r) / 3.0
+        mean_b = float(b.mean())
+        mean_g = float(g.mean())
+        mean_r = float(r.mean())
+        mean_luma = (mean_b + mean_g + mean_r) / 3.0
+        luma_span = float(luma.max() - luma.min())
+
+        gold_mask = (r >= 185) & (g >= 135) & (b <= 95) & ((r - b) >= 95)
+        bright_white_mask = (b > 120) & (g > 120) & (r > 120) & (chroma <= 45)
+        dark_mask = max_ch <= 95
+        legacy_silver_mask = (
             (r >= 115) & (r <= 235)
             & (g >= 115) & (g <= 235)
             & (b >= 115) & (b <= 245)
@@ -813,32 +974,47 @@ def detect_lock_icon_state(
             & (np.abs(g - b) <= 22)
             & (np.abs(r - b) <= 25)
         )
-        bright_mask = np.maximum(np.maximum(r, g), b) >= 160
-        other_mask = bright_mask & (~locked_mask) & (~unlocked_mask)
-        locked_px = int(locked_mask.sum())
-        unlocked_px = int(unlocked_mask.sum())
+        other_mask = (max_ch >= 160) & (~gold_mask) & (~bright_white_mask)
+
+        gold_px = int(gold_mask.sum())
+        bright_px = int(bright_white_mask.sum())
+        dark_px = int(dark_mask.sum())
+        legacy_silver_px = int(legacy_silver_mask.sum())
         other_px = int(other_mask.sum())
     else:
         if not crop or not crop[0]:
-            return {
-                "state": "unknown",
-                "locked_pixels": 0,
-                "unlocked_pixels": 0,
-                "other_bright_pixels": 0,
-                "total_pixels": 0,
-            }
-        locked_px = 0
-        unlocked_px = 0
+            return empty
+        gold_px = 0
+        bright_px = 0
+        dark_px = 0
+        legacy_silver_px = 0
         other_px = 0
         total_px = 0
+        sum_b = sum_g = sum_r = 0
+        min_luma = 999.0
+        max_luma = -1.0
         for row in crop:
+            if not isinstance(row, (list, tuple)):
+                continue
             for px in row:
                 if not isinstance(px, (tuple, list)) or len(px) < 3:
                     continue
                 total_px += 1
                 bv, gv, rv = int(px[0]), int(px[1]), int(px[2])
-                is_locked = rv >= 185 and gv >= 135 and bv <= 95 and (rv - bv) >= 95
-                is_unlocked = (
+                sum_b += bv
+                sum_g += gv
+                sum_r += rv
+                lv = (bv + gv + rv) / 3.0
+                if lv < min_luma:
+                    min_luma = lv
+                if lv > max_luma:
+                    max_luma = lv
+                max_c = max(bv, gv, rv)
+                min_c = min(bv, gv, rv)
+                is_gold = rv >= 185 and gv >= 135 and bv <= 95 and (rv - bv) >= 95
+                is_bright_white = bv > 120 and gv > 120 and rv > 120 and (max_c - min_c) <= 45
+                is_dark = max_c <= 95
+                is_legacy_silver = (
                     115 <= rv <= 235
                     and 115 <= gv <= 235
                     and 115 <= bv <= 245
@@ -846,28 +1022,81 @@ def detect_lock_icon_state(
                     and abs(gv - bv) <= 22
                     and abs(rv - bv) <= 25
                 )
-                if is_locked:
-                    locked_px += 1
-                elif is_unlocked:
-                    unlocked_px += 1
-                elif max(rv, gv, bv) >= 160:
+                if is_gold:
+                    gold_px += 1
+                if is_bright_white:
+                    bright_px += 1
+                if is_dark:
+                    dark_px += 1
+                if is_legacy_silver:
+                    legacy_silver_px += 1
+                if max_c >= 160 and (not is_gold) and (not is_bright_white):
                     other_px += 1
+        if total_px == 0:
+            return empty
+        mean_b = sum_b / total_px
+        mean_g = sum_g / total_px
+        mean_r = sum_r / total_px
+        mean_luma = (mean_b + mean_g + mean_r) / 3.0
+        luma_span = max(0.0, max_luma - min_luma)
 
-    if total_px == 0 or other_px >= min_pixels:
+    bright_ratio = bright_px / total_px
+    dark_ratio = dark_px / total_px
+    other_ratio = other_px / total_px
+    eff_min_locked = min(min_pixels, max(1, int(total_px * 0.50)))
+
+    locked_px_out = gold_px
+    unlocked_px_out = legacy_silver_px if allow_uniform_silver_unlocked else 0
+    branch = "unknown_fail_closed"
+
+    if total_px == 0 or other_px >= min_pixels or other_ratio >= 0.10:
         state = "unknown"
-    elif locked_px >= min_pixels and unlocked_px <= max_noise:
+        branch = "occluded_or_empty"
+    elif gold_px >= min_pixels and bright_px <= max_noise:
         state = "locked"
-    elif unlocked_px >= min_pixels and locked_px <= max_noise:
+        locked_px_out = gold_px
+        branch = "gold_locked"
+    elif (
+        0.50 <= bright_ratio <= 0.96
+        and dark_ratio >= 0.03
+        and luma_span >= 50.0
+        and mean_luma >= 120.0
+        and bright_px >= eff_min_locked
+    ):
+        state = "locked"
+        locked_px_out = bright_px
+        branch = "origin88_white_locked"
+    elif (
+        0.03 <= bright_ratio <= 0.30
+        and dark_ratio >= 0.50
+        and luma_span >= 50.0
+        and 10.0 <= mean_luma <= 95.0
+        and bright_px >= 3
+    ):
         state = "unlocked"
+        unlocked_px_out = bright_px
+        branch = "origin88_dark_unlocked"
+    elif allow_uniform_silver_unlocked and legacy_silver_px >= min_pixels and gold_px <= max_noise:
+        state = "unlocked"
+        unlocked_px_out = legacy_silver_px
+        branch = "legacy_silver_unlocked"
     else:
         state = "unknown"
+        branch = "unknown_fail_closed"
 
     return {
         "state": state,
-        "locked_pixels": locked_px,
-        "unlocked_pixels": unlocked_px,
+        "locked_pixels": locked_px_out,
+        "unlocked_pixels": unlocked_px_out,
         "other_bright_pixels": other_px,
         "total_pixels": total_px,
+        "bright_pixels": bright_px,
+        "bright_ratio": round(bright_ratio, 4),
+        "dark_pixels": dark_px,
+        "dark_ratio": round(dark_ratio, 4),
+        "gold_pixels": gold_px,
+        "mean_bgr": [round(mean_b, 1), round(mean_g, 1), round(mean_r, 1)],
+        "detector_branch": branch,
     }
 
 
@@ -993,13 +1222,23 @@ class AdbLockDriver:
     ) -> None:
         self._get_shell().swipe(start_xy, end_xy, duration_ms=duration_ms, wait_s=wait_s)
 
-    def read_left_card_text(self) -> str:
+    def read_card_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
-        return self.ocr.ocr_full(frame, LOCK_COORDS["left_card_roi"])
+        return self.ocr.ocr_full(frame, LOCK_COORDS["card_roi"])
+
+    def read_left_card_text(self) -> str:
+        return self.read_card_text()
 
     def read_lock_icon_crop(self) -> Any:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
         return fd.crop_roi(frame, LOCK_COORDS["lock_icon_roi"])
+
+    def read_checkbox_crop(self, name: str) -> Any:
+        roi_key = f"{name}_box_roi"
+        if roi_key not in LOCK_COORDS:
+            raise LockSafetyError("CONFIG_ERROR", f"未知筛选复选框标识: {name!r}")
+        frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
+        return fd.crop_roi(frame, LOCK_COORDS[roi_key])
 
     def close(self) -> None:
         if self._shell is not None:
@@ -1061,6 +1300,7 @@ class LockStateMachine:
         self.skipped_checkpoint: list[str] = []
         self.skipped_not_found: list[dict[str, Any]] = []
         self.warnings: list[str] = []
+        self._filter_checkbox_state: dict[str, bool] = {"hide_equipped": False, "hide_max": False}
         self.last_audit_files: tuple[str, str] | None = None
         self._t0 = self._clock_fn()
 
@@ -1110,26 +1350,101 @@ class LockStateMachine:
             return
         self.last_audit_files = write_lock_audit_report(report, json_path)
 
+    def _apply_filter_checkboxes_idempotent(
+        self,
+        *,
+        want_hide_equipped: bool,
+        want_hide_max: bool,
+    ) -> dict[str, str]:
+        """在筛选弹窗打开期间对 hide_equipped / hide_max 复选框做像素幂等检测与按需点击。"""
+        assert self.driver is not None
+        read_cb = getattr(self.driver, "read_checkbox_crop", None)
+        has_live_probe = callable(read_cb)
+        if has_live_probe:
+            self.driver.refresh_frame()
+
+        desired = (
+            ("hide_equipped", bool(want_hide_equipped)),
+            ("hide_max", bool(want_hide_max)),
+        )
+        results: dict[str, str] = {}
+        for name, want in desired:
+            box_xy = LOCK_COORDS[f"{name}_box"]
+            probe_crop = read_cb(name) if has_live_probe else None
+            if probe_crop is not None:
+                probe = detect_checkbox_state(probe_crop)
+                cur_state = probe["state"]
+                if cur_state == "checked":
+                    self._filter_checkbox_state[name] = True
+                    if not want:
+                        self.driver.tap(box_xy, wait_s=0.25, label=f"uncheck_{name}")
+                        self._filter_checkbox_state[name] = False
+                        results[name] = "unchecked_by_tap"
+                    else:
+                        results[name] = "already_checked_skipped"
+                elif cur_state == "unchecked":
+                    self._filter_checkbox_state[name] = False
+                    if want:
+                        self.driver.tap(box_xy, wait_s=0.25, label=f"check_{name}")
+                        self._filter_checkbox_state[name] = True
+                        results[name] = "checked_by_tap"
+                    else:
+                        results[name] = "already_unchecked_skipped"
+                else:
+                    self.warnings.append(
+                        f"筛选复选框 {name} 像素状态为 unknown（{probe}），已跳过点击防止反复开关。"
+                    )
+                    results[name] = "unknown_skipped"
+            else:
+                assumed = self._filter_checkbox_state.get(name, False)
+                if assumed != want:
+                    self.driver.tap(
+                        box_xy,
+                        wait_s=0.25,
+                        label=f"check_{name}" if want else f"uncheck_{name}",
+                    )
+                    self._filter_checkbox_state[name] = want
+                    results[name] = "checked_by_fallback" if want else "unchecked_by_fallback"
+                else:
+                    results[name] = "assumed_in_state_skipped"
+        return results
+
     def _locate_target_in_bag(self, target: dict[str, Any]) -> tuple[bool, list[dict[str, Any]]]:
         assert self.driver is not None
-        filter_plan = build_bag_lock_filter_plan(
+        want_hide_max = should_hide_max_for_target(target)
+        base_plan = build_bag_lock_filter_plan(
             target,
             inventory_items=self.inventory_items,
-            hide_equipped=True,
+            hide_equipped=False,
             hide_max=False,
         )
-        for step in filter_plan:
+        pre_close_steps = [s for s in base_plan if s["step"] != "close_filter"]
+        close_steps = [s for s in base_plan if s["step"] == "close_filter"]
+
+        for step in pre_close_steps:
             self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.25)), label=str(step["step"]))
+
+        self._apply_filter_checkboxes_idempotent(
+            want_hide_equipped=True,
+            want_hide_max=want_hide_max,
+        )
+
+        if close_steps:
+            for step in close_steps:
+                self.driver.tap(step["xy"], wait_s=float(step.get("wait_s", 0.45)), label=str(step["step"]))
+        else:
+            self.driver.tap(LOCK_COORDS["filter_btn"], wait_s=0.45, label="close_filter")
 
         grid_cells = _default_grid_cells()
         mismatch_log: list[dict[str, Any]] = []
         sw = LOCK_COORDS["grid_swipe_down"]
+        read_card_fn = getattr(self.driver, "read_card_text", None)
 
         for page in range(self.max_grid_pages):
             for idx, xy in enumerate(grid_cells):
                 self.driver.tap(xy, wait_s=0.12, label=f"bag_cell_p{page}_i{idx}")
                 self.driver.refresh_frame()
-                card_text = self.driver.read_left_card_text()
+                card_text = read_card_fn() if callable(read_card_fn) else self.driver.read_left_card_text()
                 check = verify_left_card_quintuple(target, card_text)
                 if check["matched"]:
                     return True, mismatch_log

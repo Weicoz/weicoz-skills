@@ -32,10 +32,61 @@ def _make_bgr_crop(bgr: tuple[int, int, int], w: int = 10, h: int = 10, *, as_nu
     return grid
 
 
-LOCKED_PIXEL: tuple[int, int, int] = (40, 180, 230)    # 暖金 BGR -> locked
-UNLOCKED_PIXEL: tuple[int, int, int] = (175, 175, 175)  # 银灰 BGR -> unlocked
+LOCKED_PIXEL: tuple[int, int, int] = (40, 180, 230)     # 暖金 BGR -> locked（兼容）
+UNIFORM_GRAY_PIXEL: tuple[int, int, int] = (175, 175, 175)  # 纯灰异常屏 -> unknown（Fail-Closed）
 DARK_PIXEL: tuple[int, int, int] = (20, 20, 20)         # 暗黑 BGR -> unknown
 CYAN_OVERLAY: tuple[int, int, int] = (240, 220, 40)     # 青蓝弹窗遮挡 -> unknown
+
+
+def _make_origin88_lock_crop(
+    *,
+    locked: bool,
+    w: int = 45,
+    h: int = 35,
+    as_numpy: bool = False,
+) -> Any:
+    """合成 Origin 8.8 实屏 45x35 锁图标样本：
+    - locked: ~71% 亮白填充 (235,235,238) + ~29% 深色锁轮廓/底边 (36,36,42)，mean_bgr≈[177,177,181]
+    - unlocked: ~10% 细灰开锁图标 (160,160,165) + ~90% 深暗底 (15,15,28)，mean_bgr≈[30,30,42]
+    """
+    total = w * h
+    if locked:
+        bright_target = int(round(total * 0.711))
+        fg, bg = (235, 235, 238), (36, 36, 42)
+    else:
+        bright_target = int(round(total * 0.0984))
+        fg, bg = (160, 160, 165), (15, 15, 28)
+    flat = [fg if idx < bright_target else bg for idx in range(total)]
+    grid = [flat[r * w : (r + 1) * w] for r in range(h)]
+    if as_numpy and np is not None:
+        return np.array(grid, dtype=np.uint8)
+    return grid
+
+
+def _make_checkbox_crop(kind: str, *, w: int = 16, h: int = 16, as_numpy: bool = False) -> Any:
+    """合成 Origin 8.8 16x16 复选框样本（unchecked 深蓝黑 / checked_white / checked_green / 异常态）。"""
+    total = w * h
+    bg = (41, 26, 10)  # 实测 mean_bgr ≈ [40.7, 26.2, 9.7]
+    if kind == "unchecked":
+        flat = [bg for _ in range(total)]
+    elif kind == "checked_white":
+        fg_n = int(round(total * 0.25))
+        flat = [(235, 235, 238) if i < fg_n else bg for i in range(total)]
+    elif kind == "checked_green":
+        fg_n = int(round(total * 0.25))
+        flat = [(60, 215, 95) if i < fg_n else bg for i in range(total)]
+    elif kind == "black":
+        flat = [(0, 0, 0) for _ in range(total)]
+    elif kind == "white":
+        flat = [(255, 255, 255) for _ in range(total)]
+    elif kind == "occluded":
+        flat = [CYAN_OVERLAY for _ in range(total)]
+    else:
+        raise ValueError(kind)
+    grid = [flat[r * w : (r + 1) * w] for r in range(h)]
+    if as_numpy and np is not None:
+        return np.array(grid, dtype=np.uint8)
+    return grid
 
 
 def _make_epic_item(
@@ -121,7 +172,7 @@ class FakeLockDriver:
         self.refresh_count: int = 0
         self._card_texts = list(card_texts or [])
         self._card_idx = 0
-        self._lock_crops = list(lock_crops or [_make_bgr_crop(UNLOCKED_PIXEL)])
+        self._lock_crops = list(lock_crops or [_make_origin88_lock_crop(locked=False)])
         self._lock_idx = 0
         self._flip_on_lock_tap = flip_on_lock_tap
         self._target_crop_after_tap = target_crop_after_tap
@@ -423,14 +474,23 @@ class TestLockRunner(unittest.TestCase):
         for use_np in (False, True):
             if use_np and np is None:
                 continue
-            r_locked = lr.detect_lock_icon_state(_make_bgr_crop(LOCKED_PIXEL, as_numpy=use_np))
-            self.assertEqual(r_locked["state"], "locked")
+            r_o88_locked = lr.detect_lock_icon_state(_make_origin88_lock_crop(locked=True, as_numpy=use_np))
+            self.assertEqual(r_o88_locked["state"], "locked")
+            self.assertEqual(r_o88_locked["detector_branch"], "origin88_white_locked")
 
-            r_unlocked = lr.detect_lock_icon_state(_make_bgr_crop(UNLOCKED_PIXEL, as_numpy=use_np))
-            self.assertEqual(r_unlocked["state"], "unlocked")
+            r_o88_unlocked = lr.detect_lock_icon_state(_make_origin88_lock_crop(locked=False, as_numpy=use_np))
+            self.assertEqual(r_o88_unlocked["state"], "unlocked")
+            self.assertEqual(r_o88_unlocked["detector_branch"], "origin88_dark_unlocked")
+
+            r_gold_locked = lr.detect_lock_icon_state(_make_bgr_crop(LOCKED_PIXEL, as_numpy=use_np))
+            self.assertEqual(r_gold_locked["state"], "locked")
+            self.assertEqual(r_gold_locked["detector_branch"], "gold_locked")
 
             r_dark = lr.detect_lock_icon_state(_make_bgr_crop(DARK_PIXEL, as_numpy=use_np))
             self.assertEqual(r_dark["state"], "unknown")
+
+            r_gray = lr.detect_lock_icon_state(_make_bgr_crop(UNIFORM_GRAY_PIXEL, as_numpy=use_np))
+            self.assertEqual(r_gray["state"], "unknown")
 
             r_occluded = lr.detect_lock_icon_state(_make_bgr_crop(CYAN_OVERLAY, as_numpy=use_np))
             self.assertEqual(r_occluded["state"], "unknown")
@@ -459,9 +519,9 @@ class TestLockRunner(unittest.TestCase):
         target = lr._normalize_target_item(good_item, action="lock")
         drv = FakeLockDriver(
             card_texts=[_card_text_for(wrong_item), _card_text_for(good_item)],
-            lock_crops=[_make_bgr_crop(UNLOCKED_PIXEL)],
+            lock_crops=[_make_origin88_lock_crop(locked=False)],
             flip_on_lock_tap=True,
-            target_crop_after_tap=_make_bgr_crop(LOCKED_PIXEL),
+            target_crop_after_tap=_make_origin88_lock_crop(locked=True),
         )
         events: list[dict[str, Any]] = []
         sm = lr.LockStateMachine(
@@ -487,7 +547,7 @@ class TestLockRunner(unittest.TestCase):
         target = lr._normalize_target_item(it, action="lock")
         drv = FakeLockDriver(
             card_texts=[_card_text_for(it)],
-            lock_crops=[_make_bgr_crop(LOCKED_PIXEL)],
+            lock_crops=[_make_origin88_lock_crop(locked=True)],
         )
         sm = lr.LockStateMachine([target], driver=drv, action="lock", dry_run=False)
         rep = sm.run()
@@ -501,7 +561,7 @@ class TestLockRunner(unittest.TestCase):
         target = lr._normalize_target_item(it, action="lock")
         drv = FakeLockDriver(
             card_texts=[_card_text_for(it)],
-            lock_crops=[_make_bgr_crop(UNLOCKED_PIXEL)],
+            lock_crops=[_make_origin88_lock_crop(locked=False)],
             flip_on_lock_tap=False,
         )
         sm = lr.LockStateMachine(
@@ -538,9 +598,9 @@ class TestLockRunner(unittest.TestCase):
         target = lr._normalize_target_item(it, action="unlock")
         drv = FakeLockDriver(
             card_texts=[_card_text_for(it)],
-            lock_crops=[_make_bgr_crop(LOCKED_PIXEL)],
+            lock_crops=[_make_origin88_lock_crop(locked=True)],
             flip_on_lock_tap=True,
-            target_crop_after_tap=_make_bgr_crop(UNLOCKED_PIXEL),
+            target_crop_after_tap=_make_origin88_lock_crop(locked=False),
         )
         sm = lr.LockStateMachine(
             [target],
@@ -570,9 +630,9 @@ class TestLockRunner(unittest.TestCase):
             # 第一轮仅跑 t1，写入 checkpoint
             drv1 = FakeLockDriver(
                 card_texts=[_card_text_for(it1)],
-                lock_crops=[_make_bgr_crop(UNLOCKED_PIXEL)],
+                lock_crops=[_make_origin88_lock_crop(locked=False)],
                 flip_on_lock_tap=True,
-                target_crop_after_tap=_make_bgr_crop(LOCKED_PIXEL),
+                target_crop_after_tap=_make_origin88_lock_crop(locked=True),
             )
             sm1 = lr.LockStateMachine(
                 [t1],
@@ -591,9 +651,9 @@ class TestLockRunner(unittest.TestCase):
             # 第二轮传 [t1, t2]，应跳过 ckpt_1 仅处理 ckpt_2
             drv2 = FakeLockDriver(
                 card_texts=[_card_text_for(it2)],
-                lock_crops=[_make_bgr_crop(UNLOCKED_PIXEL)],
+                lock_crops=[_make_origin88_lock_crop(locked=False)],
                 flip_on_lock_tap=True,
-                target_crop_after_tap=_make_bgr_crop(LOCKED_PIXEL),
+                target_crop_after_tap=_make_origin88_lock_crop(locked=True),
             )
             sm2 = lr.LockStateMachine(
                 [t1, t2],
@@ -672,6 +732,212 @@ class TestLockRunner(unittest.TestCase):
         self.assertEqual(drv.adb, "/mock/mumu/adb")
         self.assertEqual(drv.serial, "127.0.0.1:16384")
         self.assertEqual(drv.nemu_folder, "/mock/mumu")
+
+    def test_20_origin88_right_card_roi_lock_coords_and_real_ocr_sample(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        # 1. 核验 Origin 8.8 右侧详情卡、锁按钮与复选框实屏坐标
+        self.assertEqual(lr.LOCK_COORDS["card_roi"], (840, 120, 1270, 680))
+        self.assertEqual(lr.LOCK_COORDS["left_card_roi"], (840, 120, 1270, 680))
+        self.assertEqual(lr.LOCK_COORDS["lock_btn"], (1192, 182))
+        self.assertEqual(lr.LOCK_COORDS["lock_icon_roi"], (1170, 165, 1215, 200))
+        self.assertEqual(lr.LOCK_COORDS["hide_equipped_box"], (308, 624))
+        self.assertEqual(lr.LOCK_COORDS["hide_equipped_box_roi"], (300, 616, 316, 632))
+        self.assertEqual(lr.LOCK_COORDS["hide_max_box"], (308, 670))
+        self.assertEqual(lr.LOCK_COORDS["hide_max_box_roi"], (300, 662, 316, 678))
+
+        # 2. AdbLockDriver 默认读取右侧详情卡 ROI (840, 120, 1270, 680)
+        fake_disc = {
+            "adb_path": "/mock/adb",
+            "nemu_folder": "/mock/mumu",
+            "nemu_dll": "",
+            "serial": "127.0.0.1:16384",
+            "aes_config_json": "",
+            "sources": {},
+        }
+        fake_ocr = MagicMock()
+        fake_ocr.ocr_full.return_value = "mock_card"
+        with patch.object(lr.fd, "discover_adb_and_nemu", return_value=fake_disc):
+            drv = lr.AdbLockDriver(capturer=object(), shell=object(), ocr_engine=fake_ocr)
+        drv.last_frame = "dummy_frame"
+        self.assertEqual(drv.read_card_text(), "mock_card")
+        fake_ocr.ocr_full.assert_called_with("dummy_frame", (840, 120, 1270, 680))
+        self.assertEqual(drv.read_left_card_text(), "mock_card")
+
+        # 3. 2026-12-11 Origin 8.8 实屏右侧详情卡 OCR 样本精确核验
+        real_ocr = (
+            "+15 | 88 | 传说武器 | 耀眼承诺宝剑 | 攻击力 | 515 | 攻击力 | 34% | "
+            "速度 | 4 | 暴击率 | 5% | 效果命中 | 16% | 装备分数 | 91 | 速度套装(0/4)"
+        )
+        real_target = _make_epic_item(
+            "o88_real_1",
+            gear="Weapon",
+            set_name="SpeedSet",
+            rank="Epic",
+            level=88,
+            enhance=15,
+            main_type="Attack",
+            main_val=515,
+            subs=[
+                {"type": "AttackPercent", "value": 34},
+                {"type": "Speed", "value": 4},
+                {"type": "CriticalHitChancePercent", "value": 5},
+                {"type": "EffectivenessPercent", "value": 16},
+            ],
+        )
+        chk = lr.verify_card_quintuple(real_target, real_ocr)
+        self.assertTrue(chk["matched"], chk["reasons"])
+
+        # 4. +0 装备面对含「+12%」的套装描述文本不得误判为已强化
+        p0_item = _make_epic_item("o88_p0_set_pct", enhance=0)
+        p0_ocr = _card_text_for(p0_item) + "\n暴击率 +12%"
+        chk_p0 = lr.verify_card_quintuple(p0_item, p0_ocr)
+        self.assertTrue(chk_p0["matched"], chk_p0["reasons"])
+
+    def test_21_origin88_lock_icon_edge_cases_and_fail_closed(self) -> None:
+        # 1. Origin 8.8 真机样本比例边界验证（白底锁态 / 暗底开锁态）
+        locked_probe = lr.detect_lock_icon_state(_make_origin88_lock_crop(locked=True))
+        self.assertEqual(locked_probe["state"], "locked")
+        self.assertGreater(locked_probe["bright_ratio"], 0.55)
+        self.assertGreater(locked_probe["mean_bgr"][0], 160.0)
+
+        unlocked_probe = lr.detect_lock_icon_state(_make_origin88_lock_crop(locked=False))
+        self.assertEqual(unlocked_probe["state"], "unlocked")
+        self.assertGreater(unlocked_probe["bright_ratio"], 0.05)
+        self.assertLess(unlocked_probe["bright_ratio"], 0.25)
+        self.assertLess(unlocked_probe["mean_bgr"][0], 50.0)
+
+        # 2. 纯黑 / 纯灰 / 纯白 / 过渡歧义(40%亮白) / 青蓝遮挡 -> 一律 Fail-Closed unknown
+        for bad_bgr in ((0, 0, 0), (20, 20, 20), (128, 128, 128), (175, 175, 175), (255, 255, 255), CYAN_OVERLAY):
+            res = lr.detect_lock_icon_state(_make_bgr_crop(bad_bgr, w=45, h=35))
+            self.assertEqual(res["state"], "unknown", f"像素 {bad_bgr} 必须 Fail-Closed 返回 unknown")
+
+        # 40% 亮白 + 60% 深暗处于歧义区间 (0.30 < 0.40 < 0.50) -> unknown
+        ambiguous = [[(235, 235, 235) if (r * 10 + c) < 40 else (20, 20, 30) for c in range(10)] for r in range(10)]
+        self.assertEqual(lr.detect_lock_icon_state(ambiguous)["state"], "unknown")
+
+        # 3. 兼容模式：allow_uniform_silver_unlocked=True 允许炼金塔旧均一银灰样本
+        res_legacy = lr.detect_lock_icon_state(
+            _make_bgr_crop(UNIFORM_GRAY_PIXEL),
+            allow_uniform_silver_unlocked=True,
+        )
+        self.assertEqual(res_legacy["state"], "unlocked")
+
+    def test_22_checkbox_idempotency_and_hide_max_for_plus0_targets(self) -> None:
+        # 1. 复选框 16x16 像素三态分类（Python + NumPy）
+        for use_np in (False, True):
+            if use_np and np is None:
+                continue
+            self.assertEqual(lr.detect_checkbox_state(_make_checkbox_crop("unchecked", as_numpy=use_np))["state"], "unchecked")
+            self.assertEqual(lr.detect_checkbox_state(_make_checkbox_crop("checked_white", as_numpy=use_np))["state"], "checked")
+            self.assertEqual(lr.detect_checkbox_state(_make_checkbox_crop("checked_green", as_numpy=use_np))["state"], "checked")
+            self.assertEqual(lr.detect_checkbox_state(_make_checkbox_crop("black", as_numpy=use_np))["state"], "unknown")
+            self.assertEqual(lr.detect_checkbox_state(_make_checkbox_crop("white", as_numpy=use_np))["state"], "unknown")
+            self.assertEqual(lr.detect_checkbox_state(_make_checkbox_crop("occluded", as_numpy=use_np))["state"], "unknown")
+
+        # 2. +0 目标自动启用 hide_max=True，+15 目标禁用 hide_max
+        p0_a = _make_epic_item("idem_p0_1", gear="Weapon", enhance=0)
+        p0_b = _make_epic_item("idem_p0_2", gear="Helmet", enhance=0, main_type="Health", main_val=540)
+        p0_c = _make_epic_item("idem_p0_3", gear="Armor", enhance=0, main_type="Defense", main_val=60)
+        p15_d = _make_epic_item("idem_p15_4", gear="Weapon", enhance=15, main_type="Attack", main_val=515)
+        self.assertTrue(lr.should_hide_max_for_target(p0_a))
+        self.assertFalse(lr.should_hide_max_for_target(p15_d))
+
+        class LiveCheckboxLockDriver(FakeLockDriver):
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                self.cb_state: dict[str, bool] = {"hide_equipped": False, "hide_max": False}
+                self.force_unknown_cb: bool = False
+                self._current_item_idx = 0
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
+                super().tap(xy, wait_s=wait_s, label=label)
+                if xy == lr.LOCK_COORDS["hide_equipped_box"]:
+                    self.cb_state["hide_equipped"] = not self.cb_state["hide_equipped"]
+                elif xy == lr.LOCK_COORDS["hide_max_box"]:
+                    self.cb_state["hide_max"] = not self.cb_state["hide_max"]
+                elif xy == lr.LOCK_COORDS["lock_btn"]:
+                    self._tapped_lock = True
+
+            def read_checkbox_crop(self, name: str) -> Any:
+                if self.force_unknown_cb:
+                    return _make_checkbox_crop("occluded")
+                return _make_checkbox_crop("checked_green" if self.cb_state[name] else "unchecked")
+
+            def read_lock_icon_crop(self) -> Any:
+                if self._tapped_lock:
+                    return _make_origin88_lock_crop(locked=True)
+                return _make_origin88_lock_crop(locked=False)
+
+            def read_card_text(self) -> str:
+                self._tapped_lock = False
+                return self.read_left_card_text()
+
+        targets = [lr._normalize_target_item(x, action="lock") for x in (p0_a, p0_b, p0_c, p15_d)]
+        drv = LiveCheckboxLockDriver(card_texts=[_card_text_for(x) for x in (p0_a, p0_b, p0_c, p15_d)])
+        sm = lr.LockStateMachine(
+            targets,
+            driver=drv,
+            action="lock",
+            dry_run=False,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep = sm.run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(rep["completed_count"], 4)
+
+        # 4 件目标中：hide_equipped 仅第 1 件勾选 1 次（第 2/3/4 件保持勾选 0 次重复点击）
+        eq_taps = [t for t in drv.taps if t[0] == lr.LOCK_COORDS["hide_equipped_box"]]
+        self.assertEqual(len(eq_taps), 1)
+        self.assertTrue(drv.cb_state["hide_equipped"])
+
+        # hide_max：第 1 件(+0)勾选 1 次，第 2/3 件(+0)跳过，第 4 件(+15)自动取消勾选 1 次 -> 共 2 次
+        max_taps = [t for t in drv.taps if t[0] == lr.LOCK_COORDS["hide_max_box"]]
+        self.assertEqual(len(max_taps), 2)
+        self.assertEqual(max_taps[0][1], "check_hide_max")
+        self.assertEqual(max_taps[1][1], "uncheck_hide_max")
+        self.assertFalse(drv.cb_state["hide_max"])
+
+        # 每次筛选后必先点击 close_filter (911, 108) 关闭弹窗再点 4x4 网格
+        close_indices = [i for i, t in enumerate(drv.taps) if t[1] == "close_filter"]
+        cell_indices = [i for i, t in enumerate(drv.taps) if t[1].startswith("bag_cell_")]
+        self.assertEqual(len(close_indices), 4)
+        self.assertEqual(len(cell_indices), 4)
+        for ci, gi in zip(close_indices, cell_indices):
+            self.assertLess(ci, gi)
+            self.assertEqual(drv.taps[ci][0], lr.LOCK_COORDS["filter_btn"])
+
+        # 3. 复选框像素 unknown 时跳过点击不盲点并记入 warnings
+        drv_unk = LiveCheckboxLockDriver(card_texts=[_card_text_for(p0_a)])
+        drv_unk.force_unknown_cb = True
+        sm_unk = lr.LockStateMachine(
+            [lr._normalize_target_item(p0_a, action="lock")],
+            driver=drv_unk,
+            action="lock",
+            dry_run=False,
+            poll_interval_s=0.0,
+            max_verify_polls=3,
+        )
+        rep_unk = sm_unk.run()
+        self.assertEqual(len([t for t in drv_unk.taps if t[0] in (lr.LOCK_COORDS["hide_equipped_box"], lr.LOCK_COORDS["hide_max_box"])]), 0)
+        self.assertGreaterEqual(len(rep_unk["warnings"]), 2)
+
+        # 4. 纯 Mock 驱动（无 read_checkbox_crop）多件降级幂等：连续 3 件 +0 仅勾选各 1 次不反选
+        drv_mock = FakeLockDriver(
+            card_texts=[_card_text_for(p0_a), _card_text_for(p0_b), _card_text_for(p0_c)],
+            lock_crops=[_make_origin88_lock_crop(locked=True)],
+        )
+        sm_mock = lr.LockStateMachine(
+            [lr._normalize_target_item(x, action="lock") for x in (p0_a, p0_b, p0_c)],
+            driver=drv_mock,
+            action="lock",
+            dry_run=False,
+        )
+        rep_mock = sm_mock.run()
+        self.assertEqual(rep_mock["already_in_state_count"], 3)
+        self.assertEqual(len([t for t in drv_mock.taps if t[0] == lr.LOCK_COORDS["hide_equipped_box"]]), 1)
+        self.assertEqual(len([t for t in drv_mock.taps if t[0] == lr.LOCK_COORDS["hide_max_box"]]), 1)
 
 
 if __name__ == "__main__":

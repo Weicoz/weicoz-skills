@@ -882,7 +882,8 @@ class TestCraftRunner(unittest.TestCase):
             self.assertEqual(rc1, 0)
             rep1 = json.loads(buf.getvalue())
             self.assertEqual(rep1["craft_mode"], "forge")
-            self.assertEqual(rep1["plan"]["est_total_mat_cost"], 550)
+            self.assertEqual(rep1["plan"]["est_total_mat_cost"], 400)
+            self.assertEqual(rep1["plan"]["est_total_gold_cost"], 210_000)
 
             # Conversion dry-run CLI
             args_c = parser.parse_args([
@@ -1060,9 +1061,11 @@ class TestCraftRunner(unittest.TestCase):
         self.assertTrue(mx1 <= 1093 <= mx2 and my1 <= 602 <= my2)
         self.assertEqual(cr.FORGE_COORDS["craft_btn"], (1167, 670))
 
-        # Lv85 左三单次默认成本参考（40 材料 / 21,000 金币）
-        for left_slot in ("Weapon", "Helmet", "Armor"):
-            self.assertEqual(cr.FORGE_UNIT_COST[left_slot], {"mat": 40, "gold": 21_000})
+        # Lv85 Origin 8.8 单次默认成本参考（左三与鞋子 40 材料 / 21,000 金币；项链/戒指 55 材料 / 27,000 金币）
+        for same_cost_slot in ("Weapon", "Helmet", "Armor", "Boots"):
+            self.assertEqual(cr.FORGE_UNIT_COST[same_cost_slot], {"mat": 40, "gold": 21_000})
+        for accessory_slot in ("Necklace", "Ring"):
+            self.assertEqual(cr.FORGE_UNIT_COST[accessory_slot], {"mat": 55, "gold": 27_000})
 
         # 验证执行时先切讨伐 -> 选部位 -> 选制作次数(10) -> 点绿色制作(1167,670) -> 点二次确认制作(780,532) -> 点结果页确认(484,654)
         drv = FakeCraftDriver(
@@ -1428,15 +1431,15 @@ class TestCraftRunner(unittest.TestCase):
             )
         self.assertEqual(ctx4.exception.code, "COST_SCALE_MISMATCH")
 
-        # P1-1：右三 10 连（默认 55材料/92,000金币）带工坊折扣实屏 380 材料 / 300,000 金币 -> 直接采用不误 x10 膨胀
+        # P1-1：项链/戒指 10 连（Origin 8.8 默认 55材料/27,000金币）带工坊折扣实屏 380 材料 / 270,000 金币 -> 直接采用不误 x10 膨胀
         eff_m, eff_g = cr.validate_and_resolve_batch_cost(
             batch_count=10,
             default_unit_mat=55,
-            default_unit_gold=92_000,
+            default_unit_gold=27_000,
             ocr_mat_cost=380,
-            ocr_gold_cost=300_000,
+            ocr_gold_cost=270_000,
         )
-        self.assertEqual((eff_m, eff_g), (380, 300_000))
+        self.assertEqual((eff_m, eff_g), (380, 270_000))
 
         # 端到端状态机：10 连实屏材料分母仍停在 143,390/40 -> 立即熔断 COST_SCALE_MISMATCH，0 次点击制作
         drv = FakeCraftDriver(
@@ -1903,8 +1906,8 @@ class TestCraftRunner(unittest.TestCase):
         drv = FakeGridForgeDriver(
             initial_toggle_state="10",
             gold_texts=["200,000,000"],
-            mat_texts=["143,390/550"],
-            forge_gold_cost_texts=["920,000"],
+            mat_texts=["143,390/400"],
+            forge_gold_cost_texts=["210,000"],
             forge_grid_cards=edge_cards_boots,
         )
         sm = cr.CraftStateMachine(
@@ -1968,6 +1971,52 @@ class TestCraftRunner(unittest.TestCase):
         with patch.object(cr.fd, "wait_until", side_effect=_fake_wait):
             sm_live._wait_for_forge_result_page(batch_index=1)
         self.assertEqual(seen_timeouts, [12.0])
+
+    def test_40_origin88_right_side_forge_unit_costs_and_estimates(self) -> None:
+        # 2026-12-11 Origin 8.8 实屏校准单价：Boots 40/21,000；Necklace & Ring 55/27,000
+        self.assertEqual(cr.FORGE_UNIT_COST["Boots"], {"mat": 40, "gold": 21_000})
+        self.assertEqual(cr.FORGE_UNIT_COST["Necklace"], {"mat": 55, "gold": 27_000})
+        self.assertEqual(cr.FORGE_UNIT_COST["Ring"], {"mat": 55, "gold": 27_000})
+
+        plan_boots = cr.estimate_forge_plan(hunt="wyvern", slot="boots", max_crafts=10, batch_10=True)
+        self.assertEqual(plan_boots["est_total_mat_cost"], 400)
+        self.assertEqual(plan_boots["est_total_gold_cost"], 210_000)
+
+        for acc_slot in ("necklace", "ring"):
+            plan_acc = cr.estimate_forge_plan(hunt="wyvern", slot=acc_slot, max_crafts=10, batch_10=True)
+            self.assertEqual(plan_acc["est_total_mat_cost"], 550)
+            self.assertEqual(plan_acc["est_total_gold_cost"], 270_000)
+
+        # 实屏 10 连成本校验通过，1x 错位成本继续 Fail-Closed 拦截
+        self.assertEqual(
+            cr.validate_and_resolve_batch_cost(
+                batch_count=10,
+                default_unit_mat=cr.FORGE_UNIT_COST["Boots"]["mat"],
+                default_unit_gold=cr.FORGE_UNIT_COST["Boots"]["gold"],
+                ocr_mat_cost=400,
+                ocr_gold_cost=210_000,
+            ),
+            (400, 210_000),
+        )
+        self.assertEqual(
+            cr.validate_and_resolve_batch_cost(
+                batch_count=10,
+                default_unit_mat=cr.FORGE_UNIT_COST["Ring"]["mat"],
+                default_unit_gold=cr.FORGE_UNIT_COST["Ring"]["gold"],
+                ocr_mat_cost=550,
+                ocr_gold_cost=270_000,
+            ),
+            (550, 270_000),
+        )
+        with self.assertRaises(cr.CraftSafetyError) as ctx_bad:
+            cr.validate_and_resolve_batch_cost(
+                batch_count=10,
+                default_unit_mat=cr.FORGE_UNIT_COST["Ring"]["mat"],
+                default_unit_gold=cr.FORGE_UNIT_COST["Ring"]["gold"],
+                ocr_mat_cost=55,
+                ocr_gold_cost=27_000,
+            )
+        self.assertEqual(ctx_bad.exception.code, "COST_SCALE_MISMATCH")
 
 
 if __name__ == "__main__":

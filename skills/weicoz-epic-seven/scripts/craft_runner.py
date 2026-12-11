@@ -124,14 +124,14 @@ FORGE_HUNT_SETS: dict[str, tuple[str, ...]] = {
     "caides": ("PenetrationSet", "RevengeSet", "InjurySet", "TorrentSet"),
 }
 
-# Lv85 钢铁工坊单次默认成本参考（Origin 8.8 实屏校准：左三 40 材料/21,000 金币，右三保守参考 55 材料/92,000 金币；实机支持按实屏 OCR 覆盖）
+# Lv85 钢铁工坊单次默认成本参考（2026-12-11 Origin 8.8 实屏校准：左三与鞋子 40 材料/21,000 金币，项链/戒指 55 材料/27,000 金币；实机支持按实屏 OCR 覆盖）
 FORGE_UNIT_COST: dict[str, dict[str, int]] = {
     "Weapon": {"mat": 40, "gold": 21_000},
     "Helmet": {"mat": 40, "gold": 21_000},
     "Armor": {"mat": 40, "gold": 21_000},
-    "Necklace": {"mat": 55, "gold": 92_000},
-    "Ring": {"mat": 55, "gold": 92_000},
-    "Boots": {"mat": 55, "gold": 92_000},
+    "Necklace": {"mat": 55, "gold": 27_000},
+    "Ring": {"mat": 55, "gold": 27_000},
+    "Boots": {"mat": 40, "gold": 21_000},
 }
 
 # Lv85+0 副词条物理合理值域（下限收紧防漏 `%` 误判：固定攻/血/防 >= 25/120/20，百分比 >= 3，暴击率 >= 2）
@@ -1877,7 +1877,10 @@ class CraftStateMachine:
                 f"8.8 钢铁工坊「制作完毕」结果页不支持单格弹窗上锁（{item_id}），严禁盲点旧猜测锁坐标；请走 {FORGE_FOLLOWUP_WORKFLOW}。",
                 {"item_id": item_id},
             )
-        probe_before = lr.detect_lock_icon_state(self.driver.read_lock_icon_crop(self.mode))
+        probe_before = lr.detect_lock_icon_state(
+            self.driver.read_lock_icon_crop(self.mode),
+            allow_uniform_silver_unlocked=True,
+        )
         if probe_before["state"] == "unknown":
             raise CraftSafetyError(
                 "LOCK_STATE_UNKNOWN",
@@ -1893,7 +1896,10 @@ class CraftStateMachine:
 
         def _is_locked() -> bool:
             nonlocal last_probe
-            last_probe = lr.detect_lock_icon_state(self.driver.read_lock_icon_crop(self.mode))
+            last_probe = lr.detect_lock_icon_state(
+                self.driver.read_lock_icon_crop(self.mode),
+                allow_uniform_silver_unlocked=True,
+            )
             return last_probe["state"] == "locked"
 
         ok = fd.wait_until(
