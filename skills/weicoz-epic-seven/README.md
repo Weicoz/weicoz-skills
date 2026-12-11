@@ -7,7 +7,7 @@
 本 Skill 聚焦三件事：
 1. **作业流程与决策 SOP**：6 步装备整理流水线、ES/GS 换算口径与 `AccountProfile` 阶段基线。
 2. **不可违背的安全红线**：萃取/出售前置明细授权、金丝雀校验、HTML 审核、天空石永久硬禁与 Fail-Closed 熔断规则。
-3. **向后兼容转发桩**：`scripts/e7_cli.py` 保留为纯 Python 标准库薄转发桩（零第三方依赖），将旧调用透传至 `e7ctl`。Phase 4 过渡期间暂保留其余 58 个旧脚本，待跨仓验证绿灯后于 Phase 5 统一删除。
+3. **向后兼容转发桩**：`scripts/` 下仅保留 126 行纯 Python 标准库薄转发桩 `scripts/e7_cli.py`（零第三方依赖），将旧调用透传至 `e7ctl`；历史 57 个重型 `.py` 脚本、`golden_cases.json` 及已迁入 `e7-ops-engine/assets/` 的规则 JSON 与图标资产已彻底删除，`references/` 仅保留 5 份规则与操作文档。
 
 ---
 
@@ -164,7 +164,7 @@ e7ctl faults list --status OPEN --json-out
 # 本仓库：薄转发桩实跑与 Skill 结构/隐私校验
 python skills/weicoz-epic-seven/scripts/e7_cli.py driver-status --json-out
 python skills/weicoz-epic-seven/scripts/e7_cli.py paths --redact --json-out
-STRICT_HYGIENE=1 bash scripts/validate-skills.sh --no-links
+bash scripts/validate-skills.sh --no-links
 
 # e7-ops-engine 仓库：全量单测、形式化不变量与静态检查
 uv --directory /path/to/e7-ops-engine run pytest
@@ -176,7 +176,7 @@ uv --directory /path/to/e7-ops-engine run ruff check src tests tools
 
 ## 七、版本演进摘要
 
-- **v2.0.0（Phase 4 解耦）**：全部 58 个自动化脚本、`gear_rules.json` v2.2 与视觉图标资产迁至独立工程仓 `e7-ops-engine`（`e7ctl`）；`scripts/e7_cli.py` 改为纯标准库薄转发桩，瘦身文档与环境变量模板（旧脚本暂留至 Phase 5 统一删除）。
+- **v2.0.0（Phase 4–5 解耦与清零封板）**：57 个历史重型 `.py` 脚本、`golden_cases.json`、`gear_rules.json` v2.2、`regear-policy-template.json` 与视觉图标资产（`stat_icons/`、`blessing_icons/`）全部迁至独立工程仓 `e7-ops-engine`（`e7ctl`）并从本仓清零；`scripts/` 仅保留 126 行纯标准库薄转发桩 `scripts/e7_cli.py`，`references/` 仅保留 5 份规则与操作文档，同步瘦身文档与环境变量模板。
 - **v1.13.0–v1.17.1**：完成远征像素极速轮转引擎、15 态分级重登自愈状态机（含 3 分钟有界连线守候、强更熔断与可选 `weicoz-local-ai-suite` 只读视觉诊断）及统一故障单稳定指纹去重系统。
 - **v1.7.0–v1.12.1**：抽取公共高速驱动底座（`nemu_ipc` 共享内存截屏 + 持久 `adb shell` + CPU OCR），闭环上锁、整理出售/萃取、敲铁炼金、实机打石、日清巡检、商店采购、星座祝福 6×5 塞槽、降临本、原生托管、只读实屏巡检与 STOVE 攻略核验。
 - **v1.0.0–v1.6.1**：建立 `gear_rules.json` v2.2 单一规则真源、47 黄金用例、I1–I14 形式化验证、多波次配装编排、15 项机械硬门禁 HTML 审核与全自动零金币换装引擎。

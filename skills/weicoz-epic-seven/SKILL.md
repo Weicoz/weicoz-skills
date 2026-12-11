@@ -9,7 +9,7 @@ description: >-
 
 # 《第七史诗》统一操作与配装决策 SOP（v2.0.0）
 
-全部自动化脚本、规则真源（`gear_rules.json` v2.2）、配装策略模板与图标资产已迁至独立工程仓 **`e7-ops-engine`**（统一 CLI：`e7ctl`）。本 Skill 负责操作 SOP、不可违背红线与 `e7ctl` 路由；`scripts/e7_cli.py` 为纯标准库薄转发桩（兼容旧调用路径，Phase 4 期间暂保留其余 58 个旧脚本，待跨仓验证通过后于 Phase 5 删除）。完整人类手册见 [`README.md`](./README.md)。
+全部自动化脚本、规则真源（`gear_rules.json` v2.2）、配装策略模板与图标资产已迁至独立工程仓 **`e7-ops-engine`**（统一 CLI：`e7ctl`）。本 Skill 仅保留 126 行纯标准库薄转发桩 `scripts/e7_cli.py` 与 5 份规则/操作参考文档（`references/*.md`），负责作业 SOP、不可违背红线与 `e7ctl` 路由；历史重型脚本与迁出资产已于 Phase 5 彻底清理。完整人类手册见 [`README.md`](./README.md)。
 
 ## 0. 能力矩阵与 `e7ctl` 路由
 
@@ -105,4 +105,4 @@ e7ctl fact-check --mode banner --stove-id 10773265 --hero "<HeroName>" --single-
 
 ## 5. 变更记录
 
-- **v2.0.0（Phase 4 引擎解耦）**：全部自动化脚本、规则真源（`gear_rules.json` v2.2）、策略模板与图标资产迁至独立工程仓 `e7-ops-engine`（统一 CLI `e7ctl`，含新增 `paths` 共 32 子命令）；将 `scripts/e7_cli.py` 替换为约 100 行纯标准库薄转发桩（按 `E7_CTL_BIN -> PATH e7ctl -> E7_OPS_ENGINE_DIR/.venv -> uv run --project` 发现并透传退出码与 stdio，缺失时输出安装指引）；瘦身 `SKILL.md`、`README.md` 并同步根 `.env.example`；本阶段暂保留其余 58 个旧脚本，待 Phase 4 跨仓绿灯后于 Phase 5 删除（历史 v1.x 变更摘要见 [`README.md`](./README.md)）。
+- **v2.0.0（Phase 4–5 引擎解耦与旧资产清零）**：全部历史重型脚本（57 个 `.py` 脚本与 `golden_cases.json`）、规则真源（`gear_rules.json` v2.2）、策略模板（`regear-policy-template.json`）与图标资产（`stat_icons/`、`blessing_icons/`）迁至独立工程仓 `e7-ops-engine`（统一 CLI `e7ctl`，含 `paths` 共 32 子命令）并从本仓删除；`scripts/` 仅保留 126 行纯标准库薄转发桩 `scripts/e7_cli.py`（按 `E7_CTL_BIN -> PATH e7ctl -> E7_OPS_ENGINE_DIR/.venv -> uv run --project` 发现并透传退出码与 stdio，缺失时输出安装指引），`references/` 仅保留 5 份面向人与代理的规则/操作/标定文档，同步瘦身 `SKILL.md`、`README.md` 与根 `.env.example`（历史 v1.x 变更摘要见 [`README.md`](./README.md)）。
