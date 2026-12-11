@@ -1619,16 +1619,18 @@ class AdbBatchSelectorDriver:
         return {"header": "", "score": ""}
 
     def read_detail_card_tight_text(self) -> str:
-        """收紧属性区 ocr_full(scale=2) + 14ms 单行套装栏（~334ms，ROI 与 detail_card_roi 对齐）。"""
+        """固定行微裁 15 框批读（热态 ~150ms、NFKC 零丢字），异常或不可用时回退完整详情卡。"""
         if self._bgr_cache is None and self._gray_cache is None:
             self.refresh_frame()
         if self._bgr_cache is not None and self._ocr_fn is None:
             try:
-                return str(
+                text = str(
                     self._get_fast_ocr().read_right_card_structured(self._bgr_cache)
                     or ""
                 ).strip()
-            except (ImportError, RuntimeError, ValueError, OSError):
+                if text:
+                    return text
+            except (ImportError, RuntimeError, ValueError, KeyError, OSError):
                 pass
         return self.read_detail_card_text()
 

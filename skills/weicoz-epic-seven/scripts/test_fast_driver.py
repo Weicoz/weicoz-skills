@@ -1444,7 +1444,7 @@ class TestFastDriverV180(unittest.TestCase):
             drv.close()
 
     def test_structured_right_card_nfkc_and_end_of_list_swipe(self) -> None:
-        # 1) 15 框标定坐标完整性与固定行微裁 NFKC 零丢字（复现 12962126082 实机全角数字７与橙色 +7 徽章）
+        # 1) 15 框标定坐标完整性与固定行微裁 NFKC 零丢字（复现实机 +7 头盔样本全角数字７与橙色 +7 徽章）
         self.assertEqual(len(fd.RIGHT_CARD_STRUCTURED_ROIS), 15)
         self.assertEqual(fd.RIGHT_CARD_STRUCTURED_ROIS["enh"], (925, 165, 978, 195))
         self.assertEqual(fd.END_OF_LIST_GRID_ROI, (105, 135, 785, 660))
@@ -1489,10 +1489,29 @@ class TestFastDriverV180(unittest.TestCase):
         self.assertIn("速度 | 7 | 攻击力 | 77 | 防御力 | 5% | 暴击伤害 | 4%", text)
         self.assertIn("装备分数 | 43 | 速度套装(0/4)", text)
 
-        # 2) is_grid_swipe_at_end 触底停滑判定（diff < 2.0 触底，>= 2.0 未触底，None 兼容返回 False）
+        # P2-3: 单侧空读不得跨行错配（仅 lbl 与 val 同时非空才成对输出）
+        def _fake_partial(_crops: list[Any]) -> list[str]:
+            return ["85", "传说头盔", "生命值", "1400", "速度", "", "", "77", "", "", "", "", "43", "速度套"]
+
+        with mock.patch.object(ocr, "ocr_lines", side_effect=_fake_partial), \
+             mock.patch.object(ocr, "ocr_full", return_value=""):
+            p_text = ocr.read_right_card_structured(frame)
+        self.assertNotIn("速度 | 77", p_text)
+        self.assertIn("生命值 | 1400", p_text)
+
+        # 2) is_grid_swipe_at_end 触底停滑判定（空数组、小尺寸占位帧与非二维 str/bytes 均返回 False）
         self.assertFalse(fd.is_grid_swipe_at_end(None, frame))
         self.assertFalse(fd.is_grid_swipe_at_end(frame, None))
+        self.assertFalse(fd.is_grid_swipe_at_end("fake_frame", "fake_frame"))
+        self.assertFalse(fd.is_grid_swipe_at_end(b"bytes", b"bytes"))
+        self.assertFalse(fd.is_grid_swipe_at_end([], []))
+        small_py = [[(10, 10, 10)] * 16 for _ in range(16)]
+        self.assertFalse(fd.is_grid_swipe_at_end(small_py, small_py))
         if np is not None:
+            empty_np = np.zeros((0, 0, 3), dtype=np.uint8)
+            small_np = np.zeros((16, 16, 3), dtype=np.uint8)
+            self.assertFalse(fd.is_grid_swipe_at_end(empty_np, empty_np))
+            self.assertFalse(fd.is_grid_swipe_at_end(small_np, small_np))
             same_fr = np.full((720, 1280, 3), 25, dtype=np.uint8)
             near_fr = np.full((720, 1280, 3), 26, dtype=np.uint8)
             diff_fr = np.full((720, 1280, 3), 50, dtype=np.uint8)

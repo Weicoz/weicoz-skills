@@ -1613,9 +1613,15 @@ class AdbLockDriver:
         return self.ocr.read_card_quick_probe(frame)
 
     def read_card_tight_text(self) -> str:
-        """两段式核验第二段固定行微裁 15 框批读（热态 ~150ms、NFKC 零丢字，失配由状态机回退全卡）。"""
+        """两段式核验第二段固定行微裁 15 框批读（热态 ~150ms、NFKC 零丢字，异常或空读回退全卡）。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
-        return self.ocr.read_right_card_structured(frame)
+        try:
+            text = str(self.ocr.read_right_card_structured(frame) or "").strip()
+            if text:
+                return text
+        except (ImportError, RuntimeError, ValueError, KeyError, OSError):
+            pass
+        return self.read_card_text()
 
     def read_card_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
@@ -2172,11 +2178,15 @@ class LockStateMachine:
         tight_fn = getattr(self.driver, "read_card_tight_text", None)
         read_card_fn = getattr(self.driver, "read_card_text", None)
         if callable(tight_fn):
-            tight_text = str(tight_fn() or "")
-            check = verify_left_card_quintuple(target, tight_text)
-            if check["matched"]:
-                return check
-            # Stage-1 已通过但收紧区任意项失配（含副词条/等级/套装裁切）：统一回退完整详情卡复核一次再判拒
+            try:
+                tight_text = str(tight_fn() or "")
+            except (ImportError, RuntimeError, ValueError, KeyError, OSError):
+                tight_text = ""
+            if tight_text:
+                check = verify_left_card_quintuple(target, tight_text)
+                if check["matched"]:
+                    return check
+            # Stage-1 已通过但固定行微裁失配或异常：统一回退完整详情卡复核一次再判拒
             full_text = str(
                 (read_card_fn() if callable(read_card_fn) else self.driver.read_left_card_text()) or ""
             )

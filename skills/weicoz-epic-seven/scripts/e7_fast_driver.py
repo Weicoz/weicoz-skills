@@ -1820,11 +1820,14 @@ class FastOcrEngine:
         rois: dict[str, tuple[int, int, int, int]] | None = None,
     ) -> str:
         """固定行微裁 15 框批读（热态 ~150ms、零丢字）：14 行单次 ocr_lines + 橙色 +N 徽章 ocr_full(scale=2) + NFKC。"""
-        if img is None:
+        if not _is_valid_2d_frame(img):
             return ""
         boxes = RIGHT_CARD_STRUCTURED_ROIS if rois is None else rois
-        line_crops = [crop_roi(img, boxes[k]) for k in _STRUCTURED_LINE_KEYS]
-        raw_lines = self.ocr_lines(line_crops)
+        try:
+            line_crops = [crop_roi(img, boxes[k]) for k in _STRUCTURED_LINE_KEYS]
+            raw_lines = self.ocr_lines(line_crops)
+        except Exception:
+            return ""
         fields: dict[str, str] = {}
         for i, key in enumerate(_STRUCTURED_LINE_KEYS):
             val = raw_lines[i] if i < len(raw_lines) else ""
@@ -1832,7 +1835,10 @@ class FastOcrEngine:
 
         enh_raw = ""
         if "enh" in boxes:
-            enh_raw = normalize_ocr_nfkc(self.ocr_full(img, boxes["enh"], scale=2))
+            try:
+                enh_raw = normalize_ocr_nfkc(self.ocr_full(img, boxes["enh"], scale=2))
+            except Exception:
+                enh_raw = ""
 
         parts: list[str] = []
         if enh_raw:
@@ -1852,10 +1858,6 @@ class FastOcrEngine:
             val = fields.get(val_k, "")
             if lbl and val:
                 parts.append(f"{lbl} | {val}")
-            elif lbl:
-                parts.append(lbl)
-            elif val:
-                parts.append(val)
         if fields.get("score"):
             parts.append(f"装备分数 | {fields['score']}")
         if fields.get("set"):
@@ -1868,6 +1870,17 @@ def normalize_ocr_nfkc(text: str) -> str:
     return unicodedata.normalize("NFKC", str(text or "")).strip()
 
 
+def _is_valid_2d_frame(frame: Any) -> bool:
+    """校验对象为非空二维像素帧（NumPy ndarray 或嵌套 list/tuple），拒收 str/bytes/空数组。"""
+    if _is_empty_frame(frame):
+        return False
+    if np is not None and isinstance(frame, np.ndarray):
+        return frame.ndim >= 2 and frame.size > 0
+    if isinstance(frame, (list, tuple)):
+        return len(frame) > 0 and isinstance(frame[0], (list, tuple)) and len(frame[0]) > 0
+    return False
+
+
 def is_grid_swipe_at_end(
     before_frame: Any,
     after_frame: Any,
@@ -1876,11 +1889,13 @@ def is_grid_swipe_at_end(
     threshold: float = END_OF_LIST_DIFF_THRESHOLD,
 ) -> bool:
     """对比翻页前后网格区 (105,135,785,660) 帧差；diff < 2.0 判定列表触底，立即停滑防重扫。"""
-    if before_frame is None or after_frame is None:
+    if (not _is_valid_2d_frame(before_frame)) or (not _is_valid_2d_frame(after_frame)):
         return False
     b_crop = crop_roi(before_frame, roi)
     a_crop = crop_roi(after_frame, roi)
-    if b_crop is None or a_crop is None:
+    if _is_empty_frame(b_crop) or _is_empty_frame(a_crop):
+        return False
+    if (not _is_valid_2d_frame(b_crop)) or (not _is_valid_2d_frame(a_crop)):
         return False
     return frame_mean_abs_diff(b_crop, a_crop) < float(threshold)
 

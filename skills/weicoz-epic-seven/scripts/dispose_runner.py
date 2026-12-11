@@ -617,7 +617,13 @@ class AdbDisposeDriver:
 
     def read_card_tight_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
-        return self.ocr.read_right_card_structured(frame)
+        try:
+            text = str(self.ocr.read_right_card_structured(frame) or "").strip()
+            if text:
+                return text
+        except (ImportError, RuntimeError, ValueError, KeyError, OSError):
+            pass
+        return self.read_card_text()
 
     def read_card_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
@@ -1309,13 +1315,17 @@ class DisposeStateMachine:
         tight_fn = getattr(self.driver, "read_card_tight_text", None)
         last_chk: dict[str, Any] = {"matched": False, "reasons": ["未匹配任何剩余目标"]}
         if callable(tight_fn):
-            tight_text = str(tight_fn() or "")
-            for t in candidates:
-                chk = lr.verify_left_card_quintuple(t, tight_text)
-                if chk["matched"]:
-                    return t, chk
-                last_chk = chk
-            # Stage-1 通过但固定行微裁失配：统一回退全卡复核一次防漏检
+            try:
+                tight_text = str(tight_fn() or "")
+            except (ImportError, RuntimeError, ValueError, KeyError, OSError):
+                tight_text = ""
+            if tight_text:
+                for t in candidates:
+                    chk = lr.verify_left_card_quintuple(t, tight_text)
+                    if chk["matched"]:
+                        return t, chk
+                    last_chk = chk
+            # Stage-1 通过但固定行微裁失配或异常：统一回退全卡复核一次防漏检
             full_text = str(self.driver.read_card_text() or "")
             for t in candidates:
                 chk = lr.verify_left_card_quintuple(t, full_text)
@@ -1406,6 +1416,7 @@ class DisposeStateMachine:
                         label=f"dispose_cell_p{page}_i{idx}",
                         timeout_s=1.2,
                     )
+                    self._has_any_selection = True
                     count_after = self._read_selected_count_strict(stage=f"dispose_after:{idx}")
                     delta = count_after - count_before
                     if abs(delta) > 1:
@@ -1737,6 +1748,9 @@ class DisposeStateMachine:
             err_obj = {"code": exc.code, "message": exc.message, "details": exc.details}
             report = self._build_report("aborted", error=err_obj)
             self._persist_audit(report)
+            raise
+        except Exception:
+            self._best_effort_abort_cleanup()
             raise
 
 

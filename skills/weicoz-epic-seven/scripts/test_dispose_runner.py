@@ -950,6 +950,53 @@ class TestDisposeRunner(unittest.TestCase):
         sm_still._best_effort_abort_cleanup()
         self.assertIn("abort_cleanup_reset", [lbl for _, lbl in drv_still.taps])
 
+        # 5) P1-2: tight_fn 抛异常自动回退 read_card_text 全卡复核，且非 DisposeSafetyError 意外异常触发中止清理
+        class _TightCrashFallbackDriver(FakeDisposeDriver):
+            def read_card_tight_text(self) -> str:
+                raise RuntimeError("structured ocr runtime error")
+
+        drv_tc = _TightCrashFallbackDriver(
+            cell_cards={0: pol_cards[0]},
+            modal_text="出售 确定要出售选中的1件道具？",
+            in_arrange=True,
+        )
+        rep_tc = dr.DisposeStateMachine(
+            [norm_pol[0]],
+            action="sell",
+            driver=drv_tc,
+            dry_run=False,
+            stop_at_confirm=True,
+            already_in_arrange=True,
+            max_grid_pages=1,
+        ).run()
+        self.assertEqual(rep_tc["status"], "stopped_at_confirm")
+        self.assertGreaterEqual(drv_tc.full_ocr_calls, 1)
+
+        class _UnexpectedCrashDriver(FakeDisposeDriver):
+            def read_card_text(self) -> str:
+                if self.selected_cells:
+                    raise ZeroDivisionError("unexpected internal crash")
+                return super().read_card_text()
+
+            def read_card_tight_text(self) -> str:
+                return ""
+
+        drv_uc = _UnexpectedCrashDriver(
+            cell_cards={0: pol_cards[0]},
+            modal_text="出售 确定要出售选中的1件道具？",
+            in_arrange=True,
+        )
+        with self.assertRaises(ZeroDivisionError):
+            dr.DisposeStateMachine(
+                [norm_pol[0]],
+                action="sell",
+                driver=drv_uc,
+                dry_run=False,
+                already_in_arrange=True,
+                max_grid_pages=1,
+            ).run()
+        self.assertIn("abort_cleanup_reset", [lbl for _, lbl in drv_uc.taps])
+
 
 if __name__ == "__main__":
     unittest.main()
