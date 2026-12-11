@@ -997,6 +997,88 @@ class TestDisposeRunner(unittest.TestCase):
             ).run()
         self.assertIn("abort_cleanup_reset", [lbl for _, lbl in drv_uc.taps])
 
+    def test_10_hot_loop_zero_dbnet_coords_and_enh_patch(self) -> None:
+        # 1) 实机校准新坐标校验
+        self.assertEqual(dr.DISPOSE_COORDS["reset_selection_btn"], (808, 108))
+        self.assertEqual(dr.DISPOSE_COORDS["selected_count_roi"], (740, 92, 788, 120))
+        self.assertEqual(dr.DISPOSE_COORDS["empty_selection_roi"], (970, 425, 1135, 465))
+        self.assertEqual(dr.DISPOSE_COORDS["empty_card_std_roi"], (840, 140, 1265, 360))
+
+        def _make_drv(ocr_mock: Any, frame: Any) -> dr.AdbDisposeDriver:
+            with _mock.patch.object(dr.fd, "discover_adb_and_nemu", return_value={
+                "adb_path": "/mock/adb", "nemu_folder": "", "nemu_dll": "", "serial": "127.0.0.1:16384",
+                "aes_config_json": "", "sources": {},
+            }):
+                drv = dr.AdbDisposeDriver(capturer=_mock.MagicMock(), ocr_engine=ocr_mock)
+            drv.last_frame = frame
+            return drv
+
+        # 2) read_empty_selection_text 热路径严格 0 次 ocr_full（含低 std 空页 2x CRNN 重读与高 std 卡面不重读）
+        if dr.fd.np is not None:
+            flat_empty = dr.fd.np.full((720, 1280, 3), 24, dtype=dr.fd.np.uint8)
+            busy_card = dr.fd.np.full((720, 1280, 3), 24, dtype=dr.fd.np.uint8)
+            busy_card[140:360, 840:1265:2, :] = 220
+
+            ocr_e1 = _mock.MagicMock()
+            ocr_e1.ocr_line.return_value = "未选择道具。"
+            drv_e1 = _make_drv(ocr_e1, flat_empty)
+            self.assertEqual(drv_e1.read_empty_selection_text(), "未选择道具。")
+            ocr_e1.ocr_full.assert_not_called()
+
+            ocr_e2 = _mock.MagicMock()
+            ocr_e2.ocr_line.side_effect = ["", "未选择道具。"]
+            drv_e2 = _make_drv(ocr_e2, flat_empty)
+            self.assertEqual(drv_e2.read_empty_selection_text(), "未选择道具。")
+            self.assertEqual(ocr_e2.ocr_line.call_count, 2)
+            ocr_e2.ocr_full.assert_not_called()
+
+            ocr_e3 = _mock.MagicMock()
+            ocr_e3.ocr_line.return_value = ""
+            drv_e3 = _make_drv(ocr_e3, busy_card)
+            self.assertEqual(drv_e3.read_empty_selection_text(), "")
+            self.assertEqual(ocr_e3.ocr_line.call_count, 1)
+            ocr_e3.ocr_full.assert_not_called()
+
+            # 3) read_selected_count_text 优先 1x/2x 纯 CRNN（0 次 ocr_full），双空才回退 ocr_full
+            ocr_c1 = _mock.MagicMock()
+            ocr_c1.ocr_line.return_value = "[2]"
+            drv_c1 = _make_drv(ocr_c1, busy_card)
+            self.assertEqual(drv_c1.read_selected_count_text(), "[2]")
+            ocr_c1.ocr_full.assert_not_called()
+
+            ocr_c2 = _mock.MagicMock()
+            ocr_c2.ocr_line.side_effect = ["", "[3]"]
+            drv_c2 = _make_drv(ocr_c2, busy_card)
+            self.assertEqual(drv_c2.read_selected_count_text(), "[3]")
+            self.assertEqual(ocr_c2.ocr_line.call_count, 2)
+            ocr_c2.ocr_full.assert_not_called()
+
+            ocr_c3 = _mock.MagicMock()
+            ocr_c3.ocr_line.side_effect = ["", ""]
+            ocr_c3.ocr_full.return_value = "[4]"
+            drv_c3 = _make_drv(ocr_c3, busy_card)
+            self.assertEqual(drv_c3.read_selected_count_text(), "[4]")
+            self.assertEqual(ocr_c3.ocr_full.call_count, 1)
+
+            # 4) read_card_text 全卡回退缺 +N 时由 2x CRNN enh 安全补齐；+0 背景噪点绝不误补
+            ocr_f1 = _mock.MagicMock()
+            ocr_f1.ocr_full.return_value = "85 | 传说头盔 | 生命值 | 1400"
+            ocr_f1.ocr_line.return_value = "＋７"
+            drv_f1 = _make_drv(ocr_f1, busy_card)
+            self.assertEqual(drv_f1.read_card_text(), "+7 | 85 | 传说头盔 | 生命值 | 1400")
+
+            ocr_f0 = _mock.MagicMock()
+            ocr_f0.ocr_full.return_value = "85 | 传说头盔 | 生命值 | 540"
+            ocr_f0.ocr_line.return_value = "背景噪点 5%"
+            drv_f0 = _make_drv(ocr_f0, busy_card)
+            self.assertEqual(drv_f0.read_card_text(), "85 | 传说头盔 | 生命值 | 540")
+
+            ocr_f_has = _mock.MagicMock()
+            ocr_f_has.ocr_full.return_value = "+9 | 85 | 传说头盔 | 生命值 | 1600"
+            drv_f_has = _make_drv(ocr_f_has, busy_card)
+            self.assertEqual(drv_f_has.read_card_text(), "+9 | 85 | 传说头盔 | 生命值 | 1600")
+            ocr_f_has.ocr_line.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

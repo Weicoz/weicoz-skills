@@ -48,9 +48,9 @@ RIGHT_CARD_SCORE_ROI: tuple[int, int, int, int] = (1155, 462, 1250, 505)
 RIGHT_CARD_HEADER_ROI: tuple[int, int, int, int] = (875, 158, 1095, 212)
 RIGHT_CARD_SET_ROI: tuple[int, int, int, int] = (875, 505, 1255, 565)
 RIGHT_CARD_STRUCTURED_ROIS: dict[str, tuple[int, int, int, int]] = {
-    "lv": (875, 174, 922, 202),
-    "enh": (925, 165, 978, 195),
-    "rank": (972, 178, 1085, 208),
+    "lv": (883, 177, 916, 199),
+    "enh": (939, 169, 972, 190),
+    "rank": (970, 180, 1085, 208),
     "m_lbl": (880, 328, 1030, 356),
     "m_val": (1130, 328, 1245, 356),
     "s1_lbl": (880, 370, 1030, 394),
@@ -64,8 +64,10 @@ RIGHT_CARD_STRUCTURED_ROIS: dict[str, tuple[int, int, int, int]] = {
     "score": (1155, 466, 1245, 500),
     "set": (880, 550, 1140, 586),
 }
-_STRUCTURED_LINE_KEYS: tuple[str, ...] = (
+_STRUCTURED_UPSCALED_KEYS: frozenset[str] = frozenset({"lv", "enh", "rank"})
+_STRUCTURED_ALL_KEYS: tuple[str, ...] = (
     "lv",
+    "enh",
     "rank",
     "m_lbl",
     "m_val",
@@ -80,6 +82,7 @@ _STRUCTURED_LINE_KEYS: tuple[str, ...] = (
     "score",
     "set",
 )
+_STRUCTURED_LINE_KEYS: tuple[str, ...] = tuple(k for k in _STRUCTURED_ALL_KEYS if k != "enh")
 END_OF_LIST_GRID_ROI: tuple[int, int, int, int] = (105, 135, 785, 660)
 END_OF_LIST_DIFF_THRESHOLD: float = 2.0
 DEFAULT_TOUCH_HOLD_MS_RANGE: tuple[int, int] = (18, 30)
@@ -1788,12 +1791,22 @@ class FastOcrEngine:
         header_roi: tuple[int, int, int, int] = RIGHT_CARD_HEADER_ROI,
         score_roi: tuple[int, int, int, int] = RIGHT_CARD_SCORE_ROI,
     ) -> dict[str, str]:
-        """双行极速快检右侧装备卡头栏与官分（用于两段式核验第一段快拒）。"""
+        """纯 CRNN 极速快检右侧装备卡头栏与官分（默认 2x enh+rank + score 单次批读 ~35ms；自定义 header_roi 保留两框契约）。"""
+        if header_roi == RIGHT_CARD_HEADER_ROI:
+            enh_crop = _upscale_crop_2x(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["enh"]))
+            rank_crop = _upscale_crop_2x(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["rank"]))
+            score_crop = crop_roi(img, score_roi)
+            texts = self.ocr_lines([enh_crop, rank_crop, score_crop])
+            enh_tok = extract_valid_enh_token(texts[0] if len(texts) > 0 else "")
+            rank_txt = normalize_ocr_nfkc(texts[1] if len(texts) > 1 else "")
+            sc = normalize_ocr_nfkc(texts[2] if len(texts) > 2 else "")
+            hdr = f"{enh_tok} {rank_txt}".strip()
+            return {"header": hdr, "score": sc}
         hdr_crop = crop_roi(img, header_roi)
         score_crop = crop_roi(img, score_roi)
         texts = self.ocr_lines([hdr_crop, score_crop])
-        hdr = texts[0] if len(texts) > 0 else ""
-        sc = texts[1] if len(texts) > 1 else ""
+        hdr = normalize_ocr_nfkc(texts[0] if len(texts) > 0 else "")
+        sc = normalize_ocr_nfkc(texts[1] if len(texts) > 1 else "")
         return {"header": hdr, "score": sc}
 
     def read_card_tight(
@@ -1819,30 +1832,33 @@ class FastOcrEngine:
         *,
         rois: dict[str, tuple[int, int, int, int]] | None = None,
     ) -> str:
-        """固定行微裁 15 框批读（热态 ~150ms、零丢字）：14 行单次 ocr_lines + 橙色 +N 徽章 ocr_full(scale=2) + NFKC。"""
+        """固定行微裁 15 框纯 CRNN 批读（0 DBNet、热态 ~100ms、零丢字）：lv/enh/rank 2x 放大合并单次 ocr_lines + NFKC。"""
         if not _is_valid_2d_frame(img):
             return ""
         boxes = RIGHT_CARD_STRUCTURED_ROIS if rois is None else rois
+        active_keys = [k for k in _STRUCTURED_ALL_KEYS if k in boxes]
+        if not active_keys:
+            return ""
         try:
-            line_crops = [crop_roi(img, boxes[k]) for k in _STRUCTURED_LINE_KEYS]
+            line_crops = [
+                _upscale_crop_2x(crop_roi(img, boxes[k]))
+                if k in _STRUCTURED_UPSCALED_KEYS
+                else crop_roi(img, boxes[k])
+                for k in active_keys
+            ]
             raw_lines = self.ocr_lines(line_crops)
         except Exception:
             return ""
         fields: dict[str, str] = {}
-        for i, key in enumerate(_STRUCTURED_LINE_KEYS):
+        for i, key in enumerate(active_keys):
             val = raw_lines[i] if i < len(raw_lines) else ""
             fields[key] = normalize_ocr_nfkc(val)
 
-        enh_raw = ""
-        if "enh" in boxes:
-            try:
-                enh_raw = normalize_ocr_nfkc(self.ocr_full(img, boxes["enh"], scale=2))
-            except Exception:
-                enh_raw = ""
+        enh_tok = extract_valid_enh_token(fields.get("enh", ""))
 
         parts: list[str] = []
-        if enh_raw:
-            parts.append(enh_raw)
+        if enh_tok:
+            parts.append(enh_tok)
         if fields.get("lv"):
             parts.append(fields["lv"])
         if fields.get("rank"):
@@ -1863,6 +1879,36 @@ class FastOcrEngine:
         if fields.get("set"):
             parts.append(fields["set"])
         return " | ".join(p for p in parts if p)
+
+
+_VALID_ENH_BADGE_RE = re.compile(r"(?<!\d)\+\s*([1-9]\d?)(?!\d)(?!\s*[%％])")
+
+
+def _upscale_crop_2x(crop: Any) -> Any:
+    """对有效 NumPy 2D/3D 裁剪图执行 2x INTER_CUBIC 放大（提升小字 CRNN 精度）；无 cv2 或纯 list/mock 帧原样透传。"""
+    if cv2 is None or np is None or not isinstance(crop, np.ndarray) or crop.size == 0 or crop.ndim < 2:
+        return crop
+    h, w = crop.shape[:2]
+    if h <= 0 or w <= 0:
+        return crop
+    return cv2.resize(crop, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
+
+
+def extract_valid_enh_token(raw_text: str) -> str:
+    """从强化徽章微裁 OCR 中仅提取合法 +1..+15 或 MAX/最大强化 令牌，过滤 +0 无徽章区背景噪点。"""
+    norm = normalize_ocr_nfkc(raw_text)
+    if not norm:
+        return ""
+    if "最大强化" in norm:
+        return "最大强化"
+    if re.search(r"\bMAX\b", norm, re.IGNORECASE):
+        return "MAX"
+    m = _VALID_ENH_BADGE_RE.search(norm)
+    if m:
+        lv = int(m.group(1))
+        if 1 <= lv <= 15:
+            return f"+{lv}"
+    return ""
 
 
 def normalize_ocr_nfkc(text: str) -> str:

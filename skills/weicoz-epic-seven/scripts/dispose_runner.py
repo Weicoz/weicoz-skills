@@ -56,8 +56,8 @@ DISPOSE_COORDS: dict[str, Any] = {
     "quick_select_btn": (209, 105),
     "sell_btn": (424, 104),
     "extract_btn": (576, 103),
-    "selected_count_roi": (710, 82, 815, 130),
-    "reset_selection_btn": (762, 106),
+    "selected_count_roi": (740, 92, 788, 120),
+    "reset_selection_btn": (808, 108),
     "filter_btn": (911, 108),
     "cancel_btn": (1189, 108),
     "top_bar_guard_roi": (180, 75, 1250, 135),
@@ -77,7 +77,8 @@ DISPOSE_COORDS: dict[str, Any] = {
     "grid_roi": (120, 140, 820, 680),
     "card_roi": (840, 120, 1270, 680),
     "card_tight_roi": fd.RIGHT_CARD_TIGHT_ROI,
-    "empty_selection_roi": (830, 120, 1275, 715),
+    "empty_selection_roi": (970, 425, 1135, 465),
+    "empty_card_std_roi": (840, 140, 1265, 360),
     "lock_icon_roi": lr.LOCK_COORDS["lock_icon_roi"],
     "confirm_modal_roi": (320, 150, 960, 580),
     "modal_confirm_btn": (747, 528),
@@ -626,8 +627,22 @@ class AdbDisposeDriver:
         return self.read_card_text()
 
     def read_card_text(self) -> str:
+        """全卡回退读取：若全卡 ocr_full 漏读橙色 +N 强化徽章，补充一次 2x 纯 CRNN enh 微裁安全补齐。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
-        return self.ocr.ocr_full(frame, DISPOSE_COORDS["card_roi"], scale=2)
+        full_txt = fd.normalize_ocr_nfkc(self.ocr.ocr_full(frame, DISPOSE_COORDS["card_roi"], scale=2))
+        if not _ANY_ENH_PLUS_RE.search(full_txt):
+            try:
+                enh_crop = fd._upscale_crop_2x(fd.crop_roi(frame, fd.RIGHT_CARD_STRUCTURED_ROIS["enh"]))
+                enh_raw = fd.normalize_ocr_nfkc(self.ocr.ocr_line(enh_crop))
+                m_enh = _ANY_ENH_PLUS_RE.search(enh_raw)
+                if m_enh:
+                    lv_digits = re.search(r"\d+", m_enh.group(0))
+                    if lv_digits and 1 <= int(lv_digits.group(0)) <= 15:
+                        enh_tok = f"+{int(lv_digits.group(0))}"
+                        return f"{enh_tok} | {full_txt}" if full_txt else enh_tok
+            except (ImportError, RuntimeError, ValueError, KeyError, OSError):
+                pass
+        return full_txt
 
     def read_filter_popup_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
@@ -638,22 +653,35 @@ class AdbDisposeDriver:
         return str(self.ocr.ocr_full(frame, DISPOSE_COORDS["top_bar_guard_roi"], scale=1) or "").strip()
 
     def read_selected_count_text(self) -> str:
-        """读取整理模式实测计数区 (710,82,815,130)：优先 scale=2，失败再试 scale=3。"""
+        """读取整理模式实测计数区 (740,92,788,120)：优先纯 CRNN 1x/2x（~12ms、0 DBNet），双空再回退 ocr_full。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
         roi = DISPOSE_COORDS["selected_count_roi"]
-        txt2 = str(self.ocr.ocr_full(frame, roi, scale=2) or "").strip()
+        txt1 = fd.normalize_ocr_nfkc(self.ocr.ocr_line(frame, roi))
+        if parse_dispose_selected_count(txt1) is not None:
+            return txt1
+        up_crop = fd._upscale_crop_2x(fd.crop_roi(frame, roi))
+        txt_2x = fd.normalize_ocr_nfkc(self.ocr.ocr_line(up_crop))
+        if parse_dispose_selected_count(txt_2x) is not None:
+            return txt_2x
+        txt2 = fd.normalize_ocr_nfkc(self.ocr.ocr_full(frame, roi, scale=2))
         if parse_dispose_selected_count(txt2) is not None:
             return txt2
-        txt3 = str(self.ocr.ocr_full(frame, roi, scale=3) or "").strip()
-        return txt3 or txt2
+        txt3 = fd.normalize_ocr_nfkc(self.ocr.ocr_full(frame, roi, scale=3))
+        return txt3 or txt2 or txt_2x or txt1
 
     def read_empty_selection_text(self) -> str:
+        """热路径纯 CRNN 读「未选择道具。」单行精确框 (970,425,1135,465)（~9ms，严禁回退整卡 ocr_full）。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
         roi = DISPOSE_COORDS["empty_selection_roi"]
-        txt = str(self.ocr.ocr_line(frame, roi) or "").strip()
-        if bs.is_empty_selection_hint(txt):
+        txt = fd.normalize_ocr_nfkc(self.ocr.ocr_line(frame, roi))
+        if txt:
             return txt
-        return str(self.ocr.ocr_full(frame, roi, scale=1) or "").strip()
+        if fd.np is not None and isinstance(frame, fd.np.ndarray) and frame.ndim >= 2 and frame.size > 0:
+            std_crop = fd.crop_roi(frame, DISPOSE_COORDS["empty_card_std_roi"])
+            if isinstance(std_crop, fd.np.ndarray) and std_crop.size > 0 and float(std_crop.std()) < 18.0:
+                up_crop = fd._upscale_crop_2x(fd.crop_roi(frame, roi))
+                return fd.normalize_ocr_nfkc(self.ocr.ocr_line(up_crop))
+        return ""
 
     def read_checkbox_crop(self, name: str) -> Any:
         roi_key = f"{name}_box_roi"
