@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -83,14 +84,15 @@ LOCK_COORDS: dict[str, Any] = {
     "lock_btn": (1192, 182),
     "lock_icon_roi": (1170, 165, 1215, 200),
     "grid_swipe_down": (445, 580, 445, 220, 350),
+    # Origin 8.8 1280x720 背包顶部 7 个部位页签中心（omniparser-v2 实屏标定，约 79px 间距）
     "slot_tabs": {
-        "All": (189, 108),
-        "Weapon": (252, 108),
-        "Helmet": (315, 108),
-        "Armor": (378, 108),
-        "Necklace": (441, 108),
-        "Ring": (504, 108),
-        "Boots": (567, 108),
+        "All": (181, 118),
+        "Weapon": (260, 116),
+        "Helmet": (339, 118),
+        "Armor": (421, 116),
+        "Necklace": (499, 116),
+        "Ring": (577, 120),
+        "Boots": (655, 117),
     },
 }
 
@@ -161,7 +163,12 @@ _PCT_STATS: frozenset[str] = frozenset({
 })
 
 _RIGHT_SIDE_SLOTS: frozenset[str] = frozenset({"Necklace", "Ring", "Boots"})
+_LEFT_SIDE_SLOTS: frozenset[str] = frozenset({"Weapon", "Helmet", "Armor"})
 _THOUSAND_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?:,\d{3})*(?!\d))")
+_CARD_STAT_PAIR_RE = re.compile(
+    r"(攻击力|攻击%|生命值|生命%|防御力|防御%|速度|暴击率|暴击伤害|效果命中|效果抗性)"
+    r"(?:\s*[（(]\s*\d\s*[)）])?[\s|｜:+：]*(?<!\d)(\d+)(?!\d)(\s*[%％])?"
+)
 
 
 class LockSafetyError(RuntimeError):
@@ -302,11 +309,13 @@ def build_bag_lock_filter_plan(
     if use_set:
         plan.append({"step": f"set:{use_set}", "xy": bf.SET_FILTER_COORDS[use_set], "wait_s": 0.35})
 
-    # 2. 主属性子面板：先点 All 清空残留，再按需选右三主属性
-    plan.append({"step": "open_main_panel", "xy": LOCK_COORDS["main_stat_btn"], "wait_s": 0.4})
-    plan.append({"step": "reset_main_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3})
-    if use_main:
-        plan.append({"step": f"main:{use_main}", "xy": bf.STAT_FILTER_COORDS[use_main], "wait_s": 0.35})
+    # 2. 主属性子面板：仅右三（项链/戒指/鞋子）或 All 页签可用；左三（武器/头盔/铠甲）主能力值灰态禁用，
+    #    严禁点击 open_main_panel / reset_main_all，防止 (720, 384) 误点右侧排序栏「套装 (747, 399)」！
+    if (gear in _RIGHT_SIDE_SLOTS) or (gear in ("", "All")):
+        plan.append({"step": "open_main_panel", "xy": LOCK_COORDS["main_stat_btn"], "wait_s": 0.4})
+        plan.append({"step": "reset_main_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3})
+        if use_main:
+            plan.append({"step": f"main:{use_main}", "xy": bf.STAT_FILTER_COORDS[use_main], "wait_s": 0.35})
 
     # 3. 副属性子面板：先点 All 清空残留，再按需选最具区分度副属性
     plan.append({"step": "open_sub_panel", "xy": LOCK_COORDS["substat_btn"], "wait_s": 0.4})
@@ -764,6 +773,77 @@ def _slice_card_stats_section(raw_text: str) -> str:
     return text[:earliest] if earliest < len(text) else text
 
 
+def _extract_card_stat_pairs(stats_text: str) -> list[dict[str, Any]]:
+    """按出现顺序提取详情卡属性区内的 (属性名, 数值, 是否百分比, 起止位置) 列表；第 0 项即主属性行。"""
+    norm_text = _strip_thousand_commas(stats_text)
+    pairs: list[dict[str, Any]] = []
+    for m in _CARD_STAT_PAIR_RE.finditer(norm_text):
+        label = m.group(1)
+        val = int(m.group(2))
+        is_pct = bool(m.group(3)) or label.endswith("%")
+        pairs.append({
+            "label": label,
+            "value": val,
+            "is_pct": is_pct,
+            "span": m.span(),
+        })
+    return pairs
+
+
+def _main_stat_value_matches(*, enhance: int, target_val: float | None, actual_val: int) -> bool:
+    """校验主属性数值：+15 严格精确匹配；+0..+14 兼容 Fribbels +15 满级投影值与游戏实屏当前强化值。"""
+    if target_val is None or target_val <= 0:
+        return True
+    t_int = int(round(target_val))
+    if enhance >= 15:
+        return actual_val == t_int
+    if actual_val == t_int:
+        return True
+    base_est = target_val / 5.0
+    if base_est < 5.0:
+        return False
+    if enhance == 0:
+        tol = max(2, int(round(base_est * 0.10)))
+        return (base_est - tol) <= actual_val <= (base_est + tol)
+    low = max(1, int(math.floor(base_est * 0.90)))
+    high = int(math.ceil(target_val))
+    return low <= actual_val <= high
+
+
+def _match_card_main_stat(
+    stats_text: str,
+    *,
+    main_type: str,
+    main_val: float | None,
+    enhance: int,
+) -> tuple[bool, tuple[int, int] | None, str]:
+    """核验详情卡主属性（属性段第 1 行）：严格校验属性类型与固定/百分比边界，+0..+14 兼容 Fribbels +15 投影值。"""
+    if not main_type:
+        return False, None, "目标缺少主属性类型"
+    variants = _STAT_OCR_VARIANTS.get(main_type, (ge.STAT_ZH.get(main_type, main_type),))
+    expected_is_pct = main_type in _PCT_STATS
+    pairs = _extract_card_stat_pairs(stats_text)
+    if not pairs:
+        return False, None, f"主属性不匹配: 详情卡属性区未识别到主属性行（预期 {ge.STAT_ZH.get(main_type, main_type)} {main_val}）"
+
+    first = pairs[0]
+    if (first["label"] not in variants) or (bool(first["is_pct"]) != expected_is_pct):
+        got_suf = "%" if first["is_pct"] else ""
+        return (
+            False,
+            None,
+            f"主属性类型不匹配: 预期 {ge.STAT_ZH.get(main_type, main_type)}({main_type})，首行实读 {first['label']} {first['value']}{got_suf}",
+        )
+    if not _main_stat_value_matches(enhance=enhance, target_val=main_val, actual_val=int(first["value"])):
+        got_suf = "%" if first["is_pct"] else ""
+        return (
+            False,
+            None,
+            f"主属性不匹配: 预期 {ge.STAT_ZH.get(main_type, main_type)} {main_val}（+{enhance}），首行实读 {first['label']} {first['value']}{got_suf}",
+        )
+    return True, first["span"], ""
+
+
 def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> dict[str, Any]:
     """装备详情卡五元组精确核验（Origin 8.8 右侧详情卡）：部位 + 套装 + 品质(如有) + 主属性 + 全部副属性 + 强化等级。"""
     raw_text = str(card_ocr_text or "")
@@ -829,20 +909,24 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
         if not ok_enhance:
             reasons.append(f"强化等级不匹配: 预期 +{enh}")
 
-    # 5. 主属性（仅在截断后的属性区匹配，防下方套装效果文案串味）
-    used_spans: list[tuple[int, int]] = []
+    # 5. 主属性（属性段第 1 行：类型 + 固定/百分比严格匹配；+15 精确值，+0..+14 兼容 Fribbels +15 投影值与当前强化基础值）
+    norm_stats_text = _strip_thousand_commas(stats_text)
     main_obj = target.get("main") if isinstance(target.get("main"), dict) else {}
     mt = str(main_obj.get("type") or target.get("main_type") or "").strip()
     mv_raw = main_obj.get("value", target.get("main_value"))
     mv = float(mv_raw) if mv_raw is not None else None
-    main_span = _find_adjacent_stat_span(stats_text, mt, mv if (mv is not None and mv > 0) else None, used_spans)
-    ok_main = bool(mt) and (main_span is not None)
-    if main_span is not None:
-        used_spans.append(main_span)
-    else:
-        reasons.append(f"主属性不匹配: 预期 {ge.STAT_ZH.get(mt, mt)} {mv_raw}")
+    ok_main, main_span, main_err = _match_card_main_stat(
+        norm_stats_text,
+        main_type=mt,
+        main_val=mv if (mv is not None and mv > 0) else None,
+        enhance=enh,
+    )
+    if not ok_main:
+        reasons.append(main_err or f"主属性不匹配: 预期 {ge.STAT_ZH.get(mt, mt)} {mv_raw}")
 
-    # 6. 副属性（全量匹配：红装 4/4，紫装 <+12 为 3/3、>=+12 为 4/4，稀有装 <+6 为 2/2、<+12 为 3/3）
+    # 6. 副属性（仅在主属性第 1 行之后匹配，彻底避免与主属性混淆；红 4/4，紫 <+12 3/3，稀有 <+6 2/2、<+12 3/3）
+    substats_text = norm_stats_text[main_span[1]:] if main_span is not None else norm_stats_text
+    used_spans: list[tuple[int, int]] = []
     valid_subs = [
         s for s in (target.get("substats") or ())
         if isinstance(s, dict) and str(s.get("type") or "").strip()
@@ -859,7 +943,7 @@ def verify_left_card_quintuple(target: dict[str, Any], card_ocr_text: str) -> di
         st = str(sub["type"]).strip()
         val = float(sub.get("value", 0) or 0)
         label = f"{ge.STAT_ZH.get(st, st)}:{int(round(val))}"
-        span = _find_adjacent_stat_span(stats_text, st, val, used_spans)
+        span = _find_adjacent_stat_span(substats_text, st, val, used_spans)
         if span is not None:
             used_spans.append(span)
             matched_subs.append(label)

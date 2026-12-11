@@ -940,25 +940,32 @@ class TestLockRunner(unittest.TestCase):
         self.assertEqual(len([t for t in drv_mock.taps if t[0] == lr.LOCK_COORDS["hide_max_box"]]), 1)
 
     def test_23_p0_multi_target_filter_all_reset_and_batch_cleanup(self) -> None:
-        # 模拟带真实筛选残留/反选语义的驱动：点击同项会反选关闭，仅点击 All 清空当前子面板
+        # 模拟带真实筛选残留/反选语义 + 左三主能力值灰态禁用的驱动
         class StatefulFilterDriver(FakeLockDriver):
             def __init__(self, **kwargs: Any) -> None:
                 super().__init__(**kwargs)
+                self.current_slot: str = "All"
                 self.active_panel: str = ""
                 self.filter_open: bool = False
                 self.selected_set: str | None = None
                 self.selected_main: str | None = None
                 self.selected_sub: str | None = None
+                self.sort_corrupted: bool = False
                 self.snapshots_at_close: list[dict[str, Any]] = []
 
             def tap(self, xy: tuple[int, int], wait_s: float = 0.08, label: str = "") -> None:
                 super().tap(xy, wait_s=wait_s, label=label)
+                for sk, sxy in lr.LOCK_COORDS["slot_tabs"].items():
+                    if xy == sxy:
+                        self.current_slot = sk
+                        return
                 if xy == lr.LOCK_COORDS["filter_btn"]:
                     if self.filter_open:
                         self.snapshots_at_close.append({
                             "label": label,
+                            "slot": self.current_slot,
                             "set": self.selected_set,
-                            "main": self.selected_main,
+                            "main": None if self.current_slot in lr._LEFT_SIDE_SLOTS else self.selected_main,
                             "sub": self.selected_sub,
                         })
                     self.filter_open = not self.filter_open
@@ -966,7 +973,11 @@ class TestLockRunner(unittest.TestCase):
                 elif xy == lr.LOCK_COORDS["set_btn"]:
                     self.active_panel = "set"
                 elif xy == lr.LOCK_COORDS["main_stat_btn"]:
-                    self.active_panel = "main"
+                    if self.current_slot in lr._LEFT_SIDE_SLOTS:
+                        # 实机左三页签主能力值按钮灰态禁用，不会弹出右侧子面板
+                        self.active_panel = ""
+                    else:
+                        self.active_panel = "main"
                 elif xy == lr.LOCK_COORDS["substat_btn"]:
                     self.active_panel = "sub"
                 elif self.active_panel == "set":
@@ -993,6 +1004,9 @@ class TestLockRunner(unittest.TestCase):
                             if k != "All" and v == xy:
                                 self.selected_sub = None if self.selected_sub == k else k
                                 break
+                elif self.filter_open and xy == lr.bf.STAT_FILTER_COORDS["All"]:
+                    # 无子面板展开时点击 (720, 384) 会误触右侧排序栏「套装 (747, 399)」！
+                    self.sort_corrupted = True
 
             def read_card_text(self) -> str:
                 self._tapped_lock = False
@@ -1052,6 +1066,7 @@ class TestLockRunner(unittest.TestCase):
         self.assertIsNone(drv.snapshots_at_close[5]["main"])
         self.assertIsNone(drv.snapshots_at_close[5]["sub"])
         self.assertIn((lr.LOCK_COORDS["slot_tabs"]["All"], "reset_slot_all"), drv.taps)
+        self.assertFalse(drv.sort_corrupted, "左三禁用主能力值下不得误触右侧排序栏")
 
     def test_24_p1_1_rank_check_and_set_description_truncation(self) -> None:
         # 1. 红装 +0 (Epic) 严禁误命中 英雄(Heroic) 卡面
@@ -1197,6 +1212,112 @@ class TestLockRunner(unittest.TestCase):
         self.assertFalse(sm_stuck._filter_checkbox_state["hide_equipped"])
         self.assertEqual(len(sm_stuck.warnings), 1)
         self.assertIn("未确认翻转", sm_stuck.warnings[0])
+
+    def test_28_p0_1_fribbels_plus15_main_projection_vs_live_plus0_card(self) -> None:
+        # 1. 实屏铁证：Lv.85 +0 英雄武器实屏显示「攻击力 100」，Fribbels JSON 存 +15 投影值 500
+        heroic_wep = _make_epic_item(
+            "fribbels_p0_wep",
+            gear="Weapon",
+            set_name="SpeedSet",
+            rank="Heroic",
+            enhance=0,
+            main_type="Attack",
+            main_val=500,
+            subs=[
+                {"type": "AttackPercent", "value": 4},
+                {"type": "Speed", "value": 3},
+                {"type": "CriticalHitChancePercent", "value": 4},
+            ],
+        )
+        live_wep_ocr = (
+            "85 | 英雄武器 | 暗影短剑 | 攻击力 | 100 | 攻击力 | 4% | 速度 | 3 | 暴击率 | 4% | "
+            "装备分数 | 21 | 速度套装(0/4)"
+        )
+        res_wep = lr.verify_card_quintuple(heroic_wep, live_wep_ocr)
+        self.assertTrue(res_wep["matched"], res_wep["reasons"])
+
+        # 2. Lv.85 +0 铠甲 (JSON 300 vs 实屏 60)、头盔 (JSON 2700 vs 实屏 540)、速度鞋 (JSON 40 vs 实屏 8)
+        armor_p0 = _make_epic_item("fribbels_p0_arm", gear="Armor", enhance=0, main_type="Defense", main_val=300)
+        armor_ocr = "85 | 传说铠甲 | 防御力 | 60 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | 装备分数 | 30 | 速度套装(0/4)"
+        self.assertTrue(lr.verify_card_quintuple(armor_p0, armor_ocr)["matched"])
+
+        helm_p0 = _make_epic_item("fribbels_p0_hlm", gear="Helmet", enhance=0, main_type="Health", main_val=2700)
+        helm_ocr = "85 | 传说头盔 | 生命值 | 540 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | 装备分数 | 30 | 速度套装(0/4)"
+        self.assertTrue(lr.verify_card_quintuple(helm_p0, helm_ocr)["matched"])
+
+        boots_p0 = _make_epic_item("fribbels_p0_bts", gear="Boots", enhance=0, main_type="Speed", main_val=40)
+        boots_ocr = "85 | 传说鞋子 | 速度 | 8 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | 装备分数 | 30 | 速度套装(0/4)"
+        self.assertTrue(lr.verify_card_quintuple(boots_p0, boots_ocr)["matched"])
+
+        # 3. 右三百分比 +0 (JSON 60% vs 实屏 12%) 必须严格区分 % vs 固定值，且仅核对首行防副属性顶替主属性
+        ring_p0 = _make_epic_item("fribbels_p0_rng", gear="Ring", enhance=0, main_type="AttackPercent", main_val=60)
+        ring_ok_ocr = "85 | 传说戒指 | 攻击力 | 12% | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | 装备分数 | 30 | 速度套装(0/4)"
+        self.assertTrue(lr.verify_card_quintuple(ring_p0, ring_ok_ocr)["matched"])
+
+        ring_flat_ocr = "85 | 传说戒指 | 攻击力 | 100 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | 装备分数 | 30 | 速度套装(0/4)"
+        self.assertFalse(lr.verify_card_quintuple(ring_p0, ring_flat_ocr)["matched"])
+
+        ring_wrong_first_row = (
+            "85 | 传说戒指 | 生命值 | 12% | 攻击力 | 12% | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | 速度套装(0/4)"
+        )
+        res_wrong_row = lr.verify_card_quintuple(ring_p0, ring_wrong_first_row)
+        self.assertFalse(res_wrong_row["matched"])
+        self.assertFalse(res_wrong_row["ok_main"])
+
+        # 4. +6 过渡强化 (JSON 500 vs 实屏 260) 允许区间匹配；+15 满级仍严格精确校验数值
+        wep_p6 = _make_epic_item("fribbels_p6_wep", gear="Weapon", enhance=6, main_type="Attack", main_val=500)
+        wep_p6_ocr = "+6 | 85 | 传说武器 | 攻击力 | 260 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | 速度套装(0/4)"
+        self.assertTrue(lr.verify_card_quintuple(wep_p6, wep_p6_ocr)["matched"])
+
+        wep_p15 = _make_epic_item("fribbels_p15_wep", gear="Weapon", enhance=15, main_type="Attack", main_val=515)
+        wep_p15_wrong = "+15 | 88 | 传说武器 | 攻击力 | 500 | 速度 | 4 | 暴击率 | 5% | 暴击伤害 | 6% | 攻击力 | 7% | 速度套装(0/4)"
+        self.assertFalse(lr.verify_card_quintuple(wep_p15, wep_p15_wrong)["matched"])
+
+    def test_29_p0_2_origin88_slot_tabs_calibrated_coords(self) -> None:
+        self.assertEqual(
+            lr.LOCK_COORDS["slot_tabs"],
+            {
+                "All": (181, 118),
+                "Weapon": (260, 116),
+                "Helmet": (339, 118),
+                "Armor": (421, 116),
+                "Necklace": (499, 116),
+                "Ring": (577, 120),
+                "Boots": (655, 117),
+            },
+        )
+
+    def test_30_p0_3_left_side_slots_never_tap_main_filter_or_sort_bar(self) -> None:
+        # 1. 左三 (Weapon / Helmet / Armor) 严禁发出 open_main_panel / reset_main_all / main:* / (371,421)
+        for left_gear, main_t in (("Weapon", "Attack"), ("Helmet", "Health"), ("Armor", "Defense")):
+            it = _make_epic_item(f"left_{left_gear}", gear=left_gear, main_type=main_t, main_val=500)
+            plan = lr.build_bag_lock_filter_plan(it)
+            steps = [s["step"] for s in plan]
+            xys = [s["xy"] for s in plan]
+            self.assertNotIn("open_main_panel", steps, f"{left_gear} 不得点击禁用主能力值按钮")
+            self.assertNotIn("reset_main_all", steps, f"{left_gear} 不得在未展开主属面板时点 (720,384)")
+            self.assertFalse(any(st.startswith("main:") for st in steps))
+            self.assertNotIn(lr.LOCK_COORDS["main_stat_btn"], xys)
+            # set 与 sub 重置步骤均保留且各自紧跟 open_set_panel / open_sub_panel
+            self.assertEqual(steps[steps.index("open_set_panel") + 1], "reset_set_all")
+            self.assertEqual(steps[steps.index("open_sub_panel") + 1], "reset_sub_all")
+
+        # 2. 右三 (Necklace / Ring / Boots) 正常执行 open_main_panel -> reset_main_all -> main:*
+        for right_gear, main_t in (("Necklace", "CriticalHitDamagePercent"), ("Ring", "AttackPercent"), ("Boots", "Speed")):
+            it = _make_epic_item(f"right_{right_gear}", gear=right_gear, main_type=main_t, main_val=60)
+            plan = lr.build_bag_lock_filter_plan(it)
+            steps = [s["step"] for s in plan]
+            idx_m = steps.index("open_main_panel")
+            self.assertEqual(steps[idx_m + 1], "reset_main_all")
+            self.assertEqual(steps[idx_m + 2], f"main:{main_t}")
+
+        # 3. 收尾重置计划先切 All (181,118) 再重置 set / main / sub
+        reset_plan = lr.build_bag_filter_reset_plan()
+        self.assertEqual(reset_plan[0]["step"], "reset_slot_all")
+        self.assertEqual(reset_plan[0]["xy"], (181, 118))
+        reset_steps = [s["step"] for s in reset_plan]
+        self.assertIn("reset_open_main_panel", reset_steps)
+        self.assertIn("reset_main_all", reset_steps)
 
 
 if __name__ == "__main__":
