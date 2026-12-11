@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
 import time
 from datetime import datetime
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -17,19 +18,46 @@ if SCRIPT_DIR not in sys.path:
 import adb_cleaner as ac
 import bag_finder as bf
 import batch_enhancer as be
+import e7_fast_driver as fd
+import equip_runner as er
 import gear_eval as ge
 
-AUDIT_SCHEMA_VERSION: str = "1.0"
+AUDIT_SCHEMA_VERSION: str = "1.1"
 MAX_BATCH_SLOTS: int = 16
+FILTER_POPUP_GUARD_KEYWORD: str = "显示内容"
+SUPPORTED_SORT_MODES: tuple[str, ...] = ("obtained", "score")
 
-# 1280x720 国际服简体中文背包批量强化选装实机标定坐标
+# 1280x720 国际服简体中文 Origin 8.8 背包「管理 -> 批量强化」选装页实机标定坐标
+# 注意：该页筛选弹窗不存在「隐藏已配戴/隐藏最大强化」复选框，严禁向 (308,624)/(308,670) 发点击
 BATCH_SELECT_COORDS: dict[str, Any] = {
     "manage_btn": (1189, 107),
     "batch_enhance_entry": (1172, 228),
-    "clear_btn": (941, 672),
-    "enter_batch_btn": (1114, 674),
+    "clear_btn": (941, 673),
+    "enter_batch_btn": (1114, 672),
+    "enter_batch_btn_roi": (1035, 650, 1210, 695),
     "detail_card_roi": (860, 110, 1265, 640),
+    "filter_btn": (910, 108),
+    "filter_popup_guard_roi": (250, 140, 680, 260),
+    "view_detail": (609, 218),
+    "sort_by": {
+        "obtained": (747, 220),
+        "score": (767, 444),
+    },
+    "set_btn": (371, 328),
+    "substat_btn": (373, 561),
+    "grid_swipe_down": (445, 580, 445, 220, 350),
+    "slot_tabs": {
+        "All": (181, 118),
+        "Weapon": (260, 116),
+        "Helmet": (339, 118),
+        "Armor": (421, 116),
+        "Necklace": (499, 116),
+        "Ring": (577, 120),
+        "Boots": (655, 117),
+    },
 }
+
+_BATCH_COUNT_RE = re.compile(r"批量强化\s*[（(]\s*(\d+)\s*[）)]")
 
 _SET_OCR_VARIANTS: dict[str, tuple[str, ...]] = {
     "DestructionSet": ("破灭套", "毁灭套", "破灭", "毁灭"),
@@ -97,6 +125,218 @@ def _parse_sets_filter(sets_raw: str | list[str] | None) -> set[str]:
     return out
 
 
+def parse_explicit_ids(
+    ids: str | list[str] | None = None,
+    ids_file: str = "",
+) -> list[str]:
+    """解析 --ids 与 --ids-file（支持逗号/空白分隔、JSON 数组/cards/ids 对象或每行一 ID），保序去重。"""
+    raw_tokens: list[str] = []
+    if ids:
+        if isinstance(ids, str):
+            raw_tokens.extend(re.split(r"[,，\s]+", ids))
+        else:
+            for item in ids:
+                raw_tokens.extend(re.split(r"[,，\s]+", str(item or "")))
+    path = str(ids_file or "").strip()
+    if path:
+        if not os.path.isfile(path):
+            raise BatchSelectorSafetyError("CONFIG_ERROR", f"找不到 --ids-file 指定文件: {path}")
+        with open(path, encoding="utf-8") as f:
+            content = f.read().strip()
+        if content:
+            parsed_json: Any = None
+            try:
+                parsed_json = json.loads(content)
+            except json.JSONDecodeError:
+                parsed_json = None
+            if isinstance(parsed_json, list):
+                for entry in parsed_json:
+                    if isinstance(entry, dict) and entry.get("id") is not None:
+                        raw_tokens.append(str(entry["id"]))
+                    elif entry is not None:
+                        raw_tokens.append(str(entry))
+            elif isinstance(parsed_json, dict):
+                seq = parsed_json.get("ids") or parsed_json.get("cards") or parsed_json.get("items") or []
+                if not isinstance(seq, list):
+                    raise BatchSelectorSafetyError("CONFIG_ERROR", f"--ids-file JSON 缺少合法 ids/cards 列表: {path}")
+                for entry in seq:
+                    if isinstance(entry, dict) and entry.get("id") is not None:
+                        raw_tokens.append(str(entry["id"]))
+                    elif entry is not None:
+                        raw_tokens.append(str(entry))
+            else:
+                for line in content.splitlines():
+                    clean = line.split("#", 1)[0].strip()
+                    if clean:
+                        raw_tokens.extend(re.split(r"[,，\s]+", clean))
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in raw_tokens:
+        t = str(tok or "").strip()
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def is_filter_popup_open(popup_ocr_text: str) -> bool:
+    """依据筛选弹窗守卫 ROI (250,140,680,260) OCR 是否含「显示内容」判断弹窗是否展开。"""
+    return FILTER_POPUP_GUARD_KEYWORD in _compact(popup_ocr_text)
+
+
+def parse_batch_selected_count(btn_text: str) -> int | None:
+    """解析右下角「批量强化 (N)」按钮 OCR 文本中的当前已选数量。"""
+    raw = str(btn_text or "").strip()
+    if not raw:
+        return None
+    m = _BATCH_COUNT_RE.search(raw)
+    if m:
+        return int(m.group(1))
+    if "批量强化" in _compact(raw):
+        return 0
+    return None
+
+
+def select_substat_for_filter(
+    target: dict[str, Any],
+    inventory_items: Iterable[dict[str, Any]] | None = None,
+) -> str:
+    """优先借用 equip_runner 最小副词条排序选出筛选弹窗副能力值条件。"""
+    ordered = er.order_substats_for_sub1(target, inventory_items)
+    for sub in ordered:
+        st = str(sub.get("type") or "").strip()
+        if st and st != "All" and st in bf.STAT_FILTER_COORDS:
+            return st
+    for sub in target.get("substats") or ():
+        if isinstance(sub, dict):
+            st = str(sub.get("type") or "").strip()
+            if st and st != "All" and st in bf.STAT_FILTER_COORDS:
+                return st
+    return ""
+
+
+def build_select_filter_plan(
+    target: dict[str, Any],
+    *,
+    sort_by: str = "obtained",
+    inventory_items: Iterable[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """生成批量强化选装页跨筛选直达动作序列（0 复选框、0 主能力值、套装/副词条子面板严格配对收起）。"""
+    if sort_by not in SUPPORTED_SORT_MODES:
+        raise BatchSelectorSafetyError(
+            "CONFIG_ERROR",
+            f"不支持的排序方式 sort_by={sort_by}，仅支持 {SUPPORTED_SORT_MODES}",
+        )
+    steps: list[dict[str, Any]] = []
+    gear = str(target.get("gear") or "").strip()
+    slot_tabs = BATCH_SELECT_COORDS["slot_tabs"]
+    if gear in slot_tabs:
+        steps.append({
+            "action": "tap",
+            "label": f"slot_tab:{gear}",
+            "xy": slot_tabs[gear],
+            "wait_s": 0.45,
+        })
+
+    steps.append({
+        "action": "ensure_filter_open",
+        "label": "open_filter",
+        "xy": BATCH_SELECT_COORDS["filter_btn"],
+        "wait_s": 0.45,
+    })
+    steps.append({
+        "action": "tap",
+        "label": "view:detail",
+        "xy": BATCH_SELECT_COORDS["view_detail"],
+        "wait_s": 0.3,
+    })
+    steps.append({
+        "action": "tap",
+        "label": f"sort:{sort_by}",
+        "xy": BATCH_SELECT_COORDS["sort_by"][sort_by],
+        "wait_s": 0.35,
+    })
+
+    # 套装子面板：打开 -> 重置 All -> 选目标套装(若支持) -> 配对收起
+    set_btn = BATCH_SELECT_COORDS["set_btn"]
+    steps.append({"action": "tap", "label": "open_set_panel", "xy": set_btn, "wait_s": 0.35})
+    steps.append({
+        "action": "tap",
+        "label": "reset_set_all",
+        "xy": bf.SET_FILTER_COORDS["All"],
+        "wait_s": 0.3,
+    })
+    set_name = str(target.get("set") or "").strip()
+    if set_name and set_name != "All" and set_name in bf.SET_FILTER_COORDS:
+        steps.append({
+            "action": "tap",
+            "label": f"set:{set_name}",
+            "xy": bf.SET_FILTER_COORDS[set_name],
+            "wait_s": 0.3,
+        })
+    steps.append({"action": "tap", "label": "close_set_panel", "xy": set_btn, "wait_s": 0.35})
+
+    # 副能力值子面板：打开 -> 重置 All -> 选最优副词条(若支持) -> 配对收起
+    sub_btn = BATCH_SELECT_COORDS["substat_btn"]
+    steps.append({"action": "tap", "label": "open_sub_panel", "xy": sub_btn, "wait_s": 0.35})
+    steps.append({
+        "action": "tap",
+        "label": "reset_sub_all",
+        "xy": bf.STAT_FILTER_COORDS["All"],
+        "wait_s": 0.3,
+    })
+    sub_name = select_substat_for_filter(target, inventory_items=inventory_items)
+    if sub_name and sub_name in bf.STAT_FILTER_COORDS:
+        steps.append({
+            "action": "tap",
+            "label": f"sub:{sub_name}",
+            "xy": bf.STAT_FILTER_COORDS[sub_name],
+            "wait_s": 0.3,
+        })
+    steps.append({"action": "tap", "label": "close_sub_panel", "xy": sub_btn, "wait_s": 0.35})
+
+    steps.append({
+        "action": "ensure_filter_closed",
+        "label": "close_filter",
+        "xy": BATCH_SELECT_COORDS["filter_btn"],
+        "wait_s": 0.45,
+    })
+    return steps
+
+
+def build_select_filter_reset_plan() -> list[dict[str, Any]]:
+    """选装收尾复位动作：切回 All 部位页签并将套装/副能力值子面板复位为 All（配对收起）。"""
+    set_btn = BATCH_SELECT_COORDS["set_btn"]
+    sub_btn = BATCH_SELECT_COORDS["substat_btn"]
+    return [
+        {
+            "action": "tap",
+            "label": "reset_slot_all",
+            "xy": BATCH_SELECT_COORDS["slot_tabs"]["All"],
+            "wait_s": 0.4,
+        },
+        {
+            "action": "ensure_filter_open",
+            "label": "reset_open_filter",
+            "xy": BATCH_SELECT_COORDS["filter_btn"],
+            "wait_s": 0.45,
+        },
+        {"action": "tap", "label": "reset_open_set_panel", "xy": set_btn, "wait_s": 0.35},
+        {"action": "tap", "label": "reset_set_all", "xy": bf.SET_FILTER_COORDS["All"], "wait_s": 0.3},
+        {"action": "tap", "label": "reset_close_set_panel", "xy": set_btn, "wait_s": 0.35},
+        {"action": "tap", "label": "reset_open_sub_panel", "xy": sub_btn, "wait_s": 0.35},
+        {"action": "tap", "label": "reset_sub_all", "xy": bf.STAT_FILTER_COORDS["All"], "wait_s": 0.3},
+        {"action": "tap", "label": "reset_close_sub_panel", "xy": sub_btn, "wait_s": 0.35},
+        {
+            "action": "ensure_filter_closed",
+            "label": "reset_close_filter",
+            "xy": BATCH_SELECT_COORDS["filter_btn"],
+            "wait_s": 0.45,
+        },
+    ]
+
+
 def _priority_key(it: dict[str, Any], ev: dict[str, Any]) -> tuple[Any, ...]:
     lv = int(ev.get("effective_level", it.get("level", 85)))
     enh = int(it.get("enhance", 0))
@@ -133,6 +373,8 @@ def select_batch_candidates(
     *,
     location: str = "bag",
     sets: str | list[str] | None = None,
+    ids: str | list[str] | None = None,
+    ids_file: str = "",
     min_level: int = 85,
     max_enhance: int = 14,
     mode: str = "all",
@@ -142,7 +384,7 @@ def select_batch_candidates(
     rules: dict[str, Any] | None = None,
     max_limit: int = MAX_BATCH_SLOTS,
 ) -> dict[str, Any]:
-    """从 Fribbels 导数 JSON 离线筛出高价值待强化清单并生成标准 batch_enhancer 兼容登记表。"""
+    """从 Fribbels 导数 JSON 离线筛出高价值待强化清单（或按 --ids/--ids-file 精确入池）并生成 registry.json。"""
     if location not in ("bag", "vault", "all"):
         raise BatchSelectorSafetyError("CONFIG_ERROR", f"非法位置参数: {location}")
     if mode not in ("godroll", "speedcheck", "semi", "all"):
@@ -177,48 +419,101 @@ def select_batch_candidates(
         if stage
         else ge.AccountProfile.from_items(items, rules=rules_obj)
     )
+    explicit_ids = parse_explicit_ids(ids=ids, ids_file=ids_file)
     set_filter = _parse_sets_filter(sets)
 
-    pool: list[dict[str, Any]] = []
-    for it in items:
-        if (
-            bool(str(it.get("equippedByName") or "").strip())
-            or bool(str(it.get("ingameEquippedId") or "").strip())
-            or (str(it.get("id") or "") in equipped_ids)
-        ):
-            continue
-        rank = str(it.get("rank", "") or "")
-        if rank not in ("Epic", "Heroic"):
-            continue
-        enh = int(it.get("enhance", 0))
-        if enh < 0 or enh > int(max_enhance):
-            continue
-        eff_lv = ge.effective_level(it)
-        if eff_lv < int(min_level):
-            continue
-        in_vault = ge.is_in_storage(it)
-        if location == "bag" and in_vault:
-            continue
-        if location == "vault" and not in_vault:
-            continue
-        if set_filter and str(it.get("set", "")) not in set_filter:
-            continue
-        pool.append(it)
+    if explicit_ids:
+        item_by_id: dict[str, dict[str, Any]] = {}
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            iid = str(it.get("id") or "").strip()
+            ingame_id = str(it.get("ingameId") or "").strip()
+            if iid:
+                item_by_id[iid] = it
+            if ingame_id and ingame_id not in item_by_id:
+                item_by_id[ingame_id] = it
+        missing = [tid for tid in explicit_ids if tid not in item_by_id]
+        if missing:
+            raise BatchSelectorSafetyError(
+                "IDS_NOT_FOUND",
+                f"导出 JSON 中未找到指定装备 ID: {missing}",
+                {"missing_ids": missing},
+            )
+        pool = []
+        for tid in explicit_ids[:lim]:
+            it = item_by_id[tid]
+            if (
+                bool(str(it.get("equippedByName") or "").strip())
+                or bool(str(it.get("ingameEquippedId") or "").strip())
+                or (str(it.get("id") or "") in equipped_ids)
+            ):
+                raise BatchSelectorSafetyError(
+                    "CONFIG_ERROR",
+                    f"指定装备 {tid} 当前已穿戴，无法进入批量强化池",
+                    {"id": tid},
+                )
+            rank = str(it.get("rank", "") or "")
+            if rank not in ("Epic", "Heroic"):
+                raise BatchSelectorSafetyError(
+                    "CONFIG_ERROR",
+                    f"指定装备 {tid} 品质为 {rank}，批量强化仅允许 Epic/Heroic",
+                    {"id": tid, "rank": rank},
+                )
+            enh = int(it.get("enhance", 0))
+            if enh < 0 or enh >= 15:
+                raise BatchSelectorSafetyError(
+                    "CONFIG_ERROR",
+                    f"指定装备 {tid} 当前强化 +{enh} 不可继续强化",
+                    {"id": tid, "enhance": enh},
+                )
+            pool.append(it)
+        evals = ge.evaluate_batch(pool, profile=prof, rules=rules_obj, include_mod_potential=False) if pool else []
+        chosen = [(_priority_key(it, ev), it, ev) for it, ev in zip(pool, evals)]
+        eligible_total = len(chosen)
+    else:
+        pool = []
+        for it in items:
+            if (
+                bool(str(it.get("equippedByName") or "").strip())
+                or bool(str(it.get("ingameEquippedId") or "").strip())
+                or (str(it.get("id") or "") in equipped_ids)
+            ):
+                continue
+            rank = str(it.get("rank", "") or "")
+            if rank not in ("Epic", "Heroic"):
+                continue
+            enh = int(it.get("enhance", 0))
+            if enh < 0 or enh > int(max_enhance):
+                continue
+            eff_lv = ge.effective_level(it)
+            if eff_lv < int(min_level):
+                continue
+            in_vault = ge.is_in_storage(it)
+            if location == "bag" and in_vault:
+                continue
+            if location == "vault" and not in_vault:
+                continue
+            if set_filter and str(it.get("set", "")) not in set_filter:
+                continue
+            pool.append(it)
 
-    evals = ge.evaluate_batch(pool, profile=prof, rules=rules_obj, include_mod_potential=False) if pool else []
-    eligible: list[tuple[tuple[Any, ...], dict[str, Any], dict[str, Any]]] = []
-    for it, ev in zip(pool, evals):
-        verdict = str(ev.get("verdict", ""))
-        if verdict.startswith("❌"):
-            continue
-        if verdict.startswith("⚠️") and not include_yellow:
-            continue
-        if not _matches_mode(mode, it, ev):
-            continue
-        eligible.append((_priority_key(it, ev), it, ev))
+        evals = ge.evaluate_batch(pool, profile=prof, rules=rules_obj, include_mod_potential=False) if pool else []
+        eligible: list[tuple[tuple[Any, ...], dict[str, Any], dict[str, Any]]] = []
+        for it, ev in zip(pool, evals):
+            verdict = str(ev.get("verdict", ""))
+            if verdict.startswith("❌"):
+                continue
+            if verdict.startswith("⚠️") and not include_yellow:
+                continue
+            if not _matches_mode(mode, it, ev):
+                continue
+            eligible.append((_priority_key(it, ev), it, ev))
 
-    eligible.sort(key=lambda row: row[0], reverse=True)
-    chosen = eligible[:lim]
+        eligible.sort(key=lambda row: row[0], reverse=True)
+        chosen = eligible[:lim]
+        eligible_total = len(eligible)
+
     cards: list[dict[str, Any]] = []
     plan_rows: list[dict[str, Any]] = []
     for idx, (_, it, ev) in enumerate(chosen):
@@ -265,16 +560,23 @@ def select_batch_candidates(
     return {
         "account_stage": prof.stage,
         "location": location,
-        "mode": mode,
+        "mode": "ids" if explicit_ids else mode,
+        "explicit_ids": list(explicit_ids),
         "min_level": int(min_level),
         "max_enhance": int(max_enhance),
         "include_yellow": bool(include_yellow),
         "pool_scanned": len(pool),
-        "eligible_total": len(eligible),
+        "eligible_total": eligible_total,
         "selected_count": len(cards),
         "cards": cards,
         "plan_rows": plan_rows,
     }
+
+
+def _trim_stats_section(text: str) -> str:
+    """截断到「装备分数」之前，避免下方套装效果说明串入副属性匹配。"""
+    pos = text.find("装备分数")
+    return text[:pos] if pos > 0 else text
 
 
 def _find_adjacent_stat_span(
@@ -282,6 +584,9 @@ def _find_adjacent_stat_span(
     stat_type: str,
     value: float | None,
     used_spans: list[tuple[int, int]],
+    *,
+    allow_projected_range: bool = False,
+    enhance: int = 15,
 ) -> tuple[int, int] | None:
     """按「属性中文名 + 紧邻精确数字边界（严格区分有无 %）」匹配单条属性并防重复消费。"""
     variants = _STAT_OCR_VARIANTS.get(stat_type, (ge.STAT_ZH.get(stat_type, stat_type),))
@@ -289,13 +594,35 @@ def _find_adjacent_stat_span(
     if not names_pat:
         return None
     is_pct = stat_type in _PCT_STATS
+    pct_tail = r"\s*[%％]" if is_pct else r"(?!\s*[%％])"
     if value is not None and value > 0:
         ival = int(round(float(value)))
-        pct_tail = r"\s*[%％]" if is_pct else r"(?!\s*[%％])"
         pat = re.compile(rf"(?:{names_pat})[\s:+：]*(?<!\d){ival}(?!\d){pct_tail}")
-    else:
-        pct_tail = r"\s*[%％]" if is_pct else r"(?!\s*[%％])"
-        pat = re.compile(rf"(?:{names_pat})(?:[\s:+：]*\d+(?:\.\d+)?{pct_tail})?")
+        for m in pat.finditer(text):
+            s, e = m.span()
+            if any(not (e <= us or s >= ue) for us, ue in used_spans):
+                continue
+            return s, e
+        if allow_projected_range and enhance < 15:
+            base_est = float(value) / 5.0
+            if base_est >= 5.0:
+                if enhance == 0:
+                    tol = max(2, int(round(base_est * 0.10)))
+                    low = max(1, int(math.floor(base_est - tol)))
+                    high = int(math.ceil(base_est + tol))
+                else:
+                    low = max(1, int(math.floor(base_est * 0.90)))
+                    high = int(math.ceil(float(value)))
+                pat_any = re.compile(rf"(?:{names_pat})[\s:+：]*(?<!\d)(\d+)(?!\d){pct_tail}")
+                for m in pat_any.finditer(text):
+                    s, e = m.span()
+                    if any(not (e <= us or s >= ue) for us, ue in used_spans):
+                        continue
+                    actual = int(m.group(1))
+                    if low <= actual <= high:
+                        return s, e
+        return None
+    pat = re.compile(rf"(?:{names_pat})(?:[\s:+：]*\d+(?:\.\d+)?{pct_tail})?")
     for m in pat.finditer(text):
         s, e = m.span()
         if any(not (e <= us or s >= ue) for us, ue in used_spans):
@@ -326,13 +653,14 @@ def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tupl
     if not re.search(rf"(?:Lv\.?\s*|(?<!\d)){lv}(?!\d)", raw_text, re.IGNORECASE):
         reasons.append(f"等级不匹配: 未见精确 Lv{lv}")
 
+    stats_text = _trim_stats_section(raw_text)
     enh = int(target.get("enhance", 0))
-    has_max_flag = ("最大强化" in compact) or bool(re.search(r"\bMAX\b", raw_text, re.IGNORECASE))
+    has_max_flag = ("最大强化" in _compact(stats_text)) or bool(re.search(r"\bMAX\b", stats_text, re.IGNORECASE))
     if enh == 0:
-        if re.search(r"\+\s*[1-9]\d?", raw_text) or has_max_flag:
+        if re.search(r"\+\s*[1-9]\d?(?!\s*[%％])", stats_text) or has_max_flag:
             reasons.append("强化等级冲突: 目标为 +0 但详情卡含已强化标记")
     else:
-        has_exact_enh = bool(re.search(rf"(?<!\d)\+\s*{enh}(?!\d)", raw_text))
+        has_exact_enh = bool(re.search(rf"(?<!\d)\+\s*{enh}(?!\d)(?!\s*[%％])", stats_text))
         if not (has_exact_enh or (enh == 15 and has_max_flag)):
             reasons.append(f"强化等级不匹配: 未见精确 +{enh}")
 
@@ -344,7 +672,14 @@ def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tupl
     else:
         mt = str(main_obj)
         mv = 0.0
-    main_span = _find_adjacent_stat_span(raw_text, mt, mv if mv > 0 else None, used_spans)
+    main_span = _find_adjacent_stat_span(
+        stats_text,
+        mt,
+        mv if mv > 0 else None,
+        used_spans,
+        allow_projected_range=True,
+        enhance=enh,
+    )
     if main_span is None:
         reasons.append(f"主属性不匹配: 预期 {ge.STAT_ZH.get(mt, mt)}" + (f" {int(round(mv))}" if mv > 0 else ""))
     else:
@@ -355,7 +690,7 @@ def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tupl
     for s in subs:
         st_type = str(s.get("type", ""))
         val = float(s.get("value", 0) or 0)
-        sub_span = _find_adjacent_stat_span(raw_text, st_type, val, used_spans)
+        sub_span = _find_adjacent_stat_span(stats_text, st_type, val, used_spans)
         if sub_span is not None:
             used_spans.append(sub_span)
             matched_subs += 1
@@ -363,6 +698,163 @@ def verify_quintuple_match(target: dict[str, Any], detail_ocr_text: str) -> tupl
         reasons.append(f"副词条不完全匹配: 命中 {matched_subs}/{len(subs)}")
 
     return len(reasons) == 0, reasons
+
+
+def _extract_substat_sig(card: dict[str, Any], *, label: str) -> dict[str, float]:
+    """提取卡片规范副词条映射 {stat_type: float_value}（用于 16 槽确定性对齐）。"""
+    raw_subs = card.get("substats")
+    out: dict[str, float] = {}
+    if isinstance(raw_subs, dict):
+        for k, v in raw_subs.items():
+            st = be._normalize_stat_type(str(k))
+            out[st] = round(float(v), 2)
+    elif isinstance(raw_subs, (list, tuple)):
+        for row in raw_subs:
+            if not isinstance(row, dict):
+                raise BatchSelectorSafetyError("SLOT_ALIGN_CONFLICT", f"{label} 副词条结构非法: {row}")
+            st = be._normalize_stat_type(str(row.get("type") or ""))
+            if row.get("value") is None:
+                raise BatchSelectorSafetyError("SLOT_ALIGN_CONFLICT", f"{label} 副词条缺少数值: {row}")
+            out[st] = round(float(row["value"]), 2)
+    else:
+        raise BatchSelectorSafetyError("SLOT_ALIGN_CONFLICT", f"{label} 缺少副词条列表")
+    if not out:
+        raise BatchSelectorSafetyError("SLOT_ALIGN_CONFLICT", f"{label} 副词条为空，无法对齐")
+    return out
+
+
+def _cards_align_compatible(sel: dict[str, Any], sel_sig: dict[str, float], obs: dict[str, Any], obs_sig: dict[str, float]) -> bool:
+    if set(sel_sig.keys()) != set(obs_sig.keys()):
+        return False
+    for st, sv in sel_sig.items():
+        if abs(sv - obs_sig[st]) > 0.01:
+            return False
+    if obs.get("enhance") is not None:
+        if int(obs["enhance"]) != int(sel.get("enhance", 0)):
+            return False
+    obs_score = obs.get("official_score")
+    sel_score = sel.get("official_score")
+    if obs_score is not None and sel_score is not None:
+        if abs(float(obs_score) - float(sel_score)) > 1.0:
+            return False
+    for key in ("set", "gear", "rank"):
+        ov = str(obs.get(key) or "").strip()
+        sv = str(sel.get(key) or "").strip()
+        if ov and sv and ov != sv:
+            return False
+    if obs.get("level") is not None and sel.get("level") is not None:
+        if int(obs["level"]) != int(sel["level"]):
+            return False
+    return True
+
+
+def align_registry_to_batch_screen(
+    selected_cards: list[dict[str, Any]],
+    observed_cards: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """进入批量强化 4x4 预览页后，按副词条+强化等级+可选官分做严格唯一双向匹配，重排对齐真实 slot。
+
+    若数量不一致、存在未匹配槽位或存在重复歧义（无法唯一确定映射），一律 Fail-Closed 抛出 SLOT_ALIGN_CONFLICT。
+    """
+    n = len(selected_cards)
+    if n == 0 and len(observed_cards) == 0:
+        return []
+    if len(observed_cards) != n:
+        raise BatchSelectorSafetyError(
+            "SLOT_ALIGN_CONFLICT",
+            f"选装数({n})与 4x4 预览页实读卡片数({len(observed_cards)})不一致，已拒绝写出登记表",
+            {"selected_count": n, "observed_count": len(observed_cards)},
+        )
+
+    seen_slots: set[int] = set()
+    obs_list: list[tuple[int, dict[str, Any], dict[str, float]]] = []
+    for idx, obs in enumerate(observed_cards):
+        if not isinstance(obs, dict) or obs.get("slot") is None:
+            raise BatchSelectorSafetyError("SLOT_ALIGN_CONFLICT", f"实屏卡片[{idx}]缺少 slot 字段")
+        slot = int(obs["slot"])
+        if not (0 <= slot < MAX_BATCH_SLOTS) or slot in seen_slots:
+            raise BatchSelectorSafetyError(
+                "SLOT_ALIGN_CONFLICT",
+                f"实屏槽位编号非法或重复: slot={slot}",
+                {"slot": slot},
+            )
+        seen_slots.add(slot)
+        obs_sig = _extract_substat_sig(obs, label=f"实屏槽位 {slot}")
+        obs_list.append((slot, obs, obs_sig))
+
+    sel_sigs = [
+        _extract_substat_sig(card, label=f"已选卡 {card.get('id', i)}")
+        for i, card in enumerate(selected_cards)
+    ]
+
+    sel_adj: dict[int, set[int]] = {i: set() for i in range(n)}
+    obs_adj: dict[int, set[int]] = {j: set() for j in range(n)}
+    for i, sel in enumerate(selected_cards):
+        for j, (_, obs, obs_sig) in enumerate(obs_list):
+            if _cards_align_compatible(sel, sel_sigs[i], obs, obs_sig):
+                sel_adj[i].add(j)
+                obs_adj[j].add(i)
+
+    unmatched_sel = set(range(n))
+    unmatched_obs = set(range(n))
+    sel_to_obs: dict[int, int] = {}
+
+    while unmatched_sel:
+        zero_sel = [i for i in sorted(unmatched_sel) if not sel_adj[i]]
+        zero_obs = [j for j in sorted(unmatched_obs) if not obs_adj[j]]
+        if zero_sel or zero_obs:
+            miss_ids = [str(selected_cards[i].get("id", i)) for i in zero_sel]
+            miss_slots = [obs_list[j][0] for j in zero_obs]
+            raise BatchSelectorSafetyError(
+                "SLOT_ALIGN_CONFLICT",
+                f"4x4 槽位对齐失败，存在无法匹配的卡片/槽位: missing_ids={miss_ids}, unmatched_slots={miss_slots}",
+                {"missing_ids": miss_ids, "unmatched_slots": miss_slots},
+            )
+        progressed = False
+        forced_pairs: list[tuple[int, int]] = []
+        for i in sorted(unmatched_sel):
+            if len(sel_adj[i]) == 1:
+                j = next(iter(sel_adj[i]))
+                forced_pairs.append((i, j))
+        for j in sorted(unmatched_obs):
+            if len(obs_adj[j]) == 1:
+                i = next(iter(obs_adj[j]))
+                if (i, j) not in forced_pairs:
+                    forced_pairs.append((i, j))
+        for i, j in forced_pairs:
+            if i not in unmatched_sel or j not in unmatched_obs:
+                continue
+            if j not in sel_adj[i]:
+                raise BatchSelectorSafetyError(
+                    "SLOT_ALIGN_CONFLICT",
+                    f"4x4 槽位唯一配对冲突: card={selected_cards[i].get('id', i)}, slot={obs_list[j][0]}",
+                )
+            sel_to_obs[i] = j
+            unmatched_sel.remove(i)
+            unmatched_obs.remove(j)
+            for other_j in list(sel_adj[i]):
+                obs_adj[other_j].discard(i)
+            for other_i in list(obs_adj[j]):
+                sel_adj[other_i].discard(j)
+            sel_adj[i].clear()
+            obs_adj[j].clear()
+            progressed = True
+        if not progressed:
+            ambig_ids = [str(selected_cards[i].get("id", i)) for i in sorted(unmatched_sel)]
+            ambig_slots = [obs_list[j][0] for j in sorted(unmatched_obs)]
+            raise BatchSelectorSafetyError(
+                "SLOT_ALIGN_CONFLICT",
+                f"4x4 槽位存在重复或对称歧义，无法唯一对齐: ids={ambig_ids}, slots={ambig_slots}",
+                {"ambiguous_ids": ambig_ids, "ambiguous_slots": ambig_slots},
+            )
+
+    aligned: list[dict[str, Any]] = []
+    for i, j in sorted(sel_to_obs.items(), key=lambda pair: obs_list[pair[1]][0]):
+        slot, _, _ = obs_list[j]
+        updated = dict(selected_cards[i])
+        updated["slot"] = slot
+        aligned.append(be.normalize_registry_entry(updated))
+    return aligned
 
 
 class BatchSelectorDriver(Protocol):
@@ -382,7 +874,7 @@ class BatchSelectorDriver(Protocol):
 
 
 class AdbBatchSelectorDriver:
-    """复用 adb_cleaner 与 batch_enhancer CPU OCR 单例的实机批量选装驱动。"""
+    """复用 adb_cleaner、e7_fast_driver 与 batch_enhancer OCR 单例的实机批量选装驱动。"""
 
     def __init__(
         self,
@@ -397,6 +889,8 @@ class AdbBatchSelectorDriver:
         self.out_dir = out_dir or os.environ.get("E7_LOG_DIR", "").strip() or os.path.join(os.getcwd(), "e7_logs")
         self._ocr_fn = ocr_fn
         self._frame_path = ""
+        self._bgr_cache: Any = None
+        self._rgb_cache: list[list[tuple[int, int, int]]] | None = None
         self._gray_cache: list[list[int]] | None = None
         self._frame_seq = 0
 
@@ -420,24 +914,140 @@ class AdbBatchSelectorDriver:
         if (w, h) != ac.EXPECTED_RESOLUTION:
             raise BatchSelectorSafetyError("ENVIRONMENT_ERROR", f"截屏实际尺寸为 {w}x{h}，非 1280x720，已中止")
         self._frame_path = shot_path
+        self._rgb_cache = rgb
         self._gray_cache = [
             [int(round(0.299 * r + 0.587 * g + 0.114 * b)) for r, g, b in row]
             for row in rgb
         ]
+        try:
+            self._bgr_cache = fd.load_bgr_from_file(shot_path)
+        except Exception:
+            self._bgr_cache = None
         return shot_path
 
     def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
         ac._tap(self.adb, self.serial, xy, wait_s)
 
-    def read_detail_card_text(self) -> str:
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        duration_ms: int = 350,
+        wait_s: float = 0.6,
+        label: str = "",
+    ) -> None:
+        ac._run_adb(
+            self.adb,
+            self.serial,
+            "shell",
+            "input",
+            "swipe",
+            str(int(x1)),
+            str(int(y1)),
+            str(int(x2)),
+            str(int(y2)),
+            str(int(duration_ms)),
+        )
+        if wait_s > 0:
+            time.sleep(wait_s)
+
+    def _ocr_roi(self, roi: tuple[int, int, int, int], *, scale: int = 1) -> str:
         if not self._frame_path or self._gray_cache is None:
             self.refresh_frame()
         assert self._gray_cache is not None
-        roi = BATCH_SELECT_COORDS["detail_card_roi"]
         if self._ocr_fn is not None:
             return str(self._ocr_fn(self._frame_path, roi) or "").strip()
+        if self._bgr_cache is not None:
+            try:
+                fast_ocr = fd.get_shared_fast_ocr()
+                return str(fast_ocr.ocr_full(self._bgr_cache, roi, scale=scale) or "").strip()
+            except (ImportError, RuntimeError):
+                pass
         engine = be.get_shared_cpu_ocr()
         return engine.recognize_gray_roi(be._crop_2d(self._gray_cache, roi), work_dir=self.out_dir)
+
+    def read_detail_card_text(self) -> str:
+        return self._ocr_roi(BATCH_SELECT_COORDS["detail_card_roi"], scale=2)
+
+    def read_filter_popup_text(self) -> str:
+        return self._ocr_roi(BATCH_SELECT_COORDS["filter_popup_guard_roi"], scale=1)
+
+    def read_enter_batch_btn_text(self) -> str:
+        return self._ocr_roi(BATCH_SELECT_COORDS["enter_batch_btn_roi"], scale=2)
+
+    def read_batch_screen_cards(self, expected_count: int) -> list[dict[str, Any]]:
+        """进入批量强化 4x4 预览页后，复用 batch_enhancer 槽位几何与图标模板读取前 N 张卡片元数据。"""
+        if not self._frame_path or self._gray_cache is None or self._rgb_cache is None:
+            self.refresh_frame()
+        enh_drv = be.AdbBatchEnhanceDriver(
+            adb=self.adb,
+            serial=self.serial,
+            out_dir=self.out_dir,
+            ocr_fn=self._ocr_fn,
+        )
+        enh_drv._frame_path = self._frame_path
+        enh_drv._bgr_cache = self._bgr_cache
+        enh_drv._rgb_cache = self._rgb_cache
+        enh_drv._gray_cache = self._gray_cache
+        templates = bf.load_stat_icons()
+        observed: list[dict[str, Any]] = []
+        for slot in range(min(int(expected_count), MAX_BATCH_SLOTS)):
+            raw = enh_drv.read_card(slot)
+            enh_raw = str(raw.get("enhance_text") or "").strip()
+            enh_val: int | None = None
+            if not enh_raw:
+                enh_val = 0
+            else:
+                try:
+                    enh_val = be.parse_enhance_level(enh_raw)
+                except be.BatchEnhanceSafetyError:
+                    retry = enh_drv.rescan_enhance_badge_2x(slot)
+                    enh_val = be.parse_enhance_level(retry) if retry.strip() else 0
+            score_val: float | None = None
+            score_raw = str(raw.get("score_text") or "").strip()
+            if score_raw:
+                try:
+                    score_val = be.parse_official_score(score_raw)
+                except be.BatchEnhanceSafetyError:
+                    score_val = None
+            subs: list[dict[str, Any]] = []
+            for row in raw.get("sub_rows") or ():
+                txt = str(row.get("text") or "").strip()
+                if not txt:
+                    continue
+                icon_base, _, _ = bf.match_stat_icon(
+                    row["icon_roi"],
+                    templates,
+                    min_score=be.MIN_ICON_SCORE_FLOOR,
+                    min_margin=be.MIN_ICON_MARGIN_FLOOR,
+                )
+                if icon_base == "UNKNOWN":
+                    raise BatchSelectorSafetyError(
+                        "SLOT_ALIGN_CONFLICT",
+                        f"4x4 槽位 {slot} 第 {int(row.get('row_index', 0)) + 1} 行属性图标识别失败",
+                    )
+                try:
+                    parsed = be.parse_substat_line(txt)
+                except be.BatchEnhanceSafetyError:
+                    retry_txt = enh_drv.rescan_substat_row_2x(slot, int(row.get("row_index", 0)))
+                    parsed = be.parse_substat_line(retry_txt)
+                    txt = retry_txt
+                st = bf.resolve_stat_type(icon_base, txt)
+                if st == "UNKNOWN":
+                    raise BatchSelectorSafetyError(
+                        "SLOT_ALIGN_CONFLICT",
+                        f"4x4 槽位 {slot} 属性图标 '{icon_base}' 与文本 '{txt}' 无法映射",
+                    )
+                subs.append({"type": st, "value": float(parsed["value"])})
+            observed.append({
+                "slot": slot,
+                "enhance": enh_val,
+                "official_score": score_val,
+                "substats": subs,
+            })
+        return observed
 
 
 def _default_detail_grid_cells() -> list[tuple[int, int]]:
@@ -450,7 +1060,7 @@ def _default_detail_grid_cells() -> list[tuple[int, int]]:
 
 
 class BatchSelectorStateMachine:
-    """实机五元组核验选装状态机（不匹配立即反选，绝不将错装带入批量强化池）。"""
+    """实机五元组核验选装状态机（支持跨筛选直达、单调计数防误反选与 16 槽自动对齐）。"""
 
     def __init__(
         self,
@@ -459,16 +1069,29 @@ class BatchSelectorStateMachine:
         *,
         dry_run: bool = True,
         enter_batch: bool = False,
+        use_filter: bool = False,
+        sort_by: str = "obtained",
+        max_grid_pages: int = 2,
+        inventory_items: Iterable[dict[str, Any]] | None = None,
         out_registry: str = "",
         wave_label: str = "",
         audit_log: str = "",
         out_dir: str = "",
         grid_cells: list[tuple[int, int]] | None = None,
     ) -> None:
+        if sort_by not in SUPPORTED_SORT_MODES:
+            raise BatchSelectorSafetyError(
+                "CONFIG_ERROR",
+                f"不支持的排序方式 sort_by={sort_by}，仅支持 {SUPPORTED_SORT_MODES}",
+            )
         self.plan = plan
         self.driver = driver
         self.dry_run = bool(dry_run)
         self.enter_batch = bool(enter_batch)
+        self.use_filter = bool(use_filter)
+        self.sort_by = str(sort_by)
+        self.max_grid_pages = max(1, int(max_grid_pages))
+        self.inventory_items = list(inventory_items) if inventory_items is not None else None
         self.out_registry = str(out_registry or "").strip()
         self.wave_label = str(wave_label or "").strip()
         self.audit_log = str(audit_log or "").strip()
@@ -476,6 +1099,7 @@ class BatchSelectorStateMachine:
         self.grid_cells = list(grid_cells) if grid_cells is not None else _default_detail_grid_cells()
         self.selected_cards: list[dict[str, Any]] = []
         self.rejected_cells: list[dict[str, Any]] = []
+        self.slot_aligned: bool = False
         self.last_audit_files: tuple[str, str] | None = None
         self._started_mono: float | None = None
 
@@ -488,6 +1112,128 @@ class BatchSelectorStateMachine:
             )
         assert self.driver is not None
         self.driver.tap(xy, wait_s=wait_s, label=label)
+
+    def _ensure_filter_popup(self, want_open: bool, *, xy: tuple[int, int], wait_s: float, label: str) -> None:
+        assert self.driver is not None
+        read_popup = getattr(self.driver, "read_filter_popup_text", None)
+        if not callable(read_popup):
+            self._safe_tap(xy, wait_s=wait_s, label=label)
+            return
+        self.driver.refresh_frame()
+        cur_open = is_filter_popup_open(str(read_popup() or ""))
+        if cur_open == want_open:
+            return
+        self._safe_tap(xy, wait_s=wait_s, label=label)
+        self.driver.refresh_frame()
+
+    def _execute_filter_steps(self, steps: list[dict[str, Any]]) -> None:
+        for step in steps:
+            action = str(step.get("action", "tap"))
+            xy = tuple(step["xy"])
+            wait_s = float(step.get("wait_s", 0.35))
+            label = str(step.get("label", ""))
+            if action == "ensure_filter_open":
+                self._ensure_filter_popup(True, xy=xy, wait_s=wait_s, label=label)
+            elif action == "ensure_filter_closed":
+                self._ensure_filter_popup(False, xy=xy, wait_s=wait_s, label=label)
+            else:
+                self._safe_tap(xy, wait_s=wait_s, label=label)
+
+    def _read_selected_count(self) -> int | None:
+        assert self.driver is not None
+        read_btn = getattr(self.driver, "read_enter_batch_btn_text", None)
+        if not callable(read_btn):
+            return None
+        return parse_batch_selected_count(str(read_btn() or ""))
+
+    def _probe_cell(
+        self,
+        cell_idx: int,
+        xy: tuple[int, int],
+        candidates: list[dict[str, Any]],
+        prev_detail_compact: str | None,
+    ) -> tuple[int | None, str | None]:
+        assert self.driver is not None
+        has_count_guard = callable(getattr(self.driver, "read_enter_batch_btn_text", None))
+        count_before: int | None = None
+        if has_count_guard:
+            count_before = self._read_selected_count()
+            if count_before is None:
+                self.driver.refresh_frame()
+                count_before = self._read_selected_count()
+
+        self._safe_tap(xy, wait_s=0.35, label=f"probe_cell:{cell_idx}")
+        self.driver.refresh_frame()
+        count_after = self._read_selected_count() if has_count_guard else None
+
+        if count_before is not None and count_after is not None:
+            if count_after < count_before:
+                # 点中了此前已勾选的装备导致反选：立即补点恢复并校验单调不减
+                self._safe_tap(xy, wait_s=0.35, label=f"reselect_already_picked:{cell_idx}")
+                self.driver.refresh_frame()
+                count_restored = self._read_selected_count()
+                if count_restored is not None and count_restored < count_before:
+                    raise BatchSelectorSafetyError(
+                        "SELECTION_COUNT_REGRESSION",
+                        f"已选数量从 {count_before} 跌落至 {count_after} 且补点后仍为 {count_restored}",
+                        {"before": count_before, "after": count_after, "restored": count_restored},
+                    )
+                self.rejected_cells.append({
+                    "cell_index": cell_idx,
+                    "xy": list(xy),
+                    "reasons": ["已勾选装备防误反选自动恢复"],
+                })
+                return None, prev_detail_compact
+            if count_after == count_before:
+                self.rejected_cells.append({
+                    "cell_index": cell_idx,
+                    "xy": list(xy),
+                    "reasons": ["空槽位或不可选格子（已选计数未增加）"],
+                })
+                return None, prev_detail_compact
+
+        detail_text = self.driver.read_detail_card_text()
+        cur_compact = _compact(detail_text)
+        count_increased = count_before is not None and count_after is not None and count_after > count_before
+        if not cur_compact or (not count_increased and prev_detail_compact is not None and cur_compact == prev_detail_compact):
+            if count_increased:
+                self._safe_tap(xy, wait_s=0.35, label=f"deselect_empty_detail:{cell_idx}")
+                self.driver.refresh_frame()
+            self.rejected_cells.append({
+                "cell_index": cell_idx,
+                "xy": list(xy),
+                "reasons": ["空槽位或详情卡未变化（残留详情保护）"],
+            })
+            return None, prev_detail_compact
+
+        matched_idx: int | None = None
+        last_reasons: list[str] = []
+        for idx, cand in enumerate(candidates):
+            ok, reasons = verify_quintuple_match(cand, detail_text)
+            if ok:
+                matched_idx = idx
+                break
+            last_reasons = reasons
+        if matched_idx is not None:
+            return matched_idx, cur_compact
+
+        # 严格五元组不匹配：立刻再点一次取消勾选，绝不把错装带入批量强化池
+        self._safe_tap(xy, wait_s=0.35, label=f"deselect_mismatch:{cell_idx}")
+        if count_increased:
+            self.driver.refresh_frame()
+            count_after_deselect = self._read_selected_count()
+            if count_after_deselect is not None and count_before is not None and count_after_deselect > count_before:
+                raise BatchSelectorSafetyError(
+                    "DESELECT_VERIFY_FAILED",
+                    f"错装反选后计数未回落：预期 {count_before}，实读 {count_after_deselect}",
+                    {"expected": count_before, "actual": count_after_deselect, "xy": list(xy)},
+                )
+        self.rejected_cells.append({
+            "cell_index": cell_idx,
+            "xy": list(xy),
+            "reasons": last_reasons,
+        })
+        return None, cur_compact
 
     def _write_registry_if_requested(self, cards: list[dict[str, Any]]) -> str:
         if not self.out_registry:
@@ -523,6 +1269,9 @@ class BatchSelectorStateMachine:
             "account_stage": self.plan.get("account_stage", "mid_late"),
             "location": self.plan.get("location", "bag"),
             "filter_mode": self.plan.get("mode", "all"),
+            "use_filter": self.use_filter,
+            "sort_by": self.sort_by,
+            "slot_aligned": self.slot_aligned,
             "pool_scanned": self.plan.get("pool_scanned", 0),
             "eligible_total": self.plan.get("eligible_total", 0),
             "selected_count": len(final_cards),
@@ -570,48 +1319,68 @@ class BatchSelectorStateMachine:
             raise BatchSelectorSafetyError("ENVIRONMENT_ERROR", "execute 模式必须提供 BatchSelectorDriver")
         self.driver.verify_environment()
 
-        remaining = list(planned_cards)
-        prev_detail_compact: str | None = None
-        for cell_idx, xy in enumerate(self.grid_cells):
-            if not remaining or len(self.selected_cards) >= MAX_BATCH_SLOTS:
-                break
-            self._safe_tap(xy, wait_s=0.35, label=f"probe_cell:{cell_idx}")
-            self.driver.refresh_frame()
-            detail_text = self.driver.read_detail_card_text()
-            cur_compact = _compact(detail_text)
-            if not cur_compact or (prev_detail_compact is not None and cur_compact == prev_detail_compact):
-                self.rejected_cells.append({
-                    "cell_index": cell_idx,
-                    "xy": list(xy),
-                    "reasons": ["空槽位或详情卡未变化（残留详情保护）"],
-                })
-                continue
-            prev_detail_compact = cur_compact
-            matched_idx: int | None = None
-            last_reasons: list[str] = []
-            for idx, cand in enumerate(remaining):
-                ok, reasons = verify_quintuple_match(cand, detail_text)
-                if ok:
-                    matched_idx = idx
+        if self.use_filter:
+            swipe_fn = getattr(self.driver, "swipe", None)
+            sx1, sy1, sx2, sy2, sdur = BATCH_SELECT_COORDS["grid_swipe_down"]
+            try:
+                for target in planned_cards:
+                    if len(self.selected_cards) >= MAX_BATCH_SLOTS:
+                        break
+                    steps = build_select_filter_plan(
+                        target,
+                        sort_by=self.sort_by,
+                        inventory_items=self.inventory_items,
+                    )
+                    self._execute_filter_steps(steps)
+                    found = False
+                    prev_detail_compact: str | None = None
+                    for page in range(self.max_grid_pages):
+                        for cell_idx, xy in enumerate(self.grid_cells):
+                            matched_idx, prev_detail_compact = self._probe_cell(
+                                cell_idx,
+                                xy,
+                                [target],
+                                prev_detail_compact,
+                            )
+                            if matched_idx is not None:
+                                picked = dict(target)
+                                picked["slot"] = len(self.selected_cards)
+                                self.selected_cards.append(be.normalize_registry_entry(picked))
+                                found = True
+                                break
+                        if found:
+                            break
+                        if page + 1 < self.max_grid_pages and callable(swipe_fn):
+                            swipe_fn(sx1, sy1, sx2, sy2, duration_ms=sdur, wait_s=0.6, label=f"grid_page:{page + 1}")
+            finally:
+                self._execute_filter_steps(build_select_filter_reset_plan())
+        else:
+            remaining = list(planned_cards)
+            prev_detail_compact = None
+            for cell_idx, xy in enumerate(self.grid_cells):
+                if not remaining or len(self.selected_cards) >= MAX_BATCH_SLOTS:
                     break
-                last_reasons = reasons
-            if matched_idx is not None:
-                picked = dict(remaining.pop(matched_idx))
-                picked["slot"] = len(self.selected_cards)
-                self.selected_cards.append(be.normalize_registry_entry(picked))
-            else:
-                # 严格五元组不匹配：立刻再点一次取消勾选，绝不把错装带入批量强化池
-                self._safe_tap(xy, wait_s=0.35, label=f"deselect_mismatch:{cell_idx}")
-                self.rejected_cells.append({
-                    "cell_index": cell_idx,
-                    "xy": list(xy),
-                    "reasons": last_reasons,
-                })
+                matched_idx, prev_detail_compact = self._probe_cell(
+                    cell_idx,
+                    xy,
+                    remaining,
+                    prev_detail_compact,
+                )
+                if matched_idx is not None:
+                    picked = dict(remaining.pop(matched_idx))
+                    picked["slot"] = len(self.selected_cards)
+                    self.selected_cards.append(be.normalize_registry_entry(picked))
 
-        self._write_registry_if_requested(self.selected_cards)
         if self.enter_batch and self.selected_cards:
             self._safe_tap(BATCH_SELECT_COORDS["enter_batch_btn"], wait_s=0.8, label="enter_batch_enhance")
+            read_batch_fn = getattr(self.driver, "read_batch_screen_cards", None)
+            if callable(read_batch_fn):
+                self.driver.refresh_frame()
+                observed_cards = read_batch_fn(len(self.selected_cards))
+                self.selected_cards = align_registry_to_batch_screen(self.selected_cards, observed_cards)
+                self.slot_aligned = True
 
+        self._write_registry_if_requested(self.selected_cards)
         rep = self._build_report("completed", self.selected_cards)
         self.persist_audit(rep)
         return rep
@@ -700,6 +1469,8 @@ def run_select_batch(args: Any) -> int:
             export_path,
             location=str(getattr(args, "location", "bag") or "bag"),
             sets=str(getattr(args, "sets", "") or ""),
+            ids=str(getattr(args, "ids", "") or ""),
+            ids_file=str(getattr(args, "ids_file", "") or ""),
             min_level=int(getattr(args, "min_level", 85)),
             max_enhance=int(getattr(args, "max_enhance", 14)),
             mode=str(getattr(args, "mode", "all") or "all"),
@@ -720,6 +1491,8 @@ def run_select_batch(args: Any) -> int:
             driver=driver,
             dry_run=dry_run,
             enter_batch=bool(getattr(args, "enter_batch", False)),
+            use_filter=bool(getattr(args, "use_filter", False)),
+            sort_by=str(getattr(args, "sort_by", "obtained") or "obtained"),
             out_registry=out_registry,
             wave_label=wave_label,
             audit_log=audit_log,

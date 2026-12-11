@@ -9,8 +9,11 @@ batch-enhance / reforge / vault-move / sync-aes / driver-status。
 from __future__ import annotations
 
 import argparse
+import io
 import os
+import re
 import sys
+from typing import Any, Callable, Sequence
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -48,7 +51,7 @@ from expedition_runner import register_subparser as register_expedition_subparse
 from expedition_runner import run_cli as run_expedition_cli
 from fact_checker import register_subparser as register_fact_check_subparser
 from fact_checker import run_cli as run_fact_check_cli
-from fault_tracker import configure_utf8_stdio
+from fault_tracker import configure_utf8_stdio, record_fault, sanitize_text
 from fault_tracker import register_subparser as register_faults_subparser
 from fault_tracker import run_cli as run_faults_cli
 from gear_eval import run_analyze, run_audit, run_eval, run_mod
@@ -62,6 +65,113 @@ from screen_inspector import run_cli as run_inspect_cli
 from shop_auditor import register_shop_auditor_subparser, run_shop_auditor_cli
 from unified_driver import run_driver_status, run_sync_aes
 from vault_mover import MAX_VAULT_MOVE_BATCH, run_vault_move
+
+
+ENV_DISABLE_AUTO_FAULT_LOG: str = "E7_DISABLE_AUTO_FAULT_LOG"
+_OFFLINE_ONLY_CMDS: frozenset[str] = frozenset({
+    "analyze",
+    "eval",
+    "audit",
+    "mod",
+    "regear-report",
+    "fact-check",
+    "faults",
+    "driver-status",
+})
+_BRACKET_ERR_CODE_RE = re.compile(r"\[([A-Z][A-Z0-9_]{2,})\]")
+
+
+class _StderrTee(io.TextIOBase):
+    """透明镜像 stderr：保持实时输出不失真，同时捕获报错文本供故障自动落单解析。"""
+
+    def __init__(self, target: Any) -> None:
+        self._target = target
+        self._buf = io.StringIO()
+
+    def write(self, s: str) -> int:
+        self._buf.write(s)
+        return self._target.write(s)
+
+    def flush(self) -> None:
+        self._target.flush()
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._target, "isatty", lambda: False)())
+
+    def getvalue(self) -> str:
+        return self._buf.getvalue()
+
+
+def _is_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _should_auto_record_fault(args: argparse.Namespace) -> bool:
+    """判定是否触发全局故障自动落单：仅对非 faults、非纯 --dry-run 的实机执行命令启用。"""
+    if _is_truthy_env(ENV_DISABLE_AUTO_FAULT_LOG):
+        return False
+    if bool(getattr(args, "no_fault_log", False)):
+        return False
+    cmd = str(getattr(args, "cmd", "") or "").strip()
+    if not cmd or cmd in _OFFLINE_ONLY_CMDS:
+        return False
+    if bool(getattr(args, "dry_run", False)):
+        return False
+    if cmd == "capture":
+        return not bool(getattr(args, "list_nics", False))
+    has_exec_flag = hasattr(args, "execute") or hasattr(args, "apply")
+    if has_exec_flag:
+        return bool(getattr(args, "execute", False)) or bool(getattr(args, "apply", False))
+    return True
+
+
+def _extract_fault_fields_from_exc(exc: BaseException) -> tuple[str, str, str, str, str]:
+    details = getattr(exc, "details", None)
+    details_dict = details if isinstance(details, dict) else {}
+    code = str(getattr(exc, "code", "") or "").strip()
+    if not code:
+        m = _BRACKET_ERR_CODE_RE.search(str(exc))
+        code = m.group(1) if m else type(exc).__name__.upper()
+    message = str(exc) or type(exc).__name__
+    page_state = str(details_dict.get("page_state") or details_dict.get("state") or "")
+    snapshot_path = str(details_dict.get("snapshot_path") or details_dict.get("path") or "")
+    ocr_snippet = str(details_dict.get("ocr_snippet") or details_dict.get("raw_text") or "")
+    return code, message, page_state, snapshot_path, ocr_snippet
+
+
+def _extract_fault_fields_from_stderr(stderr_text: str, rc: int) -> tuple[str, str]:
+    lines = [ln.strip() for ln in str(stderr_text or "").splitlines() if ln.strip()]
+    msg = lines[-1] if lines else f"子命令实机执行失败（exit={rc}）"
+    m = _BRACKET_ERR_CODE_RE.search(stderr_text or "")
+    code = m.group(1) if m else f"CLI_EXIT_{abs(int(rc))}"
+    return code, msg
+
+
+def _record_cli_fault_safe(
+    *,
+    subcmd: str,
+    error_code: str,
+    message: str,
+    argv: Sequence[str],
+    page_state: str = "",
+    snapshot_path: str = "",
+    ocr_snippet: str = "",
+) -> None:
+    """隔离调用 fault_tracker.record_fault，绝不抛出二次异常掩盖原始报错。"""
+    try:
+        repro = sanitize_text(" ".join(["e7_cli.py", *(str(x) for x in argv)]))
+        record_fault(
+            script=f"e7_cli:{subcmd}",
+            error_code=error_code,
+            message=message,
+            page_state=page_state,
+            ocr_snippet=ocr_snippet,
+            repro_cmd=repro,
+            snapshot_path=snapshot_path,
+            severity="P1",
+        )
+    except Exception:
+        return None
 
 
 class _TrackExplicit(argparse.Action):
@@ -97,6 +207,13 @@ def _add_clean_args(p: argparse.ArgumentParser, with_already: bool = False) -> N
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="《第七史诗》统一运维、配装分析与安全清包 CLI")
+    p.add_argument(
+        "--no-fault-log",
+        dest="no_fault_log",
+        action="store_true",
+        default=False,
+        help="禁用实机异常自动落单（也可设 E7_DISABLE_AUTO_FAULT_LOG=1）",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
     pc = sub.add_parser("capture", help="Windows pktmon 抓包导出全量 JSON")
     pc.add_argument("--list-nics", action="store_true")
@@ -230,6 +347,8 @@ def build_parser() -> argparse.ArgumentParser:
     psb = sub.add_parser("select-batch", help="批量强化智能选装规划 + 五元组核验 + 生成 registry.json")
     psb.add_argument("--export", default="", help="Fribbels 导出 JSON 路径（留空读 E7_EXPORT_JSON）")
     psb.add_argument("--json", default="", help="--export 别名")
+    psb.add_argument("--ids", default="", help="逗号分隔指定装备 ID 列表（与 --mode/--sets 并存）")
+    psb.add_argument("--ids-file", dest="ids_file", default="", help="指定装备 ID 列表文件（JSON 或每行一 ID）")
     psb.add_argument("--location", choices=["bag", "vault", "all"], default="bag")
     psb.add_argument("--sets", default="", help="逗号分隔套装过滤（中英文均可）")
     psb.add_argument("--min-level", type=int, default=85)
@@ -238,8 +357,16 @@ def build_parser() -> argparse.ArgumentParser:
     psb.add_argument("--limit", type=int, default=16)
     psb.add_argument("--include-yellow", action="store_true")
     psb.add_argument("--stage", choices=["early", "mid_late", "endgame"], default="")
+    psb.add_argument("--use-filter", dest="use_filter", action="store_true", help="启用跨部位/套装/副词条筛选直达")
+    psb.add_argument(
+        "--sort-by",
+        dest="sort_by",
+        choices=["obtained", "score"],
+        default="obtained",
+        help="选装页排序方式：obtained(获得) 或 score(装备分数)",
+    )
     psb.add_argument("--out-registry", default="", help="输出 batch_enhancer 兼容登记表 JSON 路径")
-    psb.add_argument("--enter-batch", action="store_true", help="--execute 选完后点击 批量强化(N)")
+    psb.add_argument("--enter-batch", action="store_true", help="--execute 选完后点击 批量强化(N) 并自动对齐 16 槽")
     for f in ("--adb", "--serial", "--out-dir", "--rules", "--audit-log", "--wave-label"):
         psb.add_argument(f, default="")
     psb.add_argument("--dry-run", action="store_true")
@@ -307,13 +434,21 @@ def build_parser() -> argparse.ArgumentParser:
     pds.add_argument("--rules", default="")
     pds.add_argument("--probe-live", action="store_true")
     pds.add_argument("--json-out", action="store_true")
+
+    for sp in sub.choices.values():
+        if "--no-fault-log" not in sp._option_string_actions:
+            sp.add_argument(
+                "--no-fault-log",
+                dest="no_fault_log",
+                action="store_true",
+                default=argparse.SUPPRESS,
+                help="禁用实机异常自动落单",
+            )
     return p
 
 
-def main() -> int:
-    configure_utf8_stdio()
-    a = build_parser().parse_args()
-    dispatch = {
+def _build_dispatch(a: argparse.Namespace) -> dict[str, Callable[[], int]]:
+    return {
         "capture": lambda: run_capture(a),
         "analyze": lambda: run_analyze(a.json, a.fribbels_dir, a.top),
         "eval": lambda: run_eval(a.json, a.single, a.stage),
@@ -345,7 +480,52 @@ def main() -> int:
         "sync-aes": lambda: run_sync_aes(a),
         "driver-status": lambda: run_driver_status(a),
     }
-    return dispatch[a.cmd]() if a.cmd in dispatch else 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    configure_utf8_stdio()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    a = build_parser().parse_args(raw_argv)
+    dispatch = _build_dispatch(a)
+    handler = dispatch.get(a.cmd)
+    if handler is None:
+        return 1
+
+    should_record = _should_auto_record_fault(a)
+    if not should_record:
+        return int(handler())
+
+    orig_stderr = sys.stderr
+    tee = _StderrTee(orig_stderr)
+    sys.stderr = tee
+    try:
+        rc = int(handler())
+    except Exception as exc:
+        sys.stderr = orig_stderr
+        code, msg, page_state, snap_path, ocr_snip = _extract_fault_fields_from_exc(exc)
+        _record_cli_fault_safe(
+            subcmd=str(a.cmd),
+            error_code=code,
+            message=msg,
+            argv=raw_argv,
+            page_state=page_state,
+            snapshot_path=snap_path,
+            ocr_snippet=ocr_snip,
+        )
+        print(f"错误：{exc}", file=orig_stderr)
+        return 2
+    finally:
+        sys.stderr = orig_stderr
+
+    if rc != 0:
+        code, msg = _extract_fault_fields_from_stderr(tee.getvalue(), rc)
+        _record_cli_fault_safe(
+            subcmd=str(a.cmd),
+            error_code=code,
+            message=msg,
+            argv=raw_argv,
+        )
+    return rc
 
 
 if __name__ == "__main__":

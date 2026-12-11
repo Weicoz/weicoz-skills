@@ -230,6 +230,317 @@ class TestBatchSelector(unittest.TestCase):
         self.assertEqual(ns.cmd, "select-batch")
         self.assertEqual(ns.mode, "godroll")
         self.assertEqual(ns.limit, 8)
+        self.assertFalse(ns.use_filter)
+        self.assertEqual(ns.sort_by, "obtained")
+
+        ns_ext = e7_cli.build_parser().parse_args([
+            "select-batch", "--export", "x.json",
+            "--ids", "a,b", "--ids-file", "ids.txt",
+            "--use-filter", "--sort-by", "score", "--enter-batch", "--dry-run",
+        ])
+        self.assertEqual(ns_ext.ids, "a,b")
+        self.assertEqual(ns_ext.ids_file, "ids.txt")
+        self.assertTrue(ns_ext.use_filter)
+        self.assertEqual(ns_ext.sort_by, "score")
+        self.assertTrue(ns_ext.enter_batch)
+
+    def test_explicit_ids_and_ids_file_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exp = os.path.join(td, "exp.json")
+            self._build_export(exp)
+
+            # 1) --ids 精确按输入顺序入池
+            plan_ids = bs.select_batch_candidates(exp, ids="lv85-4spd,lv88-5spd")
+            self.assertEqual([c["id"] for c in plan_ids["cards"]], ["lv85-4spd", "lv88-5spd"])
+            self.assertEqual(plan_ids["mode"], "ids")
+
+            # 2) --ids-file 支持文本注释行与 JSON 格式
+            txt_file = os.path.join(td, "ids.txt")
+            with open(txt_file, "w", encoding="utf-8") as f:
+                f.write("# 注释行\nlv88-5spd\nlv85-4spd # 尾注\n")
+            plan_txt = bs.select_batch_candidates(exp, ids_file=txt_file)
+            self.assertEqual([c["id"] for c in plan_txt["cards"]], ["lv88-5spd", "lv85-4spd"])
+
+            json_file = os.path.join(td, "ids.json")
+            with open(json_file, "w", encoding="utf-8") as f:
+                json.dump({"cards": [{"id": "lv85-4spd"}]}, f)
+            plan_json = bs.select_batch_candidates(exp, ids_file=json_file)
+            self.assertEqual([c["id"] for c in plan_json["cards"]], ["lv85-4spd"])
+
+            # 3) 缺失 ID、已穿戴、Rare 蓝装一律 Fail-Closed
+            with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_miss:
+                bs.select_batch_candidates(exp, ids="not-exist-id")
+            self.assertEqual(ctx_miss.exception.code, "IDS_NOT_FOUND")
+
+            with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_eq:
+                bs.select_batch_candidates(exp, ids="equipped-skip")
+            self.assertEqual(ctx_eq.exception.code, "CONFIG_ERROR")
+
+            with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_rare:
+                bs.select_batch_candidates(exp, ids="rare-skip")
+            self.assertEqual(ctx_rare.exception.code, "CONFIG_ERROR")
+
+    def test_cross_filter_plan_zero_checkboxes_paired_panels_and_coords(self) -> None:
+        # 校验 Origin 8.8 顶部 7 部位页签与排序/按钮精确坐标
+        self.assertEqual(bs.BATCH_SELECT_COORDS["slot_tabs"], {
+            "All": (181, 118),
+            "Weapon": (260, 116),
+            "Helmet": (339, 118),
+            "Armor": (421, 116),
+            "Necklace": (499, 116),
+            "Ring": (577, 120),
+            "Boots": (655, 117),
+        })
+        self.assertEqual(bs.BATCH_SELECT_COORDS["sort_by"], {
+            "obtained": (747, 220),
+            "score": (767, 444),
+        })
+        self.assertEqual(bs.BATCH_SELECT_COORDS["clear_btn"], (941, 673))
+        self.assertEqual(bs.BATCH_SELECT_COORDS["enter_batch_btn"], (1114, 672))
+        self.assertEqual(bs.BATCH_SELECT_COORDS["enter_batch_btn_roi"], (1035, 650, 1210, 695))
+        self.assertNotIn("hide_equipped", bs.BATCH_SELECT_COORDS)
+        self.assertNotIn("hide_max", bs.BATCH_SELECT_COORDS)
+
+        target = {
+            "id": "imm-armor",
+            "set": "ImmunitySet",
+            "gear": "Armor",
+            "main": {"type": "Defense", "value": 300},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "DefensePercent", "value": 7, "rolls": 1},
+            ],
+        }
+        forbidden_xys = {(308, 624), (308, 670), (384, 624), (392, 670), (371, 421)}
+        for sort_mode, expected_sort_xy in (("obtained", (747, 220)), ("score", (767, 444))):
+            steps = bs.build_select_filter_plan(target, sort_by=sort_mode)
+            labels = [s["label"] for s in steps]
+            xys = [tuple(s["xy"]) for s in steps]
+            self.assertEqual(xys[0], (421, 116))
+            self.assertIn(f"sort:{sort_mode}", labels)
+            self.assertIn(expected_sort_xy, xys)
+            self.assertIn((609, 218), xys)
+            # 严禁点击不存在的复选框或主能力值面板
+            self.assertEqual(forbidden_xys.intersection(xys), set())
+            # 套装与副能力值子面板必须严格配对收起
+            self.assertEqual(labels.count("open_set_panel"), 1)
+            self.assertEqual(labels.count("close_set_panel"), 1)
+            self.assertLess(labels.index("close_set_panel"), labels.index("open_sub_panel"))
+            self.assertEqual(labels.count("open_sub_panel"), 1)
+            self.assertEqual(labels.count("close_sub_panel"), 1)
+            self.assertEqual(steps[0]["action"], "tap")
+            self.assertEqual(steps[1]["action"], "ensure_filter_open")
+            self.assertEqual(steps[-1]["action"], "ensure_filter_closed")
+
+        reset_steps = bs.build_select_filter_reset_plan()
+        reset_labels = [s["label"] for s in reset_steps]
+        self.assertEqual(reset_steps[0]["xy"], (181, 118))
+        self.assertEqual(reset_labels.count("reset_open_set_panel"), 1)
+        self.assertEqual(reset_labels.count("reset_close_set_panel"), 1)
+        self.assertEqual(reset_labels.count("reset_open_sub_panel"), 1)
+        self.assertEqual(reset_labels.count("reset_close_sub_panel"), 1)
+        self.assertEqual(forbidden_xys.intersection(tuple(s["xy"]) for s in reset_steps), set())
+
+    def test_monotonic_count_guard_and_filter_popup_idempotency(self) -> None:
+        class CountGuardedDriver:
+            def __init__(self, cell_map: dict[tuple[int, int], str], preselected: set[tuple[int, int]]) -> None:
+                self.cell_map = dict(cell_map)
+                self.selected = set(preselected)
+                self.popup_open = False
+                self.taps: list[tuple[tuple[int, int], str]] = []
+                self._last_xy: tuple[int, int] | None = None
+
+            def verify_environment(self) -> None:
+                return None
+
+            def refresh_frame(self) -> str:
+                return "guarded.png"
+
+            def tap(self, xy: tuple[int, int], wait_s: float = 0.5, label: str = "") -> None:
+                self.taps.append((xy, label))
+                if xy == bs.BATCH_SELECT_COORDS["filter_btn"]:
+                    self.popup_open = not self.popup_open
+                elif xy in self.cell_map:
+                    self._last_xy = xy
+                    if xy in self.selected:
+                        self.selected.remove(xy)
+                    else:
+                        self.selected.add(xy)
+
+            def read_filter_popup_text(self) -> str:
+                return "显示内容 排序 套装" if self.popup_open else "背包 装备"
+
+            def read_enter_batch_btn_text(self) -> str:
+                return f"批量强化 ({len(self.selected)})"
+
+            def read_detail_card_text(self) -> str:
+                return self.cell_map.get(self._last_xy, "") if self._last_xy else ""
+
+        c0, c1, c2 = (189, 196), (360, 196), (531, 196)
+        target_new = {
+            "slot": 0,
+            "id": "new-spd-wpn",
+            "set": "SpeedSet",
+            "gear": "Weapon",
+            "rank": "Epic",
+            "level": 85,
+            "enhance": 0,
+            "main": {"type": "Attack", "value": 500},
+            "substats": [
+                {"type": "Speed", "value": 4, "rolls": 1},
+                {"type": "AttackPercent", "value": 8, "rolls": 1},
+                {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+            ],
+        }
+        already_picked_detail = "Lv.85 速度套装 武器 攻击力 100 速度 3 攻击力 6% 暴击率 4% 暴击伤害 5%"
+        # 实屏 +0 攻击力显示 100，对比 Fribbels 投影值 500 也必须精准通过
+        target_detail = "Lv.85 速度套装 武器 攻击力 100 速度 4 攻击力 8% 暴击率 5% 暴击伤害 7% 装备分数 30 暴击率 +12%"
+        drv = CountGuardedDriver({c0: already_picked_detail, c1: target_detail, c2: already_picked_detail}, {c0, c2})
+        # 模拟初始筛选弹窗意外处于展开态，验证 open_filter 幂等不重复点击关掉它
+        drv.popup_open = True
+        plan = {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [target_new]}
+        sm = bs.BatchSelectorStateMachine(
+            plan,
+            drv,
+            dry_run=False,
+            use_filter=True,
+            sort_by="score",
+            grid_cells=[c0, c1],
+        )
+        rep = sm.run()
+        self.assertEqual(rep["status"], "completed")
+        self.assertEqual(rep["selected_count"], 1)
+        # c0 原本已选，探测误反选(2->1)后被立刻补点恢复(1->2)，c1 命中新选(2->3)，最终三格全在选中态
+        self.assertEqual(drv.selected, {c0, c1, c2})
+        labels = [lbl for _, lbl in drv.taps]
+        self.assertIn("reselect_already_picked:0", labels)
+        # 初始已打开弹窗 -> 第一个 open_filter 应跳过点击；结束复位后弹窗保持关闭
+        self.assertNotIn("open_filter", labels)
+        self.assertFalse(drv.popup_open)
+        self.assertIn("reset_slot_all", labels)
+
+    def test_align_registry_to_batch_screen_reorder_and_fail_closed(self) -> None:
+        # 模拟 Wave 1 选装顺序 [A, B, C, D] 进入批量强化 4x4 后被游戏重排为槽位 [2, 0, 3, 1]
+        def mk_card(cid: str, slot: int, spd: int, atk: int, enh: int = 0) -> dict[str, Any]:
+            return be.normalize_registry_entry({
+                "slot": slot,
+                "id": cid,
+                "set": "SpeedSet",
+                "gear": "Weapon",
+                "rank": "Epic",
+                "level": 85,
+                "enhance": enh,
+                "main": {"type": "Attack", "value": 100},
+                "substats": [
+                    {"type": "Speed", "value": spd, "rolls": 1},
+                    {"type": "AttackPercent", "value": atk, "rolls": 1},
+                    {"type": "CriticalHitChancePercent", "value": 5, "rolls": 1},
+                    {"type": "CriticalHitDamagePercent", "value": 7, "rolls": 1},
+                ],
+            })
+
+        c_a = mk_card("card-6", 0, 4, 8, enh=0)
+        c_b = mk_card("card-7", 1, 5, 7, enh=0)
+        c_c = mk_card("card-8", 2, 3, 8, enh=3)
+        c_d = mk_card("card-9", 3, 4, 6, enh=0)
+        selected = [c_a, c_b, c_c, c_d]
+
+        observed = [
+            {
+                "slot": 0,
+                "enhance": 3,
+                "substats": [
+                    {"type": "Speed", "value": 3},
+                    {"type": "AttackPercent", "value": 8},
+                    {"type": "CriticalHitChancePercent", "value": 5},
+                    {"type": "CriticalHitDamagePercent", "value": 7},
+                ],
+            },
+            {
+                "slot": 1,
+                "enhance": 0,
+                "substats": [
+                    {"type": "Speed", "value": 5},
+                    {"type": "AttackPercent", "value": 7},
+                    {"type": "CriticalHitChancePercent", "value": 5},
+                    {"type": "CriticalHitDamagePercent", "value": 7},
+                ],
+            },
+            {
+                "slot": 2,
+                "enhance": 0,
+                "substats": [
+                    {"type": "Speed", "value": 4},
+                    {"type": "AttackPercent", "value": 6},
+                    {"type": "CriticalHitChancePercent", "value": 5},
+                    {"type": "CriticalHitDamagePercent", "value": 7},
+                ],
+            },
+            {
+                "slot": 3,
+                "enhance": 0,
+                "substats": [
+                    {"type": "Speed", "value": 4},
+                    {"type": "AttackPercent", "value": 8},
+                    {"type": "CriticalHitChancePercent", "value": 5},
+                    {"type": "CriticalHitDamagePercent", "value": 7},
+                ],
+            },
+        ]
+        aligned = bs.align_registry_to_batch_screen(selected, observed)
+        self.assertEqual([(c["slot"], c["id"]) for c in aligned], [
+            (0, "card-8"),
+            (1, "card-7"),
+            (2, "card-9"),
+            (3, "card-6"),
+        ])
+
+        # 重复副词条与同强化歧义 -> Fail-Closed SLOT_ALIGN_CONFLICT
+        dup_a = mk_card("dup-1", 0, 4, 8, enh=0)
+        dup_b = mk_card("dup-2", 1, 4, 8, enh=0)
+        obs_dup = [
+            {"slot": 0, "enhance": 0, "substats": dup_a["substats"]},
+            {"slot": 1, "enhance": 0, "substats": dup_b["substats"]},
+        ]
+        with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_dup:
+            bs.align_registry_to_batch_screen([dup_a, dup_b], obs_dup)
+        self.assertEqual(ctx_dup.exception.code, "SLOT_ALIGN_CONFLICT")
+
+        # 缺失/数量不一致 -> Fail-Closed SLOT_ALIGN_CONFLICT
+        with self.assertRaises(bs.BatchSelectorSafetyError) as ctx_len:
+            bs.align_registry_to_batch_screen([c_a, c_b], [observed[0]])
+        self.assertEqual(ctx_len.exception.code, "SLOT_ALIGN_CONFLICT")
+
+        # 端到端验证：--enter-batch 时自动对齐槽位再写出 out_registry
+        with tempfile.TemporaryDirectory() as td:
+            out_reg = os.path.join(td, "aligned_reg.json")
+            c0, c1 = (189, 196), (360, 196)
+            d_a = "Lv.85 速度套装 武器 攻击力 100 速度 4 攻击力 8% 暴击率 5% 暴击伤害 7%"
+            d_b = "Lv.85 速度套装 武器 攻击力 100 速度 5 攻击力 7% 暴击率 5% 暴击伤害 7%"
+
+            class AlignFakeDriver(FakeBatchSelectorDriver):
+                def read_batch_screen_cards(self, expected_count: int) -> list[dict[str, Any]]:
+                    self.assert_count = expected_count
+                    # 实屏把 c_b 排到 slot 0、c_a 排到 slot 1
+                    return [
+                        {"slot": 0, "enhance": 0, "substats": c_b["substats"]},
+                        {"slot": 1, "enhance": 0, "substats": c_a["substats"]},
+                    ]
+
+            drv = AlignFakeDriver({c0: d_a, c1: d_b})
+            sm = bs.BatchSelectorStateMachine(
+                {"account_stage": "mid_late", "location": "bag", "mode": "ids", "cards": [c_a, c_b]},
+                drv,
+                dry_run=False,
+                enter_batch=True,
+                out_registry=out_reg,
+                grid_cells=[c0, c1],
+            )
+            rep = sm.run()
+            self.assertTrue(rep["slot_aligned"])
+            loaded = be.load_registry(out_reg)
+            self.assertEqual([(c["slot"], c["id"]) for c in loaded], [(0, "card-7"), (1, "card-6")])
 
     def test_audit_regressions_p0_2_p1_3_p1_4_p2_1(self) -> None:
         # P0-2: 审查复现假阳性用例（+0 目标遇 +12/14/15%/17%/跨行攻击力+8% 错装）必须拒绝
