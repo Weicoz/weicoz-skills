@@ -1253,7 +1253,13 @@ class BatchEnhanceStateMachine:
             return 4 if enh >= 12 else 3
         raise BatchEnhanceSafetyError("REGISTRY_CONFLICT", f"不支持的装备品质: '{rank}'")
 
-    def _try_rescan_badge(self, slot: int, reason: str) -> str | None:
+    def _try_rescan_badge(
+        self,
+        slot: int,
+        reason: str,
+        *,
+        record_on_empty: bool = True,
+    ) -> str | None:
         """触发强化等级徽章 ROI 2x 放大留白重扫（单卡单次），无能力时返回 None。"""
         if self.driver is None:
             return None
@@ -1261,13 +1267,14 @@ class BatchEnhanceStateMachine:
         if not callable(rescan_fn):
             return None
         rescanned = str(rescan_fn(slot) or "").strip()
-        self.rescans.append({
-            "slot": slot,
-            "row_index": -1,
-            "target": "enhance_badge",
-            "reason": reason,
-            "result": rescanned,
-        })
+        if rescanned or record_on_empty:
+            self.rescans.append({
+                "slot": slot,
+                "row_index": -1,
+                "target": "enhance_badge",
+                "reason": reason,
+                "result": rescanned,
+            })
         return rescanned
 
     def _try_rescan_row(self, slot: int, row_index: int, reason: str) -> str | None:
@@ -1714,7 +1721,7 @@ class BatchEnhanceStateMachine:
         return False
 
     def _read_card_enhance_for_poll(self, slot: int) -> int | None:
-        """轮询动画期仅读取等级徽章（含前导残缺时 2x 重扫兜底，容忍瞬态遮挡返回 None）。"""
+        """轮询动画期仅读取等级徽章（空串或残缺均走 2x 重扫兜底，容忍瞬态遮挡返回 None）。"""
         assert self.driver is not None
         badge_fn = getattr(self.driver, "read_card_enhance_text", None)
         if callable(badge_fn):
@@ -1722,13 +1729,13 @@ class BatchEnhanceStateMachine:
             try:
                 return parse_enhance_level(raw_txt)
             except BatchEnhanceSafetyError:
-                if raw_txt and _BADGE_HINT_RE.search(raw_txt):
-                    retry_txt = self._try_rescan_badge(slot, "poll_badge_parse_error")
-                    if retry_txt:
-                        try:
-                            return parse_enhance_level(retry_txt)
-                        except BatchEnhanceSafetyError:
-                            return None
+                reason = "poll_badge_absent" if not raw_txt else "poll_badge_parse_error"
+                retry_txt = self._try_rescan_badge(slot, reason, record_on_empty=False)
+                if retry_txt:
+                    try:
+                        return parse_enhance_level(retry_txt)
+                    except BatchEnhanceSafetyError:
+                        return None
                 return None
         raw_obs = self.driver.read_card(slot)
         if "enhance" in raw_obs and raw_obs["enhance"] is not None:
@@ -1738,9 +1745,17 @@ class BatchEnhanceStateMachine:
                 return None
             return lv if 0 <= lv <= 15 else None
         if "enhance_text" in raw_obs:
+            raw_txt = str(raw_obs["enhance_text"] or "").strip()
             try:
-                return parse_enhance_level(str(raw_obs["enhance_text"]))
+                return parse_enhance_level(raw_txt)
             except BatchEnhanceSafetyError:
+                reason = "poll_badge_absent" if not raw_txt else "poll_badge_parse_error"
+                retry_txt = self._try_rescan_badge(slot, reason, record_on_empty=False)
+                if retry_txt:
+                    try:
+                        return parse_enhance_level(retry_txt)
+                    except BatchEnhanceSafetyError:
+                        return None
                 return None
         return None
 

@@ -1366,6 +1366,148 @@ class TestEngineeringRefinements(unittest.TestCase):
                     drv.refresh_frame()
                 self.assertEqual(ctx.exception.code, "ENVIRONMENT_ERROR")
 
+    def test_poll_empty_badge_triggers_2x_rescan_recovery_and_timeout_fail_closed(self) -> None:
+        # 回归 FLT-8f172c09571e：轮询期 1x 徽章读空 '' 或 '+' 均须触发 2x 重扫兜底
+        m0, t0 = _make_good_epic_trajectory(0, drop_at=None)
+        m1, t1 = _make_good_epic_trajectory(1, drop_at=None)
+        t0_p4 = copy.deepcopy(t0)
+        t1_p4 = copy.deepcopy(t1)
+        t0_p4[4] = copy.deepcopy(t0[3])
+        t1_p4[4] = copy.deepcopy(t1[3])
+
+        class EmptyBadgePollDriver(FakeBatchEnhanceDriver):
+            def __init__(
+                self,
+                trajs: dict[int, dict[int, dict[str, Any]]],
+                *,
+                templates: dict[str, Any],
+                poll_1x_seq: dict[int, list[str]],
+                rescan_2x_seq: dict[int, list[str]],
+                final_stage: dict[int, int],
+                card_1x_empty_slots: set[int] | None = None,
+            ) -> None:
+                super().__init__(trajs, templates=templates, use_real_icon_rois=False)
+                self._poll_1x_seq = {k: list(v) for k, v in poll_1x_seq.items()}
+                self._rescan_2x_seq = {k: list(v) for k, v in rescan_2x_seq.items()}
+                self._card_1x_empty = set(card_1x_empty_slots or ())
+                self.poll_reads = 0
+                for sl, stg in final_stage.items():
+                    self.current_stage[sl] = stg
+
+            def read_card_enhance_text(self, slot: int) -> str:
+                self.poll_reads += 1
+                seq = self._poll_1x_seq.get(slot)
+                if seq:
+                    return seq.pop(0) if len(seq) > 1 else seq[0]
+                return f"+{self.current_stage[slot]}"
+
+            def read_card(self, slot: int) -> dict[str, Any]:
+                obs = super().read_card(slot)
+                if slot in self._card_1x_empty:
+                    obs["enhance_text"] = ""
+                return obs
+
+            def rescan_enhance_badge_2x(self, slot: int) -> str:
+                self.rescan_calls.append((slot, -1))
+                seq = self._rescan_2x_seq.get(slot)
+                if seq:
+                    return seq.pop(0) if len(seq) > 1 else seq[0]
+                return ""
+
+        # 1) slot 0 读 ''、slot 1 读 '+'，2x 重扫均返回 '+4' -> 首轮即落定 +4，不抛超时
+        drv1 = EmptyBadgePollDriver(
+            {0: t0_p4, 1: t1_p4},
+            templates=self.templates,
+            poll_1x_seq={0: [""], 1: ["+"]},
+            rescan_2x_seq={0: ["+4", "+4"], 1: ["+4", "+4"]},
+            final_stage={0: 4, 1: 4},
+            card_1x_empty_slots={0},
+        )
+        sm1 = be.BatchEnhanceStateMachine(
+            [m0, m1], drv1, max_stage=6, dry_run=False,
+            templates=self.templates, max_settle_polls=5,
+            poll_interval_s=0.0, post_settle_wait_s=0.0,
+        )
+        parsed1 = sm1._wait_for_stage_settle([0, 1], target_stage=3)
+        self.assertEqual(parsed1[0]["enhance"], 4)
+        self.assertEqual(parsed1[1]["enhance"], 4)
+        self.assertEqual(drv1.poll_reads, 2)
+        reasons1 = {(r["slot"], r["reason"], r["result"]) for r in sm1.rescans}
+        self.assertIn((0, "poll_badge_absent", "+4"), reasons1)
+        self.assertIn((1, "poll_badge_parse_error", "+4"), reasons1)
+
+        # 2) 前 2 轮动画期 1x/2x 均返回 ''，第 3 轮 2x 读出 '+4' -> 正常落定且不记录空重扫膨胀 rescans
+        drv2 = EmptyBadgePollDriver(
+            {0: t0_p4},
+            templates=self.templates,
+            poll_1x_seq={0: ["", "", ""]},
+            rescan_2x_seq={0: ["", "", "+4", "+4"]},
+            final_stage={0: 4},
+            card_1x_empty_slots={0},
+        )
+        sm2 = be.BatchEnhanceStateMachine(
+            [m0], drv2, max_stage=6, dry_run=False,
+            templates=self.templates, max_settle_polls=5,
+            poll_interval_s=0.0, post_settle_wait_s=0.0,
+        )
+        parsed2 = sm2._wait_for_stage_settle([0], target_stage=3)
+        self.assertEqual(parsed2[0]["enhance"], 4)
+        self.assertEqual(drv2.poll_reads, 3)
+        self.assertTrue(all(r["result"] for r in sm2.rescans))
+        self.assertEqual(len([r for r in sm2.rescans if r["reason"] == "poll_badge_absent"]), 1)
+
+        # 3) 全部轮次 1x 与 2x 均返回 '' -> 依然严格 Fail-Closed 抛 STAGE_SETTLE_TIMEOUT
+        drv3 = EmptyBadgePollDriver(
+            {0: t0_p4},
+            templates=self.templates,
+            poll_1x_seq={0: [""]},
+            rescan_2x_seq={0: [""]},
+            final_stage={0: 4},
+        )
+        sm3 = be.BatchEnhanceStateMachine(
+            [m0], drv3, max_stage=6, dry_run=False,
+            templates=self.templates, max_settle_polls=3,
+            poll_interval_s=0.0, post_settle_wait_s=0.0,
+        )
+        with self.assertRaises(be.BatchEnhanceSafetyError) as ctx3:
+            sm3._wait_for_stage_settle([0], target_stage=3)
+        self.assertEqual(ctx3.exception.code, "STAGE_SETTLE_TIMEOUT")
+        self.assertEqual(len(drv3.rescan_calls), 3)
+        self.assertEqual(sm3.rescans, [])
+
+        # 4) 兼容无 read_card_enhance_text 方法的驱动：read_card 1x 返回 '' 同样走 2x 重扫落定
+        class FallbackCardOnlyDriver:
+            def __init__(self, inner: EmptyBadgePollDriver) -> None:
+                self._inner = inner
+
+            def refresh_frame(self) -> None:
+                self._inner.refresh_frame()
+
+            def read_card(self, slot: int) -> dict[str, Any]:
+                return self._inner.read_card(slot)
+
+            def rescan_enhance_badge_2x(self, slot: int) -> str:
+                return self._inner.rescan_enhance_badge_2x(slot)
+
+            def has_refund_popup(self) -> bool:
+                return False
+
+        drv4_inner = EmptyBadgePollDriver(
+            {0: t0_p4},
+            templates=self.templates,
+            poll_1x_seq={0: [""]},
+            rescan_2x_seq={0: ["+4", "+4"]},
+            final_stage={0: 4},
+            card_1x_empty_slots={0},
+        )
+        sm4 = be.BatchEnhanceStateMachine(
+            [m0], FallbackCardOnlyDriver(drv4_inner), max_stage=6, dry_run=False,
+            templates=self.templates, max_settle_polls=3,
+            poll_interval_s=0.0, post_settle_wait_s=0.0,
+        )
+        parsed4 = sm4._wait_for_stage_settle([0], target_stage=3)
+        self.assertEqual(parsed4[0]["enhance"], 4)
+
 
 class TestBatchEnhancerProperties(unittest.TestCase):
     """确定性属性测试：250 组随机正常批次 + 120 组随机故障注入。"""
