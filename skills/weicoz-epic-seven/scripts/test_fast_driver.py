@@ -1284,16 +1284,34 @@ class TestFastDriverV180(unittest.TestCase):
         self.assertFalse(fd.quick_check_card_header_score(target, "85 传说武器", "27")[0])
         self.assertFalse(fd.quick_check_card_header_score(target, "Lv.88 传说头盔", "27")[0])
 
-        # 3) FastOcrEngine.read_card_quick_probe & read_card_tight 调用精确 ROI
+        # 3) FastOcrEngine.read_card_quick_probe（默认 4 框 2x enh/lv/rank + score 与自定义 2 框）& read_card_tight
+        probe_batches: list[int] = []
+
+        def _probe_lines(crops: list[Any]) -> list[tuple[str, float]]:
+            probe_batches.append(len(crops))
+            if len(crops) == 4:
+                return [("＋３", 0.99), ("８５", 0.99), ("传说头盔", 0.99), ("２６", 0.99)]
+            return [("85 传说头盔", 0.99), ("26", 0.99)]
+
         ts = _FakeOcrBackend(
             single_fn=lambda _c: ("速度套装(0/4)", 0.99),
-            lines_fn=lambda crops: [("85 传说头盔", 0.99), ("26", 0.99)],
+            lines_fn=_probe_lines,
             detect_fn=lambda _c: [SimpleNamespace(box=[[0, 0]], ocr_text="85 传说头盔 生命值 540")],
         )
         ocr = fd.FastOcrEngine(text_system=ts)
         img = _make_1280x720_bgr_with_bands([])
-        probe = ocr.read_card_quick_probe(img)
-        self.assertEqual(probe, {"header": "85 传说头盔", "score": "26"})
+        probe_def = ocr.read_card_quick_probe(img)
+        self.assertEqual(probe_def, {"header": "+3 85 传说头盔", "score": "26"})
+        probe_custom = ocr.read_card_quick_probe(img, header_roi=(870, 150, 1090, 210))
+        self.assertEqual(probe_custom, {"header": "85 传说头盔", "score": "26"})
+        self.assertEqual(probe_batches, [4, 2])
+        # 默认快检含 lv 框：+0 背景噪点不污染 header，且 Lv88 仍触发 Stage-1 等级快拒
+        ts_noise = _FakeOcrBackend(
+            lines_fn=lambda _crops: [("背景杂字", 0.8), ("88", 0.99), ("传说头盔", 0.99), ("26", 0.99)],
+        )
+        p_lv88 = fd.FastOcrEngine(text_system=ts_noise).read_card_quick_probe(img)
+        self.assertEqual(p_lv88, {"header": "88 传说头盔", "score": "26"})
+        self.assertFalse(fd.quick_check_card_header_score(target, p_lv88["header"], p_lv88["score"])[0])
         tight = ocr.read_card_tight(img, scale=2)
         self.assertIn("85 传说头盔", tight)
         self.assertIn("速度套装(0/4)", tight)
@@ -1444,20 +1462,28 @@ class TestFastDriverV180(unittest.TestCase):
             drv.close()
 
     def test_structured_right_card_nfkc_and_end_of_list_swipe(self) -> None:
-        # 1) 15 框标定坐标完整性与固定行微裁 NFKC 零丢字（复现实机 +7 头盔样本全角数字７与橙色 +7 徽章）
+        # 1) 15 框标定坐标完整性与纯 CRNN 2x 微裁 NFKC 零丢字（0 次 ocr_full，复现实机 +7 头盔样本）
         self.assertEqual(len(fd.RIGHT_CARD_STRUCTURED_ROIS), 15)
-        self.assertEqual(fd.RIGHT_CARD_STRUCTURED_ROIS["enh"], (925, 165, 978, 195))
+        self.assertEqual(fd.RIGHT_CARD_STRUCTURED_ROIS["lv"], (883, 177, 916, 199))
+        self.assertEqual(fd.RIGHT_CARD_STRUCTURED_ROIS["enh"], (939, 169, 972, 190))
+        self.assertEqual(fd.RIGHT_CARD_STRUCTURED_ROIS["rank"], (970, 180, 1085, 208))
         self.assertEqual(fd.END_OF_LIST_GRID_ROI, (105, 135, 785, 660))
         self.assertEqual(fd.normalize_ocr_nfkc("＋７　速度７ ５％"), "+7 速度7 5%")
 
         ocr = fd.FastOcrEngine()
         batch_sizes: list[int] = []
-        full_calls: list[tuple[Any, int]] = []
+        crop_shapes: list[tuple[int, int]] = []
+        full_calls: list[Any] = []
 
         def _fake_lines(crops: list[Any]) -> list[str]:
             batch_sizes.append(len(crops))
+            if np is not None:
+                for c in crops[:3]:
+                    if isinstance(c, np.ndarray):
+                        crop_shapes.append((int(c.shape[0]), int(c.shape[1])))
             return [
                 "８５",
+                "＋７",
                 "传说头盔",
                 "生命值",
                 "１４００",
@@ -1473,31 +1499,84 @@ class TestFastDriverV180(unittest.TestCase):
                 "速度套装（０／４）",
             ]
 
-        def _fake_full(_img: Any, box: Any = None, scale: int = 1) -> str:
-            full_calls.append((box, scale))
-            return "＋７"
-
         frame = np.zeros((720, 1280, 3), dtype=np.uint8) if np is not None else [[(0, 0, 0)] * 1280 for _ in range(720)]
         with mock.patch.object(ocr, "ocr_lines", side_effect=_fake_lines), \
-             mock.patch.object(ocr, "ocr_full", side_effect=_fake_full):
+             mock.patch.object(ocr, "ocr_full", side_effect=lambda *a, **kw: full_calls.append((a, kw)) or ""):
             text = ocr.read_right_card_structured(frame)
 
-        self.assertEqual(batch_sizes, [14])
-        self.assertEqual(full_calls, [(fd.RIGHT_CARD_STRUCTURED_ROIS["enh"], 2)])
+        self.assertEqual(batch_sizes, [15])
+        self.assertEqual(full_calls, [])
+        if fd.cv2 is not None and np is not None:
+            # lv(22x33), enh(21x33), rank(28x115) 经 2x 放大 -> (44,66), (42,66), (56,230)
+            self.assertEqual(crop_shapes, [(44, 66), (42, 66), (56, 230)])
         self.assertIn("+7 | 85 | 传说头盔", text)
         self.assertIn("生命值 | 1400", text)
         self.assertIn("速度 | 7 | 攻击力 | 77 | 防御力 | 5% | 暴击伤害 | 4%", text)
         self.assertIn("装备分数 | 43 | 速度套装(0/4)", text)
 
+        # +0 无徽章区噪点过滤（背景杂字 / +99 / +5% / 裸数字绝不污染 +0 校验）& 不含 enh 键兼容
+        for noise_enh in ("背景噪点", "+99", "+5%", "2", "I"):
+            def _fake_noise(_crops: list[Any], _n: str = noise_enh) -> list[str]:
+                return [
+                    "85", _n, "传说头盔", "生命值", "540",
+                    "速度", "4", "攻击力", "7%", "", "", "", "", "26", "速度套",
+                ]
+
+            with mock.patch.object(ocr, "ocr_lines", side_effect=_fake_noise), \
+                 mock.patch.object(ocr, "ocr_full", side_effect=AssertionError("禁止调用 ocr_full")):
+                n_text = ocr.read_right_card_structured(frame)
+            self.assertTrue(n_text.startswith("85 | 传说头盔"), f"噪点 {noise_enh!r} 污染了卡头: {n_text}")
+
+        rois_no_enh = {k: v for k, v in fd.RIGHT_CARD_STRUCTURED_ROIS.items() if k != "enh"}
+        no_enh_sizes: list[int] = []
+        with mock.patch.object(
+            ocr,
+            "ocr_lines",
+            side_effect=lambda crops: (
+                no_enh_sizes.append(len(crops))
+                or ["85", "传说头盔", "生命值", "540", "速度", "4", "", "", "", "", "", "", "26", "速度套"]
+            ),
+        ):
+            ne_text = ocr.read_right_card_structured(frame, rois=rois_no_enh)
+        self.assertEqual(no_enh_sizes, [14])
+        self.assertIn("85 | 传说头盔 | 生命值 | 540", ne_text)
+
         # P2-3: 单侧空读不得跨行错配（仅 lbl 与 val 同时非空才成对输出）
         def _fake_partial(_crops: list[Any]) -> list[str]:
-            return ["85", "传说头盔", "生命值", "1400", "速度", "", "", "77", "", "", "", "", "43", "速度套"]
+            return ["85", "", "传说头盔", "生命值", "1400", "速度", "", "", "77", "", "", "", "", "43", "速度套"]
 
-        with mock.patch.object(ocr, "ocr_lines", side_effect=_fake_partial), \
-             mock.patch.object(ocr, "ocr_full", return_value=""):
+        with mock.patch.object(ocr, "ocr_lines", side_effect=_fake_partial):
             p_text = ocr.read_right_card_structured(frame)
         self.assertNotIn("速度 | 77", p_text)
         self.assertIn("生命值 | 1400", p_text)
+
+        # P2-2: extract_valid_enh_token 全边界 / _upscale_crop_2x 异常兜底 / read_right_card_structured 短长与 None 返回
+        self.assertEqual(fd.extract_valid_enh_token("+8.5%"), "")
+        self.assertEqual(fd.extract_valid_enh_token("+99 +7"), "+7")
+        self.assertEqual(fd.extract_valid_enh_token("装MAX"), "MAX")
+        self.assertEqual(fd.extract_valid_enh_token("MAXED"), "")
+        self.assertEqual(fd.extract_valid_enh_token("最大强化"), "最大强化")
+        self.assertEqual(fd.extract_valid_enh_token("＋１５"), "+15")
+        self.assertEqual(fd.extract_valid_enh_token("+0"), "")
+
+        with mock.patch.object(ocr, "ocr_lines", return_value=None):
+            self.assertEqual(ocr.read_right_card_structured(frame), "")
+        with mock.patch.object(ocr, "ocr_lines", return_value=["85"]):
+            self.assertEqual(ocr.read_right_card_structured(frame), "85")
+        with mock.patch.object(ocr, "ocr_lines", return_value=["85", "+6", "传说头盔"] + [""] * 20):
+            self.assertEqual(ocr.read_right_card_structured(frame), "+6 | 85 | 传说头盔")
+
+        if np is not None:
+            empty_c = np.zeros((0, 0, 3), dtype=np.uint8)
+            dim4_c = np.zeros((1, 4, 4, 3), dtype=np.uint8)
+            ok_c = np.zeros((10, 12, 3), dtype=np.uint8)
+            self.assertIs(fd._upscale_crop_2x(empty_c), empty_c)
+            self.assertIs(fd._upscale_crop_2x(dim4_c), dim4_c)
+            with mock.patch.object(fd, "cv2", None):
+                self.assertIs(fd._upscale_crop_2x(ok_c), ok_c)
+            if fd.cv2 is not None:
+                with mock.patch.object(fd.cv2, "resize", side_effect=RuntimeError("cv2 resize boom")):
+                    self.assertIs(fd._upscale_crop_2x(ok_c), ok_c)
 
         # 2) is_grid_swipe_at_end 触底停滑判定（空数组、小尺寸占位帧与非二维 str/bytes 均返回 False）
         self.assertFalse(fd.is_grid_swipe_at_end(None, frame))

@@ -12,7 +12,7 @@
    - 整理模式顶栏无 slot_tabs（Armor(421,116) 紧邻出售(424,104)、Ring(577,120) 紧邻萃取(576,103)），
      严禁在整理模式点击普通背包 slot_tabs；仅可在普通背包页（确认顶栏见「管理」且无「出售/萃取」）
      按需切部位后再进管理(1189,107)->整理(1172,170)；整理模式内翻页回顶一律向上滑回。
-   - 进入整理模式后强制 pre_clear_check（计数区 (710,82,815,130) + 右侧「未选择道具。」），非 0 自动清空并回读归 0。
+   - 进入整理模式后强制 pre_clear_check（计数区 (740,92,788,120) + 右侧「未选择道具。」），非 0 自动清空并回读归 0。
 3. 零降质极速管线与二次确认闭环：
    - 复用 4x4 单帧预筛（std<22 判空 + 红/紫边框 + ocr_lines 批读官分，priority 命中即停、未命中顺延回退 0 漏检）；
    - 复用两段式详情卡核验（14ms 头栏+官分 ±4 容差快拒 -> 收紧区 scale=2，任意失配回退全卡复核，强制核验 Lv{level}）；
@@ -56,8 +56,8 @@ DISPOSE_COORDS: dict[str, Any] = {
     "quick_select_btn": (209, 105),
     "sell_btn": (424, 104),
     "extract_btn": (576, 103),
-    "selected_count_roi": (710, 82, 815, 130),
-    "reset_selection_btn": (762, 106),
+    "selected_count_roi": (740, 92, 788, 120),
+    "reset_selection_btn": (808, 108),
     "filter_btn": (911, 108),
     "cancel_btn": (1189, 108),
     "top_bar_guard_roi": (180, 75, 1250, 135),
@@ -77,7 +77,8 @@ DISPOSE_COORDS: dict[str, Any] = {
     "grid_roi": (120, 140, 820, 680),
     "card_roi": (840, 120, 1270, 680),
     "card_tight_roi": fd.RIGHT_CARD_TIGHT_ROI,
-    "empty_selection_roi": (830, 120, 1275, 715),
+    "empty_selection_roi": (970, 425, 1135, 465),
+    "empty_card_std_roi": (840, 140, 1265, 360),
     "lock_icon_roi": lr.LOCK_COORDS["lock_icon_roi"],
     "confirm_modal_roi": (320, 150, 960, 580),
     "modal_confirm_btn": (747, 528),
@@ -164,7 +165,7 @@ def is_arrange_mode_top_bar(top_bar_text: str) -> bool:
 
 
 def parse_dispose_selected_count(bar_text: str) -> int | None:
-    """解析整理模式选中计数区 (710,82,815,130) OCR 文本。
+    """解析整理模式选中计数区 (740,92,788,120) OCR 文本。
 
     剥离 | / ｜ 分隔符并屏蔽 N/M 容量/套装比值（如 1017/1200、0/4）；
     优先匹配方括号形式 [N]（兼容实屏 [0] 误读为 [O]/[o] 归 0），再回退纯数字/带标签安全正则。
@@ -626,8 +627,19 @@ class AdbDisposeDriver:
         return self.read_card_text()
 
     def read_card_text(self) -> str:
+        """全卡回退读取：若全卡 ocr_full 漏读强化徽章（+N/MAX/最大强化），补充 2x 纯 CRNN enh 微裁安全补齐。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
-        return self.ocr.ocr_full(frame, DISPOSE_COORDS["card_roi"], scale=2)
+        full_txt = fd.normalize_ocr_nfkc(self.ocr.ocr_full(frame, DISPOSE_COORDS["card_roi"], scale=2))
+        if not fd.extract_valid_enh_token(full_txt):
+            try:
+                enh_crop = fd._upscale_crop_2x(fd.crop_roi(frame, fd.RIGHT_CARD_STRUCTURED_ROIS["enh"]))
+                enh_raw = fd.normalize_ocr_nfkc(self.ocr.ocr_line(enh_crop))
+                enh_tok = fd.extract_valid_enh_token(enh_raw)
+                if enh_tok:
+                    return f"{enh_tok} | {full_txt}" if full_txt else enh_tok
+            except (ImportError, RuntimeError, ValueError, TypeError, KeyError, OSError):
+                pass
+        return full_txt
 
     def read_filter_popup_text(self) -> str:
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
@@ -638,22 +650,36 @@ class AdbDisposeDriver:
         return str(self.ocr.ocr_full(frame, DISPOSE_COORDS["top_bar_guard_roi"], scale=1) or "").strip()
 
     def read_selected_count_text(self) -> str:
-        """读取整理模式实测计数区 (710,82,815,130)：优先 scale=2，失败再试 scale=3。"""
+        """读取整理模式实测计数区 (740,92,788,120)：1x 仅成对 [N]/[O] 短路，无成对括号升级 2x CRNN，双失再回退 ocr_full。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
         roi = DISPOSE_COORDS["selected_count_roi"]
-        txt2 = str(self.ocr.ocr_full(frame, roi, scale=2) or "").strip()
+        txt1 = fd.normalize_ocr_nfkc(self.ocr.ocr_line(frame, roi))
+        if _BRACKET_COUNT_RE.search(txt1) and parse_dispose_selected_count(txt1) is not None:
+            return txt1
+        up_crop = fd._upscale_crop_2x(fd.crop_roi(frame, roi))
+        txt_2x = fd.normalize_ocr_nfkc(self.ocr.ocr_line(up_crop))
+        if parse_dispose_selected_count(txt_2x) is not None:
+            return txt_2x
+        txt2 = fd.normalize_ocr_nfkc(self.ocr.ocr_full(frame, roi, scale=2))
         if parse_dispose_selected_count(txt2) is not None:
             return txt2
-        txt3 = str(self.ocr.ocr_full(frame, roi, scale=3) or "").strip()
-        return txt3 or txt2
+        txt3 = fd.normalize_ocr_nfkc(self.ocr.ocr_full(frame, roi, scale=3))
+        return txt3 or txt2 or txt_2x or txt1
 
     def read_empty_selection_text(self) -> str:
+        """热路径纯 CRNN 读「未选择道具。」单行精确框 (970,425,1135,465)（~9ms，严禁回退整卡 ocr_full）。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
         roi = DISPOSE_COORDS["empty_selection_roi"]
-        txt = str(self.ocr.ocr_line(frame, roi) or "").strip()
+        txt = fd.normalize_ocr_nfkc(self.ocr.ocr_line(frame, roi))
         if bs.is_empty_selection_hint(txt):
             return txt
-        return str(self.ocr.ocr_full(frame, roi, scale=1) or "").strip()
+        if fd.np is not None and isinstance(frame, fd.np.ndarray) and frame.ndim >= 2 and frame.size > 0:
+            std_crop = fd.crop_roi(frame, DISPOSE_COORDS["empty_card_std_roi"])
+            if isinstance(std_crop, fd.np.ndarray) and std_crop.size > 0 and float(std_crop.std()) < 18.0:
+                up_crop = fd._upscale_crop_2x(fd.crop_roi(frame, roi))
+                txt_2x = fd.normalize_ocr_nfkc(self.ocr.ocr_line(up_crop))
+                return txt_2x or txt
+        return txt
 
     def read_checkbox_crop(self, name: str) -> Any:
         roi_key = f"{name}_box_roi"
@@ -911,10 +937,10 @@ class DisposeStateMachine:
         if cur == 0:
             return
         initial = cur
-        # 尝试 1：点击计数/重置图标区 (762,106)
+        # 尝试 1：点击圆形重置按钮 (808,108)
         self._tap_and_wait_roi(
             DISPOSE_COORDS["reset_selection_btn"],
-            roi=DISPOSE_COORDS["empty_selection_roi"],
+            roi=DISPOSE_COORDS["card_roi"],
             fallback_wait_s=0.4,
             label="pre_clear_reset_btn",
             timeout_s=1.2,
@@ -1360,7 +1386,7 @@ class DisposeStateMachine:
             tap_lbl = label if attempt == 0 else f"{label}_retry"
             self._tap_and_wait_roi(
                 xy,
-                roi=DISPOSE_COORDS["empty_selection_roi"],
+                roi=DISPOSE_COORDS["card_roi"],
                 fallback_wait_s=0.22,
                 label=tap_lbl,
                 timeout_s=1.2,
@@ -1432,7 +1458,7 @@ class DisposeStateMachine:
                     if delta == -1:
                         self._tap_and_wait_roi(
                             xy,
-                            roi=DISPOSE_COORDS["empty_selection_roi"],
+                            roi=DISPOSE_COORDS["card_roi"],
                             fallback_wait_s=0.18,
                             label=f"restore_already_picked:{idx}",
                             timeout_s=1.2,
