@@ -627,12 +627,12 @@ class AdbDisposeDriver:
         return self.read_card_text()
 
     def read_card_text(self) -> str:
-        """全卡回退读取：若全卡 ocr_full 漏读强化徽章（+N/MAX/最大强化），补充 2x 纯 CRNN enh 微裁安全补齐。"""
+        """全卡回退读取：若全卡 ocr_full 漏读强化徽章（+N/MAX/最大强化），补充 3x 纯 CRNN enh 微裁安全补齐。"""
         frame = self.last_frame if self.last_frame is not None else self.refresh_frame()
         full_txt = fd.normalize_ocr_nfkc(self.ocr.ocr_full(frame, DISPOSE_COORDS["card_roi"], scale=2))
         if not fd.extract_valid_enh_token(full_txt):
             try:
-                enh_crop = fd._upscale_crop_2x(fd.crop_roi(frame, fd.RIGHT_CARD_STRUCTURED_ROIS["enh"]))
+                enh_crop = fd._upscale_crop(fd.crop_roi(frame, fd.RIGHT_CARD_STRUCTURED_ROIS["enh"]), 3)
                 enh_raw = fd.normalize_ocr_nfkc(self.ocr.ocr_line(enh_crop))
                 enh_tok = fd.extract_valid_enh_token(enh_raw)
                 if enh_tok:

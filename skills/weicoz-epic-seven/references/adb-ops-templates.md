@@ -104,8 +104,8 @@
   - 解析铁律：先读 `empty_selection_roi`，命中「`未选择道具`」直接返 `0`；否则读 `selected_count_roi`（剥离 `|` 并移除 `N/M` 比值防背包容量 `1017/1200` 或套装 `(0/4)` 误判），优先匹配方括号 `[\d+]`（兼容 `[O]/[o]` 归 `0`）。
   - 锁图标区 `(1170, 165, 1215, 200)` 在整理模式不绘制锁按钮，实测全区纯暗底背景 `bright_pixels=0, locked_pixels=0, gold_pixels=0, other_bright_pixels=0, dark_ratio=1.0, mean_bgr=[35.6, 18.1, 42.7]`；仅放行 `state == "unlocked"` 或 `total_pixels > 0` 且 `bright=0 & gold=0 & other_bright=0 & dark_ratio >= 0.98`，任何亮白锁、金锁、弹窗遮挡或中灰过渡态均 Fail-Closed 抛 `LIVE_LOCKED_ITEM_ABORT` 并反选退回。
 - **右侧详情卡固定行微裁 15 框纯 CRNN 批读（`e7_fast_driver.RIGHT_CARD_STRUCTURED_ROIS`，0 DBNet 零丢字）**：
-  - 整卡 `ocr_full(430×560, scale=2)` 耗时高且易漏读橙色 `+N` 徽章；改将 `lv`/`enh`/`rank` 3 框 2x `INTER_CUBIC` 放大后与其余 12 行合并为单次纯 CRNN `ocr_lines` 批读（0 DBNet、热态 `~100ms`）+ `unicodedata.normalize("NFKC")` 全角转半角，且 `enh` 仅提取合法 `+1..+15`/`MAX` 令牌过滤 `+0` 无徽章区背景噪点；全卡 `read_card_text` 回退缺失 `+N` 时亦由 2x CRNN `enh` 微裁安全补齐：
-    - 卡头（2x 放大，避开左图标高光角）：`lv (883, 177, 916, 199)`、`enh (939, 169, 972, 190)`（纯 CRNN 2x 强化徽章框）、`rank (970, 180, 1085, 208)`
+  - 整卡 `ocr_full(430×560, scale=2)` 耗时高且易漏读橙色 `+N` 徽章；改将 `enh` 3x `INTER_CUBIC`、`lv`/`rank` 2x `INTER_CUBIC` 放大后与其余 12 行合并为单次纯 CRNN `ocr_lines` 批读（0 DBNet、热态 `~100ms`，其中 `enh` 3x CRNN 仅 `6.0ms` 且实测 6/6 覆盖 `+3/+6/+7/+9/+12`）+ `unicodedata.normalize("NFKC")` 全角转半角，且 `enh` 仅提取合法 `+1..+15`/`MAX` 令牌过滤 `+0` 无徽章区背景噪点；全卡 `read_card_text` 回退缺失 `+N` 时亦由 3x CRNN `enh` 微裁安全补齐：
+    - 卡头（避开左图标高光角与胶囊暗边）：`lv (883, 177, 916, 199)`（2x）、`enh (943, 170, 965, 188)`（纯 CRNN 3x 强化徽章框，6ms，实测 6/6 覆盖 `+3/+6/+7/+9/+12`）、`rank (970, 180, 1085, 208)`（2x）
     - 主属性：`m_lbl (880, 328, 1030, 356)` / `m_val (1130, 328, 1245, 356)`
     - 4 行副属性：`s1 (880, 370, 1030, 394)/(1145, 370, 1245, 394)`、`s2 (880, 393, 1030, 417)/(1145, 393, 1245, 417)`、`s3 (880, 415, 1030, 439)/(1145, 415, 1245, 439)`、`s4 (880, 438, 1030, 462)/(1145, 438, 1245, 462)`
     - 官分与套装：`score (1155, 466, 1245, 500)`、`set (880, 550, 1140, 586)`

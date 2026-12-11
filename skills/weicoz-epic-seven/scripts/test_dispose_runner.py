@@ -933,7 +933,7 @@ class TestDisposeRunner(unittest.TestCase):
         self.assertGreaterEqual(drv_delay.post_polls, 8)
         self.assertAlmostEqual(t_now[0], 1.75, places=2)
 
-        # 4) abort_cleanup_reset 顶栏守卫：已退回普通背包页时严禁再点 reset_selection_btn (762,106) 防误开「推荐整理」
+        # 4) abort_cleanup_reset 顶栏守卫：已退回普通背包页时严禁再点 reset_selection_btn (808,108) 防误开「推荐整理」
         drv_exited = FakeDisposeDriver(cell_cards={0: pol_cards[0]}, modal_text="", in_arrange=False)
         sm_exited = dr.DisposeStateMachine([norm_pol[0]], action="extract", driver=drv_exited, dry_run=False)
         sm_exited._in_arrange_mode = True
@@ -1014,136 +1014,169 @@ class TestDisposeRunner(unittest.TestCase):
             return drv
 
         # 2) read_empty_selection_text 热路径严格 0 次 ocr_full（含低 std 空页 2x CRNN 重读与高 std 卡面不重读）
-        if dr.fd.np is not None:
-            flat_empty = dr.fd.np.full((720, 1280, 3), 24, dtype=dr.fd.np.uint8)
-            busy_card = dr.fd.np.full((720, 1280, 3), 24, dtype=dr.fd.np.uint8)
-            busy_card[140:360, 840:1265:2, :] = 220
+        py_frame = [[(24, 24, 24)] * 16 for _ in range(16)]
+        ocr_e1 = _mock.MagicMock()
+        ocr_e1.ocr_line.return_value = "未选择道具。"
+        drv_e1 = _make_drv(ocr_e1, py_frame)
+        self.assertEqual(drv_e1.read_empty_selection_text(), "未选择道具。")
+        ocr_e1.ocr_full.assert_not_called()
 
-            ocr_e1 = _mock.MagicMock()
-            ocr_e1.ocr_line.return_value = "未选择道具。"
-            drv_e1 = _make_drv(ocr_e1, flat_empty)
-            self.assertEqual(drv_e1.read_empty_selection_text(), "未选择道具。")
-            ocr_e1.ocr_full.assert_not_called()
+        ocr_list = _mock.MagicMock()
+        ocr_list.ocr_line.return_value = "。"
+        drv_list = _make_drv(ocr_list, [[(20, 20, 20)] * 8 for _ in range(8)])
+        self.assertEqual(drv_list.read_empty_selection_text(), "。")
+        ocr_list.ocr_full.assert_not_called()
 
-            ocr_e2 = _mock.MagicMock()
-            ocr_e2.ocr_line.side_effect = ["", "未选择道具。"]
-            drv_e2 = _make_drv(ocr_e2, flat_empty)
-            self.assertEqual(drv_e2.read_empty_selection_text(), "未选择道具。")
-            self.assertEqual(ocr_e2.ocr_line.call_count, 2)
-            ocr_e2.ocr_full.assert_not_called()
+        # 用轻量 _FakeArr 覆盖无 numpy 环境下的 std<18.0 2x 自愈、高 std 不重读与小帧不崩
+        class _FakeArr:
+            def __init__(self, h: int, w: int, std_val: float) -> None:
+                self.shape = (h, w, 3)
+                self.ndim = 3
+                self.size = h * w * 3
+                self._std = std_val
+
+            def std(self) -> float:
+                return self._std
+
+            def __getitem__(self, key: Any) -> "_FakeArr":
+                y_sl, x_sl = key
+                h0, w0, _ = self.shape
+                ys = max(0, min(h0, y_sl.stop or h0) - max(0, y_sl.start or 0))
+                xs = max(0, min(w0, x_sl.stop or w0) - max(0, x_sl.start or 0))
+                return _FakeArr(ys, xs, self._std)
+
+        fake_np = _mock.MagicMock()
+        fake_np.ndarray = _FakeArr
+        flat_arr = _FakeArr(720, 1280, 5.0)
+        busy_arr = _FakeArr(720, 1280, 45.0)
+        small_arr = _FakeArr(16, 16, 0.0)
+        with _mock.patch.object(dr.fd, "np", fake_np):
+            for partial in ("", "未选择道", "。"):
+                ocr_part = _mock.MagicMock()
+                ocr_part.ocr_line.side_effect = [partial, "未选择道具。"]
+                drv_part = _make_drv(ocr_part, flat_arr)
+                self.assertEqual(drv_part.read_empty_selection_text(), "未选择道具。", partial)
+                self.assertEqual(ocr_part.ocr_line.call_count, 2, partial)
+                ocr_part.ocr_full.assert_not_called()
 
             ocr_e3 = _mock.MagicMock()
             ocr_e3.ocr_line.return_value = ""
-            drv_e3 = _make_drv(ocr_e3, busy_card)
+            drv_e3 = _make_drv(ocr_e3, busy_arr)
             self.assertEqual(drv_e3.read_empty_selection_text(), "")
             self.assertEqual(ocr_e3.ocr_line.call_count, 1)
             ocr_e3.ocr_full.assert_not_called()
 
-            # 3) read_selected_count_text 优先 1x/2x 纯 CRNN（0 次 ocr_full），双空才回退 ocr_full
-            ocr_c1 = _mock.MagicMock()
-            ocr_c1.ocr_line.return_value = "[2]"
-            drv_c1 = _make_drv(ocr_c1, busy_card)
-            self.assertEqual(drv_c1.read_selected_count_text(), "[2]")
-            ocr_c1.ocr_full.assert_not_called()
-
-            ocr_c2 = _mock.MagicMock()
-            ocr_c2.ocr_line.side_effect = ["", "[3]"]
-            drv_c2 = _make_drv(ocr_c2, busy_card)
-            self.assertEqual(drv_c2.read_selected_count_text(), "[3]")
-            self.assertEqual(ocr_c2.ocr_line.call_count, 2)
-            ocr_c2.ocr_full.assert_not_called()
-
-            ocr_c3 = _mock.MagicMock()
-            ocr_c3.ocr_line.side_effect = ["", ""]
-            ocr_c3.ocr_full.return_value = "[4]"
-            drv_c3 = _make_drv(ocr_c3, busy_card)
-            self.assertEqual(drv_c3.read_selected_count_text(), "[4]")
-            self.assertEqual(ocr_c3.ocr_full.call_count, 1)
-
-            # 4) read_card_text 全卡回退缺 +N 时由 2x CRNN enh 安全补齐；+0 背景噪点绝不误补
-            ocr_f1 = _mock.MagicMock()
-            ocr_f1.ocr_full.return_value = "85 | 传说头盔 | 生命值 | 1400"
-            ocr_f1.ocr_line.return_value = "＋７"
-            drv_f1 = _make_drv(ocr_f1, busy_card)
-            self.assertEqual(drv_f1.read_card_text(), "+7 | 85 | 传说头盔 | 生命值 | 1400")
-
-            ocr_f0 = _mock.MagicMock()
-            ocr_f0.ocr_full.return_value = "85 | 传说头盔 | 生命值 | 540"
-            ocr_f0.ocr_line.return_value = "背景噪点 5%"
-            drv_f0 = _make_drv(ocr_f0, busy_card)
-            self.assertEqual(drv_f0.read_card_text(), "85 | 传说头盔 | 生命值 | 540")
-
-            ocr_f_has = _mock.MagicMock()
-            ocr_f_has.ocr_full.return_value = "+9 | 85 | 传说头盔 | 生命值 | 1600"
-            drv_f_has = _make_drv(ocr_f_has, busy_card)
-            self.assertEqual(drv_f_has.read_card_text(), "+9 | 85 | 传说头盔 | 生命值 | 1600")
-            ocr_f_has.ocr_line.assert_not_called()
-
-            # P1-2: 1x CRNN 残读（"未选择道" / "。"）在低 std 空页升级 2x CRNN 自愈；非 ndarray 与小帧优雅返回不崩
-            for partial in ("未选择道", "。"):
-                ocr_part = _mock.MagicMock()
-                ocr_part.ocr_line.side_effect = [partial, "未选择道具。"]
-                drv_part = _make_drv(ocr_part, flat_empty)
-                self.assertEqual(drv_part.read_empty_selection_text(), "未选择道具。")
-                self.assertEqual(ocr_part.ocr_line.call_count, 2)
-                ocr_part.ocr_full.assert_not_called()
-
-            ocr_list = _mock.MagicMock()
-            ocr_list.ocr_line.return_value = "。"
-            drv_list = _make_drv(ocr_list, [[(20, 20, 20)] * 8 for _ in range(8)])
-            self.assertEqual(drv_list.read_empty_selection_text(), "。")
-            ocr_list.ocr_full.assert_not_called()
-
             ocr_small = _mock.MagicMock()
             ocr_small.ocr_line.return_value = "。"
-            drv_small = _make_drv(ocr_small, dr.fd.np.zeros((16, 16, 3), dtype=dr.fd.np.uint8))
+            drv_small = _make_drv(ocr_small, small_arr)
             self.assertEqual(drv_small.read_empty_selection_text(), "。")
             ocr_small.ocr_full.assert_not_called()
 
-            # P1-3: 1x CRNN 无完整成对方括号（"10"/"10]"/"11]"）必升级 2x CRNN 复核且 0 DBNet
-            for bad_1x in ("10", "10]", "11]"):
-                ocr_u = _mock.MagicMock()
-                ocr_u.ocr_line.side_effect = [bad_1x, "[1]"]
-                drv_u = _make_drv(ocr_u, busy_card)
-                self.assertEqual(drv_u.read_selected_count_text(), "[1]", bad_1x)
-                self.assertEqual(ocr_u.ocr_line.call_count, 2, bad_1x)
-                ocr_u.ocr_full.assert_not_called()
+        # 3) read_selected_count_text：1x 仅完整成对 [N]/[O] 短路，无成对括号 ("10"/"10]"/"11]") 必升级 2x CRNN（0 DBNet）
+        ocr_c1 = _mock.MagicMock()
+        ocr_c1.ocr_line.return_value = "[2]"
+        drv_c1 = _make_drv(ocr_c1, py_frame)
+        self.assertEqual(drv_c1.read_selected_count_text(), "[2]")
+        ocr_c1.ocr_full.assert_not_called()
 
-            # P1-4: read_card_text 补齐 MAX / 最大强化，且忽略 +20 越界噪点继续补齐
-            for enh_val in ("装MAX", "最大强化"):
-                ocr_mx = _mock.MagicMock()
-                ocr_mx.ocr_full.return_value = "+20 85 | 传说头盔 | 生命值 | 2700"
-                ocr_mx.ocr_line.return_value = enh_val
-                drv_mx = _make_drv(ocr_mx, busy_card)
-                exp_tok = "MAX" if "MAX" in enh_val else "最大强化"
-                self.assertTrue(drv_mx.read_card_text().startswith(f"{exp_tok} | "))
+        for bad_1x in ("", "10", "10]", "11]"):
+            ocr_u = _mock.MagicMock()
+            ocr_u.ocr_line.side_effect = [bad_1x, "[1]"]
+            drv_u = _make_drv(ocr_u, py_frame)
+            self.assertEqual(drv_u.read_selected_count_text(), "[1]", bad_1x)
+            self.assertEqual(ocr_u.ocr_line.call_count, 2, bad_1x)
+            ocr_u.ocr_full.assert_not_called()
 
-            # P1-1: pre_clear_reset_btn 与 _deselect_cell_verified 的等待 ROI 为 card_roi（非缩窄 empty_selection_roi）
-            waited_rois: list[Any] = []
-            t1 = _make_item("roi_chk_1", gear="Weapon", set_name="SpeedSet", enhance=0, level=85)
-            norm_r = dr.validate_dispose_targets([t1], action="sell")
+        ocr_c3 = _mock.MagicMock()
+        ocr_c3.ocr_line.side_effect = ["", ""]
+        ocr_c3.ocr_full.return_value = "[4]"
+        drv_c3 = _make_drv(ocr_c3, py_frame)
+        self.assertEqual(drv_c3.read_selected_count_text(), "[4]")
+        self.assertEqual(ocr_c3.ocr_full.call_count, 1)
 
-            class _WaitRoiDriver(FakeDisposeDriver):
-                def __init__(self) -> None:
-                    super().__init__(
-                        cell_cards={0: ({"header": "85 传说武器", "score": "99"}, "85 | 传说武器 | 攻击力 | 100")},
-                        modal_text="",
-                        initial_residual_count=1,
-                        in_arrange=True,
-                    )
-                    self.last_frame = flat_empty
+        # 4) read_card_text 全卡回退缺 +N/MAX/最大强化 时由 3x CRNN enh 安全补齐；+0 背景噪点绝不误补；忽略 +20 噪点
+        ocr_f1 = _mock.MagicMock()
+        ocr_f1.ocr_full.return_value = "85 | 传说头盔 | 生命值 | 1400"
+        ocr_f1.ocr_line.return_value = "＋７"
+        drv_f1 = _make_drv(ocr_f1, py_frame)
+        self.assertEqual(drv_f1.read_card_text(), "+7 | 85 | 传说头盔 | 生命值 | 1400")
 
-                def wait_for_ui_change(self, roi: Any, _base: Any, *, timeout_s: float = 1.2) -> bool:
-                    waited_rois.append(roi)
-                    return True
+        ocr_f0 = _mock.MagicMock()
+        ocr_f0.ocr_full.return_value = "85 | 传说头盔 | 生命值 | 540"
+        ocr_f0.ocr_line.return_value = "背景噪点 +8.5%"
+        drv_f0 = _make_drv(ocr_f0, py_frame)
+        self.assertEqual(drv_f0.read_card_text(), "85 | 传说头盔 | 生命值 | 540")
 
-            drv_roi = _WaitRoiDriver()
-            with self.assertRaises(dr.DisposeSafetyError):
-                dr.DisposeStateMachine(
-                    norm_r, action="sell", driver=drv_roi, dry_run=False, already_in_arrange=True, max_grid_pages=1
-                ).run()
-            self.assertIn(dr.DISPOSE_COORDS["card_roi"], waited_rois)
-            self.assertNotIn(dr.DISPOSE_COORDS["empty_selection_roi"], waited_rois)
+        ocr_f_has = _mock.MagicMock()
+        ocr_f_has.ocr_full.return_value = "+9 | 85 | 传说头盔 | 生命值 | 1600"
+        drv_f_has = _make_drv(ocr_f_has, py_frame)
+        self.assertEqual(drv_f_has.read_card_text(), "+9 | 85 | 传说头盔 | 生命值 | 1600")
+        ocr_f_has.ocr_line.assert_not_called()
+
+        for enh_val in ("装MAX", "最大强化"):
+            ocr_mx = _mock.MagicMock()
+            ocr_mx.ocr_full.return_value = "+20 85 | 传说头盔 | 生命值 | 2700"
+            ocr_mx.ocr_line.return_value = enh_val
+            drv_mx = _make_drv(ocr_mx, py_frame)
+            exp_tok = "MAX" if "MAX" in enh_val else "最大强化"
+            self.assertTrue(drv_mx.read_card_text().startswith(f"{exp_tok} | "))
+
+        # 5) P1-1: pre_clear_reset_btn 与 _deselect_cell_verified 的等待 ROI 为 card_roi（非缩窄 empty_selection_roi）
+        waited_rois: list[Any] = []
+        t1 = _make_item("roi_chk_1", gear="Weapon", set_name="SpeedSet", enhance=0, level=85)
+        norm_r = dr.validate_dispose_targets([t1], action="sell")
+
+        class _WaitRoiDriver(FakeDisposeDriver):
+            def __init__(self) -> None:
+                super().__init__(
+                    cell_cards={0: ({"header": "85 传说武器", "score": "99"}, "85 | 传说武器 | 攻击力 | 100")},
+                    modal_text="",
+                    initial_residual_count=1,
+                    in_arrange=True,
+                )
+                self.last_frame = py_frame
+
+            def wait_for_ui_change(self, roi: Any, _base: Any, *, timeout_s: float = 1.2) -> bool:
+                waited_rois.append(roi)
+                return True
+
+        drv_roi = _WaitRoiDriver()
+        with self.assertRaises(dr.DisposeSafetyError):
+            dr.DisposeStateMachine(
+                norm_r, action="sell", driver=drv_roi, dry_run=False, already_in_arrange=True, max_grid_pages=1
+            ).run()
+        self.assertIn(dr.DISPOSE_COORDS["card_roi"], waited_rois)
+        self.assertNotIn(dr.DISPOSE_COORDS["empty_selection_roi"], waited_rois)
+
+        # 6) 原子落盘遇到 Windows PermissionError (WinError 5) 最多重试 5 次后成功，持续失败清理残余 tmp 并抛出
+        real_replace = os.replace
+        with tempfile.TemporaryDirectory() as td_w:
+            out_json = os.path.join(td_w, "audit.json")
+            calls = [0]
+            slept: list[float] = []
+
+            def _flaky_replace(src: str, dst: str) -> None:
+                calls[0] += 1
+                if calls[0] <= 3:
+                    raise PermissionError(5, "Access is denied", dst)
+                real_replace(src, dst)
+
+            with _mock.patch.object(lr.os, "replace", side_effect=_flaky_replace), \
+                 _mock.patch.object(lr.time, "sleep", side_effect=slept.append):
+                written_json, _ = dr.write_dispose_audit_report({"status": "ok", "targets": []}, out_json)
+            self.assertEqual(calls[0], 4)
+            self.assertEqual(slept, [0.05, 0.05, 0.05])
+            self.assertTrue(os.path.isfile(written_json))
+
+            out_fail = os.path.join(td_w, "audit_fail.json")
+            slept_fail: list[float] = []
+            with _mock.patch.object(lr.os, "replace", side_effect=PermissionError(5, "locked")), \
+                 _mock.patch.object(lr.time, "sleep", side_effect=slept_fail.append):
+                with self.assertRaises(PermissionError):
+                    lr._atomic_write_json(out_fail, {"status": "fail"})
+            self.assertEqual(len(slept_fail), 5)
+            leftover_tmps = [n for n in os.listdir(td_w) if ".tmp." in n]
+            self.assertEqual(leftover_tmps, [])
 
 
 if __name__ == "__main__":

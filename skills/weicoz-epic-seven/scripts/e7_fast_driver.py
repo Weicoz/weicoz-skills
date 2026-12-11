@@ -49,7 +49,7 @@ RIGHT_CARD_HEADER_ROI: tuple[int, int, int, int] = (875, 158, 1095, 212)
 RIGHT_CARD_SET_ROI: tuple[int, int, int, int] = (875, 505, 1255, 565)
 RIGHT_CARD_STRUCTURED_ROIS: dict[str, tuple[int, int, int, int]] = {
     "lv": (883, 177, 916, 199),
-    "enh": (939, 169, 972, 190),
+    "enh": (943, 170, 965, 188),
     "rank": (970, 180, 1085, 208),
     "m_lbl": (880, 328, 1030, 356),
     "m_val": (1130, 328, 1245, 356),
@@ -64,7 +64,8 @@ RIGHT_CARD_STRUCTURED_ROIS: dict[str, tuple[int, int, int, int]] = {
     "score": (1155, 466, 1245, 500),
     "set": (880, 550, 1140, 586),
 }
-_STRUCTURED_UPSCALED_KEYS: frozenset[str] = frozenset({"lv", "enh", "rank"})
+_STRUCTURED_UPSCALE_FACTORS: dict[str, int] = {"lv": 2, "enh": 3, "rank": 2}
+_STRUCTURED_UPSCALED_KEYS: frozenset[str] = frozenset(_STRUCTURED_UPSCALE_FACTORS.keys())
 _STRUCTURED_ALL_KEYS: tuple[str, ...] = (
     "lv",
     "enh",
@@ -1791,11 +1792,11 @@ class FastOcrEngine:
         header_roi: tuple[int, int, int, int] = RIGHT_CARD_HEADER_ROI,
         score_roi: tuple[int, int, int, int] = RIGHT_CARD_SCORE_ROI,
     ) -> dict[str, str]:
-        """纯 CRNN 极速快检右侧装备卡头栏与官分（默认 4 框 2x enh/lv/rank + score 单次批读；自定义 header_roi 保留两框契约）。"""
+        """纯 CRNN 极速快检右侧装备卡头栏与官分（默认 4 框 3x enh + 2x lv/rank + score 单次批读；自定义 header_roi 保留两框契约）。"""
         if header_roi == RIGHT_CARD_HEADER_ROI:
-            enh_crop = _upscale_crop_2x(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["enh"]))
-            lv_crop = _upscale_crop_2x(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["lv"]))
-            rank_crop = _upscale_crop_2x(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["rank"]))
+            enh_crop = _upscale_crop(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["enh"]), 3)
+            lv_crop = _upscale_crop(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["lv"]), 2)
+            rank_crop = _upscale_crop(crop_roi(img, RIGHT_CARD_STRUCTURED_ROIS["rank"]), 2)
             score_crop = crop_roi(img, score_roi)
             texts = self.ocr_lines([enh_crop, lv_crop, rank_crop, score_crop]) or []
             enh_tok = extract_valid_enh_token(texts[0] if len(texts) > 0 else "")
@@ -1843,8 +1844,8 @@ class FastOcrEngine:
             return ""
         try:
             line_crops = [
-                _upscale_crop_2x(crop_roi(img, boxes[k]))
-                if k in _STRUCTURED_UPSCALED_KEYS
+                _upscale_crop(crop_roi(img, boxes[k]), _STRUCTURED_UPSCALE_FACTORS[k])
+                if k in _STRUCTURED_UPSCALE_FACTORS
                 else crop_roi(img, boxes[k])
                 for k in active_keys
             ]
@@ -1886,17 +1887,25 @@ class FastOcrEngine:
 _VALID_ENH_BADGE_RE = re.compile(r"(?<!\d)\+\s*([1-9]\d?)(?!\d)(?!\.\d)(?!\s*[%％])")
 
 
-def _upscale_crop_2x(crop: Any) -> Any:
-    """对有效 NumPy 2D/3D 裁剪图执行 2x INTER_CUBIC 放大（提升小字 CRNN 精度）；无 cv2、非法维度或异常原样透传。"""
+def _upscale_crop(crop: Any, scale: int = 2) -> Any:
+    """对有效 NumPy 2D/3D 裁剪图执行 N× INTER_CUBIC 放大（提升小字 CRNN 精度）；无 cv2、非法维度或异常原样透传。"""
+    factor = int(scale)
+    if factor <= 1:
+        return crop
     if cv2 is None or np is None or not isinstance(crop, np.ndarray) or crop.size == 0 or crop.ndim not in (2, 3):
         return crop
     h, w = crop.shape[:2]
     if h <= 0 or w <= 0:
         return crop
     try:
-        return cv2.resize(crop, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
+        return cv2.resize(crop, (w * factor, h * factor), interpolation=cv2.INTER_CUBIC)
     except Exception:
         return crop
+
+
+def _upscale_crop_2x(crop: Any) -> Any:
+    """_upscale_crop(crop, 2) 兼容封装。"""
+    return _upscale_crop(crop, 2)
 
 
 def extract_valid_enh_token(raw_text: str) -> str:
