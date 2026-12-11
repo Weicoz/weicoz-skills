@@ -1,7 +1,7 @@
 ---
 name: weicoz-skill-tiers
-version: 1.8.0
-description: skill 分层管理：L1 常驻、L2 短描述桩、L3 由领域 Hub 收纳并可手动 /name 调用，大幅减少常驻上下文的 skill 描述量。只改各 harness 发现目录的软链与生成文件，不改原 skill，Claude Code/Codex/DSH/Kimi/Grok/Antigravity 通用。用于“skill 太多占上下文”“调整或撤销分层”“新装 skill 后分层”“忘了某个 skill 叫什么／找不到某个 skill”“skill 调用被拒绝”“统计 skill 使用次数与常用度”。
+version: 1.9.0
+description: skill 分层管理与日常同步巡检：L1 常驻、L2 短描述桩、L3 由领域 Hub 收纳并可手动 /name 调用；每次执行 skill 管理流程时统一核查个人仓未提交/跨设备更新、线上同步与上游外部 skill 更新。只改各 harness 发现目录的软链与生成文件，不改原 skill，Claude Code/Codex/DSH/Kimi/Grok/Antigravity 通用。用于“skill 太多占上下文”“调整或撤销分层”“新装 skill 后分层”“同步或检查 skill 更新”“忘了某个 skill 叫什么／找不到某个 skill”“skill 调用被拒绝”“统计 skill 使用次数与常用度”。
 ---
 
 # weicoz-skill-tiers
@@ -102,3 +102,26 @@ manifest 字段：`discovery_dirs`（省略时用内置默认列表）、`global
   3. 写入 manifest，再 `plan`、`apply`、`deps`。
 - import/local 类 skill 不受管理器更新检查，界面的 `up_to_date` 是默认值。用 `sources` 找出能挂源的，再 `skills set-source <name> --git-url <url> --subpath <路径> --dry-run` 核对，确认后加 `--force` 原地改源（保留预设与部署）。
 - 管理器显示的“已部署”只表示目标路径存在，不区分原链接与桩。
+
+## 每次执行 skill 管理流程必检（提交 + 上游同步）
+
+每次执行 skill 管理、分层调整或日常维护时，必须先运行自研主仓的一站式只读巡检脚本，同时核对「未提交/跨设备更新」与「上游外部更新」两条线：
+
+```bash
+REPO="$(dirname "$(dirname "$(readlink -f ~/.agents/skills/weicoz-skill-tiers)")")"
+"$REPO/scripts/skill-sync-audit.sh"                # 完整巡检（主仓 + 跨设备 + 备份仓 + 上游外部 skill + 分层）
+"$REPO/scripts/skill-sync-audit.sh" --no-upstream  # 离线快速巡检
+```
+
+按巡检输出闭环处理：
+
+1. **未提交与跨设备个人 skill**：
+   - 先检查 `WEICOZ_SKILL_EXTRA_HOSTS` 中各远端设备（如 Windows 开发机）是否有未提交改动或领先 `origin/main` 的提交，有则拉取合并到本机主仓；
+   - 运行 `./scripts/validate-skills.sh --no-links` 确认开源卫生通过，提交个人 skill 改动并推送到全部远端（CNB `origin` / GitHub / Codeberg），让远端设备 `git fetch` 对齐；
+   - 每次变动后，核对 `skills-manager` 私有备份仓不含 `.env`/`*.pem`/`*.key` 等凭据，再执行 `skills-manager-cli git commit` 与 `skills-manager-cli git push` 同步到线上。
+2. **上游已更新的外部 skill**：
+   - `pstack` 上游变动必须走 `weicoz-pstack-sync` 增量同步（不裸调 `skills update`）；
+   - 其余按子目录比对确有文件变更的外部 GitHub skill，经 `skills-manager-cli skills update <name>` 拉取最新原文；
+   - 若上游移除了条目，同步清理失效部署与 manifest 条目。
+3. **收尾复核**：
+   - 拉取或同步完成后运行 `python3 "$T" apply` 与 `python3 "$T" status`，确认各 harness `漂移：0 项`、软链与分层完全一致。

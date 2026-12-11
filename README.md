@@ -39,6 +39,7 @@ ln -s "$PWD/skills/$SKILL" ~/.gemini/config/skills/$SKILL  # Antigravity
 ./scripts/sync-skills.sh           # 只检查：软链是否都指向本仓库
 ./scripts/sync-skills.sh --apply   # 修复：重指漂移的软链、补上缺失挂载
 ./scripts/sync-skills.sh --apply --skill weicoz-feishu-task-tracker   # 只处理一个
+./scripts/skill-sync-audit.sh      # 一站式只读巡检：主仓未提交/三远端/跨设备/备份仓/上游外部 skill 更新与分层状态
 ```
 
 脚本只管理 `weicoz-*` 条目，不碰其他 Skill。harness 目录可用 `WEICOZ_SKILL_HARNESS_DIRS`（冒号分隔）覆盖。
@@ -199,7 +200,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-abc-enterprise-transfer`](skills/weicoz-abc-enterprise-transfer/) | 1.0.0 | 农行企业掌银单笔转账填单到最终确认页；不代点最终确定，不代输密码、验证码和 Key宝 |
 | [`weicoz-mac-rescue`](skills/weicoz-mac-rescue/) | 1.0.0 | 卡顿与磁盘满的现场急救：swap 吃盘、僵尸启动项、进程泄漏、系统进程误判 |
 | [`weicoz-harness-config-sync`](skills/weicoz-harness-config-sync/) | 2.0.5 | 同步 Codex / DSH / agy / Kimi Code 与可选 Shell 配置，支持预览、冲突保护、设备覆盖与回滚 |
-| [`weicoz-skill-tiers`](skills/weicoz-skill-tiers/) | 1.8.0 | skill 分层：L1 常驻、L2 短描述桩、L3 领域 Hub 收纳且可手动 /name 调用；支持 Hub 级 stub_preamble 前置护栏、桩优先回退与悬空软链清理；含 status、sources、stats |
+| [`weicoz-skill-tiers`](skills/weicoz-skill-tiers/) | 1.9.0 | skill 分层与日常同步巡检：L1 常驻、L2 短描述桩、L3 领域 Hub 收纳且可手动 /name 调用；集成 `skill-sync-audit.sh` 每次必查主仓/跨设备未提交改动、备份仓同步与上游外部 skill 更新 |
 | [`weicoz-pstack-sync`](skills/weicoz-pstack-sync/) | 1.0.0 | 无克隆增量同步上游 pstack-claude 技能集与代理参考文档：基于 GitHub Git Trees API 按目录 SHA 增改删、自动冲突保护并衔接 weicoz-skill-tiers 分层与护栏 |
 | [`weicoz-dsh-repos-update-check`](skills/weicoz-dsh-repos-update-check/) | 1.0.0 | 只读检查 DSH 本体与已装插件仓库的更新和实装差异 |
 | [`weicoz-frp-port-dispatch`](skills/weicoz-frp-port-dispatch/) | 1.0.0 | 配置、迁移与排查 FRP 端口转发与开机自启 |
