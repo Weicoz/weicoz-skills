@@ -1,17 +1,30 @@
 ---
 name: weicoz-epic-seven
-version: 2.0.0
+version: 2.1.0
 description: >-
   《第七史诗》（Epic Seven）国际服操作 SOP、安全红线与 e7-ops-engine（e7ctl）统一路由入口。
-  全部自动化脚本、规则真源（gear_rules.json v2.2）、配装策略模板与图标资产（stat_icons/blessing_icons）已迁至独立工程仓 e7-ops-engine，由 e7ctl 统一提供 32 个子命令（paths、driver-status、sync-aes、capture、analyze、eval、mod、audit、regear-plan、regear-report、equip、advent、expedition、recover、faults、delegate、inspect、fact-check、lock、dispose、craft、apply-mod、daily-audit、shop-audit、blessing-assign、clean-bag、clean-vault、find-bag、select-batch、batch-enhance、reforge、vault-move）；本 Skill 保留作业流程、不可违背红线与纯标准库薄转发桩 scripts/e7_cli.py。
-  用于处理《第七史诗》日常巡检、抓包采数、账号体检、装备上锁/清包/强化/敲铁/炼金/重铸/打石、多波次配装编排与 15 项机械审核、实机换装与星座祝福填槽、商店采购、远征与降临本刷本、断线连线检测与重登自愈、故障单管理、原生托管、只读实屏巡检及 STOVE 官方攻略核验。
+  全部自动化脚本、规则真源（gear_rules.json v2.2）、配装策略模板与图标资产（stat_icons/blessing_icons）已迁至独立工程仓 e7-ops-engine，由 e7ctl 统一提供 32 个子命令（paths、driver-status、sync-aes、capture、analyze、eval、mod、audit、regear-plan、regear-report、equip、advent、expedition、recover、faults、delegate、inspect、fact-check、lock、dispose、craft、apply-mod、daily-audit、shop-audit、blessing-assign、clean-bag、clean-vault、find-bag、select-batch、batch-enhance、reforge、vault-move）；本 Skill 保留作业流程、全账号一体化评估/技能/神器/养成总账 SOP、不可违背红线与纯标准库薄转发桩 scripts/e7_cli.py。
+  用于处理《第七史诗》日常巡检、抓包采数、账号体检、新抽角色评估扩编与逐级技能防浪费强化、378+ 神器同步配置与知识罐红线、双项卸装费/重铸精髓自动路由/通用成长素材总账、装备上锁/清包/强化/敲铁/炼金/重铸/打石、多波次配装编排与 15 项机械审核、实机换装与星座祝福填槽、商店采购、远征与降临本刷本、断线连线检测与重登自愈、故障单管理、原生托管、只读实屏巡检及 STOVE 官方攻略核验。
 ---
 
-# 《第七史诗》统一操作与配装决策 SOP（v2.0.0）
+# 《第七史诗》统一操作与配装决策 SOP（v2.1.0）
 
-全部自动化脚本、规则真源（`gear_rules.json` v2.2）、配装策略模板与图标资产已迁至独立工程仓 **`e7-ops-engine`**（统一 CLI：`e7ctl`）。本 Skill 仅保留 126 行纯标准库薄转发桩 `scripts/e7_cli.py` 与 5 份规则/操作参考文档（`references/*.md`），负责作业 SOP、不可违背红线与 `e7ctl` 路由；历史重型脚本与迁出资产已于 Phase 5 彻底清理。完整人类手册见 [`README.md`](./README.md)。
+全部自动化脚本、规则真源（`gear_rules.json` v2.2）、配装策略模板与图标资产已迁至独立工程仓 **`e7-ops-engine`**（统一 CLI：`e7ctl`）。本 Skill 仅保留 126 行纯标准库薄转发桩 `scripts/e7_cli.py` 与 8 份规则/操作参考文档（`references/*.md`），负责作业 SOP、不可违背红线与 `e7ctl` 路由；历史重型脚本与迁出资产已于 Phase 5 彻底清理。完整人类手册见 [`README.md`](./README.md)。
 
-## 0. 能力矩阵与 `e7ctl` 路由
+## 0. 能力矩阵、`references/` 索引与 `e7ctl` 路由
+
+### 参考文档按需加载索引（`references/`）
+
+| 场景 | 文档 | 核心内容 |
+| :--- | :--- | :--- |
+| 新抽评估与技能强化 | [`references/hero-roster-skill-sop.md`](./references/hero-roster-skill-sop.md) | 只读抓包 + 等待室提醒、`e7calc`/`CeciliaBot`/STOVE 一手查源、专武绑定加权/暂缓、逐级 `enhance[]` 魔罗戈拉/催化剂防浪费 |
+| 378+ 神器与知识罐 | [`references/artifact-powder-sop.md`](./references/artifact-powder-sop.md) | 0 冲突/0 错配/0 拆现役锁定 PvE 关键神器、Tier S0/S1/A/B 四级红线（知识罐默认先不动）、`ARTIFACT_5STAR_CUM_EXP` 与 `9.6` 金币/EXP 核算 |
+| 卸装费/重铸/成长总账 | [`references/cost-materials-ledger-sop.md`](./references/cost-materials-ledger-sop.md) | 无免费 Buff 装备+神器双项卸装费、6 类 `RAW code` 重铸精髓自动路由、无属性企鹅/同体扣花/6 觉符文合并计总 |
+| 配装审查与防回归自检 | [`references/regear-review-checklist.md`](./references/regear-review-checklist.md) | 15 项机审 + 7 维度对抗审查 + 单源派生/Step 6 守卫/零隐私/HTML JS 校验/完整确认卡 6 项防回归红队自检 |
+| 强化止损与变换石规则 | [`references/enhance-rules.md`](./references/enhance-rules.md) | ES/GS 换算、`AccountProfile`、双轨止损、K1–K8、变换石双表与魔石/快速选择安全参数 |
+| PvE 保护与衣架原则 | [`references/pve-safety.md`](./references/pve-safety.md) | 全简体中文规范、PvE 讨伐/远征/裂痕保护区、PvP/PvE 防拆装与旧 `+15` 零占格衣架梯次下放 |
+| ADB 实机导航标定 | [`references/adb-ops-templates.md`](./references/adb-ops-templates.md) | 1280×720 纯 ADB/`nemu_ipc` 坐标模板、整理模式顶栏守卫与金丝雀校验规范 |
+| 形式化不变量证明 | [`references/invariants-proof-report.md`](./references/invariants-proof-report.md) | I1–I14 规则不变量形式化证明与 I8 快速选择冲突归因报告 |
 
 默认直接调用 `e7ctl <子命令>`；兼容旧入口 `python skills/weicoz-epic-seven/scripts/e7_cli.py <子命令>` 透传全部参数、stdio 与退出码。实机写操作子命令默认 `--dry-run`（0 点击），显式 `--execute` / `--apply` 才执行实机动作。
 
@@ -27,15 +40,15 @@ description: >-
 | 自愈故障与核验 | `recover` / `faults` / `inspect` / `fact-check` | 15 态分级重登自愈（含桌面脱离拉起、强更零副作用 Fail-Closed、每 180s 连线守候与可选 `--local-ai-diag`）；统一故障单去重/脱敏管理；纯只读实屏巡检；STOVE 官方主源攻略核验 |
 | 外部工具与攻略 | MCP `autoepicseven` / `fribbels`、`weicoz-game-guide` | 长时间挂机走 AutoEpicSeven；原生 `backend.jar` 全员重配走 Fribbels；版本/卡池/副本攻略经官方主源与活跃站交叉核实 |
 
-## 1. 端到端 6 步最优流水线（变换石严格后置）
+## 1. 端到端全账号一体化 6 步最优流水线（前置扩编 + 变换石严格后置）
 
-开刷前先用 `e7ctl sync-aes` 同步安全自动整理参数；整理前在游戏内打开一次保管箱并用 `e7ctl capture` 抓包。
+开刷或重配前先用 `e7ctl sync-aes` 同步安全自动整理参数；在游戏内打开一次保管箱并用只读 `e7ctl capture` 同步最新主英雄栏、装备与 **378+ 全量神器库**（显式提醒用户自查**英雄等待室**）。若涉及新抽/未养成角色扩编，先按 [`references/hero-roster-skill-sop.md`](./references/hero-roster-skill-sop.md) 完成一手查源与本号专武交叉核验，在实机换装前一次性纳入全局方案，避免二次花金币拆装。
 
 1. **先清 `+0` 废胚**：先用 `audit`/`eval` 列明细并获用户明确授权，单件垃圾装金丝雀验证通过后再放量；仅清占格 `+0` 废胚与已止损半成品，绝不拆卖旧 `+15`。
 2. **全量强化库存高优胚**：集中强化神胚、赌速胚与绿灯半成品，每段用 `e7ctl eval --single` 或 `e7ctl batch-enhance` 执行 v2.2 止损，禁止人工自由连点。
 3. **按强化后缺口敲铁与炼制**：针对暴露的稀缺套装与部位短板用 `e7ctl craft` 敲铁/炼制并连续强化。
-4. **集中无损重铸 `Lv85+15`**：用 `e7ctl reforge` 重铸 `recommend_reforge` 达标 `Lv85+15` 成品。
-5. **终版抓包 → 一括最优配装 → 对抗审查与透明 HTML 确认**：打开保管箱抓终版全量包，经 Fribbels 原生优化器全员配装；运行 `e7ctl regear-report --strict-exit` 过 15 项硬门禁并派独立只读子代理（Antigravity 或 Claude Code，不用 Codex）完成 7 维度对抗审查，交付交互式 HTML 审核报告获用户逐角色确认后，再用 `e7ctl equip` 实机换装（换下二档 `+15` 梯次下放给 PvE/仓管作零占格衣架）。
+4. **集中无损重铸 `Lv85+15`**：所有待重铸装备按 `RAW code` 前缀自动路由 6 类精髓（详见 [`references/cost-materials-ledger-sop.md`](./references/cost-materials-ledger-sop.md)），用 `e7ctl reforge` 重铸达标成品。
+5. **终版抓包 → 装备/378+神器/逐级技能/素材总账一括求解 → 防回归红队自检与透明确认**：打开保管箱抓终版全量包，一次性合并扩编新角色完成 Fribbels 装备优化 + `artifacts_plan.json` 神器同步配置 + 逐级 `enhance[]` 技能规划 + 双项卸装费/成长素材总账；过 `e7ctl regear-report --strict-exit` 15 项机审、独立只读子代理 7 维度对抗审查及 6 项防回归红队自检（单源派生、零隐私、HTML JS 语法校验），交付完整确认卡与交互式 HTML 报告获逐角色批复后再执行 `e7ctl equip` 与养成动作（换下二档 `+15` 梯次下放作零占格衣架）。
 6. **最后一步才动变换石**：仅对入选上场的高收益成品、在 `min_reserve` 底线内（默认留 2、速度留 3）用 `e7ctl mod` 与 `e7ctl apply-mod` 点对点微调。
 
 ## 2. 发现顺序与环境变量（零硬编码）
@@ -102,7 +115,12 @@ e7ctl fact-check --mode banner --stove-id 10773265 --hero "<HeroName>" --single-
 13. **降临与托管严禁自动买体力**：`advent` 与 `delegate` 默认 `--dry-run`，禁止自动消耗生命之叶或天空石补体（`delegate` 消费叶子须双标 `--max-leifs` / `--confirm-max-leifs` 一致，天空石永久硬禁）。
 14. **实用角色实战套装优先**：未列入 `pure_mule_heroes` 的角色默认视为实用角色，Phase B 必须凑合法 `4+2`（或显式 `allow_222` 放行 `2+2+2`）并满足定位约束，凑不出时计入 `usable_blessing_unfilled`，Check #15 机械拦截无套装散件（P0）与定位倒挂（P1）。
 15. **远征单房只打 1 次、天空石永久硬禁与自愈防消费**：`expedition` 强制 `once_per_room=True` 四重硬锁、天空石永久硬禁与生命之叶 3 重像素硬锁；`recover` 永久硬禁点击商店/礼包/天空石/召唤/充值/购买，遇客户端强更（`APP_UPDATE_REQUIRED`）0 点击立即 Fail-Closed，`--wait-reconnect` 与 `--local-ai-diag` 严格有界降级。
+16. **新抽评估一手查源与专武绑定交叉核验**：评估新抽/未养成角色前必跑只读 `e7ctl capture` 并显式提醒检查英雄等待室；技能机制与版本强度仅认 `e7calc` + `CeciliaBot` + STOVE 原文，**严禁采信搜索引擎 AI 二手摘要**；交叉核对本号真实神器库，缺 97–99% 高绑定专武主动标暂缓/降顺位、持亲妈专武主动加权，且须在实机换装前一次性扩编进方案（见 [`references/hero-roster-skill-sop.md`](./references/hero-roster-skill-sop.md)）。
+17. **最优性价比逐级技能强化防浪费尾档**：规划技能前必查一手逐级 `enhance[]` 效果表，**严禁对回血、辅助、固伤打断、控场工具人点纯浪费白字伤害尾档**（固定伤害不吃技能增伤），精准保障 100% 穿防纯血核心与反击/烧魂高倍率主 C，并核算净省魔罗戈拉与传说催化剂（见 [`references/hero-roster-skill-sop.md`](./references/hero-roster-skill-sop.md)）。
+18. **378+ 神器同步配置与四级强化 / 知识罐铁律**：严守 `0` ID 冲突、`0` 职业错配、`0` 拆现役锁定 PvE 关键神器（如 16 锁核心队，默认保护名单见 [`references/pve-safety.md`](./references/pve-safety.md)）；Tier S0 免费同名吃卡必经脚本硬校验 `raw_eq=None && plan_eq=None && level==0 && 同 code`（`>=+1` 副卡单列人工确认绝不自动吃）；Tier S1 **知识罐默认先不动（0 消耗基线），全部由用户亲自安排、不编入必做清单且绝不自动执行**，仅在用户主动指定或授权评估时先核验官方限定/联动标签、按仅限联动/限定 5★ + All-or-Nothing 一步拉 `+30` + 留 `>=2` 罐提供「默认不动 / 保守档 / 进阶档」只读参考；Tier B 严禁对常驻圣约 5★ 或零技能成长型神器砸罐/高优喂石；EXP 按 `ARTIFACT_5STAR_CUM_EXP`/`ARTIFACT_EXP_RARITY_SCALE` 保守核算（透明列大成功溢出）并按 `9.6` 金币/EXP 计强化费（见 [`references/artifact-powder-sop.md`](./references/artifact-powder-sop.md)）。
+19. **双项卸装费、`RAW code` 重铸路由、通用成长素材总账与单源交付自检**：无免费换装 Buff 必须同时核算装备（`Lv85-90=50k / Lv70-78=25k / Lv56=10k`）与神器按星级去重唯一卸下事件（`5★=50k / 4★=25k / 3★=5k`）双项卸装费；6 类重铸精髓全由脚本按 `RAW code` 前缀自动路由严禁手填；企鹅按无属性通用（`5,500 / 16,500 / 49,500`）扣 `RAW exp`、精灵之花扣 6★ 与同体（每 5★ 同体抵 `4` 最上级）、6 觉符文 `45/22/18` 须合并 `10:1` 合成与直耗上级计总；全交付物须由唯一 `PLAN` / `artifacts_plan.json` 派生并通过零隐私、HTML JS 语法校验与完整前置确认卡自检（见 [`references/cost-materials-ledger-sop.md`](./references/cost-materials-ledger-sop.md) 与 [`references/regear-review-checklist.md`](./references/regear-review-checklist.md)）。
 
 ## 5. 变更记录
 
+- **v2.1.0（全账号一体化养成/神器/总账 SOP 沉淀）**：沉淀 v4.0/v4.1 实盘验证通过的 6 大一体化流程与防回归门禁——新增 `references/hero-roster-skill-sop.md`（新抽评估扩编与逐级 `enhance[]` 技能防浪费）、`references/artifact-powder-sop.md`（378+ 神器同步配置与 Tier S0/S1/A/B 强化/知识罐红线及 EXP/9.6 金币核算）、`references/cost-materials-ledger-sop.md`（无免费 Buff 装备+神器双项卸装费、6 类 `RAW code` 重铸精髓自动路由、无属性企鹅/同体扣花/6 觉符文合并计总），升级 `references/regear-review-checklist.md` 增加 6 项交付防回归红队自检清单，并修复 `references/enhance-rules.md` 迁仓后遗留的旧相对链接；`SKILL.md` 新增 `references/` 8 文档导航索引与红线 #16–#19。
 - **v2.0.0（Phase 4–5 引擎解耦与旧资产清零）**：全部历史重型脚本（57 个 `.py` 脚本与 `golden_cases.json`）、规则真源（`gear_rules.json` v2.2）、策略模板（`regear-policy-template.json`）与图标资产（`stat_icons/`、`blessing_icons/`）迁至独立工程仓 `e7-ops-engine`（统一 CLI `e7ctl`，含 `paths` 共 32 子命令）并从本仓删除；`scripts/` 仅保留 126 行纯标准库薄转发桩 `scripts/e7_cli.py`（按 `E7_CTL_BIN -> PATH e7ctl -> E7_OPS_ENGINE_DIR/.venv -> uv run --project` 发现并透传退出码与 stdio，缺失时输出安装指引），`references/` 仅保留 5 份面向人与代理的规则/操作/标定文档，同步瘦身 `SKILL.md`、`README.md` 与根 `.env.example`（历史 v1.x 变更摘要见 [`README.md`](./README.md)）。

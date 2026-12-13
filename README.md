@@ -70,7 +70,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-mesh-p2p-ops`](skills/weicoz-mesh-p2p-ops/) | 1.0.2 | P2P 组网排障（EasyTier/Tailscale/DERP）、广播风暴与 WebRTC 云串流 TUN 冲突诊断、链路验收及移动端单 VPN 共存方案 |
 | [`weicoz-azur-promilia-homestead`](skills/weicoz-azur-promilia-homestead/) | 1.1.0 | 《蓝色星原：旅谣》家园劳作与奇波牧场自动化重配：批扫小屋、纯本地 OCR+HSV 像素解析器（Fail-Closed 单格复核零 LLM 读图）、匈牙利算法最优配队、牧场去童工满编与闭环核验 |
 | [`weicoz-azur-promilia-daily`](skills/weicoz-azur-promilia-daily/) | 1.2.0 | 《蓝色星原：旅谣》ok-ap MCP 日常编排：模拟器严格互斥防卡死守卫、提权互动启动与升级版权弹窗阻塞 MCP 1 次安全重启自愈（--wait-mcp 默认 90s）、带 15s 弱加载 OCR 到达守卫与页签核验的星赐缺口智能选关（排除基础训练）、可选 weicoz-local-ai-suite 只读视觉定位（locate）与失败视觉诊断/一次性坐标兜底（--local-ai-diag，默认关闭且 503 优雅降级）、游戏内自动战斗防错、升级弹窗/切页超时/大月卡 30s 跳转超时有界自愈 |
-| [`weicoz-epic-seven`](skills/weicoz-epic-seven/) | 2.0.0 | 《第七史诗》国际服操作 SOP、安全红线与 `e7-ops-engine`（`e7ctl`）统一入口：全部自动化脚本、规则真源（`gear_rules.json` v2.2）、配装策略模板与图标资产已迁至独立工程仓 `e7-ops-engine`（32 个 `e7ctl` 子命令覆盖离线评估、15 项机械配装审核、实机换装/强化/重铸/清包/远征/降临/托管/日清/重登自愈与故障单管理），本 Skill 保留作业 SOP、15 项不可违背红线与纯标准库薄转发桩 `scripts/e7_cli.py` |
+| [`weicoz-epic-seven`](skills/weicoz-epic-seven/) | 2.1.0 | 《第七史诗》国际服操作 SOP、安全红线与 `e7-ops-engine`（`e7ctl`）统一入口：全部自动化脚本、规则真源（`gear_rules.json` v2.2）、配装策略模板与图标资产已迁至独立工程仓 `e7-ops-engine`（32 个 `e7ctl` 子命令覆盖离线评估、15 项机械配装审核、实机换装/强化/重铸/清包/远征/降临/托管/日清/重登自愈与故障单管理），本 Skill 保留 8 份作业与一体化养成 SOP（新抽评估扩编、逐级技能防浪费、378+ 神器/知识罐四级红线、双项卸装费/`RAW code` 重铸路由/通用成长素材总账、交付防回归红队自检）、19 项不可违背红线与纯标准库薄转发桩 `scripts/e7_cli.py` |
 
 #### 游戏攻略与资料
 
