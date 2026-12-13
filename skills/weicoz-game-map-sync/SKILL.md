@@ -10,7 +10,7 @@ description: >-
 
 # 通用单机游戏存档 × 电子地图同步与顺路攻略（v1.0.0）
 
-本 Skill 为**薄编排层**，仅沉淀跨游戏流程、决策树、零误标红线与接口契约；各游戏具体解包器、映射表、单测夹具与运行状态全部放在独立工程仓（`${GAME_HUB_DIR}`），严禁把游戏专用重型脚本、真实存档或全量点位数据写入 `weicoz-skills`。完整人类手册见 [`README.md`](./README.md)。
+本 Skill 为**薄编排层**，仅沉淀跨游戏流程、决策树、零误标红线与接口契约；各游戏具体解包器、映射表、单测夹具与运行状态全部放在独立工程仓（`${WEICOZ_GAME_MAP_SYNC_HUB_DIR}`，兼容旧名 `${GAME_HUB_DIR}`），严禁把游戏专用重型脚本、真实存档或全量点位数据写入 `weicoz-skills`。完整人类手册见 [`README.md`](./README.md)。
 
 ## 0. 任务分型与参考路由
 
@@ -26,7 +26,7 @@ description: >-
 
 ### 阶段 1：只读存档探查与安全解包
 
-1. **隔离复制再读**：先将目标存档复制到独立临时目录（如 `${TEMP}/game-map-sync-<slug>-<ts>`）再解析，绝不在运行中游戏存档目录直接读写、加锁或修改时间戳；SQLite 必须连同 `-wal`/`-shm` 一并拷贝并以只读不可变模式打开。
+1. **隔离复制再读**：先将目标存档复制到独立临时目录（如 `${TEMP}/game-map-sync-<slug>-<ts>`）再解析，绝不在运行中游戏存档目录直接读写、加锁或修改时间戳；SQLite 必须连同 `-wal`/`-shm` 一并拷贝至隔离临时目录，并以只读模式（`file:<tmp_db>?mode=ro`）打开，不得在存在 `-wal` 时附加 `immutable=1`（否则会忽略未合入 WAL 事务；仅确认无 `-wal` 时才可选 `immutable=1`）。
 2. **按引擎选解包路线**：
    - **UE5（`PBZS` / `GVAS` `.sav`）**：校验文件魔数 → 剥离外层压缩容器（Oodle/Zlib）→ 解析 GVAS 属性树、`FName` 与 `GameplayTag`。
    - **Unity（`BinaryFormatter` + `AES-ECB` `.dat` / JSON）**：只读拷贝主档与备份档 → 剥离头尾/Base64 → 解密为只读 JSON AST，提取 `playerData` 与 `sceneData`。
@@ -37,9 +37,9 @@ description: >-
 
 ### 阶段 2：互动地图发现与点位/评论采集
 
-1. **自动发现 `mapId`**：从游民星空对应游戏互动地图页 HTML 内嵌 `<mapData>` 自动提取 `mapId`、图层/区域结构与元数据，不靠记忆手填 ID。
-2. **拉取全量点位基线**：调用 `getMap` 与 `getLandmarkList` 获取全量点位（ID、坐标、分类、所属区域/章节）及当前账号已标完成基线。
-3. **采集高赞玩家评论**：调用 `gsComment` 接口并指定 `order=tuiJian` 拉取高赞评论，提取暗道入口、机关先后顺序、触发前提与版本 BUG 提示，用于阶段 4 双源核验与阶段 6 攻略避坑。
+1. **自动发现 `mapId`**：从游民星空对应游戏互动地图页 HTML 内嵌 `<mapData urlKey="..." mapId="...">` 自动提取 `mapId` 与 `urlKey`，不靠记忆手填 ID。
+2. **拉取全量点位基线**：调用 `getMap` 获取图层/楼层、区域分组、分类树与坐标边界，再调用 `getLandmarkList` 获取全量点位及当前账号已标完成基线（原始字段 `landmarks[].isUserLabeledYiWanCheng`）。
+3. **采集高赞玩家评论**：调用 `gsComment` 接口并在 POST 请求体指定 `order: "tuiJian"` 拉取高赞评论，提取暗道入口、机关先后顺序、触发前提与版本 BUG 提示，用于阶段 4 双源核验与阶段 6 攻略避坑。
 
 完整协议、参数与限流规范见 [`references/gamersky-api.md`](./references/gamersky-api.md)。
 
@@ -90,42 +90,42 @@ description: >-
 ### 阶段 6：零消耗静默防抖自动化 + 按地图顺序攻略交付
 
 #### 6.1 零消耗静默防抖定时同步
-- **每 5 分钟本地只读预检**：定时调用适配器 `precheck`，仅比对存档 `mtime`/大小/`SHA-256` 与 `state.json`，**0 浏览器启动、0 网络写请求、0 LLM 消耗**。
-- **20 分钟静默防抖阈值**：检测到存档变化后，仅当距上次存盘已静置满 `20` 分钟（可通过 `${WEICOZ_GAME_MAP_SYNC_DEBOUNCE_MIN}` 调整）才触发阶段 1–5 静默同步，避免游玩途中频繁自动存档引发无效抖动。
-- **失败重试冷却**：同步失败记录 `last_attempt_at`，冷却期内（默认 `15` 分钟，`${WEICOZ_GAME_MAP_SYNC_COOLDOWN_MIN}`）不连发重试；认证失效单次提醒后挂起等待登录恢复。
+- **每 5 分钟本地只读预检**：定时调用适配器 `precheck`，采用两段式隔离检查——先对源存档执行轻量 `stat`（`mtime` + 文件大小）判变，仅当元数据变化且需要核对指纹时，先将存档只读隔离拷贝至临时目录再计算 `SHA-256` 并立即清理副本，全程不直接读锁原存档目录，**0 浏览器启动、0 网络写请求、0 LLM 消耗**。
+- **20 分钟静默防抖阈值**：检测到存档变化后，仅当距上次存盘已静置满 `20` 分钟（可通过 `${WEICOZ_GAME_MAP_SYNC_DEBOUNCE_MIN}` 覆盖 `adapter.yaml` 配置）才触发阶段 1–5 静默同步，避免游玩途中频繁自动存档引发无效抖动。
+- **失败重试冷却**：同步失败记录 `last_attempt_at`，冷却期内（默认 `15` 分钟，`${WEICOZ_GAME_MAP_SYNC_COOLDOWN_MIN}` 优先于 `adapter.yaml`）不连发重试；认证失效单次提醒后挂起等待登录恢复。
 
 #### 6.2 按地图顺序输出顺路避坑攻略
 - **推进顺序**：严格按 **「章节 → 地图先后顺序」** 编排，合并同区域未拿重要收集、支线触发与 `at_risk` 高危易错过项，减少折返，并融入高赞评论中的暗道、机关与避坑提醒。
 - **传送锚点唯一加粗格式（强规范）**：
-  - 每条行动步骤必须明确写出最近的传送锚点，并使用统一的加粗括号格式：
-    - 已点亮锚点：`**（铃铛：xxx）**` / `**（长椅/钟道：xxx）**` / `**（传送点：xxx）**`（使用该游戏官方锚点术语）
-    - 未点亮锚点：`**（未点亮传送点：xxx）**`（并注明从最近已点亮锚点前往的路线）
+  - 每条行动步骤必须明确写出最近的传送锚点，并按 `adapter.yaml` 定义的官方 `anchor_label`（锚点术语）使用统一加粗括号格式：
+    - 已点亮锚点：`**（<锚点术语>：xxx）**`（如 `**（铃铛：xxx）**` / `**（长椅/钟道：xxx）**` / `**（传送点：xxx）**`）
+    - 未点亮锚点：`**（未点亮<锚点术语>：xxx）**`（如 `**（未点亮铃铛：xxx）**` / `**（未点亮长椅：xxx）**` / `**（未点亮传送点：xxx）**`，并注明从最近已点亮锚点前往的路线）
   - **正文中除传送锚点外，普通地名、道具名、NPC 名、BOSS 名一律不加粗**，保证扫读时一眼锁定传送落点。
 
 > **完成判据**：攻略严格遵循章节与地图先后顺序、`at_risk` 优先前置，且全篇传送锚点格式零混用。
 
 ## 2. 环境变量与零硬编码约定
 
-所有路径与参数通过环境变量或占位符注入（空模板维护于仓库根 [`.env.example`](../../.env.example)）：
+所有路径与参数通过环境变量或占位符注入（空模板维护于仓库根 [`.env.example`](../../.env.example)），**配置优先级：`CLI 显式参数 > 环境变量 > adapter.yaml 默认值`**：
 
-| 环境变量 | 用途 | 默认/占位说明 |
+| 环境变量 | 用途 | 默认/占位与兼容说明 |
 | :--- | :--- | :--- |
-| `GAME_HUB_DIR` | 独立游戏同步工程仓根目录 | 存放各游戏适配器、共享库与单测 |
-| `SAVE_PATH` | 当前游戏存档文件或目录路径 | 可引用 `${LOCALAPPDATA}` / `${APPDATA}` / `${HOME}` |
+| `WEICOZ_GAME_MAP_SYNC_HUB_DIR` | 独立游戏同步工程仓根目录 | 必填，存放各游戏适配器、共享库与单测（兼容旧名 `GAME_HUB_DIR`） |
+| `WEICOZ_GAME_MAP_SYNC_SAVE_PATH` | 当前游戏存档文件或目录路径 | 可引用 `${LOCALAPPDATA}` / `${APPDATA}` / `${HOME}`（兼容旧名 `SAVE_PATH`） |
 | `WEICOZ_GAME_MAP_SYNC_GAME` | 当前目标游戏 slug | 如 `phantom-blade-zero`、`silksong` |
-| `WEICOZ_GAME_MAP_SYNC_STATE_DIR` | 本地 `state.json` 与只读缓存目录 | 默认 `${GAME_HUB_DIR}/state` |
-| `WEICOZ_GAME_MAP_SYNC_DEBOUNCE_MIN` | 存盘静置防抖分钟数 | 默认 `20` |
-| `WEICOZ_GAME_MAP_SYNC_COOLDOWN_MIN` | 失败重试冷却分钟数 | 默认 `15` |
+| `WEICOZ_GAME_MAP_SYNC_STATE_DIR` | 本地 `state.json` 与只读缓存目录 | 默认 `${WEICOZ_GAME_MAP_SYNC_HUB_DIR}/state` |
+| `WEICOZ_GAME_MAP_SYNC_DEBOUNCE_MIN` | 存盘静置防抖分钟数 | 默认 `20`（高于 `adapter.yaml` 的 `debounce_minutes`） |
+| `WEICOZ_GAME_MAP_SYNC_COOLDOWN_MIN` | 失败重试冷却分钟数 | 默认 `15`（高于 `adapter.yaml` 的 `cooldown_minutes`） |
 
 严禁在任何文档、脚本、规则表或测试用例中写入个人 SteamID、游民 UID、明文 Cookie、私有 IP/端口或宿主机绝对用户路径。
 
-## 3. 新游戏接入标准与已落地案例
+## 3. 新游戏接入标准与参考案例
 
-接入新游戏时，必须先读 [`references/adapter-contract.md`](./references/adapter-contract.md)，在 `${GAME_HUB_DIR}/games/<game-slug>/` 下按统一目录结构与 4 命令 CLI 契约（`unpack` / `analyze` / `precheck` / `sync`）实现并提交 `COVERAGE.md`。
+接入新游戏时，必须先读 [`references/adapter-contract.md`](./references/adapter-contract.md)，在 `${WEICOZ_GAME_MAP_SYNC_HUB_DIR}/games/<game-slug>/` 下按统一目录结构与 4 命令 CLI 契约（`unpack` / `analyze` / `precheck` / `sync`）实现并提交 `COVERAGE.md`。
 
-**已落地参考案例**：
-- **《影之刃零》（`phantom-blade-zero`）**：UE5（`PBZS`/`GVAS`）存档解包、Tier 1/2/3 三层映射含世界交互 tag 与已探索章节硬门禁、传送锚点使用 `**（铃铛：xxx）**`。
-- **《空洞骑士：丝之歌》（`silksong`）**：Unity（`BinaryFormatter` + `AES-ECB` `.dat`）存档解密、`playerData`/`sceneData` 映射与易错过预警、传送锚点使用 `**（长椅/钟道：xxx）**`。
+**参考案例与当前验证状态**：
+- **《影之刃零》（`phantom-blade-zero`，已实机真档验证）**：UE5（`PBZS`/`GVAS`）存档解包、Tier 1/2/3 三层映射含世界交互 tag 与已探索章节硬门禁、传送锚点使用 `**（铃铛：xxx）**` / `**（未点亮铃铛：xxx）**`。
+- **《空洞骑士：丝之歌》（`silksong`，跨引擎参考适配器）**：已完成线上地图目录对接与加密 `.dat` 仿真闭环验证，**待真实 `user1.dat` 实机验证**；采用 Unity（`BinaryFormatter` + `AES-ECB` `.dat`）存档解密、`playerData`/`sceneData` 映射与易错过预警，传送锚点使用 `**（长椅/钟道：xxx）**` / `**（未点亮长椅/钟道：xxx）**`。
 
 ## 4. 强制质量门禁（首次写入电子地图前必过）
 

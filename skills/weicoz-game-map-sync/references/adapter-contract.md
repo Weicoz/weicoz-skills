@@ -1,15 +1,15 @@
 # 新游戏适配器工程契约与接入规范
 
-本参考规范如何在独立工程仓（`${GAME_HUB_DIR}`）中接入任意单机游戏，使其无缝对接 `weicoz-game-map-sync` 的 6 阶段流水线与防抖自动化调度。
+本参考规范如何在独立工程仓（`${WEICOZ_GAME_MAP_SYNC_HUB_DIR}`，兼容旧名 `${GAME_HUB_DIR}`）中接入任意单机游戏，使其无缝对接 `weicoz-game-map-sync` 的 6 阶段流水线与防抖自动化调度。
 
-> 架构红线：`weicoz-skills` 仅保留本 Skill 编排文档与协议参考；具体解包脚本、规则真源、锚点标定表、单测夹具与状态缓存一律维护于独立工程仓 `${GAME_HUB_DIR}`。
+> 架构红线：`weicoz-skills` 仅保留本 Skill 编排文档与协议参考；具体解包脚本、规则真源、锚点标定表、单测夹具与状态缓存一律维护于独立工程仓 `${WEICOZ_GAME_MAP_SYNC_HUB_DIR}`。
 
 ---
 
-## 1. 标准目录结构（`${GAME_HUB_DIR}`）
+## 1. 标准目录结构（`${WEICOZ_GAME_MAP_SYNC_HUB_DIR}`）
 
 ```text
-${GAME_HUB_DIR}/
+${WEICOZ_GAME_MAP_SYNC_HUB_DIR}/
 ├── shared/                        # 跨游戏共享基础库
 │   ├── safe_copy.*                # 只读隔离拷贝（含 SQLite -wal/-shm）、临时目录清理、SHA-256 指纹
 │   ├── projection.*               # Tier 3 Delaunay / 锚点仿射投影、歧义比门禁、跨表零重叠校验
@@ -44,26 +44,28 @@ ${GAME_HUB_DIR}/
 slug: "<game-slug>"
 title: "<游戏官方简体中文名>"
 engine: "ue5"                       # ue5 | unity | plain_json | sqlite
-save_path_env: "SAVE_PATH"          # 优先读取的存档路径环境变量
+save_path_env: "WEICOZ_GAME_MAP_SYNC_SAVE_PATH" # 优先读取的存档路径环境变量（兼容旧名 SAVE_PATH）
 save_path_hint: "${LOCALAPPDATA}/<GameName>/Saved/SaveGames/<Slot>.sav"
 map_provider: "gamersky"
 map_entry_url: "https://map.gamersky.com/..."
-map_id: ""                          # 由 <mapData> 自动发现后回填或动态读取
-anchor_label: "传送点"               # 游戏官方传送点术语（如：铃铛 / 长椅/钟道 / 赐福）
-debounce_minutes: 20
-cooldown_minutes: 15
+map_id: ""                          # 由 <mapData urlKey="..." mapId="..."> 自动发现后回填或动态读取
+anchor_label: "传送点"               # 游戏官方传送点术语（如：铃铛 / 长椅/钟道 / 赐福；未点亮写 **（未点亮<anchor_label>：xxx）**）
+debounce_minutes: 20                # 环境变量 WEICOZ_GAME_MAP_SYNC_DEBOUNCE_MIN 优先级高于本项
+cooldown_minutes: 15                # 环境变量 WEICOZ_GAME_MAP_SYNC_COOLDOWN_MIN 优先级高于本项
 ```
+
+> 参数优先级：`CLI 显式参数 > 环境变量（WEICOZ_GAME_MAP_SYNC_*，兼容旧名 GAME_HUB_DIR / SAVE_PATH） > adapter.yaml 默认值`。
 
 ---
 
 ## 2. 统一 CLI 接口契约（4 个标准子命令）
 
-每个游戏适配器必须暴露以下 4 个标准子命令（推荐统一通过 `${GAME_HUB_DIR}` 根 CLI 路由，如 `game-sync <game-slug> <subcommand>`），并支持 `--json` 输出结构化结果。
+每个游戏适配器必须暴露以下 4 个标准子命令（推荐统一通过 `${WEICOZ_GAME_MAP_SYNC_HUB_DIR}` 根 CLI 路由，如 `game-sync <game-slug> <subcommand>`），并支持 `--json` 输出结构化结果。
 
 ### 2.1 `unpack`（阶段 1：只读隔离解包）
 
 ```bash
-game-sync <slug> unpack --save "${SAVE_PATH}" --out "<readonly_snapshot.json>" [--json]
+game-sync <slug> unpack --save "${WEICOZ_GAME_MAP_SYNC_SAVE_PATH}" --out "<readonly_snapshot.json>" [--json]
 ```
 
 - **行为约束**：必须先将 `--save` 指向的文件/目录复制到独立临时目录再解包；源目录零写入、零锁文件；结束后删除临时副本。
@@ -73,7 +75,7 @@ game-sync <slug> unpack --save "${SAVE_PATH}" --out "<readonly_snapshot.json>" [
 ### 2.2 `analyze`（阶段 3 + 4：离线零误标分析与易错过预警）
 
 ```bash
-game-sync <slug> analyze --save "${SAVE_PATH}" --map-cache "<map_cache.json>" [--out "<report.json>"] [--dry-run] [--json]
+game-sync <slug> analyze --save "${WEICOZ_GAME_MAP_SYNC_SAVE_PATH}" --map-cache "<map_cache.json>" [--out "<report.json>"] [--dry-run] [--json]
 ```
 
 - **行为约束**：纯离线只读，不启动浏览器、不发起任何写请求；强制执行 Tier 1/2/3 确定性映射、已探索章节门禁、`CycleCount == 0` 守卫、单键谓词 Fail-Closed 与跨表零重叠断言。
@@ -88,10 +90,10 @@ game-sync <slug> analyze --save "${SAVE_PATH}" --map-cache "<map_cache.json>" [-
 ### 2.3 `precheck`（阶段 6：零消耗防抖预检）
 
 ```bash
-game-sync <slug> precheck --save "${SAVE_PATH}" --state "<state.json>" --debounce-min 20 --cooldown-min 15 --json
+game-sync <slug> precheck --save "${WEICOZ_GAME_MAP_SYNC_SAVE_PATH}" --state "<state.json>" --debounce-min 20 --cooldown-min 15 --json
 ```
 
-- **行为约束**：每 5 分钟由定时调度调用；只做本地文件 `stat` 与哈希比对，**0 浏览器进程、0 网络请求、0 LLM 调用**。
+- **行为约束**：每 5 分钟由定时调度调用；采用两段式隔离检查——第一段仅对源存档执行轻量 `stat`（`mtime` + `size`）判变；第二段仅当元数据变化且需要核对内容指纹时，先将存档只读隔离拷贝至临时目录再计算 `SHA-256` 并立即清理副本，严格保持对运行中游戏存档目录零读锁，**0 浏览器进程、0 网络请求、0 LLM 调用**。
 - **标准决策枚举（`decision`）**：
   - `NO_CHANGE`：存档指纹与 `state.json` 一致，直接静默结束；
   - `DEBOUNCING`：存档已变化，但距上次修改未满 `debounce_min`（默认 20 分钟），继续等待；
@@ -104,18 +106,19 @@ game-sync <slug> precheck --save "${SAVE_PATH}" --state "<state.json>" --debounc
 
 ```bash
 # 默认演练模式（0 远端写入，用于核验与红队审查）
-game-sync <slug> sync --save "${SAVE_PATH}" --state "<state.json>" --dry-run --json
+game-sync <slug> sync --save "${WEICOZ_GAME_MAP_SYNC_SAVE_PATH}" --state "<state.json>" [--map-cache "<map_cache.json>"] [--refresh-map] --dry-run --json
 
 # 显式放行真实增量写入（仅在单测 + 独立红队审查通过后启用）
-game-sync <slug> sync --save "${SAVE_PATH}" --state "<state.json>" --apply --concurrency 4 --interval-ms 80 --json
+game-sync <slug> sync --save "${WEICOZ_GAME_MAP_SYNC_SAVE_PATH}" --state "<state.json>" [--map-cache "<map_cache.json>"] [--refresh-map] --apply --concurrency 4 --interval-ms 80 --json
 ```
 
 - **行为约束**：
   1. 默认 `--dry-run`；仅显式 `--apply` 才写电子地图；
-  2. 经已登录浏览器（如 `ego-browser`）并发 `<= 4`、间隔 `>= 80ms` 调用 `labelLandmark(yiWanCheng)`；
-  3. 写完必调 `getLandmarkList` 全量回读并计算 `missingInMarked`；
-  4. 无论成功或失败均关闭临时浏览器空间；
-  5. 仅 `missingInMarked == []` 且零异常时原子更新 `state.json` 指纹；部分失败只记 `last_attempt_at` 与 `last_error`，绝不推进指纹。
+  2. `map_cache.json` 默认读取 `${WEICOZ_GAME_MAP_SYNC_STATE_DIR}/<slug>/map_cache.json`；若文件缺失、超过缓存有效期或传入 `--refresh-map`，在分析前自动经 `getMap` + `getLandmarkList` 刷新只读缓存；
+  3. 经已登录浏览器（如 `ego-browser`）并发 `<= 4`、间隔 `>= 80ms` 调用 `labelLandmark(yiWanCheng)`；
+  4. 写完必调 `getLandmarkList` 全量回读并计算 `missingInMarked`；
+  5. 无论成功或失败均关闭临时浏览器空间；
+  6. 仅 `missingInMarked == []` 且零异常时原子更新 `state.json` 指纹；部分失败只记 `last_attempt_at` 与 `last_error`，绝不推进指纹。
 
 ---
 
@@ -123,7 +126,7 @@ game-sync <slug> sync --save "${SAVE_PATH}" --state "<state.json>" --apply --con
 
 ### 3.1 UE5（`PBZS` / `GVAS` `.sav`）
 
-- **典型案例**：《影之刃零》（`phantom-blade-zero`）。
+- **典型案例**：《影之刃零》（`phantom-blade-zero`，**已实机真档验证**）。
 - **解包步骤**：
   1. 隔离复制 `.sav` 至临时目录；
   2. 检查文件头魔数：若为封装压缩容器（如 `PBZS` + Oodle/Zlib 块）先解压还原裸 `GVAS` 载荷；
@@ -132,7 +135,7 @@ game-sync <slug> sync --save "${SAVE_PATH}" --state "<state.json>" --apply --con
 
 ### 3.2 Unity（`BinaryFormatter` + `AES-ECB` `.dat` / JSON）
 
-- **典型案例**：《空洞骑士：丝之歌》（`silksong`）。
+- **典型案例**：《空洞骑士：丝之歌》（`silksong`，**跨引擎参考适配器**：已完成线上地图目录对接与加密 `.dat` 仿真闭环验证，待真实 `user1.dat` 实机验证）。
 - **解包步骤**：
   1. 隔离复制目标存档槽（如 `user1.dat`）至临时目录，绝不碰 `.bak` 写入锁；
   2. 剥离 Unity `BinaryFormatter` 封装头尾与 Base64 外壳；
@@ -142,7 +145,7 @@ game-sync <slug> sync --save "${SAVE_PATH}" --state "<state.json>" --apply --con
 ### 3.3 明文 JSON / SQLite
 
 - **明文 JSON**：隔离拷贝后以 UTF-8 只读解析，先过必需顶层键 Schema 校验，再归一化为适配器内部模型。
-- **SQLite（`.db` / `.sqlite`）**：**必须同时拷贝主文件及同前缀 `-wal`、`-shm` 文件**至临时目录，使用只读不可变 URI（`file:<tmp_db>?mode=ro&immutable=1`）查询，防止锁写运行中游戏数据库或遗漏未 checkpoint 的 WAL 事务。
+- **SQLite（`.db` / `.sqlite`）**：**必须同时拷贝主文件及同前缀 `-wal`、`-shm` 文件**至隔离临时目录，使用只读 URI（`file:<tmp_db>?mode=ro`）打开查询，防止锁写运行中游戏数据库并完整读取未 checkpoint 的 WAL 事务（禁止在存在 `-wal` 时附加 `immutable=1`，否则 SQLite 会忽略 WAL 导致读到旧快照；仅确认不存在 `-wal` 文件时才可选 `immutable=1`）。
 
 ---
 
@@ -169,12 +172,13 @@ game-sync <slug> sync --save "${SAVE_PATH}" --state "<state.json>" --apply --con
 }
 ```
 
-**四态求值顺序（确定性、无歧义）**：
+**四态求值顺序（确定性、无歧义，避免第一章提前触发后章 `advisory`）**：
 1. `completed_predicate` 为真 → **`safe`**；
-2. 否则若 `severity == "advisory"` → **`advisory`**；
-3. 否则若 `cutoff_passed_predicate` 为真 → **`missed`**；
-4. 否则若 `risk_window_predicate` 为真 → **`at_risk`**；
-5. 其余尚未进入触发窗口 → **`safe`**。
+2. 否则若 `cutoff_passed_predicate` 为真 → **`missed`**；
+3. 否则若 `risk_window_predicate` 为真：
+   - 若 `severity == "advisory"` → **`advisory`**；
+   - 否则 → **`at_risk`**；
+4. 其余尚未进入触发窗口 → **`safe`**。
 
 ---
 
