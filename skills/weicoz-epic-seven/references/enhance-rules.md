@@ -1,6 +1,6 @@
 # 《第七史诗》装备强化止损（+0/+3/+6/+9/+12）与跨界保留标准
 
-本规范用于 `e7_cli.py eval` / `audit` / `mod` 评估引擎及人工强化决策（**红队 v2.2 通用自适应版**，规则版本 `v2.2` / 游戏核验基线 `Origin-2026.12`）。全部阈值、权重、协同簇、K1–K8、双表变换石与三档自动整理参数统一外置在单一规则真源 [`gear_rules.json`](./gear_rules.json) 中（支持 `E7_GEAR_RULES_PATH` 覆盖，供本 Skill、AutoEpicSeven 与 Fribbels MCP 零耦合共享）；引擎支持 `AccountProfile` 随账号成长自动校准阈值，且遇到官方新版本新增未知套装 ID 时自动兜底保护。
+本规范用于 `e7_cli.py eval` / `audit` / `mod` 评估引擎及人工强化决策（**红队 v2.2 通用自适应版**，规则版本 `v2.2` / 游戏核验基线 `Origin-2026.12`）。全部阈值、权重、协同簇、K1–K8、双表变换石与三档自动整理参数统一外置在独立工程仓 `e7-ops-engine` 的单一规则真源 `assets/gear_rules.json` 中（支持 `E7_GEAR_RULES_PATH` 覆盖，供本 Skill、AutoEpicSeven 与 Fribbels MCP 零耦合共享）；引擎支持 `AccountProfile` 随账号成长自动校准阈值，且遇到官方新版本新增未知套装 ID 时自动兜底保护。
 
 ## 一、游戏内「装备分数（ES）」、经典「副词条分（GS）」与 Lv90 重铸预估
 
