@@ -110,7 +110,7 @@ $env:E7_OPS_ENGINE_DIR = "/path/to/e7-ops-engine"
 | 文档 | 覆盖范围与关键硬口径 |
 | :--- | :--- |
 | [`references/hero-roster-skill-sop.md`](./references/hero-roster-skill-sop.md) | 只读抓包 + 英雄等待室提醒；`e7calc`/`CeciliaBot`/STOVE 一手查源（禁搜索 AI 摘要）；缺高绑定专武暂缓/持亲妈专武加权；逐级 `enhance[]` 防浪费（禁辅助/奶/固伤点纯伤害尾档） |
-| [`references/artifact-powder-sop.md`](./references/artifact-powder-sop.md) | 378+ 神器 0 冲突/0 职业错配/0 拆 16 锁 PvE；Tier S0（`raw_eq=None && plan_eq=None && level==0 && 同 code`，`>=+1` 人工复核）、Tier S1（先查官方标签、仅联动/限定 5★ + 一步 `+30` + 留 `>=2` 罐保守/进阶两档）、Tier B（禁常驻 5★ 与零技能成长型）；`ARTIFACT_5STAR_CUM_EXP` + `9.6` 金币/EXP |
+| [`references/artifact-powder-sop.md`](./references/artifact-powder-sop.md) | 378+ 神器 0 冲突/0 职业错配/0 拆现役锁定 PvE 关键神器（如 16 锁核心队，默认保护名单见 [`pve-safety.md`](./references/pve-safety.md)）；Tier S0（`raw_eq=None && plan_eq=None && level==0 && 同 code`，`>=+1` 人工复核）、Tier S1（**知识罐默认先不动，全部由用户亲自安排**，仅授权评估时先查官方标签并按仅联动/限定 5★ + 一步 `+30` + 留 `>=2` 罐提供「默认不动 / 保守档 / 进阶档」只读参考）、Tier B（禁常驻 5★ 与零技能成长型）；`ARTIFACT_5STAR_CUM_EXP` + `9.6` 金币/EXP |
 | [`references/cost-materials-ledger-sop.md`](./references/cost-materials-ledger-sop.md) | 无免费 Buff 双项卸装费（装备 `50k/25k/10k` + 神器按星级去重 `50k/25k/5k`）；6 类 `RAW code` 重铸精髓自动路由（`ecw6/edw6` 古龙心脏、`ecb6/edb6` 黄昏精髓、`ecd6/edd6` 恶魔的证据、`ecg6/edg6` 漆黑碎片、`ecq6/edq6` 根源外壳、`eal85` 显现之石）；无属性企鹅 `5,500/16,500/49,500` 扣 `RAW exp`、5★ 同体抵 `4` 最上级花、6 觉符文 `45/22/18` 合并直耗与 10:1 合成 |
 | [`references/regear-review-checklist.md`](./references/regear-review-checklist.md) | 15 项机审 + 7 维度对抗审查 + 6 项防回归红队自检（唯一 `PLAN`/`artifacts_plan.json` 派生、Step 6 定位守卫、零隐私扫描、HTML JS 语法校验、完整前置确认卡） |
 | [`references/enhance-rules.md`](./references/enhance-rules.md) | ES/GS 换算、`AccountProfile`、双轨强化止损、K1–K8、变换石双表、魔石与自动整理安全基线 |
@@ -166,7 +166,7 @@ e7ctl faults list --status OPEN --json-out
 4. **换装与养成前必过 `regear-report` 15 项机械审核 + 独立只读子代理 7 维度对抗审查 + 6 项防回归红队自检 + 用户完整确认卡与 HTML 逐角色批复**（详见 [`references/regear-review-checklist.md`](./references/regear-review-checklist.md)）。
 5. **实机批量操作每完成 1 名角色或 1 批装备立即汇报进度**，禁止长静默。
 6. **严守 PvP/PvE 防拆装与旧 `+15` 零占格衣架原则**（详见 [`references/pve-safety.md`](./references/pve-safety.md)）。
-7. **严守一手查源、逐级技能防浪费、378+ 神器/知识罐四级红线与双项卸装费/重铸精髓自动路由/通用成长素材总账口径**（详见 [`references/hero-roster-skill-sop.md`](./references/hero-roster-skill-sop.md)、[`references/artifact-powder-sop.md`](./references/artifact-powder-sop.md) 与 [`references/cost-materials-ledger-sop.md`](./references/cost-materials-ledger-sop.md)）。
+7. **严守一手查源、逐级技能防浪费、378+ 神器/知识罐四级红线（知识罐默认先不动，由用户亲自安排）与双项卸装费/重铸精髓自动路由/通用成长素材总账口径**（详见 [`references/hero-roster-skill-sop.md`](./references/hero-roster-skill-sop.md)、[`references/artifact-powder-sop.md`](./references/artifact-powder-sop.md) 与 [`references/cost-materials-ledger-sop.md`](./references/cost-materials-ledger-sop.md)）。
 8. **天空石永久硬禁、生命之叶双确认与 3 重像素硬锁、远征单房只打 1 次四重硬锁**。
 9. **重登自愈永久硬禁消费入口，客户端强更（`APP_UPDATE_REQUIRED`）0 点击 Fail-Closed**，故障单全程脱敏。
 
