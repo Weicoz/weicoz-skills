@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **99 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **100 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -77,6 +77,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
 | [`weicoz-game-guide`](skills/weicoz-game-guide/) | 1.0.0 | 任意游戏的攻略库与问答：1 主源 + 2–3 交叉源、证据登记、版本更新与 Orca 周更自动化 |
+| [`weicoz-game-map-sync`](skills/weicoz-game-map-sync/) | 1.0.0 | 跨游戏通用的单机存档解析 × 游民电子地图增量同步 × 高危易错过预警 × 按地图顺序避坑攻略薄编排入口：只读隔离解包（UE5/Unity/JSON/SQLite）、高赞评论双源核验、Tier 1/2/3 零误标硬守卫、强回读原子指纹闭环、20 分钟静默防抖与独立红队审查门禁 |
 
 #### 小游戏开发（Cocos Creator 3.8 + 微信小游戏）
 
