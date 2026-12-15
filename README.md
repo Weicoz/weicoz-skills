@@ -131,7 +131,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-brd-market-research`](skills/weicoz-brd-market-research/) | 1.0.0 | 3 小时 BRD 流程评估产品机会，输出 GO / NO-GO 决策 |
 | [`weicoz-brd-kdroi-fusion`](skills/weicoz-brd-kdroi-fusion/) | 1.0.0 | KDRoi 关键词 Gate + 6 步 BRD，一体评估出海产品机会 |
 | [`weicoz-demand-mining-kdroi`](skills/weicoz-demand-mining-kdroi/) | 1.0.0 | 基于搜索量、CPC、KD 做工具站需求挖掘与四步验证 |
-| [`weicoz-first-keyword-free-tools`](skills/weicoz-first-keyword-free-tools/) | 1.0.0 | 用免费工具从一个种子词里选出值得先做的第一个关键词 |
+| [`weicoz-first-keyword-free-tools`](skills/weicoz-first-keyword-free-tools/) | 1.0.1 | 用免费工具从一个种子词里选出值得先做的第一个关键词 |
 | [`weicoz-liu-xiaopai-perspective`](skills/weicoz-liu-xiaopai-perspective/) | 1.0.0 | 以刘小排的思维框架与表达方式做产品决策与效率诊断 |
 | [`weicoz-cn-demand-liu-xiaopai`](skills/weicoz-cn-demand-liu-xiaopai/) | 1.0.0 | 中文平台近 30 天痛点挖掘，再用刘小排视角判断可持续交易 |
 | [`weicoz-reddit-pain-evidence`](skills/weicoz-reddit-pain-evidence/) | 1.0.0 | 从 Reddit 帖子与评论挖真实痛点，按抱怨型标准判定真需求 |
