@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -30,13 +30,112 @@ export const DEFAULT_CONFIG = {
   seoMinKd: 0,
   seoMaxKd: 14,
   seoMinCpc: 1.0,
+  lockDays: 30,
 };
 
-export function evaluateCandidate(candidate, cfg = DEFAULT_CONFIG) {
-  const mode = candidate.acquisition_mode || 'seo';
-  if (!['seo', 'social_direct', 'managed_agent'].includes(mode)) {
-    throw new Error(`Invalid acquisition_mode for ${candidate.id}: ${mode}`);
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function strictFiniteNumber(val) {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') {
+    const s = val.trim();
+    if (!s) return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
   }
+  return null;
+}
+
+function parseIsoDateStrict(value) {
+  if (typeof value !== 'string') return null;
+  const s = value.trim();
+  if (!ISO_DATE_RE.test(s)) return null;
+  const [y, m, d] = s.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return dt;
+}
+
+function stripInlineComment(rawVal) {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < rawVal.length; i++) {
+    const ch = rawVal[i];
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle && rawVal[i - 1] !== '\\') inDouble = !inDouble;
+    else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(rawVal[i - 1]))) {
+      return rawVal.slice(0, i).trim();
+    }
+  }
+  return rawVal.trim();
+}
+
+function parseStateYaml(text) {
+  const out = {};
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const idx = trimmed.indexOf(':');
+    if (idx <= 0) continue;
+    const key = trimmed.slice(0, idx).trim();
+    let val = stripInlineComment(trimmed.slice(idx + 1));
+    if ((val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)) {
+      val = val.slice(1, -1);
+    } else if (val === 'null' || val === '~' || val === '') {
+      val = null;
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+export function checkActiveLock(stateYamlText, { now = new Date(), lockDays = 30 } = {}) {
+  if (!stateYamlText) return { locked: false };
+  const state = parseStateYaml(stateYamlText);
+  if (state.stage === 'N5_ARCHIVED') return { locked: false, archived: true };
+  const activeId = typeof state.active_id === 'string' ? state.active_id.trim() : '';
+  if (!activeId || activeId.toLowerCase() === 'null') return { locked: false };
+
+  const anchorRaw = state.locked_at || state.launched_at || null;
+  const anchorDt = parseIsoDateStrict(anchorRaw);
+  if (!anchorDt) {
+    return {
+      locked: true,
+      active_id: activeId,
+      remaining_days: lockDays,
+      reason: `现有 state.yaml 存在活跃标的 ${activeId} 且未归档（缺少合法 locked_at/launched_at），暂停开新选品`,
+    };
+  }
+  const nowUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const elapsed = Math.max(0, Math.floor((nowUtc - anchorDt.getTime()) / 86400000));
+  if (elapsed < lockDays) {
+    const remaining = lockDays - elapsed;
+    return {
+      locked: true,
+      active_id: activeId,
+      elapsed_days: elapsed,
+      remaining_days: remaining,
+      reason: `当前标的 ${activeId} 处于 30 天单标的锁定期（已过 ${elapsed} 天，剩余 ${remaining} 天），完成首单或归档止损前禁止锁新标的`,
+    };
+  }
+  return { locked: false, elapsed_days: elapsed, active_id: activeId };
+}
+
+export function evaluateCandidate(candidate, cfgInput = {}) {
+  const cfg = { ...DEFAULT_CONFIG, ...cfgInput };
+  if (!candidate || typeof candidate !== 'object') {
+    throw new Error('Each candidate must be an object');
+  }
+  if (typeof candidate.id !== 'string' || !candidate.id.trim()) {
+    throw new Error('Each candidate must provide a non-empty string id');
+  }
+  const id = candidate.id.trim();
+  const mode = candidate.acquisition_mode;
+  if (!['seo', 'social_direct', 'managed_agent'].includes(mode)) {
+    throw new Error(`Missing or invalid acquisition_mode for ${id}: ${JSON.stringify(mode)} (expected seo | social_direct | managed_agent)`);
+  }
+
   const vetoes = [];
   const warnings = [];
   const checks = candidate.veto_checks || {};
@@ -47,34 +146,37 @@ export function evaluateCandidate(candidate, cfg = DEFAULT_CONFIG) {
 
   // V2: Cross-platform pain evidence gate OR verified paid behavior
   const ev = candidate.evidence || {};
-  const mentions = Number(ev.pain_mentions ?? 0);
-  const platforms = Number(ev.pain_platforms ?? 0);
+  const mentions = strictFiniteNumber(ev.pain_mentions) ?? 0;
+  const platforms = strictFiniteNumber(ev.pain_platforms) ?? 0;
   const hasPaidBehavior = ev.verified_paid_behavior === true;
   const painGatePass = mentions >= cfg.painMinMentions && platforms >= cfg.painMinPlatforms;
   if (!painGatePass && !hasPaidBehavior) {
     vetoes.push(`V2:证据门槛未过（痛点提及 ${mentions}/${cfg.painMinMentions}、跨平台 ${platforms}/${cfg.painMinPlatforms}，且无已核实付费行为）`);
   }
 
-  // Mode-specific gate (prevents false killing of managed_agent / social_direct by SEO metrics)
+  // Mode-specific fail-closed gate
   if (mode === 'seo') {
-    if (ev.data_source_type === 'proxy') {
-      vetoes.push('SEO_PROXY_ONLY:仅凭免费 proxy 数据不得直接判通过，须补真实 KD 或 SERP 首页核验');
+    const srcType = typeof ev.data_source_type === 'string' ? ev.data_source_type.trim().toLowerCase() : '';
+    if (srcType !== 'real') {
+      vetoes.push(`SEO_PROXY_ONLY:data_source_type=${JSON.stringify(ev.data_source_type ?? null)} 必须显式为 "real"，禁止凭免费 proxy 或未标注数据判通过`);
     }
     const seo = candidate.seo_metrics || {};
     if (seo.hits_serp_no_go_zone === true) {
       vetoes.push('SEO_SERP_NOGO:命中 4 类 SERP 禁区（视频/AI直答/官方工具/强品牌霸屏）');
+    } else if (seo.hits_serp_no_go_zone !== false) {
+      vetoes.push('SEO_SERP_UNVERIFIED:未完成 SERP 禁区核验（hits_serp_no_go_zone 必须显式为 false）');
     }
-    const vol = Number(seo.volume);
-    const kd = Number(seo.kd);
-    const cpc = Number(seo.cpc);
-    if (!Number.isFinite(vol) || vol < cfg.seoMinVolume || vol > cfg.seoMaxVolume) {
-      vetoes.push(`SEO_VOLUME:月搜 ${seo.volume} 超出新手闭区间 [${cfg.seoMinVolume}, ${cfg.seoMaxVolume}]`);
+    const vol = strictFiniteNumber(seo.volume);
+    const kd = strictFiniteNumber(seo.kd);
+    const cpc = strictFiniteNumber(seo.cpc);
+    if (vol === null || vol < cfg.seoMinVolume || vol > cfg.seoMaxVolume) {
+      vetoes.push(`SEO_VOLUME:月搜 ${JSON.stringify(seo.volume ?? null)} 缺失或超出闭区间 [${cfg.seoMinVolume}, ${cfg.seoMaxVolume}]`);
     }
-    if (!Number.isFinite(kd) || kd < cfg.seoMinKd || kd > cfg.seoMaxKd) {
-      vetoes.push(`SEO_KD:KD ${seo.kd} 超出新手闭区间 [${cfg.seoMinKd}, ${cfg.seoMaxKd}]`);
+    if (kd === null || kd < cfg.seoMinKd || kd > cfg.seoMaxKd) {
+      vetoes.push(`SEO_KD:KD ${JSON.stringify(seo.kd ?? null)} 缺失或超出闭区间 [${cfg.seoMinKd}, ${cfg.seoMaxKd}]`);
     }
-    if (!Number.isFinite(cpc) || cpc < cfg.seoMinCpc) {
-      vetoes.push(`SEO_CPC:CPC ${seo.cpc} 低于商业意图线 >= $${cfg.seoMinCpc}`);
+    if (cpc === null || cpc < cfg.seoMinCpc) {
+      vetoes.push(`SEO_CPC:CPC ${JSON.stringify(seo.cpc ?? null)} 缺失或低于商业意图线 >= $${cfg.seoMinCpc}`);
     }
     if (seo.has_outdated_serp_competitor !== true) {
       warnings.push('首页未确认存在“老旧简陋站点”，切入难度可能高于预期');
@@ -87,30 +189,43 @@ export function evaluateCandidate(candidate, cfg = DEFAULT_CONFIG) {
     if (ma.read_only_or_human_approval_v1 !== true) {
       vetoes.push('AGENT_WRITE_RISK:托管 Agent 首版必须只读或保留发送前人工审批');
     }
+    const hasBuyerPool = ma.reachable_community_verified === true || ma.target_buyer_pool_verified === true;
+    if (!hasBuyerPool) {
+      vetoes.push('AGENT_NO_BUYER_POOL:未核实可直达的具体目标客户人群池（reachable_community_verified / target_buyer_pool_verified）');
+    }
+    if (ma.high_manual_replacement_value !== true) {
+      vetoes.push('AGENT_LOW_VALUE:未核实“高替代人工成本或做错有实际损失”（high_manual_replacement_value）');
+    }
   } else if (mode === 'social_direct') {
     const sd = candidate.social_checks || {};
     if (sd.reachable_community_verified !== true) {
       vetoes.push('SOCIAL_UNREACHABLE:未核实可合规触达的垂直社区或目标人群池');
     }
+    if (sd.manual_cost_or_sop_verified !== true) {
+      vetoes.push('SOCIAL_NO_PAIN_ANCHOR:未核实现存重复人工成本/替代代价锚点（manual_cost_or_sop_verified）');
+    }
   }
 
   const s = candidate.scores || {};
   let total = 0;
+  const breakdown = {};
   for (const [k, w] of Object.entries(WEIGHTS)) {
-    const v = Number(s[k]);
-    if (!Number.isFinite(v) || v < 0 || v > 10) {
-      throw new Error(`Invalid score ${k}=${s[k]} for ${candidate.id} (expected 0..10)`);
+    const v = strictFiniteNumber(s[k]);
+    if (v === null || v < 0 || v > 10) {
+      throw new Error(`Invalid score ${k}=${JSON.stringify(s[k] ?? null)} for ${id} (expected finite 0..10)`);
     }
+    breakdown[k] = v;
     total += v * w;
   }
   total = Number(total.toFixed(1));
 
   const eligible = vetoes.length === 0 && total >= cfg.minPassScore;
   return {
-    id: candidate.id,
-    name: candidate.name || candidate.id,
+    id,
+    name: candidate.name || id,
     acquisition_mode: mode,
     score: total,
+    score_breakdown: breakdown,
     eligible,
     vetoes,
     warnings,
@@ -118,7 +233,19 @@ export function evaluateCandidate(candidate, cfg = DEFAULT_CONFIG) {
   };
 }
 
-export function scoreOpportunityPool(input, cfg = DEFAULT_CONFIG) {
+function compareEligible(a, b) {
+  if (b.score !== a.score) return b.score - a.score;
+  if (b.score_breakdown.pay_intent !== a.score_breakdown.pay_intent) {
+    return b.score_breakdown.pay_intent - a.score_breakdown.pay_intent;
+  }
+  if (b.score_breakdown.distribution !== a.score_breakdown.distribution) {
+    return b.score_breakdown.distribution - a.score_breakdown.distribution;
+  }
+  return b.score_breakdown.personal_edge - a.score_breakdown.personal_edge;
+}
+
+export function scoreOpportunityPool(input, cfgInput = {}) {
+  const cfg = { ...DEFAULT_CONFIG, ...cfgInput };
   const list = Array.isArray(input) ? input : input?.candidates;
   if (!Array.isArray(list) || list.length === 0) {
     throw new Error('candidates array must be non-empty');
@@ -127,56 +254,174 @@ export function scoreOpportunityPool(input, cfg = DEFAULT_CONFIG) {
     throw new Error(`Pool limit exceeded: got ${list.length} candidates, max allowed is 10`);
   }
 
+  // Enforce 30-day active project lock if stateYamlText provided and not force-overridden
+  if (cfg.stateYamlText && !cfg.forceOverride) {
+    const lock = checkActiveLock(cfg.stateYamlText, { now: cfg.now || new Date(), lockDays: cfg.lockDays });
+    if (lock.locked) {
+      return {
+        formula: '3*pay_intent + 3*distribution + 2*personal_edge + 1*delivery_ease + 1*compounding',
+        min_pass_score: cfg.minPassScore,
+        active_id: null,
+        locked_active_id: lock.active_id,
+        remaining_lock_days: lock.remaining_days,
+        action: 'LOCKED_ACTIVE_PROJECT',
+        reason: lock.reason,
+        ranked: [],
+      };
+    }
+  }
+
+  const seenIds = new Set();
+  for (const c of list) {
+    if (!c || typeof c.id !== 'string' || !c.id.trim()) {
+      throw new Error('Each candidate must have a non-empty string id');
+    }
+    const cid = c.id.trim();
+    if (seenIds.has(cid)) {
+      throw new Error(`Duplicate candidate id detected: ${cid}`);
+    }
+    seenIds.add(cid);
+  }
+
   const evaluated = list.map((c) => evaluateCandidate(c, cfg));
   evaluated.sort((a, b) => {
     if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+    if (a.eligible) return compareEligible(a, b);
     return b.score - a.score;
   });
 
-  const winner = evaluated.find((e) => e.eligible) || null;
+  const eligibleList = evaluated.filter((e) => e.eligible);
+  let winner = null;
+  let tiedIds = [];
+
+  if (eligibleList.length === 1) {
+    winner = eligibleList[0];
+  } else if (eligibleList.length > 1) {
+    const topItem = eligibleList[0];
+    const tied = eligibleList.filter((item) => compareEligible(topItem, item) === 0);
+    if (tied.length > 1) {
+      tiedIds = tied.map((t) => t.id);
+    } else {
+      winner = topItem;
+    }
+  }
+
   for (const item of evaluated) {
-    if (winner && item.id === winner.id) item.status = 'ACTIVE';
+    if (tiedIds.length > 1 && tiedIds.includes(item.id)) item.status = 'TIE_CANDIDATE';
+    else if (winner && item === winner) item.status = 'ACTIVE';
     else if (item.eligible) item.status = 'WATCH';
     else item.status = 'REJECTED';
   }
 
+  const action = tiedIds.length > 1
+    ? 'TIE_NEEDS_HUMAN'
+    : (winner ? 'PROCEED_TO_SHIP' : 'RETURN_TO_COLLECTION');
+
   return {
     formula: '3*pay_intent + 3*distribution + 2*personal_edge + 1*delivery_ease + 1*compounding',
+    tie_breaker: 'score -> pay_intent -> distribution -> personal_edge',
     min_pass_score: cfg.minPassScore,
     active_id: winner ? winner.id : null,
-    action: winner ? 'PROCEED_TO_SHIP' : 'RETURN_TO_COLLECTION',
+    tied_ids: tiedIds,
+    action,
     ranked: evaluated,
   };
 }
 
-function main() {
-  const argv = process.argv.slice(2);
-  let inPath = '';
-  let human = false;
+function parseStrictNum(raw, flag) {
+  const n = strictFiniteNumber(raw);
+  if (n === null) throw new Error(`Invalid numeric value for ${flag}: ${raw}`);
+  return n;
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    inPath: '',
+    statePath: '',
+    today: null,
+    human: false,
+    forceOverride: false,
+    strictExit: false,
+    help: false,
+    cfg: {},
+  };
+  const take = (i, flag) => {
+    if (i + 1 >= argv.length) throw new Error(`${flag} requires a value`);
+    return argv[i + 1];
+  };
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--in' && argv[i + 1]) inPath = argv[++i];
-    else if (argv[i] === '--human') human = true;
-    else if (argv[i] === '--help' || argv[i] === '-h') {
-      console.log('Usage: node score_opportunity.mjs --in <candidates.json> [--human]');
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') opts.help = true;
+    else if (arg === '--human') opts.human = true;
+    else if (arg === '--force-override') opts.forceOverride = true;
+    else if (arg === '--strict-exit') opts.strictExit = true;
+    else if (arg === '--in') opts.inPath = take(i++, arg);
+    else if (arg === '--state') opts.statePath = take(i++, arg);
+    else if (arg === '--today') opts.today = take(i++, arg);
+    else if (arg === '--min-volume') opts.cfg.seoMinVolume = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--max-volume') opts.cfg.seoMaxVolume = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--min-kd') opts.cfg.seoMinKd = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--max-kd') opts.cfg.seoMaxKd = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--min-cpc') opts.cfg.seoMinCpc = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--min-score') opts.cfg.minPassScore = parseStrictNum(take(i++, arg), arg);
+    else throw new Error(`Unknown option: ${arg}`);
+  }
+  return opts;
+}
+
+function printUsage() {
+  console.log(
+    'Usage: node score_opportunity.mjs --in <candidates.json> [--state <0to1/state.yaml>] [--today YYYY-MM-DD] ' +
+    '[--min-volume 100] [--max-volume 5000] [--min-kd 0] [--max-kd 14] [--min-cpc 1.0] [--min-score 60] ' +
+    '[--force-override] [--strict-exit] [--human]'
+  );
+}
+
+function main() {
+  try {
+    const opts = parseCliArgs(process.argv.slice(2));
+    if (opts.help) {
+      printUsage();
       process.exit(0);
     }
-  }
-  if (!inPath) {
-    console.error('ERROR: --in <candidates.json> is required');
-    process.exit(2);
-  }
-  const data = JSON.parse(readFileSync(resolve(inPath), 'utf8'));
-  const res = scoreOpportunityPool(data);
-  if (human) {
-    console.log(`决策动作：${res.action}｜唯一推进项：${res.active_id || '无（全部否决，回到采集）'}`);
-    console.log(`透明公式：${res.formula}（及格线 >= ${res.min_pass_score}）`);
-    for (const r of res.ranked) {
-      console.log(`- [${r.status}] ${r.id} (${r.name}, mode=${r.acquisition_mode}) => ${r.score} 分`);
-      for (const v of r.vetoes) console.log(`    否决：${v}`);
-      for (const w of r.warnings) console.log(`    提示：${w}`);
+    if (!opts.inPath) throw new Error('--in <candidates.json> is required');
+    const cfg = { ...opts.cfg, forceOverride: opts.forceOverride };
+    if (opts.today !== null) {
+      const dt = parseIsoDateStrict(opts.today);
+      if (!dt) throw new Error(`Invalid --today date (expected YYYY-MM-DD): ${opts.today}`);
+      cfg.now = dt;
     }
-  } else {
-    console.log(JSON.stringify(res, null, 2));
+    if (opts.statePath) {
+      const absState = resolve(opts.statePath);
+      if (existsSync(absState)) {
+        cfg.stateYamlText = readFileSync(absState, 'utf8');
+      }
+    }
+    const data = JSON.parse(readFileSync(resolve(opts.inPath), 'utf8'));
+    const res = scoreOpportunityPool(data, cfg);
+    if (opts.human) {
+      if (res.action === 'LOCKED_ACTIVE_PROJECT') {
+        console.log(`决策动作：LOCKED_ACTIVE_PROJECT｜当前锁定标的：${res.locked_active_id}（剩余 ${res.remaining_lock_days} 天）`);
+        console.log(`原因：${res.reason}`);
+      } else {
+        console.log(`决策动作：${res.action}｜唯一推进项：${res.active_id || (res.tied_ids?.length ? `平局待裁决(${res.tied_ids.join(', ')})` : '无（全部否决，回到采集）')}`);
+        console.log(`透明公式：${res.formula}（及格线 >= ${res.min_pass_score}）`);
+        for (const r of res.ranked) {
+          console.log(`- [${r.status}] ${r.id} (${r.name}, mode=${r.acquisition_mode}) => ${r.score} 分`);
+          for (const v of r.vetoes) console.log(`    否决：${v}`);
+          for (const w of r.warnings) console.log(`    提示：${w}`);
+        }
+      }
+    } else {
+      console.log(JSON.stringify(res, null, 2));
+    }
+    if (opts.strictExit && res.action !== 'PROCEED_TO_SHIP') {
+      process.exit(3);
+    }
+  } catch (err) {
+    console.error(`ERROR: ${err.message}`);
+    printUsage();
+    process.exit(2);
   }
 }
 

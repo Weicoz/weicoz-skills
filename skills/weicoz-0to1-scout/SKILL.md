@@ -1,8 +1,8 @@
 ---
 name: weicoz-0to1-scout
-version: 1.0.0
+version: 1.1.0
 description: >
-  0→1 产品选品、关键词词簇筛选与红队一票否决门禁：通过四格填空、多源痛点与词簇过滤、3 组反方红队追问、8 条硬红线和透明加权脚本，把至多 10 个候选压缩为 1 个唯一推进项（或全否决重采）。用于“帮我找需求/做选品”“评估这个创业点子值不值得做”“筛 Semrush CSV 词簇”“给候选方向泼冷水排序”。
+  0→1 产品选品、关键词词簇筛选与红队一票否决门禁：通过四格填空、多源痛点与词簇过滤、3 组反方红队追问、8 条硬红线和透明加权脚本，把至多 10 个候选压缩为 1 个唯一推进项（或全否决重采）。用于“帮我找需求/做选品”“评估这个创业点子值不值得做”“筛 Semrush/Ahrefs 词表”“给候选方向泼冷水排序”。
 ---
 
 # 选品与红队门禁（weicoz-0to1-scout）
@@ -12,8 +12,10 @@ description: >
 ## 唯一产物与状态契约
 
 - 交付物：`0to1/opportunity-pool.md`（至多 10 个候选，1 页决策卡）。
-- 同步更新唯一状态文件 `0to1/state.yaml`（契约见 `weicoz-0to1-help/references/state-schema.md`）：锁定唯一 `active_id` 时置 `stage: N2_LOCKED_UNSHIPPED`；全部否决时置 `active_id: null`、`stage: N1_POOL_OPEN`。
-- 一旦锁定 `1` 个推进项，**暂停选品 30 天**，立刻转交 `weicoz-0to1-ship` 验证首单。
+- 同步更新唯一状态文件 `0to1/state.yaml`（契约见 `../weicoz-0to1-help/references/state-schema.md`）：
+  - 锁定唯一 `active_id` 时：写入 `stage: N2_LOCKED_UNSHIPPED`、`locked_at: YYYY-MM-DD`、并重置 `launched_at: null`、`paywall_adjustments_used: 0`、`stranger_paid_orders: 0`、`visitor_conversion_rate: null`、`refund_rate: null`（防止沿用旧标的的上线日期与指标）；
+  - 全部否决时：置 `active_id: null`、`locked_at: null`、`stage: N1_POOL_OPEN`。
+- **30 天单标的锁死硬约束**：一旦锁定 `1` 个推进项，暂停选品 30 天，立刻转交 `weicoz-0to1-ship`；后续运行 `score_opportunity.mjs` 时必须传入 `--state 0to1/state.yaml` 自动阻断未满 30 天且未归档的重复开坑。
 
 ## 采集委派（不重复造采集器）
 
@@ -28,18 +30,23 @@ description: >
 
 ## 执行流水线（单次选品硬上限 ≤ 3 小时）
 
-### Step 1：收集候选（上限 10 个）与 CSV 粗筛
+### Step 0：前置防重开检查
 
-阅读 [references/sources-playbooks.md](references/sources-playbooks.md)，按当前资源选 1–2 个来源采集候选（每个候选必须明确 `acquisition_mode`: `seo` / `social_direct` / `managed_agent`）。
+若项目已存在 `0to1/state.yaml`，先核对其是否处于未满 30 天的锁定态（或已上线未完成 Day 30 归档 `N5_ARCHIVED`）。未满 30 天且未止损归档时，禁止开启新一轮选品，直接提醒用户回到 `weicoz-0to1-ship`。
 
-若拿到 Semrush / Ahrefs / Keyword Planner 导出 CSV，直接运行零依赖过滤脚本（默认按新手闭区间 `100 <= volume <= 5000`、`0 <= kd <= 14`、`cpc >= 1.0`）：
+### Step 1：收集候选（上限 10 个）与 CSV/TSV 粗筛
+
+阅读 [references/sources-playbooks.md](references/sources-playbooks.md)，按当前资源选 1–2 个来源采集候选（每个候选必须显式声明 `acquisition_mode`: `seo` / `social_direct` / `managed_agent`）。
+
+若拿到 **Semrush / Ahrefs 导出的 CSV 或 TSV**（支持 UTF-8 / UTF-16LE、逗号/制表符/分号分隔与中英文表头），直接运行零依赖过滤脚本（默认按新手闭区间 `100 <= volume <= 5000`、`0 <= kd <= 14`、`cpc >= 1.0`，自动排除本地 `near me` 词，输出 JSON）：
 
 ```bash
 node <本skill目录>/scripts/filter_keywords_csv.mjs \
   --in <keywords.csv> --out <0to1/keywords-filtered.json> \
-  --min-volume 100 --max-volume 5000 --min-kd 0 --max-kd 14 --min-cpc 1.0 --top 20
+  --min-volume 100 --max-volume 5000 --min-kd 0 --max-kd 14 --min-cpc 1.0 --kd-floor 1.0 --top 20
 ```
 
+- Google Keyword Planner 导出表默认不含标准 `KD` 列（且常含区间字符串如 `100 - 1K`），须先走 `weicoz-first-keyword-free-tools` 做免费预筛并补查真实 `KD` 后再入表。
 - 仅筛选 `seo` 类候选时使用此脚本；**非 SEO 类（`social_direct` / `managed_agent`）不得拿搜索量指标误杀**。
 - 新手 SEO 最关键判据是 **“首页存在老旧简陋站点 + 同任务词簇”**，单个小词养不活产品。
 
@@ -53,20 +60,22 @@ node <本skill目录>/scripts/filter_keywords_csv.mjs \
 
 ### Step 3：运行确定性打分与舍九取一脚本
 
-把候选整理为 JSON（格式见 `references/redteam-veto.md`），运行确定性裁决脚本：
+把候选整理为 JSON（三模式完整 Schema 见 `references/redteam-veto.md`），运行确定性裁决脚本（若目录已有 `0to1/state.yaml` 须一并传入 `--state`）：
 
 ```bash
-node <本skill目录>/scripts/score_opportunity.mjs --in <0to1/candidates.json> --human
+node <本skill目录>/scripts/score_opportunity.mjs \
+  --in <0to1/candidates.json> --state <0to1/state.yaml> --human
 ```
 
-脚本强制执行以下可复核逻辑（严禁手工拍脑袋改分）：
+脚本强制执行以下可复核 fail-closed 逻辑（严禁手工拍脑袋改分）：
+- 校验候选 `id` 非空唯一与显式 `acquisition_mode`，若传入 `--state` 且存在未满 30 天未归档的活跃标的直接输出 `LOCKED_ACTIVE_PROJECT`；
 - 逐条校验 **8 条一票否决红线** 与跨平台证据门槛（提及 `≥ 3` 次且来源 `≥ 2` 平台，或存在明确付费交易实证）；
-- 按 `acquisition_mode` 分支校验（仅 `seo` 模式跑词簇闭区间与 SERP 禁区硬检；`managed_agent` / `social_direct` 改验具体触达人群池与重复 SOP/人工替代成本）；
-- 透明加权公式（满分 100）：`总分 = 3×付费意图 + 3×分发清晰度 + 2×个人优势 + 1×交付轻便度 + 1×长期复利`；
-- 仅在最高分候选项无否决且 `≥ 60` 分时标为唯一 `ACTIVE`，其余标 `WATCH` / `REJECTED`；**全部不过时输出 `active_id: null` 与 `RETURN_TO_COLLECTION`**。
+- 按 `acquisition_mode` 分支校验：`seo` 严格允许 `data_source_type === "real"`、`hits_serp_no_go_zone === false` 与闭区间阈值（支持 `--min-volume/--max-volume/--max-kd/--min-cpc/--min-score` 覆写）；`managed_agent` 校验 SOP + 只读/审批 + 目标客群池 + 高替代价值；`social_direct` 校验可触达社区 + 现存人工代价锚点；
+- 透明加权公式（满分 100）：`总分 = 3×付费意图 + 3×分发清晰度 + 2×个人优势 + 1×交付轻便度 + 1×长期复利`；同分按 `付费意图 → 分发清晰度 → 个人优势` 决胜，仍平局则输出 `TIE_NEEDS_HUMAN` 交人拍板；
+- 仅在最高分候选项无否决且 `≥ 60` 分时标为唯一 `ACTIVE`，其余标 `WATCH` / `REJECTED`；**全部不过时输出 `active_id: null` 与 `RETURN_TO_COLLECTION`**（加 `--strict-exit` 时非 `PROCEED_TO_SHIP` 退出码 `3`）。
 
 ### Step 4：落盘决策卡与状态文件
 
 1. 输出 `0to1/opportunity-pool.md`：包含候选对比表、被否决项原因、唯一 `ACTIVE` 项的四格填空与反方红队结论。
-2. 更新 `0to1/state.yaml`（设置 `project_slug`、`stage`、`active_id`、`acquisition_mode`）。
+2. 更新 `0to1/state.yaml`（写入 `project_slug`、`stage`、`active_id`、`acquisition_mode`、`locked_at`，并确保 `launched_at: null` 及订单/转化/退款字段重置干净）。
 3. 提示用户：选品门已关闭，下一步执行 `weicoz-0to1-ship`（或通过 `/weicoz-0to1-help` 核对节点）。

@@ -7,19 +7,51 @@ export function normHeader(text) {
   return String(text || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
 }
 
+export function readTextAutoEncoding(filePath) {
+  const buf = readFileSync(filePath);
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString('utf16le');
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString('utf8');
+  }
+  return buf.toString('utf8');
+}
+
 export function toNumber(raw) {
   if (raw === null || raw === undefined) return null;
   let s = String(raw).trim();
   if (!s) return null;
-  s = s.replace(/[$,%\s,]/g, '');
-  let mult = 1;
-  if (/k$/i.test(s)) { mult = 1e3; s = s.slice(0, -1); }
-  else if (/m$/i.test(s)) { mult = 1e6; s = s.slice(0, -1); }
-  const n = Number.parseFloat(s);
-  return Number.isFinite(n) ? n * mult : null;
+  // Reject range strings such as "100 - 1K" or "10–100" instead of silently misparsing
+  if (/\d\s*[-–—~]\s*\d/.test(s)) return null;
+  s = s.replace(/^(?:usd|eur|gbp|cny|rmb)\s*/i, '');
+  s = s.replace(/[$€£¥]/g, '');
+  s = s.replace(/%$/g, '');
+  s = s.replace(/,/g, '').trim();
+  const match = /^([+-]?\d+(?:\.\d+)?)([kmb])?$/i.exec(s);
+  if (!match) return null;
+  const base = Number(match[1]);
+  if (!Number.isFinite(base)) return null;
+  const suffix = (match[2] || '').toLowerCase();
+  const mult = suffix === 'k' ? 1e3 : suffix === 'm' ? 1e6 : suffix === 'b' ? 1e9 : 1;
+  return base * mult;
 }
 
-export function parseCsv(content) {
+export function detectDelimiter(content) {
+  const firstLine = String(content || '').replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0] || '';
+  const counts = { '\t': 0, ',': 0, ';': 0 };
+  let inQuotes = false;
+  for (let i = 0; i < firstLine.length; i++) {
+    const ch = firstLine[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (!inQuotes && ch in counts) counts[ch]++;
+  }
+  if (counts['\t'] > 0 && counts['\t'] >= counts[','] && counts['\t'] >= counts[';']) return '\t';
+  if (counts[';'] > counts[',']) return ';';
+  return ',';
+}
+
+export function parseCsv(content, delimiter = detectDelimiter(content)) {
   const clean = String(content || '').replace(/^\uFEFF/, '');
   const rows = [];
   let row = [];
@@ -39,7 +71,7 @@ export function parseCsv(content) {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ',') {
+    } else if (ch === delimiter) {
       row.push(cell);
       cell = '';
     } else if (ch === '\r' || ch === '\n') {
@@ -56,14 +88,14 @@ export function parseCsv(content) {
     row.push(cell);
     if (row.some((v) => v.trim() !== '')) rows.push(row);
   }
-  if (rows.length === 0) return { headers: [], records: [] };
+  if (rows.length === 0) return { delimiter, headers: [], records: [] };
   const headers = rows[0].map((h) => h.trim());
   const records = rows.slice(1).map((vals) => {
     const obj = {};
     headers.forEach((h, idx) => { obj[h] = vals[idx] ?? ''; });
     return obj;
   });
-  return { headers, records };
+  return { delimiter, headers, records };
 }
 
 export function detectColumns(headers) {
@@ -75,13 +107,19 @@ export function detectColumns(headers) {
     return null;
   };
   return {
-    keyword: pick(['keyword', 'keywords', 'searchterm', 'term', 'query', '关键词']),
-    volume: pick(['volume', 'searchvolume', 'avgmonthlysearches', 'monthlysearches', '搜索量']),
-    kd: pick(['kd', 'keyworddifficulty', 'difficulty', 'seodifficulty']),
-    cpc: pick(['cpc', 'cpcusd', 'avgcpc', 'costperclick']),
-    cpc_low: pick(['topofpagebidlowrange']),
-    cpc_high: pick(['topofpagebidhighrange']),
+    keyword: pick(['keyword', 'keywords', 'searchterm', 'term', 'query', '关键词', '关键字']),
+    volume: pick(['volume', 'searchvolume', 'avgmonthlysearches', 'monthlysearches', '搜索量', '月搜索量']),
+    kd: pick(['kd', 'keyworddifficulty', 'difficulty', 'seodifficulty', '关键词难度', '难度', '竞争难度']),
+    cpc: pick(['cpc', 'cpcusd', 'avgcpc', 'costperclick', '每次点击费用', '每次点击费用usd', '点击费用', '单次点击费用', 'cpc美元']),
+    cpc_low: pick(['topofpagebidlowrange', '页首出价低位区间']),
+    cpc_high: pick(['topofpagebidhighrange', '页首出价高位区间']),
   };
+}
+
+function assertFiniteOpt(name, val) {
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new Error(`Invalid numeric option ${name}=${val}`);
+  }
 }
 
 export function filterKeywordsCsv(csvContent, opts = {}) {
@@ -95,17 +133,29 @@ export function filterKeywordsCsv(csvContent, opts = {}) {
     top = 20,
   } = opts;
 
-  const { headers, records } = parseCsv(csvContent);
-  if (!headers.length) throw new Error('CSV has no header row');
+  for (const [k, v] of Object.entries({ minVolume, maxVolume, minKd, maxKd, minCpc, kdFloor, top })) {
+    assertFiniteOpt(k, v);
+  }
+  if (minVolume < 0 || maxVolume < minVolume) throw new Error(`Invalid volume range [${minVolume}, ${maxVolume}]`);
+  if (minKd < 0 || maxKd < minKd) throw new Error(`Invalid KD range [${minKd}, ${maxKd}]`);
+  if (minCpc < 0) throw new Error(`minCpc must be >= 0 (got ${minCpc})`);
+  if (kdFloor <= 0) throw new Error(`kdFloor must be > 0 (got ${kdFloor})`);
+  if (top < 0 || !Number.isInteger(top)) throw new Error(`top must be a non-negative integer (got ${top})`);
+
+  const { delimiter, headers, records } = parseCsv(csvContent);
+  if (!headers.length) throw new Error('CSV/TSV has no header row');
   const cols = detectColumns(headers);
   const missing = ['keyword', 'volume', 'kd'].filter((k) => !cols[k]);
-  if (missing.length) throw new Error(`Missing required columns: ${missing.join(', ')} (headers: ${headers.join(', ')})`);
+  if (missing.length) {
+    throw new Error(`Missing required columns: ${missing.join(', ')} (headers: ${headers.join(', ')})`);
+  }
   if (!cols.cpc && !cols.cpc_low && !cols.cpc_high) {
-    throw new Error('Missing CPC columns (cpc / cpc (usd) / avg cpc / top of page bid range)');
+    throw new Error('Missing CPC columns (cpc / cpc (usd) / 每次点击费用 / top of page bid range)');
   }
 
   const kept = [];
   let skippedIncomplete = 0;
+  let skippedNearMe = 0;
 
   for (const r of records) {
     const keyword = String(r[cols.keyword] || '').trim();
@@ -121,7 +171,10 @@ export function filterKeywordsCsv(csvContent, opts = {}) {
       skippedIncomplete++;
       continue;
     }
-    if (keyword.toLowerCase().includes('near me')) continue;
+    if (keyword.toLowerCase().includes('near me')) {
+      skippedNearMe++;
+      continue;
+    }
     if (volume < minVolume || volume > maxVolume) continue;
     if (kd < minKd || kd > maxKd) continue;
     if (cpc < minCpc) continue;
@@ -139,47 +192,88 @@ export function filterKeywordsCsv(csvContent, opts = {}) {
   kept.sort((a, b) => b.kdroi - a.kdroi);
   const items = top > 0 ? kept.slice(0, top) : kept;
   return {
+    delimiter: delimiter === '\t' ? 'tab' : delimiter,
     thresholds: { minVolume, maxVolume, minKd, maxKd, minCpc, kdFloor, top },
     input_rows: records.length,
     matched_rows: kept.length,
     returned_rows: items.length,
     skipped_incomplete: skippedIncomplete,
+    skipped_near_me: skippedNearMe,
     items,
   };
 }
 
-function main() {
-  const argv = process.argv.slice(2);
-  const get = (flag, fallback) => {
-    const i = argv.indexOf(flag);
-    return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : fallback;
+function parseStrictNum(raw, flag) {
+  if (raw === '' || raw === null || raw === undefined) throw new Error(`${flag} requires a number`);
+  const n = Number(raw);
+  if (!Number.isFinite(n)) throw new Error(`Invalid numeric value for ${flag}: ${raw}`);
+  return n;
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    inPath: '',
+    outPath: '',
+    minVolume: 100,
+    maxVolume: 5000,
+    minKd: 0,
+    maxKd: 14,
+    minCpc: 1.0,
+    kdFloor: 1.0,
+    top: 20,
+    help: false,
   };
-  if (argv.includes('--help') || argv.includes('-h')) {
-    console.log('Usage: node filter_keywords_csv.mjs --in <file.csv> [--out <out.json>] [--min-volume 100] [--max-volume 5000] [--min-kd 0] [--max-kd 14] [--min-cpc 1.0] [--top 20]');
-    process.exit(0);
+  const take = (i, flag) => {
+    if (i + 1 >= argv.length) throw new Error(`${flag} requires a value`);
+    return argv[i + 1];
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') opts.help = true;
+    else if (arg === '--in') opts.inPath = take(i++, arg);
+    else if (arg === '--out') opts.outPath = take(i++, arg);
+    else if (arg === '--min-volume') opts.minVolume = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--max-volume') opts.maxVolume = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--min-kd') opts.minKd = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--max-kd') opts.maxKd = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--min-cpc') opts.minCpc = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--kd-floor') opts.kdFloor = parseStrictNum(take(i++, arg), arg);
+    else if (arg === '--top') opts.top = parseStrictNum(take(i++, arg), arg);
+    else throw new Error(`Unknown option: ${arg}`);
   }
-  const inPath = get('--in', '');
-  if (!inPath) {
-    console.error('ERROR: --in <file.csv> is required');
+  return opts;
+}
+
+function printUsage() {
+  console.log(
+    'Usage: node filter_keywords_csv.mjs --in <file.csv|tsv> [--out <out.json>] ' +
+    '[--min-volume 100] [--max-volume 5000] [--min-kd 0] [--max-kd 14] [--min-cpc 1.0] [--kd-floor 1.0] [--top 20]\n' +
+    'Notes: supports UTF-8/UTF-16LE, comma/tab/semicolon delimiters, EN & ZH Semrush/Ahrefs headers; automatically excludes local "near me" queries; outputs JSON.'
+  );
+}
+
+function main() {
+  try {
+    const opts = parseCliArgs(process.argv.slice(2));
+    if (opts.help) {
+      printUsage();
+      process.exit(0);
+    }
+    if (!opts.inPath) throw new Error('--in <file.csv|tsv> is required');
+    const content = readTextAutoEncoding(resolve(opts.inPath));
+    const result = filterKeywordsCsv(content, opts);
+    const json = `${JSON.stringify(result, null, 2)}\n`;
+    if (opts.outPath) {
+      const abs = resolve(opts.outPath);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, json, 'utf8');
+    }
+    process.stdout.write(json);
+  } catch (err) {
+    console.error(`ERROR: ${err.message}`);
+    printUsage();
     process.exit(2);
   }
-  const outPath = get('--out', '');
-  const result = filterKeywordsCsv(readFileSync(resolve(inPath), 'utf8'), {
-    minVolume: Number(get('--min-volume', '100')),
-    maxVolume: Number(get('--max-volume', '5000')),
-    minKd: Number(get('--min-kd', '0')),
-    maxKd: Number(get('--max-kd', '14')),
-    minCpc: Number(get('--min-cpc', '1.0')),
-    kdFloor: Number(get('--kd-floor', '1.0')),
-    top: Number(get('--top', '20')),
-  });
-  const json = `${JSON.stringify(result, null, 2)}\n`;
-  if (outPath) {
-    const abs = resolve(outPath);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, json, 'utf8');
-  }
-  process.stdout.write(json);
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

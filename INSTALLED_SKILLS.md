@@ -5,7 +5,7 @@
 
 每项 Skill 均附有简明功能概况，并基于真实历史调用次数与分层机制（L1 常驻 / L2 常用桩 / L3 领域收纳）标注 **1–5 级常用度**。
 
-- **收录总计**：241 个 Skill（外部开源 186 个，自研 55 个）
+- **收录总计**：242 个 Skill（外部开源 186 个，自研 56 个）
 - **数据来源**：结合 `~/.skills-manager/usage.db` 历史调用、近期待处理会话事件及 `manifest.json` 架构分层计算生成
 
 ---
@@ -28,7 +28,7 @@
 - [四星常用：高频调用与关键专项（22 项）](#四星常用高频调用与关键专项22项)
 - [三星实用：中频常用与自动化工作流（27 项）](#三星实用中频常用与自动化工作流27项)
 - [二星备用：低频辅助与转换工具（22 项）](#二星备用低频辅助与转换工具22项)
-- [一星专项：垂直领域按需检索工具（149 项）](#一星专项垂直领域按需检索工具149项)
+- [一星专项：垂直领域按需检索工具（150 项）](#一星专项垂直领域按需检索工具150项)
 
 ---
 
@@ -150,7 +150,7 @@
 
 ---
 
-## 一星专项：垂直领域按需检索工具（149 项）
+## 一星专项：垂直领域按需检索工具（150 项）
 
 | Skill 名称 | 常用等级 | 来源仓库 / 链接 | 简要概况与说明 | 当前分层 |
 | :--- | :---: | :--- | :--- | :--- |
@@ -266,9 +266,10 @@
 | `web-design-guidelines` | ⭐ (1) | [vercel-labs/agent-skills:web-design-guidelines](https://github.com/vercel-labs/agent-skills/tree/main/skills/web-design-guidelines) | Review UI code for Web Interface Guidelines compliance. Use when asked to "review my UI", "check accessibility", "audit design", "review UX", or "check my site against best practices". | L3 (weicoz-hub-design-ui) |
 | `web-perf` | ⭐ (1) | [cloudflare/skills:web-perf](https://github.com/cloudflare/skills/tree/main/skills/web-perf) | Audit, diagnose, or optimize website loading and interaction performance, Core Web Vitals, and Lighthouse performance scores. | L3 (weicoz-hub-design-ui) |
 | `web-video-presentation` | ⭐ (1) | [conardli/garden-skills:web-video-presentation](https://github.com/conardli/garden-skills/tree/main/skills/web-video-presentation) | 把一篇文章或口播稿，做成"看起来像视频"的点击驱动 16:9 网页演示，可选合成口播音频。流程：原始文章 → **一次产出**口播稿 + outline 开发计划 → 用户**一次对齐** 5 件事（稿子 / outline / 主题 / 素材 / 开发模式）→ 网页开发（逐章 / 顺序 / 并行）→ 可选音频合成（provider-agnostic：内置 MiniMax mmx-cli + OpenAI TTS，可换 ElevenLabs / edge-tts / Azure / 自带 TTS）。**outline 只规划节奏与信息密度，不规划动画** —— 动画由章节开发时按 PRINCIPLES + ANTI-AI 法则即时设计。每次点击推进口播稿的一个节拍，每一步独占整屏，进度条平时隐藏只在悬浮时出现。适用场景：用网页做视频（动态 PPT 但不像 PPT）、把口播稿 / 文章变成可交互的解说、为 B 站 / YouTube / 视频号录屏教程、做有电影感的产品 / talk demo。本 Skill 沉淀的是设计方法论 + 协作流程 —— 不绑定任何特定样式 / 字体 / 颜色 —— 因此能复用到任意主题与美学。 | L3 (weicoz-hub-video) |
-| `weicoz-0to1-help` | ⭐ (1) | [weicoz-skills:weicoz-0to1-help](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-0to1-help) | 产品从 0 到 1 选品与首单流程总导航：运行 status.mjs 扫描 .0to1/state.json 判定阶段、输出唯一推荐下一步与红线提醒 | L3 (weicoz-hub-opportunity) |
-| `weicoz-0to1-scout` | ⭐ (1) | [weicoz-skills:weicoz-0to1-scout](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-0to1-scout) | 需求挖掘、跨平台痛点验证与商业筛查：内置 KDRoi CSV 批筛脚本、8 条一票否决与多维评分，锁定唯一主标的 | L3 (weicoz-hub-opportunity) |
-| `weicoz-0to1-ship` | ⭐ (1) | [weicoz-skills:weicoz-0to1-ship](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-0to1-ship) | 0→1 首单验证、MVP 交付、定价毛利测算与出海收款合规启动：内置 unit_economics.mjs 与 30 天单标的闭环 | L3 (weicoz-hub-opportunity) |
+| `weicoz-0to1-grow` | ⭐ (1) | [weicoz-skills:weicoz-0to1-grow](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-0to1-grow) | ≥10 笔陌生人实付后的放量增长、SEO/GEO 编排、反机翻多语种试点、留存防退订与矩阵复制门禁：内置 growth_gate.mjs | L3 (weicoz-hub-opportunity) |
+| `weicoz-0to1-help` | ⭐ (1) | [weicoz-skills:weicoz-0to1-help](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-0to1-help) | 产品从 0 到 1 选品、首单与放量总导航：运行 status.mjs 扫描 0to1/state.yaml 判定阶段、输出唯一主推荐 Skill 与红线提醒 | L3 (weicoz-hub-opportunity) |
+| `weicoz-0to1-scout` | ⭐ (1) | [weicoz-skills:weicoz-0to1-scout](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-0to1-scout) | 需求挖掘、跨平台痛点验证与商业筛查：内置中英 CSV/TSV 批筛、8 条一票否决、30 天锁定校验与透明评分，锁定唯一主标的 | L3 (weicoz-hub-opportunity) |
+| `weicoz-0to1-ship` | ⭐ (1) | [weicoz-skills:weicoz-0to1-ship](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-0to1-ship) | 0→1 首单验证、MVP 交付、P95 单位经济与 14/30 天止损（含 N5_ARCHIVED 归档重置）：内置单周期口径 unit_economics.mjs | L3 (weicoz-hub-opportunity) |
 | `weicoz-3a-game-manifest` | ⭐ (1) | [weicoz-skills:weicoz-3a-game-manifest](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-3a-game-manifest) | 专门用于从 3a.lol 游戏社区搜索、筛选、提取 Steam 游戏入库清单（.lua / manifest）及对应游戏本体资源，自动下载入库清单并规范归档至 steam-manifests 仓库。集成用户电脑硬件配置前置记忆与 doesitrun.com 画质/帧率预测流程，初次询问后永久免问，自动生成针对性画质调优指南并推送到 GitHub。 | L3 (weicoz-hub-personal) |
 | `weicoz-ai-dev-os` | ⭐ (1) | [weicoz-skills:weicoz-ai-dev-os](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-ai-dev-os) | 安装或同步项目级 AI 开发治理、宪法、SDD 与架构护栏；用于明确要求安装开发规范、对齐项目治理或执行 /weicoz-ai-dev-os。不用于用户级 AGENTS/Skills 审计、普通规则文字修订或单功能实现；这些任务不自动引入完整治理框架。 | L3 (weicoz-hub-engineering) |
 | `weicoz-custom-contract-docx` | ⭐ (1) | [weicoz-skills:weicoz-custom-contract-docx](https://codeberg.org/jy_project/weicoz-skills/src/branch/main/skills/weicoz-custom-contract-docx) | 基于现有 .docx 合同模板、客户信息、金额规则和功能清单图片或行数据，生成定制开发合同并完成渲染验收。Use when Codex needs to 读取并填写软件定制或功能定制合同模板、先输出预想内容给用户核对、插入功能清单图片、按总价和续费比例计算金额字段，或交付最终合同 .docx。 | L3 (weicoz-hub-client-ops) |

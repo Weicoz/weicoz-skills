@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **93 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **94 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -120,11 +120,14 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 #### 产品机会与市场调研
 
+> 注：本组 `weicoz-0to1-{help,scout,ship,grow}` 四件套已整合取代旧版 11 个重叠选品旧壳（如需单独抓取 YouTube 字幕可用 `yt-dlp --write-auto-sub --skip-download` 替代）。
+
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
-| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.0.0 | 产品从 0 到 1 选品与首单流程总导航：运行 `status.mjs` 扫描 `.0to1/state.json` 判定阶段、输出唯一推荐下一步与红线提醒 |
-| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.0.0 | 需求挖掘、跨平台痛点验证与商业筛查：内置 KDRoi CSV 批筛脚本、8 条一票否决与多维评分，锁定唯一主标的 |
-| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.0.0 | 0→1 首单验证、MVP 交付、定价毛利测算与出海收款合规启动：内置 `unit_economics.mjs` 与 30 天单标的闭环 |
+| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.1.0 | 产品从 0 到 1 选品、首单与放量总导航：运行 `status.mjs` 扫描 `0to1/state.yaml` 判定阶段、输出唯一主推荐 Skill 与红线提醒 |
+| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.1.0 | 需求挖掘、跨平台痛点验证与商业筛查：内置中英 CSV/TSV 批筛、8 条一票否决、30 天锁定校验与透明评分，锁定唯一主标的 |
+| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.1.0 | 0→1 首单验证、MVP 交付、P95 单位经济与 14/30 天止损（含 `N5_ARCHIVED` 归档重置）：内置单周期口径 `unit_economics.mjs` |
+| [`weicoz-0to1-grow`](skills/weicoz-0to1-grow/) | 1.0.0 | ≥10 笔陌生人实付后的放量增长、SEO/GEO 编排、反机翻多语种试点、留存防退订与矩阵复制门禁：内置 `growth_gate.mjs` |
 | [`weicoz-first-keyword-free-tools`](skills/weicoz-first-keyword-free-tools/) | 1.0.1 | 用免费工具从一个种子词里选出值得先做的第一个关键词 |
 | [`weicoz-reddit-research-automation`](skills/weicoz-reddit-research-automation/) | 1.1.0 | 可定时、可重复的 Reddit 研究流水线，产出带证据的 Markdown 报告 |
 | [`weicoz-toolify-month-rank-filter`](skills/weicoz-toolify-month-rank-filter/) | 2.0.0 | 查 Toolify 月度 AI 工具榜，按访问量、增长、类型筛选（ego-browser v2） |
@@ -252,7 +255,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | **2 星** ⭐⭐ | **低频备用 / 辅助转换**（偶发专项任务或辅助工具） | `ascii-art`, `baoyu-comic`, `airtable`, `cloudflare`, `resend-cli` |
 | **1 星** ⭐ | **按需专项 / 领域收纳**（L3 领域 Hub 收纳，按需检索调用） | 各垂直领域专业库（SEO 纵深审查、竞品深度挖掘、特定社媒采集等） |
 
-> 👉 **查看完整 241 项 Skill 清单与来源链接**：[INSTALLED_SKILLS.md](./INSTALLED_SKILLS.md)
+> 👉 **查看完整 242 项 Skill 清单与来源链接**：[INSTALLED_SKILLS.md](./INSTALLED_SKILLS.md)
 
 ---
 

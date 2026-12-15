@@ -1,6 +1,6 @@
 ---
 name: weicoz-0to1-ship
-version: 1.0.0
+version: 1.1.0
 description: >
   0→1 首单破冰、产品形态裁决、P95 单位经济核算、上线前技术地基与 14/30 天止损门禁：在选品锁定后决定走 48h Web、人工服务还是 5 天托管 Agent，用脚本算清毛利与免费额度上限，核对支付合规与防薅羊毛，并按 Day 14 诊断与 Day 30 硬结算防沉没拖延。用于“怎么收第一笔钱”“该做 Web 还是先卖服务”“算 AI 产品定价与免费次数”“产品上线 14 天没付费怎么诊断”。
 ---
@@ -12,7 +12,11 @@ description: >
 ## 唯一产物与状态契约
 
 - 交付物：`0to1/ship-card.md`（首单形态、单位经济表、上线前检查单、前 10 单冷启动与 14/30 天裁决记录）。
-- 同步更新唯一状态文件 `0to1/state.yaml`（字段定义见 `weicoz-0to1-help/references/state-schema.md`）：上线当日填 `launched_at` 并置 `stage: N3_LIVE_14D_DIAG`；记录每次付费墙调整（`paywall_adjustments_used <= 2`）与实付/转化/退款数据；达放量线时升级 `stage: N4_GROWTH_SCALE`。
+- 同步更新唯一状态文件 `0to1/state.yaml`（字段定义见 `../weicoz-0to1-help/references/state-schema.md`）：
+  - 上线当日填 `launched_at` 并置 `stage: N3_LIVE_14D_DIAG`；
+  - 记录每次付费墙调整（`paywall_adjustments_used <= 2`）与实付/转化/退款数据；
+  - 提前或在 Day 30 达放量线时升级 `stage: N4_GROWTH_SCALE` 并交接 `weicoz-0to1-grow`；
+  - Day 30 未达标时执行归档重置（复制快照至 `0to1/archive/`，置 `stage: N5_ARCHIVED` 并清空 `active_id` / `locked_at` / `launched_at` 与订单指标）。
 
 ## 专项委派矩阵（本 Skill 只管阶段决策门与硬阈值，不复制专项模板）
 
@@ -23,7 +27,7 @@ description: >
 | 付费墙结构与落地页文案优化 | `paywalls` / `copywriting` | 14 天内最多配合调 2 轮 |
 | 社区冷启动、外联与邮件 | `community-marketing` / `cold-email` | 按版规发干货，避免硬广封号 |
 | 退订挽留（Cancel Flow）与 Dunning | `churn-prevention` | 首推给暂停不给折扣 + 开放文本框 |
-| 跨过 ≥10 实付后的深度 SEO / GEO | `seo-audit` / `technical-seo-checker` / `geo-content-optimizer` / `backlink-analyzer` / `directory-submissions` | 未达 10 单前不得大兴土木做大规模外链与内容工程 |
+| 跨过 ≥10 实付后的深度放量 | `weicoz-0to1-grow` | 未达 10 单前不得大兴土木做大规模外链、多语种与内容工程 |
 
 *(调用 L3 Skill 被宿主拒绝或找不到时，读取 `$HOME/.agents/skill-tiers/library/<name>/SKILL.md` 执行。)*
 
@@ -39,18 +43,18 @@ description: >
 
 ### Step 2：运行 P95 单位经济与免费额度脚本
 
-严禁按均值拍脑袋定价格和免费次数，必须运行零依赖核算脚本：
+严禁按均值拍脑袋定价格和免费次数，必须运行零依赖核算脚本（`--p95-api-cost` 为**单周期 P95 API 成本**：一次性买断填单笔成本，订阅模式填**单月**成本并由脚本自动乘以 `--retention-months`）：
 
 ```bash
 node <本skill目录>/scripts/unit_economics.mjs \
-  --billing-model one_time --price 9.9 \
-  --p95-api-cost 1.2 --free-call-cost 0.04 \
+  --billing-model one_time --price 19 \
+  --p95-api-cost 1.5 --free-call-cost 0.02 \
   --free-to-paid-rate 0.005 --fee-pct 0.05 --fee-fixed 0.50 --refund-pct 0.10 --human
 ```
 
-脚本按净边际贡献给出可复核输出：
-- **API 成本占总收入比（连续四档）**：`<=20%` 安全（≥×5） / `20%–33.3%` 警戒（×3–×5） / `33.3%–50%` 压缩（×2–×3） / `>50%` 阻断（<×2）。
-- **单免费用户成本上限与免费次数上限**：`net_ltv × free_to_paid_rate / cost_per_free_call`（区分 `0.5%` 免费用户转付费默认假设与 Day 30 整站访客付费率 `>=1%` 硬线）。
+脚本按净边际贡献给出可复核输出（加 `--strict-exit` 时阻断退出码 `3`）：
+- **API 成本占总收入比（连续四档，含浮点容差）**：`<=20%` 安全（≥×5） / `20%–33.3%` 警戒（×3–×5） / `33.3%–50%` 压缩（×2–×3） / `>50%` 阻断（<×2）。
+- **单免费用户成本上限与免费次数上限**：`net_ltv × free_to_paid_rate / cost_per_free_call`（`0.5%` 为免费试玩池保守反薅假设，刻意严于 Day 30 整站访客付费率 `>= 1%` 硬线）。
 
 ### Step 3：上线前 ≤1 天技术地基、防薅羊毛与合规检查单
 
@@ -64,6 +68,6 @@ node <本skill目录>/scripts/unit_economics.mjs \
 
 - **首两周每日必做**：每天看 GSC 抓取与索引（遇“已发现未索引”当日排查）；在 1–2 个目标垂直社区合规发干货并埋 4 收费站（邮件订阅、导航入口、可分享结果图、署名）；挂 Clarity 专看**愤怒点击**与 `feedback@` 邮箱。
 - **Day 14 诊断线**：最多调 **2 轮**（第 1 轮查购买理由与价格锚点、第 2 轮查付费墙位置），且**必须在 Day 14 前用完**；14 天内 0 次“用户主动问怎么买”即判需求不痛（若核实流量全为羊毛党则先换源重算 14 天）。
-- **Day 30 判决线（严禁滑坡延期）**：
-  - 达到 **`stranger_paid_orders >= 10` 且 `visitor_conversion_rate >= 1%` 且 `refund_rate <= 10%`** → 置 `stage: N4_GROWTH_SCALE`，解锁 `weicoz-hub-seo` 与 `weicoz-hub-marketing` 深度放量；
-  - 任一项未达标 → 无条件归档止损，保留通用模板与收款底座，回到 `weicoz-0to1-scout` 切下一个候选。
+- **Day 30 判决死线（严禁滑坡延期；提前达标可立即毕业）**：
+  - 达到 **`stranger_paid_orders >= 10` 且 `visitor_conversion_rate >= 1%` 且 `refund_rate <= 10%`** → 置 `stage: N4_GROWTH_SCALE`，正式转交 **`weicoz-0to1-grow`** 进入放量期；
+  - Day 30 任一项未达标 → 无条件执行归档止损（复制快照至 `0to1/archive/<active_id>-<date>.yaml`，在 `0to1/state.yaml` 置 `stage: N5_ARCHIVED` 并重置 `active_id` / `locked_at` / `launched_at` 与订单指标），保留通用模板与收款底座，回到 `weicoz-0to1-scout` 切下一个候选。

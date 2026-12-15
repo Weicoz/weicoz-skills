@@ -14,16 +14,16 @@
 
 ## 三、8 条一票否决红线（`score_opportunity.mjs` 确定性校验）
 
-| 编号 | 键名（JSON） | 红线定义 | 核验要点 |
+| 编号 | 字段来源（JSON） | 红线定义 | 核验要点 |
 | :---: | :--- | :--- | :--- |
-| **V1** | `four_box_complete` | 四格填空不完整 | `false` 即否决：说不出具体用户、场景、现行替代代价与问题 |
-| **V2** | `evidence_gate` | 缺少真实痛点或付费行为证据 | 须满足（`pain_mentions >= 3` 且 `pain_platforms >= 2`）或 `verified_paid_behavior === true` |
-| **V3** | `has_distribution_path` | 无清晰首周分发触达路径 | `false` 即否决：答不出“无壁垒时代为什么是我拿到前 300 精准用户” |
-| **V4** | `data_ip_clean` | 数据源/IP/商标合规不干净 | `false` 即否决：依赖无 `LICENSE` 仓库、未授权爬虫商用或域名/产品名含商标词（须先查 USPTO & EU 商标库） |
-| **V5** | `payment_compliant` | 触碰支付通道禁区或灰产 | `false` 即否决：涉及外挂代挂、侵权、灰产擦边或支付通道禁售类目 |
-| **V6** | `model_upgrade_friend` | 基础模型升级 10 倍会清零价值 | `false` 即否决：只做基础模型短期缺陷补丁，而非随模型变强而受益的交付层 |
-| **V7** | `delivery_within_budget` | 交付重量超出启动预算与周期 | `false` 即否决：重硬件/重审批/长开发，无法在低预算内完成首单闭环 |
-| **V8** | `real_pay_testable` | 无法设计真金白银首单验证 | `false` 即否决：只能靠口头夸赞或免费 Waitlist，无法在 7–14 天内测真实付费 |
+| **V1** | `veto_checks.four_box_complete` | 四格填空不完整 | `!== true` 即否决：说不出具体用户、场景、现行替代代价与问题 |
+| **V2** | 由 `evidence.*` 自动计算 | 缺少真实痛点或付费行为证据 | 须满足（`pain_mentions >= 3` 且 `pain_platforms >= 2`）或 `verified_paid_behavior === true` |
+| **V3** | `veto_checks.has_distribution_path` | 无清晰首周分发触达路径 | `!== true` 即否决：答不出“无壁垒时代为什么是我拿到前 300 精准用户” |
+| **V4** | `veto_checks.data_ip_clean` | 数据源/IP/商标合规不干净 | `!== true` 即否决：依赖无 `LICENSE` 仓库、未授权爬虫商用或域名/产品名含商标词（须先查 USPTO & EU 商标库） |
+| **V5** | `veto_checks.payment_compliant` | 触碰支付通道禁区或灰产 | `!== true` 即否决：涉及外挂代挂、侵权、灰产擦边或支付通道禁售类目 |
+| **V6** | `veto_checks.model_upgrade_friend` | 基础模型升级 10 倍会清零价值 | `!== true` 即否决：只做基础模型短期缺陷补丁，而非随模型变强而受益的交付层 |
+| **V7** | `veto_checks.delivery_within_budget` | 交付重量超出启动预算与周期 | `!== true` 即否决：重硬件/重审批/长开发，无法在低预算内完成首单闭环 |
+| **V8** | `veto_checks.real_pay_testable` | 无法设计真金白银首单验证 | `!== true` 即否决：只能靠口头夸赞或免费 Waitlist，无法在 7–14 天内测真实付费 |
 
 > **数据源合规三条合法路**：① 官方付费/授权 API；② 明确允许商用的开源/公开许可（MIT/Apache 等，无 `LICENSE` 默认保留所有权利）；③ 改为“用户上传/本地解析自有数据，产品只做纯处理工具”。
 
@@ -39,15 +39,17 @@
 | `delivery_ease` 交付轻便度 | ×1 | 重硬件/多端审批/数月研发 | 1–2 周可出可用版本 | 周末 48h 内可出单核 Web 或零代码服务收首单 |
 | `compounding` 长期复利 | ×1 | 单次热点、易被抄走归零 | 可延续数季，有轻度数据沉淀 | 嵌进工作流/外部周期复购/可跨品类复用 |
 
-- **门槛**：无红线否决且 `总分 >= 60` 方可进入排序；最高分唯一项标 `ACTIVE`，其余标 `WATCH`；全部不达标输出 `active_id: null` 与 `RETURN_TO_COLLECTION`。
+- **门槛与决胜**：无红线否决且 `总分 >= 60` 方可进入排序；最高分唯一项标 `ACTIVE`，其余标 `WATCH`；同分按 `pay_intent → distribution → personal_edge` 顺序决胜，仍完全打平时输出 `TIE_NEEDS_HUMAN` 交人拍板；全部不达标输出 `active_id: null` 与 `RETURN_TO_COLLECTION`。
 
-## 五、候选输入 JSON Schema（供 `score_opportunity.mjs` 读取）
+## 五、三模式候选输入 JSON Schema（供 `score_opportunity.mjs` 读取）
+
+每条候选必须带**非空唯一字符串 `id`**、显式 **`acquisition_mode`**（`seo` | `social_direct` | `managed_agent`）与对应的模式检查块：
 
 ```json
 {
   "candidates": [
     {
-      "id": "cand-01",
+      "id": "cand-seo-01",
       "name": "Invoice CSV Cleaner",
       "acquisition_mode": "seo",
       "veto_checks": {
@@ -78,6 +80,68 @@
         "personal_edge": 7,
         "delivery_ease": 8,
         "compounding": 7
+      }
+    },
+    {
+      "id": "cand-social-02",
+      "name": "Boutique Audit Concierge",
+      "acquisition_mode": "social_direct",
+      "veto_checks": {
+        "four_box_complete": true,
+        "has_distribution_path": true,
+        "data_ip_clean": true,
+        "payment_compliant": true,
+        "model_upgrade_friend": true,
+        "delivery_within_budget": true,
+        "real_pay_testable": true
+      },
+      "evidence": {
+        "pain_mentions": 4,
+        "pain_platforms": 2,
+        "verified_paid_behavior": true
+      },
+      "social_checks": {
+        "reachable_community_verified": true,
+        "manual_cost_or_sop_verified": true
+      },
+      "scores": {
+        "pay_intent": 8,
+        "distribution": 7,
+        "personal_edge": 8,
+        "delivery_ease": 8,
+        "compounding": 6
+      }
+    },
+    {
+      "id": "cand-agent-03",
+      "name": "Weekly Vendor PO Watcher",
+      "acquisition_mode": "managed_agent",
+      "veto_checks": {
+        "four_box_complete": true,
+        "has_distribution_path": true,
+        "data_ip_clean": true,
+        "payment_compliant": true,
+        "model_upgrade_friend": true,
+        "delivery_within_budget": true,
+        "real_pay_testable": true
+      },
+      "evidence": {
+        "pain_mentions": 3,
+        "pain_platforms": 2,
+        "verified_paid_behavior": true
+      },
+      "managed_agent_checks": {
+        "has_existing_sop": true,
+        "read_only_or_human_approval_v1": true,
+        "reachable_community_verified": true,
+        "high_manual_replacement_value": true
+      },
+      "scores": {
+        "pay_intent": 9,
+        "distribution": 6,
+        "personal_edge": 7,
+        "delivery_ease": 6,
+        "compounding": 8
       }
     }
   ]
