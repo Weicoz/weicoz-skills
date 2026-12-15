@@ -116,12 +116,15 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-project-quote-estimator`](skills/weicoz-project-quote-estimator/) | 1.0.0 | 生成可签约核对的逐项报价与第三方成本文档（含服务器、上架费） |
 | [`weicoz-custom-contract-docx`](skills/weicoz-custom-contract-docx/) | 1.0.0 | 按 .docx 模板生成定制开发合同并完成渲染验收 |
 | [`weicoz-jy-design-demand-archive`](skills/weicoz-jy-design-demand-archive/) | 1.0.0 | 把客户沟通与附件归档到 jy-design 项目目录，再产出导图、需求或报价 |
-| [`weicoz-mode-commerce-research`](skills/weicoz-mode-commerce-research/) | 1.0.0 | 研究模式电商、社群团购、多层级分销的商业模式与系统表达 |
+| [`weicoz-mode-commerce-research`](skills/weicoz-mode-commerce-research/) | 1.1.0 | 研究模式电商、社群团购、多层级分销的商业模式与系统表达 |
 
 #### 产品机会与市场调研
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
+| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.0.0 | 产品从 0 到 1 选品与首单流程总导航：运行 `status.mjs` 扫描 `.0to1/state.json` 判定阶段、输出唯一推荐下一步与红线提醒 |
+| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.0.0 | 需求挖掘、跨平台痛点验证与商业筛查：内置 KDRoi CSV 批筛脚本、8 条一票否决与多维评分，锁定唯一主标的 |
+| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.0.0 | 0→1 首单验证、MVP 交付、定价毛利测算与出海收款合规启动：内置 `unit_economics.mjs` 与 30 天单标的闭环 |
 | [`weicoz-ai-product-opportunity`](skills/weicoz-ai-product-opportunity/) | 1.0.0 | 用购买理由、供需失衡、MVP 闭环、Alpha 窗口评估 AI 产品机会 |
 | [`weicoz-startup-pressure-test`](skills/weicoz-startup-pressure-test/) | 1.0.0 | 用早期创业框架压测想法，给 strong / weak / pivot 判定与两周计划 |
 | [`weicoz-always-on-track-founder`](skills/weicoz-always-on-track-founder/) | 1.0.0 | 把创业直播笔记转成可执行的决策与行动系统 |
@@ -134,9 +137,9 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-reddit-pain-evidence`](skills/weicoz-reddit-pain-evidence/) | 1.0.0 | 从 Reddit 帖子与评论挖真实痛点，按抱怨型标准判定真需求 |
 | [`weicoz-reddit-pain-liu-xiaopai`](skills/weicoz-reddit-pain-liu-xiaopai/) | 1.0.0 | Reddit 痛点证据 + 刘小排视角 + 可持续交易判断一体化 |
 | [`weicoz-reddit-opportunity-semrush`](skills/weicoz-reddit-opportunity-semrush/) | 1.0.0 | Reddit 需求交叉验证后用 Semrush 门槛筛选，输出机会报告 |
-| [`weicoz-reddit-research-automation`](skills/weicoz-reddit-research-automation/) | 1.0.0 | 可定时、可重复的 Reddit 研究流水线，产出带证据的 Markdown 报告 |
-| [`weicoz-toolify-month-rank-filter`](skills/weicoz-toolify-month-rank-filter/) | 1.0.0 | 查 Toolify 月度 AI 工具榜，按访问量、增长、类型筛选 |
-| [`weicoz-semrush-ego-browser`](skills/weicoz-semrush-ego-browser/) | 1.0.0 | 用真实浏览器操作 Semrush，按 KD / Volume / CPC 阈值提取数据 |
+| [`weicoz-reddit-research-automation`](skills/weicoz-reddit-research-automation/) | 1.1.0 | 可定时、可重复的 Reddit 研究流水线，产出带证据的 Markdown 报告 |
+| [`weicoz-toolify-month-rank-filter`](skills/weicoz-toolify-month-rank-filter/) | 2.0.0 | 查 Toolify 月度 AI 工具榜，按访问量、增长、类型筛选（ego-browser v2） |
+| [`weicoz-semrush-ego-browser`](skills/weicoz-semrush-ego-browser/) | 2.0.0 | 用真实浏览器操作 Semrush，按 KD / Volume / CPC 阈值提取数据（ego-browser v2） |
 
 #### 内容写作与公众号
 
@@ -187,7 +190,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
-| [`weicoz-ego-browser-reddit`](skills/weicoz-ego-browser-reddit/) | 1.0.0 | 用 ego-browser 查 Reddit、抓评论并落盘归档 |
+| [`weicoz-ego-browser-reddit`](skills/weicoz-ego-browser-reddit/) | 2.0.0 | 用 ego-browser 查 Reddit、抓评论并落盘归档（ego-browser v2） |
 | [`weicoz-ego-browser-x`](skills/weicoz-ego-browser-x/) | 1.0.0 | 用 ego-browser 查 x.com、抓线程并落盘归档 |
 | [`weicoz-last30days-cn-bridge`](skills/weicoz-last30days-cn-bridge/) | 1.0.0 | last30days-cn 的本地修复封装，保留官方 skill 可升级 |
 
