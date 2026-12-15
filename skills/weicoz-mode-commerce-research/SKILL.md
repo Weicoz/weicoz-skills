@@ -1,6 +1,6 @@
 ---
 name: weicoz-mode-commerce-research
-version: 1.0.0
+version: 1.1.0
 description: Use this skill whenever the user asks to research "模式电商", 社群团购, 私域分销, 多层级批发/报单/团长体系, or wants to reverse-engineer a platform's business model, reward rules, user identities, business process, and how the process should be represented in a software system. Primary sources are 微信公众号, 小红书, and 知乎, but do not stop there; always widen to search engines, industry media, software-vendor breakdowns, complaint/legal/company records, and other credible channels when useful.
 ---
 
@@ -41,19 +41,14 @@ Official sources are allowed only as baseline facts unless the user explicitly a
 
 Respect the user's specified tool first.
 
-Use browser tools with this fixed priority for web research and article retrieval:
+Use `ego-browser` (v2.3.1) as the default browser for web research and article retrieval:
 
-1. **`ego-browser`** — use `ego-browser nodejs`, reuse one task space, and close it with `completeTaskSpace` after verified completion.
-2. **`browser-skill`** — only when ego-browser is unavailable or cannot complete the current capability; always run `bsk session start` -> operations -> `bsk session stop`.
-3. **`@Chrome`** — only when the first two cannot complete the current capability; follow `chrome:control-chrome` browser-client workflow.
+1. **`ego-browser`（v2.3.1）** — run via `ego-browser nodejs` (`createTaskSpace` / `useTaskSpace`, `page.goto`, `page.snapshot`, `page.evaluate`), reuse one task space per goal, and close it in a new round with `await task.finish({ keep: [] })` after verified completion (never call `task.finish()` on error or user-control handoff).
+2. If `ego-browser` is unavailable, blocked by login/CAPTCHA, or returns only shell HTML/snippets, record the exact failure signal (`auth_blocked` / `snippet-only`) and hand off authentication to the user or fall back to documented read-only search/fetch tools with lowered confidence.
 
-Do not jump to a lower layer because it is more familiar. Record the failure signal before fallback.
+For 微信公众号 content, use `ego-browser` with existing logged-in session state; if blocked or snippet-only, record that failure honestly instead of guessing.
 
-For 微信公众号 content, use the same browser priority. If the page yields only shell HTML or snippets, record that failure and continue at the next browser layer.
-
-Use `FetchURL` to open high-value articles when possible. If an article is blocked, removed, or only the search snippet is available, record it as `snippet-only` evidence and lower confidence.
-
-Do not use `mcp__claude-in-chrome__*` tools.
+Use read-only web fetch for open static articles when possible. If an article is blocked, removed, or only the search snippet is available, record it as `snippet-only` evidence and lower confidence.
 
 ## Research Workflow
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -20,19 +20,31 @@ function option(name, fallback = '') {
   const index = process.argv.indexOf(`--${name}`);
   return index >= 0 ? process.argv[index + 1] ?? fallback : fallback;
 }
+
 function run(query, db, options) {
   const args = [
     new URL('./keywordmagic-filter-runner.mjs', import.meta.url).pathname,
     '--query', query, '--db', db, '--fid', options.fid,
     '--seed-url', options.seedUrl, '--task', options.task,
-    '--maxKd', options.maxKd, '--minCpc', options.minCpc, '--limit', options.limit
+    '--maxKd', options.maxKd, '--minCpc', options.minCpc, '--limit', options.limit,
+    '--keep-open'
   ];
+  if (options.minVolume) args.push('--minVolume', options.minVolume);
+  if (options.maxVolume) args.push('--maxVolume', options.maxVolume);
+  if (options.inclusive) args.push('--inclusive');
   return JSON.parse(execFileSync('node', args, { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 }));
 }
 
 const options = {
-  fid: option('fid', process.env.WEICOZ_SEMRUSH_FID || ''), seedUrl: option('seed-url'), task: option('task', 'semrush spanish roots'),
-  maxKd: option('maxKd', '40'), minCpc: option('minCpc', '0.1'), limit: option('limit', '20')
+  fid: option('fid', process.env.WEICOZ_SEMRUSH_FID || ''),
+  seedUrl: option('seed-url'),
+  task: option('task', 'semrush spanish roots'),
+  minVolume: option('minVolume', ''),
+  maxVolume: option('maxVolume', ''),
+  maxKd: option('maxKd', '40'),
+  minCpc: option('minCpc', '0.1'),
+  limit: option('limit', '20'),
+  inclusive: process.argv.includes('--inclusive'),
 };
 if (!options.seedUrl) throw new Error('Usage: --seed-url <verified-filter-url>');
 
@@ -45,13 +57,16 @@ mkdirSync(outputDir, { recursive: true });
 const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 const jsonPath = resolve(outputDir, `${stamp}-semrush-es-mx-spanish-tool-roots.json`);
 const checkpoint = () => writeFileSync(jsonPath, JSON.stringify({ mappings, filters: options, results }, null, 2));
+
+let anySuccess = false;
 for (const db of ['es', 'mx']) {
   for (const query of unique) {
     if (completed.has(`${db}:${query}`)) continue;
     try {
       const response = run(query, db, options);
-      results.push({ db, query, success: true, data: response.data });
-      console.error(`[${db}] ${query}: ${response.data.row_count} rows`);
+      anySuccess = true;
+      results.push({ db, query, success: true, data: response });
+      console.error(`[${db}] ${query}: ${response.row_count} rows`);
     } catch (error) {
       results.push({ db, query, success: false, error: String(error.message || error) });
       console.error(`[${db}] ${query}: FAILED`);
@@ -60,18 +75,35 @@ for (const db of ['es', 'mx']) {
   }
 }
 
-const mdPath = resolve(outputDir, `${stamp}-semrush-es-mx-spanish-tool-roots.md`);
+if (anySuccess) {
+  spawnSync('ego-browser', ['nodejs'], {
+    input: `const task = await useTaskSpace(${JSON.stringify(options.task)});\nawait task.finish({ keep: [] });\n`,
+    encoding: 'utf8',
+  });
+}
 
+const mdPath = resolve(outputDir, `${stamp}-semrush-es-mx-spanish-tool-roots.md`);
+const cmpOp = options.inclusive ? '<=' : '<';
+const cpcOp = options.inclusive ? '>=' : '>';
 const lines = [
   '# 西班牙与墨西哥西语工具词根 Keyword Magic 数据', '',
-  `筛选：KD < ${options.maxKd}；CPC > ${options.minCpc} USD。`, '',
+  `筛选：KD ${cmpOp} ${options.maxKd}；CPC ${cpcOp} ${options.minCpc} USD。`, '',
   '## 翻译映射', '', '| 英文词根 | 西语查询 |', '| --- | --- |',
   ...mappings.map(([english, spanish]) => `| ${english} | ${spanish} |`), '',
   '## 查询摘要', '', '| 市场 | 查询词 | 返回行 | 前三条关键词 |', '| --- | --- | ---: | --- |'
 ];
 for (const item of results) {
   if (!item.success) lines.push(`| ${item.db} | ${item.query} | 失败 | ${item.error.replaceAll('|', '/')} |`);
-  else lines.push(`| ${item.db} | ${item.query} | ${item.data.row_count} | ${item.data.rows.slice(0, 3).map((row) => `${row.keyword} (${row.volume}, KD ${row.kd}, $${row.cpc_usd})`).join('<br>')} |`);
+  else {
+    const rows = Array.isArray(item.data?.rows) ? item.data.rows : [];
+    const count = item.data?.row_count ?? rows.length;
+    lines.push(`| ${item.db} | ${item.query} | ${count} | ${rows.slice(0, 3).map((row) => `${row.keyword} (${row.volume}, KD ${row.kd}, $${row.cpc_usd})`).join('<br>')} |`);
+  }
 }
 writeFileSync(mdPath, `${lines.join('\n')}\n`);
-console.log(JSON.stringify({ jsonPath, mdPath, successful: results.filter((item) => item.success).length, failed: results.filter((item) => !item.success).length }));
+console.log(JSON.stringify({
+  jsonPath,
+  mdPath,
+  successful: results.filter((item) => item.success).length,
+  failed: results.filter((item) => !item.success).length,
+}));

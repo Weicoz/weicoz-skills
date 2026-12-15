@@ -1,9 +1,9 @@
 ---
 name: weicoz-ego-browser-reddit
-version: 1.0.0
+version: 2.0.0
 description: |
   用 ego-browser 优先执行 Reddit 查询、搜索、帖子阅读、评论提取与结果归档。用户提到“用 ego-browser 查 Reddit”“打开 Reddit 帖子”“搜索 Reddit 关键词”“抓 Reddit 评论”“把 Reddit 查询结果落盘成文件”“一边给我结果一边保存文档”时都应使用本 skill。它负责查询执行、结果整理、标准化落盘和对话内回报；不负责发帖、评论、点赞或账号运营。
-allowed-tools: Bash(ego-browser:*), Bash(bsk:*), Bash(mkdir:*), Bash(date:*), Bash(cat:*), Bash(printf:*), Bash(test:*), Bash(pwd:*)
+allowed-tools: Bash(ego-browser:*), Bash(mkdir:*), Bash(date:*), Bash(cat:*), Bash(printf:*), Bash(test:*), Bash(pwd:*)
 ---
 
 # Weicoz Ego Browser Reddit
@@ -23,8 +23,8 @@ allowed-tools: Bash(ego-browser:*), Bash(bsk:*), Bash(mkdir:*), Bash(date:*), Ba
 
 ## 默认原则
 
-1. 浏览器固定优先级：`ego-browser` -> `browser-skill` -> `@Chrome`。
-2. 只有当前工具不可用，或已确认无法完成当前页面能力时，才进入下一层；必须记录失败信号，不能因操作习惯直接跳级。
+1. 默认使用 `ego-browser`（v2.3.1）读取真实渲染页面；若遇登录拦截、反爬挑战或浏览器不可用，记录真实失败信号并交用户接管或显式降级为只读搜索。
+2. 不因报错伪造成功，每条降级或阻塞都写入 `run-state.json`。
 3. 每次任务都要有两份输出：
    - 对话内简明结果
    - 文件落盘结果
@@ -50,23 +50,13 @@ projects/reddit-research/runs/<YYYY-MM-DD-HHMMSS>/
 
 - `raw-links.md`
 
-## 浏览器路由
+## 浏览器路由（`ego-browser` v2.3.1）
 
-### 1. ego-browser
-
-- 通过 `ego-browser nodejs <<'EOF' ... EOF` 执行。
-- 用 `useOrCreateTaskSpace` 创建并复用同一 task space。
-- 搜索页用 `openOrReuseTab` 打开 Reddit 搜索 URL，先 `snapshotText()`，需要结构化正文/评论时再用 `js()` 提取。
-- 指定帖子直接打开 canonical thread URL，提取 OP、评论、作者、时间和永久链接。
-- 任务确认完成后，单独一次 heredoc 调用 `completeTaskSpace(taskId, { keep: false })`。
-
-### 2. browser-skill fallback
-
-仅 ego-browser 不可用或无法完成当前能力时使用。严格执行 `bsk session start` -> `bsk navigate/snapshot/... --session <id>` -> `bsk session stop <id>`，包括失败路径。
-
-### 3. @Chrome fallback
-
-仅 browser-skill 也不可用或无法完成当前能力时使用。加载 `chrome:control-chrome`，按其 `browser-client` 工作流复用 Chrome 登录态和 tab binding。
+- 通过 `ego-browser nodejs`（stdin 或沙箱下的 `-e`）执行。
+- 先查 `listTaskSpaces()`，按状态调用 `createTaskSpace(name)` / `useTaskSpace(name)` / `claimTaskSpace(name)`，复用 `task.page("p1")`。
+- 搜索页用 `await page.goto(searchUrl)` 打开 Reddit 搜索 URL，先用 `await page.snapshot()` 检查页面状态，需要结构化正文/评论时用 `await page.evaluate(...)` 提取（或同源 `page.fetch()` 拉取 `.json` 公开只读接口）。
+- 指定帖子直接 `page.goto(canonicalThreadUrl)`，提取 OP、评论、作者、时间和永久链接。
+- 仅在确认读取与落盘完成后，在新一轮调用 `await task.finish({ keep: [] })` 关闭任务空间；出错或交用户接管时不得调用 `task.finish()`。
 
 ## 执行流程
 

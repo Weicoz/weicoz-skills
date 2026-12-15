@@ -1,8 +1,8 @@
 ---
 name: weicoz-reddit-research-automation
-version: 1.0.0
+version: 1.1.0
 description: >
-  Use this skill when the user wants a scheduled or repeatable Reddit research workflow that mines Reddit threads and comments, turns them into evidence-backed markdown reports, and writes dated outputs into projects/reddit-research. Also use when the user asks to automate Reddit signal monitoring, run a recurring research job, archive results, or build a Codex-driven Reddit report pipeline. Do not use this skill for one-off Reddit pain evidence or Reddit+Semrush validation; use the dedicated Reddit evidence or Reddit opportunity skills for those jobs.
+  Use this skill when the user wants a scheduled or repeatable Reddit research workflow that mines Reddit threads and comments, turns them into evidence-backed markdown reports, and writes dated outputs into projects/reddit-research. Also use when the user asks to automate Reddit signal monitoring, run a recurring research job, archive results, or build a scheduled Reddit report pipeline. Do not use this skill for one-off opportunity scoring or Semrush keyword validation; use weicoz-0to1-scout or weicoz-semrush-ego-browser for those jobs.
 ---
 
 # Reddit Research Automation
@@ -18,10 +18,10 @@ It is intentionally narrow:
 
 ## Operating rules
 
-1. Use browser tools in this fixed order: `ego-browser` -> `browser-skill` -> `@Chrome`.
-2. Move to the next layer only when the current layer is unavailable or cannot fetch the post body/comments; record the failure signal before moving.
+1. Use `ego-browser` (v2.3.1: `createTaskSpace`/`useTaskSpace`, `page.goto`, `page.evaluate`, and `task.finish({ keep: [] })` only on clean completion) or `weicoz-ego-browser-reddit` for thread/comment extraction.
+2. If `ego-browser` is blocked by auth/CAPTCHA or unavailable, record the exact failure signal in `run-state.json` and stop that source instead of faking results.
 3. Keep the workflow read-heavy. Do not drift into automatic posting or commenting.
-4. Keep Semrush work out of this skill. If keyword validation is needed, hand off to the Reddit + Semrush skill.
+4. Keep Semrush work and opportunity scoring out of this skill. Hand off keyword extraction to `weicoz-semrush-ego-browser` and opportunity gating to `weicoz-0to1-scout`.
 5. Save outputs instead of narrating them. The point is a durable document trail, not a chat summary.
 
 ## Default job shape
