@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectStatus, parseSimpleYaml, stripInlineComment } from './status.mjs';
+import { checkActiveLock } from '../../weicoz-0to1-scout/scripts/score_opportunity.mjs';
+import { evaluateGrowthGate } from '../../weicoz-0to1-grow/scripts/growth_gate.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const STATUS_BIN = join(HERE, 'status.mjs');
@@ -68,30 +70,28 @@ test('state.yaml with null active_id + inline comment stays N1_POOL_OPEN (or N0 
   try {
     mkdirSync(join(dir, '0to1'), { recursive: true });
     writeFileSync(join(dir, '0to1', 'state.yaml'), 'stage: N0_NO_IDEA\nactive_id: null # none\n');
-    const resN0 = detectStatus({ dir });
-    assert.equal(resN0.node, 'N0_NO_IDEA');
+    assert.equal(detectStatus({ dir }).node, 'N0_NO_IDEA');
 
     writeFileSync(join(dir, '0to1', 'state.yaml'), 'stage: N1_POOL_OPEN\nactive_id: null # all vetoed\n');
-    const resN1 = detectStatus({ dir });
-    assert.equal(resN1.node, 'N1_POOL_OPEN');
+    assert.equal(detectStatus({ dir }).node, 'N1_POOL_OPEN');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('locked active_id with valid locked_at yields N2_LOCKED_UNSHIPPED with remaining lock days', () => {
+test('N2 handles numeric active_id, overdue >30d unlaunched warning, and rejects future dates', () => {
   const dir = makeTempDir();
   try {
     mkdirSync(join(dir, '0to1'), { recursive: true });
     writeFileSync(
       join(dir, '0to1', 'state.yaml'),
-      'stage: N2_LOCKED_UNSHIPPED\nactive_id: cand-01\nacquisition_mode: seo\nlocked_at: 2026-12-05\nlaunched_at: TBD\n',
+      'stage: N2_LOCKED_UNSHIPPED\nactive_id: 1\nacquisition_mode: seo\nlocked_at: 2026-10-31\nlaunched_at: 2027-06-01\n',
     );
     const res = detectStatus({ dir, now: new Date('2026-12-15T00:00:00Z') });
     assert.equal(res.node, 'N2_LOCKED_UNSHIPPED');
-    assert.equal(res.days_locked, 10);
-    assert.equal(res.remaining_lock_days, 20);
-    assert.ok(res.warnings.some((w) => w.includes('launched_at')));
+    assert.equal(res.days_locked, 45);
+    assert.ok(res.warnings.some((w) => w.includes('未来日期')));
+    assert.ok(res.warnings.some((w) => w.includes('超 30 天锁定期')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -128,24 +128,31 @@ test('N3 detects Day 14, Day 30, paywall_adjustments>2, stage drift, and missing
   }
 });
 
-test('N5_ARCHIVED exits Day 30 loop cleanly into N1_POOL_OPEN', () => {
+test('N5_ARCHIVED only unlocks when cleared; non-empty active_id overrides stale N5_ARCHIVED', () => {
   const dir = makeTempDir();
   try {
     mkdirSync(join(dir, '0to1'), { recursive: true });
     writeFileSync(
       join(dir, '0to1', 'state.yaml'),
-      'stage: N5_ARCHIVED\nactive_id: null\nlaunched_at: null\nlast_archived_id: cand-old\nlast_archived_at: 2026-12-15\n',
+      'stage: N5_ARCHIVED\nactive_id: null\nlocked_at: null\nlaunched_at: null\nlast_archived_id: cand-old\n',
     );
-    const res = detectStatus({ dir });
-    assert.equal(res.node, 'N1_POOL_OPEN');
-    assert.equal(res.archived_previous, true);
-    assert.equal(res.next_skill, 'weicoz-0to1-scout');
+    const clean = detectStatus({ dir });
+    assert.equal(clean.node, 'N1_POOL_OPEN');
+    assert.equal(clean.archived_previous, true);
+
+    writeFileSync(
+      join(dir, '0to1', 'state.yaml'),
+      'stage: N5_ARCHIVED\nactive_id: cand-02\nlocked_at: 2026-12-14\n',
+    );
+    const stale = detectStatus({ dir, now: new Date('2026-12-15T00:00:00Z') });
+    assert.equal(stale.node, 'N2_LOCKED_UNSHIPPED');
+    assert.ok(stale.warnings.some((w) => w.includes('stage 字段=N5_ARCHIVED')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('N4 requires active_id, valid launched_at, and explicit 3 metrics -> routes to weicoz-0to1-grow', () => {
+test('N4_GROWTH_SCALE and graduated_at N4_DEGRADED never misroute graduated products to Day 30 stop-loss', () => {
   const dir = makeTempDir();
   try {
     mkdirSync(join(dir, '0to1'), { recursive: true });
@@ -154,18 +161,115 @@ test('N4 requires active_id, valid launched_at, and explicit 3 metrics -> routes
       [
         'stage: N4_GROWTH_SCALE',
         'active_id: cand-01',
-        'launched_at: 2026-11-20',
-        'stranger_paid_orders: 12',
-        'visitor_conversion_rate: 0.015',
+        'launched_at: 2026-09-01',
+        'graduated_at: 2026-09-25',
+        'stranger_paid_orders: 60',
+        'visitor_conversion_rate: 0.018',
         'refund_rate: 0.04',
       ].join('\n'),
     );
-    const res = detectStatus({ dir, now: new Date('2026-12-15T00:00:00Z') });
-    assert.equal(res.node, 'N4_GROWTH_SCALE');
-    assert.equal(res.next_skill, 'weicoz-0to1-grow');
-    assert.equal(res.warnings.length, 0);
+    const healthy = detectStatus({ dir, now: new Date('2026-12-15T00:00:00Z') });
+    assert.equal(healthy.node, 'N4_GROWTH_SCALE');
+    assert.equal(healthy.next_skill, 'weicoz-0to1-grow');
+    assert.equal(healthy.warnings.length, 0);
+
+    // Refund spikes to 12% on day 105 -> N4_DEGRADED, NOT Day 30 archive!
+    writeFileSync(
+      join(dir, '0to1', 'state.yaml'),
+      [
+        'stage: N4_GROWTH_SCALE',
+        'active_id: cand-01',
+        'launched_at: 2026-09-01',
+        'graduated_at: 2026-09-25',
+        'stranger_paid_orders: 60',
+        'visitor_conversion_rate: 0.018',
+        'refund_rate: 0.12',
+      ].join('\n'),
+    );
+    const degraded = detectStatus({ dir, now: new Date('2026-12-15T00:00:00Z') });
+    assert.equal(degraded.node, 'N4_DEGRADED');
+    assert.equal(degraded.next_skill, 'weicoz-0to1-grow');
+    assert.ok(degraded.warnings.some((w) => w.includes('禁止走 Day 30 归档止损')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cross-script consistency: status, score_opportunity lock, and growth_gate never contradict each other', () => {
+  const now = new Date('2026-12-15T00:00:00Z');
+  const cases = [
+    {
+      name: 'numeric active_id N2',
+      yaml: 'stage: N2_LOCKED_UNSHIPPED\nactive_id: 1\nlocked_at: 2026-12-14\n',
+      node: 'N2_LOCKED_UNSHIPPED',
+      locked: true,
+      growEligible: false,
+    },
+    {
+      name: 'N3 day 10 with locked_at 40d ago stays locked',
+      yaml: 'stage: N3_LIVE_14D_DIAG\nactive_id: cand-01\nlocked_at: 2026-11-05\nlaunched_at: 2026-12-05\n',
+      node: 'N3_LIVE_14D_DIAG',
+      locked: true,
+      growEligible: false,
+    },
+    {
+      name: 'N2 locked 45d unarchived stays locked until N5_ARCHIVED',
+      yaml: 'stage: N2_LOCKED_UNSHIPPED\nactive_id: cand-01\nlocked_at: 2026-10-31\n',
+      node: 'N2_LOCKED_UNSHIPPED',
+      locked: true,
+      growEligible: false,
+    },
+    {
+      name: 'stale N5_ARCHIVED with active_id stays locked',
+      yaml: 'stage: N5_ARCHIVED\nactive_id: cand-02\nlocked_at: 2026-12-14\n',
+      node: 'N2_LOCKED_UNSHIPPED',
+      locked: true,
+      growEligible: false,
+    },
+    {
+      name: 'clean N5_ARCHIVED unlocks scout and blocks grow',
+      yaml: 'stage: N5_ARCHIVED\nactive_id: null\nlocked_at: null\nlaunched_at: null\n',
+      node: 'N1_POOL_OPEN',
+      locked: false,
+      growEligible: false,
+    },
+    {
+      name: 'graduated N4 stays locked in-place (Product #2 uses new dir) and unlocks grow',
+      yaml: 'stage: N4_GROWTH_SCALE\nactive_id: cand-01\nlocked_at: 2026-09-01\nlaunched_at: 2026-09-05\ngraduated_at: 2026-09-25\nstranger_paid_orders: 25\nvisitor_conversion_rate: 0.02\nrefund_rate: 0.03\n',
+      node: 'N4_GROWTH_SCALE',
+      locked: true,
+      growEligible: true,
+    },
+    {
+      name: 'graduated N4 degraded keeps grow eligible (STABILIZE_DEGRADED_N4) and stays locked',
+      yaml: 'stage: N4_GROWTH_SCALE\nactive_id: cand-01\nlocked_at: 2026-09-01\nlaunched_at: 2026-09-05\ngraduated_at: 2026-09-25\nstranger_paid_orders: 25\nvisitor_conversion_rate: 0.02\nrefund_rate: 0.14\n',
+      node: 'N4_DEGRADED',
+      locked: true,
+      growEligible: true,
+    },
+    {
+      name: 'future launched_at cannot unlock N4 in either status or growth_gate',
+      yaml: 'stage: N4_GROWTH_SCALE\nactive_id: cand-01\nlaunched_at: 2027-06-01\nstranger_paid_orders: 20\nvisitor_conversion_rate: 0.03\nrefund_rate: 0.02\n',
+      node: 'N2_LOCKED_UNSHIPPED',
+      locked: true,
+      growEligible: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const dir = makeTempDir();
+    try {
+      mkdirSync(join(dir, '0to1'), { recursive: true });
+      writeFileSync(join(dir, '0to1', 'state.yaml'), tc.yaml);
+      const st = detectStatus({ dir, now });
+      const lk = checkActiveLock(tc.yaml, { now });
+      const gr = evaluateGrowthGate({ dir, now });
+      assert.equal(st.node, tc.node, `[${tc.name}] status.node mismatch`);
+      assert.equal(lk.locked, tc.locked, `[${tc.name}] checkActiveLock.locked mismatch`);
+      assert.equal(gr.eligible, tc.growEligible, `[${tc.name}] growth_gate.eligible mismatch`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 

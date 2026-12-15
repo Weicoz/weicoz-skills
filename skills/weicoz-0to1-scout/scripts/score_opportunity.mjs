@@ -56,6 +56,10 @@ function parseIsoDateStrict(value) {
   return dt;
 }
 
+function utcDayStart(dt) {
+  return Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+}
+
 function stripInlineComment(rawVal) {
   let inSingle = false;
   let inDouble = false;
@@ -84,46 +88,134 @@ function parseStateYaml(text) {
       val = val.slice(1, -1);
     } else if (val === 'null' || val === '~' || val === '') {
       val = null;
+    } else if (val === 'true') {
+      val = true;
+    } else if (val === 'false') {
+      val = false;
+    } else if (/^-?\d+(?:\.\d+)?$/.test(val)) {
+      val = Number(val);
     }
     out[key] = val;
   }
   return out;
 }
 
+function normalizeActiveId(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  if (typeof val !== 'string') return null;
+  const s = val.trim();
+  if (!s || s.toLowerCase() === 'null' || s === '~') return null;
+  return s;
+}
+
+function parsePastOrToday(val, nowUtc) {
+  const dt = parseIsoDateStrict(val);
+  if (!dt) return null;
+  if (dt.getTime() > nowUtc) return null;
+  return dt;
+}
+
 export function checkActiveLock(stateYamlText, { now = new Date(), lockDays = 30 } = {}) {
   if (!stateYamlText) return { locked: false };
   const state = parseStateYaml(stateYamlText);
-  if (state.stage === 'N5_ARCHIVED') return { locked: false, archived: true };
-  const activeId = typeof state.active_id === 'string' ? state.active_id.trim() : '';
-  if (!activeId || activeId.toLowerCase() === 'null') return { locked: false };
+  const nowUtc = utcDayStart(now);
+  const activeId = normalizeActiveId(state.active_id);
+  const launchedDt = parsePastOrToday(state.launched_at, nowUtc);
+  const lockedDt = parsePastOrToday(state.locked_at, nowUtc);
+  const graduatedDt = parsePastOrToday(state.graduated_at, nowUtc);
 
-  const anchorRaw = state.locked_at || state.launched_at || null;
-  const anchorDt = parseIsoDateStrict(anchorRaw);
-  if (!anchorDt) {
+  // Only unlocked when active_id, launched_at, and locked_at are all cleared (including clean N5_ARCHIVED)
+  if (activeId === null && launchedDt === null && lockedDt === null) {
+    return { locked: false, archived: state.stage === 'N5_ARCHIVED' };
+  }
+
+  const labelId = activeId || '(未命名标的)';
+
+  // Graduated N4 product: Product #2 must use a new project directory, never overwrite Product #1!
+  const orders = typeof state.stranger_paid_orders === 'number' ? state.stranger_paid_orders : null;
+  const conv = typeof state.visitor_conversion_rate === 'number' ? state.visitor_conversion_rate : null;
+  const refund = typeof state.refund_rate === 'number' ? state.refund_rate : null;
+  const meetsN4 = activeId !== null && launchedDt !== null &&
+    orders !== null && orders >= 10 && conv !== null && conv >= 0.01 && refund !== null && refund <= 0.10;
+  if (graduatedDt !== null || meetsN4) {
     return {
       locked: true,
-      active_id: activeId,
-      remaining_days: lockDays,
-      reason: `现有 state.yaml 存在活跃标的 ${activeId} 且未归档（缺少合法 locked_at/launched_at），暂停开新选品`,
+      lock_type: 'GRADUATED_USE_NEW_DIR',
+      active_id: labelId,
+      remaining_days: null,
+      reason: `当前目录为已毕业产品 #1（${labelId}），若矩阵门禁就绪需开产品 #2，必须在新项目目录建独立 0to1/state.yaml，严禁原地覆盖`,
     };
   }
-  const nowUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  const elapsed = Math.max(0, Math.floor((nowUtc - anchorDt.getTime()) / 86400000));
-  if (elapsed < lockDays) {
-    const remaining = lockDays - elapsed;
+
+  // Live N3 validation period: ALWAYS locked until cleanly archived as N5_ARCHIVED (never unlock mid-launch because locked_at > 30d!)
+  if (launchedDt !== null) {
+    const daysLive = Math.floor((nowUtc - launchedDt.getTime()) / 86400000);
+    const remaining = Math.max(0, lockDays - daysLive);
     return {
       locked: true,
-      active_id: activeId,
-      elapsed_days: elapsed,
+      lock_type: daysLive >= lockDays ? 'LIVE_OVERDUE_UNARCHIVED' : 'LIVE_VALIDATION',
+      active_id: labelId,
+      elapsed_days: daysLive,
       remaining_days: remaining,
-      reason: `当前标的 ${activeId} 处于 30 天单标的锁定期（已过 ${elapsed} 天，剩余 ${remaining} 天），完成首单或归档止损前禁止锁新标的`,
+      reason: daysLive >= lockDays
+        ? `当前标的 ${labelId} 已上线 ${daysLive} 天（达到 Day 30 判决线）但尚未归档为 N5_ARCHIVED，请先按协议归档重置再回 scout`
+        : `当前标的 ${labelId} 处于上线验证期第 ${daysLive} 天（距 Day 30 剩 ${remaining} 天），验证必须串行，严禁中途覆盖选新标的`,
     };
   }
-  return { locked: false, elapsed_days: elapsed, active_id: activeId };
+
+  // N2 locked unlaunched: stay locked until archived (distinguish within 30d vs overdue unarchived)
+  if (!lockedDt) {
+    return {
+      locked: true,
+      lock_type: 'LOCKED_MISSING_DATE',
+      active_id: labelId,
+      remaining_days: lockDays,
+      reason: `现有 state.yaml 存在活跃标的 ${labelId}（缺少合法过往 locked_at 且未归档），暂停开新选品`,
+    };
+  }
+  const elapsedLocked = Math.floor((nowUtc - lockedDt.getTime()) / 86400000);
+  if (elapsedLocked < lockDays) {
+    const remaining = lockDays - elapsedLocked;
+    return {
+      locked: true,
+      lock_type: 'LOCKED_30D',
+      active_id: labelId,
+      elapsed_days: elapsedLocked,
+      remaining_days: remaining,
+      reason: `当前标的 ${labelId} 处于 30 天单标的锁定期（已过 ${elapsedLocked} 天，剩余 ${remaining} 天），完成首单或归档止损前禁止锁新标的`,
+    };
+  }
+  return {
+    locked: true,
+    lock_type: 'OVERDUE_UNARCHIVED',
+    active_id: labelId,
+    elapsed_days: elapsedLocked,
+    remaining_days: 0,
+    reason: `当前标的 ${labelId} 已锁定 ${elapsedLocked} 天仍未上线（超 30 天锁定期），须先归档快照至 0to1/archive/ 并重置为 N5_ARCHIVED 再回 scout，禁止无快照覆盖`,
+  };
+}
+
+function validateConfig(cfg) {
+  for (const k of ['minPassScore', 'painMinMentions', 'painMinPlatforms', 'seoMinVolume', 'seoMaxVolume', 'seoMinKd', 'seoMaxKd', 'seoMinCpc', 'lockDays']) {
+    if (typeof cfg[k] !== 'number' || !Number.isFinite(cfg[k])) {
+      throw new Error(`Invalid numeric config ${k}=${cfg[k]}`);
+    }
+  }
+  if (cfg.minPassScore < 0 || cfg.minPassScore > 100) throw new Error(`minPassScore must be in [0, 100] (got ${cfg.minPassScore})`);
+  if (cfg.seoMinVolume < 0 || cfg.seoMaxVolume < cfg.seoMinVolume) {
+    throw new Error(`Invalid SEO volume range [${cfg.seoMinVolume}, ${cfg.seoMaxVolume}]`);
+  }
+  if (cfg.seoMinKd < 0 || cfg.seoMaxKd < cfg.seoMinKd) {
+    throw new Error(`Invalid SEO KD range [${cfg.seoMinKd}, ${cfg.seoMaxKd}]`);
+  }
+  if (cfg.seoMinCpc < 0) throw new Error(`seoMinCpc must be >= 0 (got ${cfg.seoMinCpc})`);
+  if (cfg.lockDays < 1) throw new Error(`lockDays must be >= 1 (got ${cfg.lockDays})`);
 }
 
 export function evaluateCandidate(candidate, cfgInput = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...cfgInput };
+  validateConfig(cfg);
   if (!candidate || typeof candidate !== 'object') {
     throw new Error('Each candidate must be an object');
   }
@@ -144,7 +236,6 @@ export function evaluateCandidate(candidate, cfgInput = {}) {
     if (checks[key] !== true) vetoes.push(`${code}:${desc}`);
   }
 
-  // V2: Cross-platform pain evidence gate OR verified paid behavior
   const ev = candidate.evidence || {};
   const mentions = strictFiniteNumber(ev.pain_mentions) ?? 0;
   const platforms = strictFiniteNumber(ev.pain_platforms) ?? 0;
@@ -154,7 +245,6 @@ export function evaluateCandidate(candidate, cfgInput = {}) {
     vetoes.push(`V2:证据门槛未过（痛点提及 ${mentions}/${cfg.painMinMentions}、跨平台 ${platforms}/${cfg.painMinPlatforms}，且无已核实付费行为）`);
   }
 
-  // Mode-specific fail-closed gate
   if (mode === 'seo') {
     const srcType = typeof ev.data_source_type === 'string' ? ev.data_source_type.trim().toLowerCase() : '';
     if (srcType !== 'real') {
@@ -246,6 +336,7 @@ function compareEligible(a, b) {
 
 export function scoreOpportunityPool(input, cfgInput = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...cfgInput };
+  validateConfig(cfg);
   const list = Array.isArray(input) ? input : input?.candidates;
   if (!Array.isArray(list) || list.length === 0) {
     throw new Error('candidates array must be non-empty');
@@ -254,19 +345,27 @@ export function scoreOpportunityPool(input, cfgInput = {}) {
     throw new Error(`Pool limit exceeded: got ${list.length} candidates, max allowed is 10`);
   }
 
-  // Enforce 30-day active project lock if stateYamlText provided and not force-overridden
-  if (cfg.stateYamlText && !cfg.forceOverride) {
+  let lockOverrideMeta = null;
+  if (cfg.stateYamlText) {
     const lock = checkActiveLock(cfg.stateYamlText, { now: cfg.now || new Date(), lockDays: cfg.lockDays });
-    if (lock.locked) {
+    if (lock.locked && !cfg.forceOverride) {
       return {
         formula: '3*pay_intent + 3*distribution + 2*personal_edge + 1*delivery_ease + 1*compounding',
         min_pass_score: cfg.minPassScore,
         active_id: null,
         locked_active_id: lock.active_id,
+        lock_type: lock.lock_type,
         remaining_lock_days: lock.remaining_days,
         action: 'LOCKED_ACTIVE_PROJECT',
         reason: lock.reason,
         ranked: [],
+      };
+    }
+    if (lock.locked && cfg.forceOverride) {
+      lockOverrideMeta = {
+        lock_overridden: true,
+        overridden_active_id: lock.active_id,
+        overridden_reason: lock.reason,
       };
     }
   }
@@ -324,6 +423,7 @@ export function scoreOpportunityPool(input, cfgInput = {}) {
     active_id: winner ? winner.id : null,
     tied_ids: tiedIds,
     action,
+    ...(lockOverrideMeta || {}),
     ranked: evaluated,
   };
 }
@@ -373,7 +473,8 @@ function printUsage() {
   console.log(
     'Usage: node score_opportunity.mjs --in <candidates.json> [--state <0to1/state.yaml>] [--today YYYY-MM-DD] ' +
     '[--min-volume 100] [--max-volume 5000] [--min-kd 0] [--max-kd 14] [--min-cpc 1.0] [--min-score 60] ' +
-    '[--force-override] [--strict-exit] [--human]'
+    '[--force-override] [--strict-exit] [--human]\n' +
+    'Notes: --state file must exist when passed (omit --state only for brand-new directories); --force-override requires explicit owner approval and leaves trace fields in output.'
   );
 }
 
@@ -393,17 +494,21 @@ function main() {
     }
     if (opts.statePath) {
       const absState = resolve(opts.statePath);
-      if (existsSync(absState)) {
-        cfg.stateYamlText = readFileSync(absState, 'utf8');
+      if (!existsSync(absState)) {
+        throw new Error(`--state file not found: ${opts.statePath} (omit --state for brand-new project init)`);
       }
+      cfg.stateYamlText = readFileSync(absState, 'utf8');
     }
     const data = JSON.parse(readFileSync(resolve(opts.inPath), 'utf8'));
     const res = scoreOpportunityPool(data, cfg);
     if (opts.human) {
       if (res.action === 'LOCKED_ACTIVE_PROJECT') {
-        console.log(`决策动作：LOCKED_ACTIVE_PROJECT｜当前锁定标的：${res.locked_active_id}（剩余 ${res.remaining_lock_days} 天）`);
+        console.log(`决策动作：LOCKED_ACTIVE_PROJECT [${res.lock_type}]｜当前锁定标的：${res.locked_active_id}`);
         console.log(`原因：${res.reason}`);
       } else {
+        if (res.lock_overridden) {
+          console.log(`注意：已人工覆写锁定状态（原锁定标的：${res.overridden_active_id}）`);
+        }
         console.log(`决策动作：${res.action}｜唯一推进项：${res.active_id || (res.tied_ids?.length ? `平局待裁决(${res.tied_ids.join(', ')})` : '无（全部否决，回到采集）')}`);
         console.log(`透明公式：${res.formula}（及格线 >= ${res.min_pass_score}）`);
         for (const r of res.ranked) {
@@ -425,6 +530,14 @@ function main() {
   }
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule(metaUrl) {
+  try {
+    return Boolean(process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(metaUrl));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule(import.meta.url)) {
   main();
 }

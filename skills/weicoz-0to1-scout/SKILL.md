@@ -15,7 +15,7 @@ description: >
 - 同步更新唯一状态文件 `0to1/state.yaml`（契约见 `../weicoz-0to1-help/references/state-schema.md`）：
   - 锁定唯一 `active_id` 时：写入 `stage: N2_LOCKED_UNSHIPPED`、`locked_at: YYYY-MM-DD`、并重置 `launched_at: null`、`paywall_adjustments_used: 0`、`stranger_paid_orders: 0`、`visitor_conversion_rate: null`、`refund_rate: null`（防止沿用旧标的的上线日期与指标）；
   - 全部否决时：置 `active_id: null`、`locked_at: null`、`stage: N1_POOL_OPEN`。
-- **30 天单标的锁死硬约束**：一旦锁定 `1` 个推进项，暂停选品 30 天，立刻转交 `weicoz-0to1-ship`；后续运行 `score_opportunity.mjs` 时必须传入 `--state 0to1/state.yaml` 自动阻断未满 30 天且未归档的重复开坑。
+- **30 天单标的锁死与多产品目录约束**：一旦锁定 `1` 个推进项，暂停选品 30 天，立刻转交 `weicoz-0to1-ship`；已有 `0to1/state.yaml` 的目录运行 `score_opportunity.mjs` 必须传入 `--state 0to1/state.yaml`（文件不存在时脚本退出码 `2`；仅首次空目录初始化时省略 `--state`）。`N2` 未满 30 天或满 30 天未归档、`N3` 在验期间、`N4` 已毕业目录均保持锁定——已毕业产品 #1 启动产品 #2 须在新项目目录新建独立 `0to1/state.yaml`；仅主人明确拍板时才可用 `--force-override`（输出自动留痕 `lock_overridden: true`）。
 
 ## 采集委派（不重复造采集器）
 
@@ -77,5 +77,5 @@ node <本skill目录>/scripts/score_opportunity.mjs \
 ### Step 4：落盘决策卡与状态文件
 
 1. 输出 `0to1/opportunity-pool.md`：包含候选对比表、被否决项原因、唯一 `ACTIVE` 项的四格填空与反方红队结论。
-2. 更新 `0to1/state.yaml`（写入 `project_slug`、`stage`、`active_id`、`acquisition_mode`、`locked_at`，并确保 `launched_at: null` 及订单/转化/退款字段重置干净）。
+2. 更新 `0to1/state.yaml`（写入 `project_slug`、`stage`、`active_id`（建议加引号）、`acquisition_mode`、`locked_at`，并确保 `launched_at: null`、`graduated_at: null` 及订单/转化/退款字段重置干净）；若设置了 `WEICOZ_0TO1_REGISTRY`，将当前项目目录追加至该索引文件以便跨目录防重开。
 3. 提示用户：选品门已关闭，下一步执行 `weicoz-0to1-ship`（或通过 `/weicoz-0to1-help` 核对节点）。

@@ -23,7 +23,7 @@
 | **Day 7** | 是否有真实预付 / 主动询价 | 若纯人工服务或预售页 0 真实付款且 0 主动询价，立刻复盘切口，不盲目进重开发 |
 | **Day 14（诊断线）** | ① 有少量付费 → 流量不足<br>② 流量精准互动正常但 0 付费 → 转化问题<br>③ 0 付费且流量不精准 → 换流量源重算 14 天 | 仅在 Day 14 内最多调 **2 轮**（第 1 轮购买理由与锚点，第 2 轮付费墙位置）；若精准流量下 14 天 0 主动询价，直接判需求不痛 |
 | **Day 15–29** | 验证 Day 14 提出的唯一假设 | 有假设地验证；禁止无假设地拖延等待 |
-| **Day 30（硬判决）** | `stranger_paid_orders >= 10` 且 `visitor_conversion_rate >= 1%`（健康线 `≥2%`）且 `refund_rate <= 10%` | **达标**：置 `N4_GROWTH_SCALE` 解锁 `weicoz-hub-seo` 与 `weicoz-hub-marketing` 深度放量；<br>**未达标**：无条件归档止损，保留通用模板与收款底座切换下一候选 |
+| **Day 30（硬判决死线；提前达标可立即毕业）** | `stranger_paid_orders >= 10` 且 `visitor_conversion_rate >= 1%`（健康线 `≥2%`）且 `refund_rate <= 10%` | **达标**：写入 `graduated_at` 并置 `stage: N4_GROWTH_SCALE`，正式转交 **`weicoz-0to1-grow`** 编排 SEO/GEO 与留存放量（后续若指标回落转 `N4_DEGRADED` 由 `grow` 止血，禁止走 Day 30 归档）；<br>**未达标**：复制快照至 `0to1/archive/`，置 `stage: N5_ARCHIVED` 并清空 `active_id` / `locked_at` / `launched_at` 与订单指标，保留通用模板与收款底座回 `weicoz-0to1-scout` 切下一候选 |
 
 ## 四、线上突发事故 72h 极简止血提示
 

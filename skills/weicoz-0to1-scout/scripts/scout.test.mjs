@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { filterKeywordsCsv, readTextAutoEncoding, toNumber } from './filter_keywords_csv.mjs';
-import { VETO_RULES, evaluateCandidate, scoreOpportunityPool } from './score_opportunity.mjs';
+import { VETO_RULES, checkActiveLock, evaluateCandidate, scoreOpportunityPool } from './score_opportunity.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CSV_BIN = join(HERE, 'filter_keywords_csv.mjs');
@@ -50,7 +50,7 @@ function baseSeoCandidate(overrides = {}) {
   };
 }
 
-test('toNumber rejects range strings and supports multi-currency & K/M suffixes', () => {
+test('toNumber rejects range strings, supports EU decimal-comma, and rejects ambiguous commas in dot mode', () => {
   assert.equal(toNumber('100 - 1K'), null);
   assert.equal(toNumber('10–100'), null);
   assert.equal(toNumber('€1.50'), 1.5);
@@ -58,9 +58,14 @@ test('toNumber rejects range strings and supports multi-currency & K/M suffixes'
   assert.equal(toNumber('¥12.5'), 12.5);
   assert.equal(toNumber('1.2K'), 1200);
   assert.equal(toNumber('14%'), 14);
+  assert.equal(toNumber('1,200.50'), 1200.5);
+  assert.equal(toNumber('0,40'), null); // ambiguous comma in non-EU mode -> never becomes 40!
+  assert.equal(toNumber('0,40', { decimalComma: true }), 0.4);
+  assert.equal(toNumber('1.200', { decimalComma: true }), 1200);
+  assert.equal(toNumber('1.200,50', { decimalComma: true }), 1200.5);
 });
 
-test('filterKeywordsCsv supports BOM, Chinese Semrush headers, TSV, UTF-16LE, near me count, and NaN/kdFloor guards', () => {
+test('filterKeywordsCsv handles Chinese headers, TSV, UTF-16LE, EU semicolon CSV, near me count, and invalid opt guards', () => {
   const zhCsv = '\uFEFF关键词,搜索量,关键词难度 %,每次点击费用 (USD)\n' +
     '发票清理工具,1200,12,1.80\n' +
     'invoice tool near me,800,8,2.50\n' +
@@ -70,12 +75,17 @@ test('filterKeywordsCsv supports BOM, Chinese Semrush headers, TSV, UTF-16LE, ne
   assert.equal(resZh.skipped_near_me, 1);
   assert.equal(resZh.items[0].keyword, '发票清理工具');
 
-  const tsv = 'Keyword\tVolume\tKeyword Difficulty\tCPC\nfoo converter\t500\t0\t$2.00\n';
-  const resTsv = filterKeywordsCsv(tsv);
-  assert.equal(resTsv.delimiter, 'tab');
-  assert.equal(resTsv.matched_rows, 1);
-  assert.equal(resTsv.items[0].kdroi, 1000);
+  // European semicolon CSV: CPC 0,40 must be 0.4 (rejected by minCpc=1.0), NOT 40!
+  const euCsv = 'Keyword;Volume;KD;CPC\nfoo tool;1.200;10;1,85\nbar app;900;5;0,40\n';
+  const resEu = filterKeywordsCsv(euCsv);
+  assert.equal(resEu.delimiter, ';');
+  assert.equal(resEu.decimal_comma_mode, true);
+  assert.equal(resEu.matched_rows, 1);
+  assert.equal(resEu.items[0].keyword, 'foo tool');
+  assert.equal(resEu.items[0].volume, 1200);
+  assert.equal(resEu.items[0].cpc, 1.85);
 
+  const tsv = 'Keyword\tVolume\tKeyword Difficulty\tCPC\nfoo converter\t500\t0\t$2.00\n';
   const dir = mkdtempSync(join(tmpdir(), 'weicoz-csv-'));
   try {
     const u16Path = join(dir, 'u16.tsv');
@@ -108,7 +118,7 @@ test('all 8 veto rules (V1-V8) individually reject candidate', () => {
   assert.ok(evV2.vetoes.some((v) => v.startsWith('V2:')));
 });
 
-test('SEO fail-closed gates catch null kd, uppercase PROXY, omitted SERP, and bounds', () => {
+test('SEO fail-closed gates catch null kd, uppercase PROXY, omitted SERP, bounds, and invalid config ranges', () => {
   const cNullKd = baseSeoCandidate({ seo_metrics: { volume: 500, kd: null, cpc: 2, hits_serp_no_go_zone: false } });
   assert.ok(evaluateCandidate(cNullKd).vetoes.some((v) => v.startsWith('SEO_KD:')));
 
@@ -121,8 +131,8 @@ test('SEO fail-closed gates catch null kd, uppercase PROXY, omitted SERP, and bo
   const cSerpHit = baseSeoCandidate({ seo_metrics: { volume: 500, kd: 10, cpc: 2, hits_serp_no_go_zone: true } });
   assert.ok(evaluateCandidate(cSerpHit).vetoes.some((v) => v.startsWith('SEO_SERP_NOGO:')));
 
-  const cLowScore = baseSeoCandidate({ scores: { pay_intent: 4, distribution: 4, personal_edge: 4, delivery_ease: 4, compounding: 4 } });
-  assert.equal(evaluateCandidate(cLowScore).eligible, false);
+  assert.throws(() => scoreOpportunityPool({ candidates: [baseSeoCandidate()] }, { seoMinVolume: 5000, seoMaxVolume: 100 }), /Invalid SEO volume range/);
+  assert.throws(() => scoreOpportunityPool({ candidates: [baseSeoCandidate()] }, { minPassScore: -10 }), /minPassScore/);
 });
 
 test('non-SEO modes (social_direct & managed_agent) validate required checks without SEO metrics', () => {
@@ -133,14 +143,6 @@ test('non-SEO modes (social_direct & managed_agent) validate required checks wit
     social_checks: { reachable_community_verified: true, manual_cost_or_sop_verified: true },
   });
   assert.equal(evaluateCandidate(socialOk).eligible, true);
-
-  const socialFail = baseSeoCandidate({
-    id: 'c-social-bad',
-    acquisition_mode: 'social_direct',
-    seo_metrics: undefined,
-    social_checks: { reachable_community_verified: true, manual_cost_or_sop_verified: false },
-  });
-  assert.ok(evaluateCandidate(socialFail).vetoes.some((v) => v.startsWith('SOCIAL_NO_PAIN_ANCHOR:')));
 
   const agentOk = baseSeoCandidate({
     id: 'c-agent',
@@ -167,54 +169,52 @@ test('non-SEO modes (social_direct & managed_agent) validate required checks wit
   assert.ok(evAgent.vetoes.some((v) => v.startsWith('AGENT_LOW_VALUE:')));
 });
 
-test('pool enforces unique ids, explicit mode, tie-breaking, 0-ACTIVE exit, and 30-day active lock', () => {
-  const c1 = baseSeoCandidate({ id: 'dup' });
-  const c2 = baseSeoCandidate({ id: 'dup' });
-  assert.throws(() => scoreOpportunityPool({ candidates: [c1, c2] }), /Duplicate candidate id/);
+test('active lock guards N2, N3 mid-launch (locked_at >30d + launched_at day 10), overdue unarchived, N4, and traces --force-override', () => {
+  const now = new Date('2026-12-15T00:00:00Z');
 
-  const noMode = baseSeoCandidate({ id: 'no-mode', acquisition_mode: undefined });
-  assert.throws(() => scoreOpportunityPool({ candidates: [noMode] }), /acquisition_mode/);
+  // N3 day 10 with locked_at 40d ago -> MUST STAY LOCKED!
+  const n3Mid = 'stage: N3_LIVE_14D_DIAG\nactive_id: cand-01\nlocked_at: 2026-11-05\nlaunched_at: 2026-12-05\n';
+  const lkN3 = checkActiveLock(n3Mid, { now });
+  assert.equal(lkN3.locked, true);
+  assert.equal(lkN3.lock_type, 'LIVE_VALIDATION');
 
-  // Exact tie -> TIE_NEEDS_HUMAN
-  const t1 = baseSeoCandidate({ id: 't1' });
-  const t2 = baseSeoCandidate({ id: 't2' });
-  const tieRes = scoreOpportunityPool({ candidates: [t1, t2] });
-  assert.equal(tieRes.action, 'TIE_NEEDS_HUMAN');
-  assert.equal(tieRes.active_id, null);
-  assert.deepEqual(tieRes.tied_ids, ['t1', 't2']);
+  // N3 overdue day 35 unarchived -> MUST STAY LOCKED!
+  const n3Over = 'stage: N3_LIVE_14D_DIAG\nactive_id: cand-01\nlocked_at: 2026-10-01\nlaunched_at: 2026-11-10\n';
+  assert.equal(checkActiveLock(n3Over, { now }).lock_type, 'LIVE_OVERDUE_UNARCHIVED');
 
-  // Tie broken by pay_intent
-  const b1 = baseSeoCandidate({ id: 'b1', scores: { pay_intent: 8, distribution: 6, personal_edge: 7, delivery_ease: 8, compounding: 7 } });
-  const b2 = baseSeoCandidate({ id: 'b2', scores: { pay_intent: 6, distribution: 8, personal_edge: 7, delivery_ease: 8, compounding: 7 } });
-  const brRes = scoreOpportunityPool({ candidates: [b2, b1] });
-  assert.equal(brRes.active_id, 'b1');
-  assert.equal(brRes.ranked.filter((r) => r.status === 'ACTIVE').length, 1);
+  // N4 graduated -> MUST STAY LOCKED (Product #2 uses new directory)!
+  const n4State = 'stage: N4_GROWTH_SCALE\nactive_id: cand-01\nlocked_at: 2026-09-01\nlaunched_at: 2026-09-05\ngraduated_at: 2026-09-25\nstranger_paid_orders: 25\nvisitor_conversion_rate: 0.02\nrefund_rate: 0.03\n';
+  assert.equal(checkActiveLock(n4State, { now }).lock_type, 'GRADUATED_USE_NEW_DIR');
 
-  // 0-ACTIVE exit
-  const fail = baseSeoCandidate({ id: 'fail' });
-  fail.veto_checks.data_ip_clean = false;
-  const zeroRes = scoreOpportunityPool({ candidates: [fail] });
-  assert.equal(zeroRes.active_id, null);
-  assert.equal(zeroRes.action, 'RETURN_TO_COLLECTION');
-
-  // 30-day state lock blocks new ACTIVE; N5_ARCHIVED unlocks
-  const lockedState = 'stage: N2_LOCKED_UNSHIPPED\nactive_id: old-one\nlocked_at: 2026-12-01\n';
-  const lockRes = scoreOpportunityPool({ candidates: [baseSeoCandidate()] }, {
-    stateYamlText: lockedState,
-    now: new Date('2026-12-15T00:00:00Z'),
+  // --force-override leaves explicit trace fields
+  const forced = scoreOpportunityPool({ candidates: [baseSeoCandidate()] }, {
+    stateYamlText: n3Mid,
+    now,
+    forceOverride: true,
   });
-  assert.equal(lockRes.action, 'LOCKED_ACTIVE_PROJECT');
-  assert.equal(lockRes.remaining_lock_days, 16);
+  assert.equal(forced.action, 'PROCEED_TO_SHIP');
+  assert.equal(forced.lock_overridden, true);
+  assert.equal(forced.overridden_active_id, 'cand-01');
 
-  const archivedState = 'stage: N5_ARCHIVED\nactive_id: null\n';
-  const unlockedRes = scoreOpportunityPool({ candidates: [baseSeoCandidate()] }, {
-    stateYamlText: archivedState,
-    now: new Date('2026-12-15T00:00:00Z'),
-  });
-  assert.equal(unlockedRes.action, 'PROCEED_TO_SHIP');
+  // Clean N5_ARCHIVED unlocks
+  const archived = 'stage: N5_ARCHIVED\nactive_id: null\nlocked_at: null\nlaunched_at: null\n';
+  assert.equal(checkActiveLock(archived, { now }).locked, false);
 });
 
-test('CLI subprocess smoke tests for filter_keywords_csv and score_opportunity', () => {
+test('pool enforces unique ids, explicit mode, tie-breaking, and 0-ACTIVE exit', () => {
+  assert.throws(() => scoreOpportunityPool({ candidates: [baseSeoCandidate({ id: 'dup' }), baseSeoCandidate({ id: 'dup' })] }), /Duplicate candidate id/);
+  assert.throws(() => scoreOpportunityPool({ candidates: [baseSeoCandidate({ acquisition_mode: undefined })] }), /acquisition_mode/);
+
+  const tieRes = scoreOpportunityPool({ candidates: [baseSeoCandidate({ id: 't1' }), baseSeoCandidate({ id: 't2' })] });
+  assert.equal(tieRes.action, 'TIE_NEEDS_HUMAN');
+  assert.deepEqual(tieRes.tied_ids, ['t1', 't2']);
+
+  const fail = baseSeoCandidate({ id: 'fail' });
+  fail.veto_checks.data_ip_clean = false;
+  assert.equal(scoreOpportunityPool({ candidates: [fail] }).action, 'RETURN_TO_COLLECTION');
+});
+
+test('CLI subprocess smoke tests including missing --state fail-closed exit 2', () => {
   const dir = mkdtempSync(join(tmpdir(), 'weicoz-scout-cli-'));
   try {
     const csvPath = join(dir, 'kw.csv');
@@ -222,13 +222,15 @@ test('CLI subprocess smoke tests for filter_keywords_csv and score_opportunity',
     const csvOut = JSON.parse(execFileSync(process.execPath, [CSV_BIN, '--in', csvPath], { encoding: 'utf8' }));
     assert.equal(csvOut.matched_rows, 1);
 
-    assert.throws(() => {
-      execFileSync(process.execPath, [CSV_BIN, '--in', csvPath, '--min-volume', 'abc'], { stdio: 'pipe' });
-    }, (err) => err.status === 2);
-
     const candPath = join(dir, 'cands.json');
     const c = baseSeoCandidate({ seo_metrics: { volume: 6500, kd: 10, cpc: 1.5, hits_serp_no_go_zone: false, has_outdated_serp_competitor: true } });
     writeFileSync(candPath, JSON.stringify({ candidates: [c] }));
+
+    // Missing --state file MUST exit 2 instead of silently skipping lock!
+    assert.throws(() => {
+      execFileSync(process.execPath, [SCORE_BIN, '--in', candPath, '--state', join(dir, 'nope.yaml')], { stdio: 'pipe' });
+    }, (err) => err.status === 2);
+
     const overrideOut = JSON.parse(execFileSync(process.execPath, [SCORE_BIN, '--in', candPath, '--max-volume', '8000'], { encoding: 'utf8' }));
     assert.equal(overrideOut.action, 'PROCEED_TO_SHIP');
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,21 +18,41 @@ export function readTextAutoEncoding(filePath) {
   return buf.toString('utf8');
 }
 
-export function toNumber(raw) {
+export function toNumber(raw, { decimalComma = false } = {}) {
   if (raw === null || raw === undefined) return null;
   let s = String(raw).trim();
   if (!s) return null;
-  // Reject range strings such as "100 - 1K" or "10–100" instead of silently misparsing
+  // Reject range strings such as "100 - 1K" or "10–100"
   if (/\d\s*[-–—~]\s*\d/.test(s)) return null;
   s = s.replace(/^(?:usd|eur|gbp|cny|rmb)\s*/i, '');
   s = s.replace(/[$€£¥]/g, '');
-  s = s.replace(/%$/g, '');
-  s = s.replace(/,/g, '').trim();
-  const match = /^([+-]?\d+(?:\.\d+)?)([kmb])?$/i.exec(s);
-  if (!match) return null;
-  const base = Number(match[1]);
+  s = s.replace(/%$/g, '').trim();
+
+  const suffixMatch = /([kmb])$/i.exec(s);
+  const suffix = suffixMatch ? suffixMatch[1].toLowerCase() : '';
+  let numPart = suffix ? s.slice(0, -1).trim() : s;
+
+  if (decimalComma) {
+    // European semicolon-CSV conventions: "1.200,50" -> 1200.5, "0,40" -> 0.4, "1.200" -> 1200
+    if (/^[+-]?\d{1,3}(?:\.\d{3})+(?:,\d+)?$/.test(numPart)) {
+      numPart = numPart.replace(/\./g, '').replace(',', '.');
+    } else if (/^[+-]?\d+,\d+$/.test(numPart)) {
+      numPart = numPart.replace(',', '.');
+    } else if (!/^[+-]?\d+(?:\.\d+)?$/.test(numPart)) {
+      return null;
+    }
+  } else {
+    // Standard dot-decimal conventions: commas are ONLY allowed as valid 3-digit thousands separators
+    if (numPart.includes(',')) {
+      if (!/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(numPart)) return null;
+      numPart = numPart.replace(/,/g, '');
+    } else if (!/^[+-]?\d+(?:\.\d+)?$/.test(numPart)) {
+      return null;
+    }
+  }
+
+  const base = Number(numPart);
   if (!Number.isFinite(base)) return null;
-  const suffix = (match[2] || '').toLowerCase();
   const mult = suffix === 'k' ? 1e3 : suffix === 'm' ? 1e6 : suffix === 'b' ? 1e9 : 1;
   return base * mult;
 }
@@ -153,18 +173,19 @@ export function filterKeywordsCsv(csvContent, opts = {}) {
     throw new Error('Missing CPC columns (cpc / cpc (usd) / 每次点击费用 / top of page bid range)');
   }
 
+  const numOpts = { decimalComma: delimiter === ';' };
   const kept = [];
   let skippedIncomplete = 0;
   let skippedNearMe = 0;
 
   for (const r of records) {
     const keyword = String(r[cols.keyword] || '').trim();
-    const volume = toNumber(r[cols.volume]);
-    const kd = toNumber(r[cols.kd]);
-    let cpc = cols.cpc ? toNumber(r[cols.cpc]) : null;
+    const volume = toNumber(r[cols.volume], numOpts);
+    const kd = toNumber(r[cols.kd], numOpts);
+    let cpc = cols.cpc ? toNumber(r[cols.cpc], numOpts) : null;
     if (cpc === null) {
-      const low = cols.cpc_low ? toNumber(r[cols.cpc_low]) : null;
-      const high = cols.cpc_high ? toNumber(r[cols.cpc_high]) : null;
+      const low = cols.cpc_low ? toNumber(r[cols.cpc_low], numOpts) : null;
+      const high = cols.cpc_high ? toNumber(r[cols.cpc_high], numOpts) : null;
       cpc = low !== null && high !== null ? (low + high) / 2 : (low ?? high);
     }
     if (!keyword || volume === null || kd === null || cpc === null) {
@@ -193,6 +214,7 @@ export function filterKeywordsCsv(csvContent, opts = {}) {
   const items = top > 0 ? kept.slice(0, top) : kept;
   return {
     delimiter: delimiter === '\t' ? 'tab' : delimiter,
+    decimal_comma_mode: numOpts.decimalComma,
     thresholds: { minVolume, maxVolume, minKd, maxKd, minCpc, kdFloor, top },
     input_rows: records.length,
     matched_rows: kept.length,
@@ -248,7 +270,7 @@ function printUsage() {
   console.log(
     'Usage: node filter_keywords_csv.mjs --in <file.csv|tsv> [--out <out.json>] ' +
     '[--min-volume 100] [--max-volume 5000] [--min-kd 0] [--max-kd 14] [--min-cpc 1.0] [--kd-floor 1.0] [--top 20]\n' +
-    'Notes: supports UTF-8/UTF-16LE, comma/tab/semicolon delimiters, EN & ZH Semrush/Ahrefs headers; automatically excludes local "near me" queries; outputs JSON.'
+    'Notes: supports UTF-8/UTF-16LE, comma/tab/semicolon delimiters (EU decimal-comma for ;), EN & ZH Semrush/Ahrefs headers; automatically excludes local "near me" queries; outputs JSON.'
   );
 }
 
@@ -276,6 +298,14 @@ function main() {
   }
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule(metaUrl) {
+  try {
+    return Boolean(process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(metaUrl));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule(import.meta.url)) {
   main();
 }

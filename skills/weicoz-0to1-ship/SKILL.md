@@ -15,8 +15,8 @@ description: >
 - 同步更新唯一状态文件 `0to1/state.yaml`（字段定义见 `../weicoz-0to1-help/references/state-schema.md`）：
   - 上线当日填 `launched_at` 并置 `stage: N3_LIVE_14D_DIAG`；
   - 记录每次付费墙调整（`paywall_adjustments_used <= 2`）与实付/转化/退款数据；
-  - 提前或在 Day 30 达放量线时升级 `stage: N4_GROWTH_SCALE` 并交接 `weicoz-0to1-grow`；
-  - Day 30 未达标时执行归档重置（复制快照至 `0to1/archive/`，置 `stage: N5_ARCHIVED` 并清空 `active_id` / `locked_at` / `launched_at` 与订单指标）。
+  - 提前或在 Day 30 首次达放量线时写入 `graduated_at: YYYY-MM-DD`、升级 `stage: N4_GROWTH_SCALE` 并交接 `weicoz-0to1-grow`（已毕业后指标回落转 `N4_DEGRADED` 由 `grow` 止血，禁止误走 Day 30 归档）；
+  - Day 30 未达标（或 `N2` 锁定满 30 天仍未上线）时执行归档重置（复制快照至 `0to1/archive/`，置 `stage: N5_ARCHIVED` 并清空 `active_id` / `locked_at` / `launched_at` / `graduated_at` 与订单指标；若配了 `WEICOZ_0TO1_REGISTRY` 同步移除该路径）。
 
 ## 专项委派矩阵（本 Skill 只管阶段决策门与硬阈值，不复制专项模板）
 
@@ -69,5 +69,5 @@ node <本skill目录>/scripts/unit_economics.mjs \
 - **首两周每日必做**：每天看 GSC 抓取与索引（遇“已发现未索引”当日排查）；在 1–2 个目标垂直社区合规发干货并埋 4 收费站（邮件订阅、导航入口、可分享结果图、署名）；挂 Clarity 专看**愤怒点击**与 `feedback@` 邮箱。
 - **Day 14 诊断线**：最多调 **2 轮**（第 1 轮查购买理由与价格锚点、第 2 轮查付费墙位置），且**必须在 Day 14 前用完**；14 天内 0 次“用户主动问怎么买”即判需求不痛（若核实流量全为羊毛党则先换源重算 14 天）。
 - **Day 30 判决死线（严禁滑坡延期；提前达标可立即毕业）**：
-  - 达到 **`stranger_paid_orders >= 10` 且 `visitor_conversion_rate >= 1%` 且 `refund_rate <= 10%`** → 置 `stage: N4_GROWTH_SCALE`，正式转交 **`weicoz-0to1-grow`** 进入放量期；
-  - Day 30 任一项未达标 → 无条件执行归档止损（复制快照至 `0to1/archive/<active_id>-<date>.yaml`，在 `0to1/state.yaml` 置 `stage: N5_ARCHIVED` 并重置 `active_id` / `locked_at` / `launched_at` 与订单指标），保留通用模板与收款底座，回到 `weicoz-0to1-scout` 切下一个候选。
+  - 达到 **`stranger_paid_orders >= 10` 且 `visitor_conversion_rate >= 1%` 且 `refund_rate <= 10%`** → 写入 `graduated_at` 并置 `stage: N4_GROWTH_SCALE`，正式转交 **`weicoz-0to1-grow`** 进入放量期；
+  - Day 30 任一项未达标（且从未毕业）→ 无条件执行归档止损（复制快照至 `0to1/archive/<active_id>-<date>.yaml`，在 `0to1/state.yaml` 置 `stage: N5_ARCHIVED` 并重置 `active_id` / `locked_at` / `launched_at` / `graduated_at` 与订单指标），保留通用模板与收款底座，回到 `weicoz-0to1-scout` 切下一个候选。

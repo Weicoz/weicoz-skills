@@ -41,13 +41,13 @@ node <本skill目录>/scripts/growth_gate.mjs \
   --monthly-churn 0.12 --weekly-maint-hours 1.5 --locales-planned 1 --human
 ```
 
-脚本强制执行以下确定性判断（加 `--strict-exit` 时未达 N4 退出码 `3`）：
-- **准入阻断**：若 `0to1/state.yaml` 未同时满足 `active_id` 非空、`launched_at` 合法、`stranger_paid_orders >= 10`、`visitor_conversion_rate >= 0.01`、`refund_rate <= 0.10`，立即输出 **`BLOCK_RETURN_TO_SHIP`** 并导回 `weicoz-0to1-ship`，严禁提前大兴土木做外链、多语种或内容工厂；
+脚本强制执行以下确定性判断（先校验全部指标/JSON 白名单再判准入；加 `--strict-exit` 时未达 N4 退出码 `3`）：
+- **准入阻断**：若 `0to1/state.yaml` 未达 `N4` 且未曾毕业（无 `graduated_at`），立即输出 **`BLOCK_RETURN_TO_SCOUT`** 或 **`BLOCK_RETURN_TO_SHIP`** 导回对应前序 Skill；若已毕业（有合法 `graduated_at`）但当前指标回落，输出 **`STABILIZE_DEGRADED_N4`** 暂停扩张并止血（不误导去 Day 30 归档）；
 - **4 项放量红灯巡检**：
   1. `CHURN_CRITICAL`（月流失率 `> 25%`）→ **暂停拉新放量**，优先止漏（触发源测试 + `churn-prevention`）；
   2. `TRAFFIC_CONCENTRATION_HIGH`（单一渠道或单关键词流量占比 `> 70%`）→ 强制启动邮件列表/社区自有池与多引擎分散；
-  3. `MULTILANG_SPAM_RISK`（首批计划铺 `> 2` 语种或启用整站批量机翻）→ 阻断批量机翻，强制收敛为单语种 Top 5 转化页母语级重写试点；
-  4. `MATRIX_NOT_READY`（当前主力站每周运维 `> 2` 小时）→ 暂缓开启第 2 个产品。
+  3. `MULTILANG_SPAM_RISK`（首批试点语种数 `> 1` 或启用整站批量机翻）→ 阻断批量机翻，强制收敛为单语种 Top 5 转化页母语级重写试点；
+  4. `MATRIX_NOT_READY`（当前主力站每周运维 `>= 2` 小时，或未显式提供 `monthly_churn` / `top_channel_share` / `weekly_maint_hours` 核验项）→ `matrix_expansion_ready: false`，先工程自动化减负并补齐核验项再谈产品 #2。
 
 ### Step 1：20%–30% 精力配额执行 SEO / GEO 复利扩张
 
@@ -73,7 +73,7 @@ node <本skill目录>/scripts/growth_gate.mjs \
 
 ### Step 4：矩阵复制判定（何时启动产品 #2）
 
-仅当主力产品同时满足以下条件时，才允许复制通用底座（收款/登录/SSR/统计模板）回 `weicoz-0to1-scout` 开第 2 个标的：
+仅当主力产品同时满足以下条件（且 `growth_gate.mjs` 输出 `matrix_expansion_ready: true`）时，才允许复制通用底座（收款/登录/SSR/统计模板），**并在新的独立项目目录**新建 `0to1/state.yaml` 后调用 `weicoz-0to1-scout` 开第 2 个标的（严禁在产品 #1 目录原地覆盖状态）：
 - 主力产品每周日常运维 `< 2` 小时（无高频人工救火）；
-- 核心渠道集中度与月流失率均已脱离红灯区间；
+- `monthly_churn`、`top_channel_share`、`weekly_maint_hours` 三项均已显式核验且全部脱离红灯区间；
 - 明确采用与当前产品共用同一批目标人群或同一套技术底座的相邻切口，避免每次从零重来。

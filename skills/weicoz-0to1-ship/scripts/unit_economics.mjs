@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const EPS = 1e-9;
@@ -31,7 +31,6 @@ export function calculateUnitEconomics(input) {
   const retentionMonths = billingModel === 'one_time'
     ? 1
     : strictNonNegNum(input.retention_months ?? 1, 'retention_months');
-  // Per-billing-period P95 API cost: per order for one_time, per month for subscription
   const p95ApiCostPerPeriod = strictNonNegNum(input.p95_paid_api_cost_usd, 'p95_paid_api_cost_usd');
   const costPerFreeCall = strictNonNegNum(input.cost_per_free_call_usd, 'cost_per_free_call_usd');
   const freeToPaidRate = strictNonNegNum(input.free_to_paid_rate ?? 0.005, 'free_to_paid_rate');
@@ -60,7 +59,7 @@ export function calculateUnitEconomics(input) {
 
   const maxFreeCostPerUser = Math.max(0, netContribution * freeToPaidRate);
   const recommendedFreeCalls = costPerFreeCall > 0
-    ? Math.floor((maxFreeCostPerUser + EPS) / costPerFreeCall)
+    ? (maxFreeCostPerUser > 0 ? Math.floor((maxFreeCostPerUser / costPerFreeCall) + EPS) : 0)
     : null;
 
   const warnings = [];
@@ -191,6 +190,14 @@ function main() {
   }
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule(metaUrl) {
+  try {
+    return Boolean(process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(metaUrl));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule(import.meta.url)) {
   main();
 }

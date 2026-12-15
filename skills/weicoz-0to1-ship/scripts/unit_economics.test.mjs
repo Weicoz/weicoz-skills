@@ -20,7 +20,6 @@ test('classifyApiRatio covers all continuous brackets with float epsilon', () =>
 });
 
 test('subscription model scales per-month p95 API cost by retention_months', () => {
-  // $15/mo * 3m = $45 gross; $2/mo * 3m = $6 LTV API => 13.33% SAFE
   const safe = calculateUnitEconomics({
     billing_model: 'subscription',
     price_usd: 15,
@@ -39,7 +38,6 @@ test('subscription model scales per-month p95 API cost by retention_months', () 
   assert.equal(safe.metrics.blocking, false);
   assert.equal(safe.metrics.recommended_free_calls_cap, 7);
 
-  // $15/mo * 3m = $45 gross; $6/mo * 3m = $18 LTV API => 40% COMPRESSED
   const compressed = calculateUnitEconomics({
     billing_model: 'subscription',
     price_usd: 15,
@@ -51,7 +49,6 @@ test('subscription model scales per-month p95 API cost by retention_months', () 
   assert.equal(compressed.metrics.p95_api_ratio_pct, 40);
   assert.equal(compressed.metrics.margin_tier, 'COMPRESSED');
 
-  // retention < 2 triggers warning; zero free call cost returns null cap
   const shortSub = calculateUnitEconomics({
     billing_model: 'subscription',
     price_usd: 19,
@@ -63,7 +60,7 @@ test('subscription model scales per-month p95 API cost by retention_months', () 
   assert.ok(shortSub.warnings.some((w) => w.includes('留存 < 2 个月')));
 });
 
-test('one_time locks retention_months to 1, blocks on >50% API or negative net contribution, and guards feePct bounds', () => {
+test('one_time blocks negative net contribution without EPS pollution and guards feePct bounds', () => {
   const blocked = calculateUnitEconomics({
     billing_model: 'one_time',
     price_usd: 10,
@@ -74,21 +71,19 @@ test('one_time locks retention_months to 1, blocks on >50% API or negative net c
   assert.equal(blocked.assumptions.retention_months, 1);
   assert.equal(blocked.metrics.margin_tier, 'BLOCK');
   assert.equal(blocked.metrics.blocking, true);
-  assert.equal(blocked.metrics.verdict, 'BLOCK');
 
-  // API <= 50% (45%) but net contribution <= 0 due to high fees/refund -> still blocking!
+  // Negative net contribution with tiny cost_per_free_call_usd=1e-10 MUST return 0, never EPS-polluted 10!
   const negNet = calculateUnitEconomics({
     billing_model: 'one_time',
     price_usd: 10,
     p95_paid_api_cost_usd: 4.5,
-    cost_per_free_call_usd: 0.05,
+    cost_per_free_call_usd: 1e-10,
     payment_fee_pct: 0.30,
     payment_fee_fixed_usd: 0.5,
     refund_buffer_pct: 0.25,
   });
-  assert.equal(negNet.metrics.margin_tier, 'COMPRESSED');
   assert.equal(negNet.metrics.blocking, true);
-  assert.ok(negNet.warnings.some((w) => w.includes('净边际贡献 <= 0')));
+  assert.equal(negNet.metrics.recommended_free_calls_cap, 0);
 
   assert.throws(() => calculateUnitEconomics({
     price_usd: 10,

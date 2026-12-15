@@ -10,6 +10,7 @@ const KNOWN_STAGES = new Set([
   'N2_LOCKED_UNSHIPPED',
   'N3_LIVE_14D_DIAG',
   'N4_GROWTH_SCALE',
+  'N4_DEGRADED',
   'N5_ARCHIVED',
 ]);
 
@@ -69,12 +70,30 @@ export function parseIsoDateStrict(value) {
   return dt;
 }
 
+function utcDayStart(dt) {
+  return Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+}
+
+export function parsePastOrTodayDate(value, nowDate, fieldName, warnings) {
+  if (value === null || value === undefined) return null;
+  const parsed = parseIsoDateStrict(value);
+  if (!parsed) {
+    warnings.push(`${fieldName}=${JSON.stringify(value)} 不是合法 YYYY-MM-DD 日期，已按未设置处理`);
+    return null;
+  }
+  if (parsed.getTime() > utcDayStart(nowDate)) {
+    warnings.push(`${fieldName}=${value.trim()} 晚于今日（未来日期），已按无效处理`);
+    return null;
+  }
+  return value.trim();
+}
+
 export function daysSince(isoDate, nowDate = new Date()) {
   const parsed = parseIsoDateStrict(isoDate);
   if (!parsed) return null;
-  const nowUtc = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate());
-  const diffMs = nowUtc - parsed.getTime();
-  return Math.max(0, Math.floor(diffMs / 86400000));
+  const diffMs = utcDayStart(nowDate) - parsed.getTime();
+  if (diffMs < 0) return null;
+  return Math.floor(diffMs / 86400000);
 }
 
 export function loadRegistry(registryPath = process.env.WEICOZ_0TO1_REGISTRY || '') {
@@ -89,8 +108,9 @@ export function loadRegistry(registryPath = process.env.WEICOZ_0TO1_REGISTRY || 
   }
 }
 
-function parseActiveId(val, warnings) {
+export function parseActiveId(val, warnings = []) {
   if (val === null || val === undefined) return null;
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val);
   if (typeof val !== 'string') {
     warnings.push(`active_id 类型非法（${typeof val}），已按未锁定处理`);
     return null;
@@ -170,24 +190,9 @@ export function detectStatus({ dir = process.cwd(), registryPath = process.env.W
   const state = parseSimpleYaml(readFileSync(statePath, 'utf8'));
   const warnings = [];
   const activeId = parseActiveId(state.active_id, warnings);
-
-  let launchedAt = null;
-  if (state.launched_at !== null && state.launched_at !== undefined) {
-    if (parseIsoDateStrict(state.launched_at)) {
-      launchedAt = state.launched_at.trim();
-    } else {
-      warnings.push(`launched_at=${JSON.stringify(state.launched_at)} 不是合法 YYYY-MM-DD 日期，已按未上线处理`);
-    }
-  }
-
-  let lockedAt = null;
-  if (state.locked_at !== null && state.locked_at !== undefined) {
-    if (parseIsoDateStrict(state.locked_at)) {
-      lockedAt = state.locked_at.trim();
-    } else {
-      warnings.push(`locked_at=${JSON.stringify(state.locked_at)} 不是合法 YYYY-MM-DD 日期，已忽略锁定计时`);
-    }
-  }
+  const launchedAt = parsePastOrTodayDate(state.launched_at, now, 'launched_at', warnings);
+  const lockedAt = parsePastOrTodayDate(state.locked_at, now, 'locked_at', warnings);
+  const graduatedAt = parsePastOrTodayDate(state.graduated_at, now, 'graduated_at', warnings);
 
   const paidOrders = parseNonNegInt(state.stranger_paid_orders, 'stranger_paid_orders', warnings);
   const convRate = parseRatio(state.visitor_conversion_rate, 'visitor_conversion_rate', warnings);
@@ -196,29 +201,30 @@ export function detectStatus({ dir = process.cwd(), registryPath = process.env.W
   const daysLive = launchedAt ? daysSince(launchedAt, now) : null;
   const daysLocked = lockedAt ? daysSince(lockedAt, now) : null;
 
-  // Explicit archive state breaks any Day 30 loop immediately
-  if (state.stage === 'N5_ARCHIVED') {
-    if (activeId || launchedAt) {
-      warnings.push('当前已标记 N5_ARCHIVED，切换下一候选前请将旧记录归档至 0to1/archive/ 并清空 active_id/locked_at/launched_at 与订单指标');
-    }
+  // N5_ARCHIVED only takes effect when active_id / locked_at / launched_at are all cleared!
+  if (state.stage === 'N5_ARCHIVED' && activeId === null && launchedAt === null && lockedAt === null) {
     return {
       node: 'N1_POOL_OPEN',
       archived_previous: true,
       state_file: statePath,
       state,
-      evidence: `上一标的（${state.last_archived_id || activeId || '未标注'}）已按 Day 30 规则归档止损，可回到候选池启动下一轮筛选`,
+      evidence: `上一标的（${state.last_archived_id || '未标注'}）已按止损协议归档并清空字段，可回到候选池启动下一轮筛选`,
       next_skill: 'weicoz-0to1-scout',
       warnings,
       registry_active: reg,
     };
   }
 
-  // N4 requires explicit valid active_id, launched_at, and all 3 real payment metrics (no silent null -> 0!)
   const hasAllN4Metrics = activeId !== null && launchedAt !== null &&
     paidOrders !== null && convRate !== null && refundRate !== null;
-  if (hasAllN4Metrics && paidOrders >= 10 && convRate >= 0.01 && refundRate <= 0.10) {
+  const meetsN4 = hasAllN4Metrics && paidOrders >= 10 && convRate >= 0.01 && refundRate <= 0.10;
+
+  if (meetsN4) {
     const node = 'N4_GROWTH_SCALE';
     appendStageDriftWarning(state, node, warnings);
+    if (!graduatedAt) {
+      warnings.push('建议在 0to1/state.yaml 补充 graduated_at（首次达标日期 YYYY-MM-DD），防止后续指标短暂波动误触发 Day 30 归档');
+    }
     return {
       node,
       state_file: statePath,
@@ -227,6 +233,24 @@ export function detectStatus({ dir = process.cwd(), registryPath = process.env.W
       evidence: `已达放量线：陌生人实付 ${paidOrders} 笔，访客转化率 ${(convRate * 100).toFixed(2)}%，退款率 ${(refundRate * 100).toFixed(1)}%`,
       next_skill: 'weicoz-0to1-grow',
       delegated_skills: ['seo-audit', 'geo-content-optimizer', 'churn-prevention'],
+      warnings,
+      registry_active: reg,
+    };
+  }
+
+  // Already-graduated product whose metrics dipped -> N4_DEGRADED (NEVER misroute to Day 30 stop-loss!)
+  if (activeId !== null && launchedAt !== null && graduatedAt !== null) {
+    const node = 'N4_DEGRADED';
+    warnings.push(`已毕业产品（graduated_at=${graduatedAt}）当前指标回落，禁止走 Day 30 归档止损，请立即由 weicoz-0to1-grow 执行退订/退款/流量止血`);
+    appendStageDriftWarning(state, node, warnings);
+    return {
+      node,
+      state_file: statePath,
+      state,
+      days_live: daysLive,
+      evidence: `已毕业产品指标回落（上线第 ${daysLive ?? '?'} 天，实付 ${paidOrders ?? '缺失'} 笔，转化 ${convRate === null ? '缺失' : `${(convRate * 100).toFixed(2)}%`}，退款 ${refundRate === null ? '缺失' : `${(refundRate * 100).toFixed(1)}%`}）`,
+      next_skill: 'weicoz-0to1-grow',
+      delegated_skills: ['churn-prevention', 'technical-seo-checker'],
       warnings,
       registry_active: reg,
     };
@@ -266,9 +290,13 @@ export function detectStatus({ dir = process.cwd(), registryPath = process.env.W
     const node = 'N2_LOCKED_UNSHIPPED';
     const remainingLockDays = daysLocked !== null ? Math.max(0, 30 - daysLocked) : null;
     if (lockedAt) {
-      warnings.push(`单标的 30 天锁定期：已锁定 ${daysLocked} 天（剩余 ${remainingLockDays} 天），未完成首单上线或止损前暂停开新选品`);
+      if (daysLocked >= 30) {
+        warnings.push(`已锁定 ${daysLocked} 天仍未上线（超 30 天锁定期），须先归档快照至 0to1/archive/ 并重置为 N5_ARCHIVED 止损后再回 weicoz-0to1-scout，禁止无快照覆盖`);
+      } else {
+        warnings.push(`单标的 30 天锁定期：已锁定 ${daysLocked} 天（剩余 ${remainingLockDays} 天），未完成首单上线或止损前暂停开新选品`);
+      }
     } else {
-      warnings.push('未填写 locked_at（YYYY-MM-DD），建议由 weicoz-0to1-scout 补齐锁定日期以启用 30 天锁死计时');
+      warnings.push('未填写合法 locked_at（YYYY-MM-DD），建议由 weicoz-0to1-scout 补齐锁定日期以启用 30 天锁死计时');
     }
     appendStageDriftWarning(state, node, warnings);
     return {
@@ -372,6 +400,14 @@ function main() {
   }
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule(metaUrl) {
+  try {
+    return Boolean(process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(metaUrl));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule(import.meta.url)) {
   main();
 }
