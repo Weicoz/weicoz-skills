@@ -3811,6 +3811,87 @@ class TestOkapDaily(unittest.TestCase):
         self.assertLess(len(repr_summary), 1800, f"满载 summary 过长：{len(repr_summary)}")
         self.assertEqual(parse_run_summary(repr_summary[:2000]), summary)
 
+    def test_rt_r3_p2_3_dense_10char_full_load_and_big_month_card_timeout_under_1800(self):
+        class _DenseCard:
+            def __init__(self, idx: int) -> None:
+                # 10 字高密度中文标题，覆盖 10 单高频截断边界
+                self.title = f"高密家园高级订单{idx:02d}"
+                self.tier = "advanced"
+                self.total = 99
+                self.ready = True
+
+        all_12_seeds = [
+            "金麦种子", "新月薯种子", "丰盈玉米种子", "脆心红萝种子",
+            "红茄种子", "糖心包菜种子", "狼椒种子", "水灵瓜种子",
+            "金沙南瓜种子", "派派种子", "月麻种子", "云棉种子",
+        ]
+        daily_50 = [_FakeOcrBox(100, 100, "日常活跃"), _FakeOcrBox(200, 100, "100/100")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"日常高密文本_{i:02d}_补充") for i in range(48)
+        ]
+        weekly_50 = [_FakeOcrBox(100, 100, "周常活跃"), _FakeOcrBox(200, 100, "500/500")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"高密周常任务条目{i:02d} {i % 3}/3") for i in range(48)
+        ]
+        comm_50 = [_FakeOcrBox(400, 500, "往厄残影"), _FakeOcrBox(420, 560, "剩余次数 3/3")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"委托高密条目_{i:02d}_补充") for i in range(48)
+        ]
+        snippet = build_daily_run_snippet(
+            homestead=True,
+            mill=True,
+            orders=True,
+            max_orders=10,
+            seed_shop=True,
+            commission=True,
+            claim=True,
+            audit_weekly=True,
+        )
+
+        # 1) 10 字高密度 10 单 + 12 种子 + 150 OCR 全 ok
+        clock1 = _FakeClock()
+        rt1 = self._build_fake_daily_runtime(
+            clock=clock1,
+            order_rounds=[[_DenseCard(i) for i in range(1, 11)], []],
+            seed_requested=all_12_seeds,
+            ocr_frames=[[], daily_50, weekly_50, comm_50],
+        )
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet, "<r3_dense_ok>", "exec"), ns1)
+        sm1 = ns1["summary"]
+        r1 = repr(sm1)
+        self.assertEqual(sm1["orders_delivered_count"], 10)
+        self.assertEqual(sm1["claim"], "ok")
+        self.assertLess(len(r1), 1800, f"高密满载全 ok 超限：{len(r1)}")
+        self.assertEqual(parse_run_summary(r1[:2000]), sm1)
+
+        # 2) 同满载夹具叠加 page_big_month_card 30s 超时 -> 仍 < 1800 且大月卡超时信号完整保留
+        clock2 = _FakeClock()
+
+        def _bmc_timeout_exc(task, st):
+            raise TimeoutError(
+                "WaitFailedException: UI goto page_big_month_card timed out after 30.0s "
+                "while waiting for big_month_card_task_check with long diagnostic context " + ("x" * 180)
+            )
+
+        rt2 = self._build_fake_daily_runtime(
+            clock=clock2,
+            order_rounds=[[_DenseCard(i) for i in range(1, 11)], []],
+            seed_requested=all_12_seeds,
+            claim_side_effect=_bmc_timeout_exc,
+            ocr_frames=[[], daily_50, weekly_50, comm_50],
+        )
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet, "<r3_dense_bmc_timeout>", "exec"), ns2)
+        sm2 = ns2["summary"]
+        r2 = repr(sm2)
+        self.assertEqual(sm2["orders_delivered_count"], 10)
+        self.assertEqual(sm2["big_month_card"], "timeout: page_big_month_card")
+        self.assertLess(len(r2), 1800, f"满载+大月卡超时超限：{len(r2)}")
+        self.assertEqual(parse_run_summary(r2[:2000]), sm2)
+        self.assertTrue(is_big_month_card_timeout({"state": "succeeded", "result": r2[:2000]}))
+
 
 if __name__ == "__main__":
     unittest.main()

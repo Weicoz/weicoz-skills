@@ -2749,7 +2749,7 @@ def _parse_compact_weekly_audit_remote(daily_clean, weekly_clean, comm_clean, re
                         status = "completed" if cur >= tot else "in_progress"
                         break
         entry = {"text": short_line, "progress": progress, "status": status}
-        if len(repr(weekly_tasks)) + len(repr(entry)) > 640:
+        if len(repr(weekly_tasks)) + len(repr(entry)) > 480:
             break
         weekly_tasks.append(entry)
         if len(weekly_tasks) >= 12:
@@ -4067,7 +4067,7 @@ if not _skip_all_steps:
                                             "tier": str(getattr(card, "tier", "")),
                                             "total": int(getattr(card, "total", 0) or 0),
                                         }}
-                                        if len(repr(delivered_orders)) + len(repr(order_item)) <= 420:
+                                        if len(repr(delivered_orders)) + len(repr(order_item)) <= 280:
                                             delivered_orders.append(order_item)
                                         round_submitted += 1
                                 except Exception as sub_exc:
@@ -4202,10 +4202,11 @@ if not _skip_all_steps:
             except Exception as exc:
                 if type(exc).__name__ == "TaskDisabledException":
                     raise
-                err_msg = f"{{type(exc).__name__}}: {{str(exc)[:160]}}"
+                raw_err = f"{{type(exc).__name__}}: {{exc}}"
+                err_msg = f"{{type(exc).__name__}}: {{str(exc)[:100]}}"
                 summary["claim"] = f"failed: {{err_msg}}"
-                if "page_big_month_card" in err_msg.lower() or "big_month_card" in err_msg.lower() or "大月卡" in err_msg:
-                    summary["big_month_card"] = f"timeout: {{err_msg}}"
+                if "page_big_month_card" in raw_err.lower() or "big_month_card" in raw_err.lower() or "大月卡" in raw_err:
+                    summary["big_month_card"] = "timeout: page_big_month_card"
                 try:
                     cl.ui_ensure(page_main)
                 except Exception as back_exc:
@@ -4239,6 +4240,27 @@ if not _skip_all_steps:
                 _mem_cfg_set(c_cfg, "使用游戏内自动战斗", _c_orig_auto)
             else:
                 _mem_cfg_pop(c_cfg, "使用游戏内自动战斗")
+
+# 硬兜底不变量：确保任意满载+超时组合均满足 len(repr(summary)) < 1800，防 mcp_runner[:2000] 截断
+while len(repr(summary)) > 1750:
+    _wa_obj = summary.get("weekly_audit")
+    if isinstance(_wa_obj, dict) and isinstance(_wa_obj.get("weekly_tasks"), list) and _wa_obj["weekly_tasks"]:
+        _wa_obj["weekly_tasks"].pop()
+        _wa_obj["weekly_tasks_truncated"] = True
+        continue
+    if isinstance(summary.get("orders_delivered"), list) and summary["orders_delivered"]:
+        summary["orders_delivered"].pop()
+        summary["orders_delivered_truncated"] = True
+        continue
+    if isinstance(summary.get("seed_shop_requested"), list) and len(summary["seed_shop_requested"]) > 3:
+        summary["seed_shop_requested"].pop()
+        summary["seed_shop_truncated"] = True
+        continue
+    _claim_val = summary.get("claim")
+    if isinstance(_claim_val, str) and len(_claim_val) > 64:
+        summary["claim"] = _claim_val[:64]
+        continue
+    break
 
 summary
 """
