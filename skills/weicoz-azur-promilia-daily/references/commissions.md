@@ -32,8 +32,10 @@
 | MCP `HTTP 500 Internal Server Error` | 轮询时每次重新 `initialize` 建新会话 | 复用单个 `McpClient` 与 `mcp-session-id` |
 | `CombatTeamError: 队伍中的三名角色均为「默认」` | 未在 `ok-ap`「角色管理」绑定角色头像且关闭了游戏内自动战斗 | 将 `CommissionDailyTask.json` 的 `"使用游戏内自动战斗"` 设为 `true`（需目标关卡已解锁 `F1` 自动战斗） |
 | `家园每日` 报 `PageNotFoundError: Unknown page.` | 收菜触发「~收获物品~」或「~家园等级提升~」全屏弹窗 | 循环点击 `safe_box` 清空弹窗回到 `page_home` / `page_main` 后继续 |
-| `委托每日` 切页 5 秒报 `Unknown page.` | `F4` 进委托页动画略超 5 秒，实际已到达 `page_commission` | 核实当前已在 `page_commission` 后直接续跑 `CommissionDailyTask` |
-| `SetCursorPos` Win32 异常或游戏闪退重拉 | 游戏崩溃/锁屏导致输入失败，重拉后登录加载超 30s | 确认桌面已解锁，等游戏进入 `page_main` 后续跑剩余体力与 `ClaimDailyTask` |
+| `委托每日` 切页 5 秒报 `Unknown page.` | `F4` 进委托页淡入动画超过 `ui_goto` 3s 容忍期 | v1.3.0 在首次 `PageNotFoundError` 后轮询等待最多 `5.0s`（每 `0.5s` 检查 `page_commission` / `page_main`），确认到达后自动重试续跑 |
+| `InputFocusError` / `SetCursorPos` 窗口焦点失效 | 后台窗口未置前导致真实鼠标/键盘输入被拒 | v1.3.0 在点击/按键/导航前统一调用 `src.interaction.mouse.ensure_foreground(hwnd, activate=True)`（旧版回退 `interaction.activate()`） |
+| 冷启停在「开始旅程」登录页或 WGC→BitBlt 回退超时 | 游戏冷启动进入大世界耗时较长或捕获器回退触发单次超时 | v1.3.0 在 `clear_popups_to_known` 之前先调用 `d.ensure_main(time_out=150)`，超时后先二次核验 `page_main` 并允许最多 1 次有界重试 |
+| `launch` 因残留 JSON 提前误报 `mcp_ready=true` 或 90s 超时 | 上次退出遗留死 PID 连接文件，或 16GB CPU 冷启 OpenVINO 耗时 ~141s | v1.3.0 将 `--wait-mcp` 默认升至 `180s`，过滤死 PID 残留文件（可选 `--prune-stale-mcp`）并实际 MCP `initialize` 探活通过才判就绪 |
 | `EMULATOR_COEXIST_BLOCKED`（拒启） | 本机同时运行 MuMu / 雷电等安卓模拟器，16GB 内存易卡死 | 先关闭模拟器再运行 `launch`，或确认内存充足后显式传 `--allow-emulator-coexist` |
-| `ok-ap` 升级后 MCP 长时间无连接文件 | `logs/ok-script.log` 出现 `update success, show copyright` 且 `main_window.json` 已写入新版本，Qt 模态框阻塞 MCP 启动 | `okap_daily.py launch` 自动仅重启 1 次 `ok-ap` 进程（绝不强杀游戏）并在 `90s` 窗口内重等 MCP 就绪 |
+| `ok-ap` 升级后 MCP 长时间无连接文件 | `logs/ok-script.log` 出现 `update success, show copyright` 且 `main_window.json` 已写入新版本，Qt 模态框阻塞 MCP 启动 | `okap_daily.py launch` 自动仅重启 1 次 `ok-ap` 进程（绝不强杀游戏）并在 `180s` 窗口内重等 MCP 活体探活就绪 |
 | `CHAR_PAGE_LOAD_TIMEOUT` / `XINGCI_TAB_NOT_READY` | 弱加载下角色页 15s 未加载或点击星赐页签未切换成功 | Fail-Closed 中止扫描（不误报全 0），排查卡顿或弹窗后重试 `scan-xingci` |

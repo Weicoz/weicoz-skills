@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import ctypes
 import datetime as dt
 import fnmatch
 import glob
@@ -72,8 +73,16 @@ GROUP_COSTS: dict[str, int] = {
 # 1920x1080 归一化左侧角色槽位 Y 坐标
 SLOT_Y_POSITIONS: tuple[float, ...] = (0.140, 0.228, 0.318, 0.408)
 
-SKILL_VERSION = "1.2.0"
-DEFAULT_WAIT_MCP_SEC = 90
+SKILL_VERSION = "1.3.0"
+DEFAULT_WAIT_MCP_SEC = 180
+MCP_PROBE_TIMEOUT_SEC = 5.0
+DEFAULT_ENSURE_MAIN_TIMEOUT_SEC = 150.0
+DEFAULT_ENSURE_MAIN_RETRY_TIMEOUT_SEC = 45.0
+MAX_ENSURE_MAIN_RETRIES = 1
+DEFAULT_COMMISSION_FADE_GRACE_SEC = 5.0
+DEFAULT_COMMISSION_FADE_POLL_SEC = 0.5
+DEFAULT_MAX_ORDERS = 10
+MAX_ORDER_SCAN_ROUNDS = 3
 MAX_COPYRIGHT_MODAL_RESTARTS = 1
 COPYRIGHT_MODAL_LOG_MARKER = "update success, show copyright"
 
@@ -126,6 +135,28 @@ _STARTUP_BOUNDARY_RE = re.compile(
 )
 
 _BEARER_PATTERN = re.compile(r"(Bearer\s+)([^\s\"',;}\]]+)", re.IGNORECASE)
+_UID_LABEL_PATTERN = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:uid|u\.?i\.?d|账号(?:id)?|玩家id)\s*[:：#\-_]?\s*\d{5,14}(?!\d)"
+)
+_STANDALONE_UID_PATTERN = re.compile(r"(?<!\d)\d{8,14}(?!\d)")
+_EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_CN_PHONE_PATTERN = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_CONN_FILENAME_PID_PATTERN = re.compile(r"^(\d+)(?:-\d+)?$")
+_RATIO_PATTERN = re.compile(r"(\d+)\s*[/／]\s*(\d+)")
+_SEED_SHOP_KNOWN_KEYS: tuple[str, ...] = (
+    "金麦种子",
+    "新月薯种子",
+    "丰盈玉米种子",
+    "脆心红萝种子",
+    "红茄种子",
+    "糖心包菜种子",
+    "狼椒种子",
+    "水灵瓜种子",
+    "金沙南瓜种子",
+    "派派种子",
+    "月麻种子",
+    "云棉种子",
+)
 _NON_LOOPBACK_IP_PATTERN = re.compile(
     r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?\b"
 )
@@ -261,6 +292,201 @@ def redact_secrets(
         return value
 
     return _walk(obj)
+
+
+def redact_pii_text(text: str) -> str:
+    """脱敏 OCR 或诊断文本中的账号 UID、邮箱、手机号等隐私标识。"""
+    out = _UID_LABEL_PATTERN.sub("UID:[REDACTED_UID]", str(text or ""))
+    out = _EMAIL_PATTERN.sub("[REDACTED_EMAIL]", out)
+    out = _CN_PHONE_PATTERN.sub("[REDACTED_PHONE]", out)
+    out = _STANDALONE_UID_PATTERN.sub("[REDACTED_UID]", out)
+    return out
+
+
+_WEEKLY_AUDIT_UI_NOISE = frozenset({
+    "日常",
+    "周常",
+    "活跃",
+    "活跃度",
+    "日常活跃",
+    "周常活跃",
+    "每日",
+    "每周",
+    "前往",
+    "领取",
+    "一键领取",
+    "全部领取",
+    "已完成",
+    "未完成",
+    "奖励",
+    "刷新",
+    "关闭",
+    "返回",
+})
+
+
+def _extract_ratio_from_texts(
+    texts: Iterable[str],
+    *,
+    min_max: int = 1,
+    max_max: int | None = None,
+    prefer_max_ge: int | None = None,
+) -> dict[str, Any]:
+    candidates: list[tuple[int, int, str]] = []
+    for raw in texts:
+        cleaned = redact_pii_text(raw)
+        for m in _RATIO_PATTERN.finditer(cleaned):
+            cur = int(m.group(1))
+            tot = int(m.group(2))
+            if tot < min_max:
+                continue
+            if max_max is not None and tot > max_max:
+                continue
+            candidates.append((cur, tot, f"{cur}/{tot}"))
+    if not candidates:
+        return {"current": None, "max": None, "raw": None}
+    if prefer_max_ge is not None:
+        preferred = [c for c in candidates if c[1] >= prefer_max_ge]
+        if preferred:
+            cur, tot, raw = preferred[0]
+            return {"current": cur, "max": tot, "raw": raw}
+    cur, tot, raw = candidates[0]
+    return {"current": cur, "max": tot, "raw": raw}
+
+
+def parse_weekly_audit_ocr(
+    daily_texts: Iterable[str],
+    weekly_texts: Iterable[str],
+    commission_texts: Iterable[str],
+    *,
+    returned_to_main: bool = True,
+) -> dict[str, Any]:
+    """从 page_active（日常/周常）与 page_commission 只读 OCR 解析脱敏结构化周常审计。"""
+    def _clean_list(items: Iterable[str]) -> list[str]:
+        cleaned_out: list[str] = []
+        for item in items:
+            s = redact_pii_text(str(item or "")).strip()
+            if not s or s in ("[REDACTED_UID]", "UID:[REDACTED_UID]"):
+                continue
+            cleaned_out.append(s)
+        return cleaned_out
+
+    daily_clean = _clean_list(daily_texts)
+    weekly_clean = _clean_list(weekly_texts)
+    comm_clean = _clean_list(commission_texts)
+
+    daily_active = _extract_ratio_from_texts(daily_clean, min_max=50, max_max=1000, prefer_max_ge=100)
+    weekly_active = _extract_ratio_from_texts(weekly_clean, min_max=100, max_max=5000, prefer_max_ge=300)
+
+    weekly_tasks: list[dict[str, Any]] = []
+    seen_tasks: set[str] = set()
+    for idx, line in enumerate(weekly_clean):
+        if line in _WEEKLY_AUDIT_UI_NOISE:
+            continue
+        if _RATIO_PATTERN.fullmatch(line) or line.isdigit():
+            continue
+        if "[REDACTED_UID]" in line and len(line.replace("[REDACTED_UID]", "").strip(" :：")) == 0:
+            continue
+        # 过滤过短噪声，保留任务描述文本
+        if len(line) < 3:
+            continue
+        if line in seen_tasks:
+            continue
+        seen_tasks.add(line)
+        progress = None
+        status = "unknown"
+        m = _RATIO_PATTERN.search(line)
+        if m:
+            cur, tot = int(m.group(1)), int(m.group(2))
+            progress = f"{cur}/{tot}"
+            status = "completed" if cur >= tot else "in_progress"
+        else:
+            # 向后看 1-2 条邻近 OCR 是否为进度或完成态
+            for look in weekly_clean[idx + 1 : idx + 3]:
+                if look in ("已完成", "已领取"):
+                    status = "completed"
+                    break
+                if look in ("前往", "未完成"):
+                    status = "in_progress"
+                    break
+                lm = _RATIO_PATTERN.fullmatch(look)
+                if lm:
+                    cur, tot = int(lm.group(1)), int(lm.group(2))
+                    if tot < 100:
+                        progress = f"{cur}/{tot}"
+                        status = "completed" if cur >= tot else "in_progress"
+                        break
+        weekly_tasks.append({
+            "text": line,
+            "progress": progress,
+            "status": status,
+        })
+        if len(weekly_tasks) >= 20:
+            break
+
+    # 解析 page_commission「往厄残影」剩余次数（排除 300 体力分母）
+    wang_e_idx = next((i for i, t in enumerate(comm_clean) if "往厄残影" in t or "往厄" in t), None)
+    wang_e: dict[str, Any] = {
+        "found": wang_e_idx is not None,
+        "remaining": None,
+        "max": None,
+        "raw": None,
+    }
+    if wang_e_idx is not None:
+        window = comm_clean[max(0, wang_e_idx - 1) : min(len(comm_clean), wang_e_idx + 5)]
+        ratio_info = _extract_ratio_from_texts(window, min_max=1, max_max=20)
+        wang_e["remaining"] = ratio_info["current"]
+        wang_e["max"] = ratio_info["max"]
+        wang_e["raw"] = ratio_info["raw"]
+
+    return {
+        "read_only": True,
+        "daily_active": daily_active,
+        "weekly_active": weekly_active,
+        "weekly_tasks": weekly_tasks,
+        "wang_e_can_ying": wang_e,
+        "returned_to_main": bool(returned_to_main),
+    }
+
+
+def sanitize_weekly_audit(raw_audit: Any, *, secrets: Iterable[str] = ()) -> dict[str, Any]:
+    """对 weekly_audit 执行递归 PII（UID/邮箱/手机）与凭据/非回环 IP 脱敏。"""
+    def _walk_pii(val: Any) -> Any:
+        if isinstance(val, str):
+            return redact_pii_text(val)
+        if isinstance(val, dict):
+            return {k: _walk_pii(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [_walk_pii(x) for x in val]
+        if isinstance(val, tuple):
+            return [_walk_pii(x) for x in val]
+        return val
+
+    if not isinstance(raw_audit, dict):
+        return {
+            "read_only": True,
+            "daily_active": {"current": None, "max": None, "raw": None},
+            "weekly_active": {"current": None, "max": None, "raw": None},
+            "weekly_tasks": [],
+            "wang_e_can_ying": {"found": False, "remaining": None, "max": None, "raw": None},
+            "returned_to_main": False,
+        }
+
+    # 若包含原始 OCR 列表，用统一解析器重新规范化并丢弃未脱敏原串
+    if any(k in raw_audit for k in ("daily_ocr", "weekly_ocr", "commission_ocr")):
+        parsed = parse_weekly_audit_ocr(
+            raw_audit.get("daily_ocr") or [],
+            raw_audit.get("weekly_ocr") or [],
+            raw_audit.get("commission_ocr") or [],
+            returned_to_main=bool(raw_audit.get("returned_to_main", True)),
+        )
+        if raw_audit.get("error"):
+            parsed["error"] = redact_pii_text(str(raw_audit["error"]))
+        return redact_secrets(_walk_pii(parsed), secrets=secrets, redact_ips=True)
+
+    cleaned = _walk_pii(raw_audit)
+    cleaned["read_only"] = True
+    return redact_secrets(cleaned, secrets=secrets, redact_ips=True)
 
 
 def read_png_dimensions(image_path: Path) -> tuple[int, int] | None:
@@ -1098,32 +1324,318 @@ def configure_commission_file(
     }
 
 
-class McpClient:
-    """单会话 Streamable HTTP MCP 客户端，复用 mcp-session-id 避免 HTTP 500。"""
+def is_pid_alive(pid: int) -> bool:
+    """检查本机 PID 是否仍存活（64 位 Windows 显式声明 kernel32 argtypes/restype，POSIX 用 os.kill(pid, 0)）。"""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if os.name == "nt":
+        process_query_limited_info = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            kernel32.GetExitCodeProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            handle = kernel32.OpenProcess(process_query_limited_info, 0, pid_int)
+        except Exception:
+            return False
+        if not handle:
+            return ctypes.get_last_error() == error_access_denied
+        try:
+            exit_code = ctypes.c_uint32(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            return bool(ok and exit_code.value == still_active)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
-    def __init__(self, conn_dir: Path):
-        files = sorted(
-            glob.glob(str(conn_dir / "*.json")),
-            key=os.path.getmtime,
-            reverse=True,
+
+def extract_conn_pid(conn_path: Path, conn_data: dict[str, Any] | None = None) -> int | None:
+    """从连接 JSON 的 pid 字段或 <pid>-<port>.json 文件名提取正整数 PID。"""
+    if isinstance(conn_data, dict) and conn_data.get("pid") is not None:
+        try:
+            val = int(conn_data["pid"])
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    match = _CONN_FILENAME_PID_PATTERN.match(conn_path.stem)
+    if match:
+        val = int(match.group(1))
+        if val > 0:
+            return val
+    return None
+
+
+def discover_mcp_connections(
+    conn_dir: Path,
+    *,
+    pid_alive_checker: Any = None,
+    prune_stale: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """扫描 MCP 连接目录，过滤已退出 PID 的陈旧连接文件（按 mtime 降序返回存活列表与陈旧列表）。"""
+    check_pid = pid_alive_checker or is_pid_alive
+    live: list[dict[str, Any]] = []
+    stale: list[dict[str, Any]] = []
+
+    raw_files = sorted(
+        glob.glob(str(conn_dir / "*.json")),
+        key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0.0,
+        reverse=True,
+    )
+    for raw_path in raw_files:
+        path = Path(raw_path)
+        try:
+            mtime = path.stat().st_mtime
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            stale.append({"path": str(path), "pid": None, "reason": "invalid_json", "pruned": False})
+            continue
+        if not isinstance(data, dict) or not data.get("url") or not data.get("token"):
+            stale.append({"path": str(path), "pid": None, "reason": "incomplete_conn", "pruned": False})
+            continue
+        pid = extract_conn_pid(path, data)
+        if pid is not None:
+            try:
+                alive = bool(check_pid(pid))
+            except Exception:
+                alive = False
+            if not alive:
+                pruned = False
+                if prune_stale:
+                    try:
+                        path.unlink(missing_ok=True)
+                        pruned = True
+                    except OSError:
+                        pruned = False
+                stale.append({"path": str(path), "pid": pid, "reason": "dead_pid", "pruned": pruned})
+                continue
+        live.append({
+            "path": path,
+            "url": str(data["url"]),
+            "pid": pid,
+            "token": str(data["token"]),
+            "mtime": mtime,
+        })
+    return live, stale
+
+
+def probe_mcp_connection(
+    url: str,
+    token: str,
+    *,
+    timeout: float = MCP_PROBE_TIMEOUT_SEC,
+) -> tuple[bool, str | None]:
+    """实际探活 MCP Streamable HTTP 端点（发送 initialize 握手验证服务真正响应）。"""
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "weicoz-azur-promilia-daily-probe", "version": SKILL_VERSION},
+        },
+    }
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    secrets = (token,) if token else ()
+    try:
+        parsed_url = urlparse(url)
+        host = (parsed_url.hostname or "").strip().lower()
+        if host in _LOOPBACK_HOSTS:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp_ctx = opener.open(req, timeout=timeout)
+        else:
+            resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+        with resp_ctx as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read().decode("utf-8", errors="replace")
+        if status and int(status) >= 400:
+            return False, redact_secrets(f"HTTP {status}", secrets)
+        parsed: Any = None
+        for line in raw.splitlines():
+            if line.startswith("data:"):
+                chunk = line[5:].strip()
+                if chunk:
+                    parsed = json.loads(chunk)
+                    break
+        if parsed is None:
+            parsed = json.loads(raw) if raw.strip() else {}
+        if not isinstance(parsed, dict):
+            return False, "MCP 探活返回非 JSON 对象"
+        if "error" in parsed and parsed["error"]:
+            return False, redact_secrets(f"MCP initialize 错误：{parsed['error']}", secrets)
+        if "result" not in parsed:
+            return False, "MCP 探活响应缺少 result 字段"
+        return True, None
+    except urllib.error.HTTPError as exc:
+        return False, redact_secrets(f"HTTP {exc.code}: {exc.reason}", secrets)
+    except urllib.error.URLError as exc:
+        return False, redact_secrets(str(exc.reason), secrets)
+    except Exception as exc:
+        return False, redact_secrets(f"{type(exc).__name__}: {exc}", secrets)
+
+
+def wait_for_live_mcp_connection(
+    conn_dir: Path,
+    *,
+    wait_sec: int,
+    poll_interval: float = 2.0,
+    prune_stale: bool = False,
+    pid_alive_checker: Any = None,
+    mcp_prober: Any = None,
+    sleep_fn: Any = None,
+    monotonic_fn: Any = None,
+) -> dict[str, Any]:
+    """轮询等待存活 PID 的 MCP 连接文件并完成 initialize 探活就绪。"""
+    check_pid = pid_alive_checker or is_pid_alive
+    probe_mcp = mcp_prober or probe_mcp_connection
+    do_sleep = sleep_fn or time.sleep
+    now_mono = monotonic_fn or time.monotonic
+
+    wait_budget = max(0, int(wait_sec))
+    deadline = now_mono() + wait_budget
+    seen_stale: dict[str, dict[str, Any]] = {}
+    last_probe_error: str | None = None
+
+    while True:
+        live_conns, stale_conns = discover_mcp_connections(
+            conn_dir,
+            pid_alive_checker=check_pid,
+            prune_stale=prune_stale,
         )
-        if not files:
+        for st_entry in stale_conns:
+            seen_stale[st_entry["path"]] = st_entry
+
+        for conn in live_conns:
+            try:
+                probe_res = probe_mcp(conn["url"], conn["token"])
+                if isinstance(probe_res, tuple):
+                    probe_ok, probe_err = bool(probe_res[0]), probe_res[1]
+                else:
+                    probe_ok, probe_err = bool(probe_res), None
+            except Exception as exc:
+                probe_ok, probe_err = False, redact_secrets(f"{type(exc).__name__}: {exc}", (conn["token"],))
+            if probe_ok:
+                return redact_secrets({
+                    "ready": True,
+                    "connection": {
+                        "url": conn["url"],
+                        "pid": conn["pid"],
+                        "file": str(conn["path"]),
+                    },
+                    "stale_mcp_files": list(seen_stale.values()),
+                    "last_probe_error": None,
+                })
+            if probe_err:
+                last_probe_error = str(probe_err)
+
+        if now_mono() >= deadline:
+            break
+        do_sleep(poll_interval)
+
+    return redact_secrets({
+        "ready": False,
+        "connection": None,
+        "stale_mcp_files": list(seen_stale.values()),
+        "last_probe_error": last_probe_error,
+    })
+
+
+def read_seed_shop_requested_from_config(ok_ap_dir: Path | None) -> list[str] | None:
+    """只读读取 configs/SeedShopTask.json，返回已勾选种子列表；无法判断时返回 None。"""
+    if ok_ap_dir is None:
+        return None
+    working_dir = resolve_working_dir(ok_ap_dir)
+    configs_dir = working_dir / "configs"
+    cfg_path = configs_dir / "SeedShopTask.json"
+    if not cfg_path.is_file():
+        return [] if configs_dir.is_dir() else None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    requested: list[str] = []
+    seen: set[str] = set()
+    for name in _SEED_SHOP_KNOWN_KEYS:
+        if data.get(name) is True:
+            requested.append(name)
+            seen.add(name)
+    for key, val in data.items():
+        if isinstance(key, str) and key.endswith("种子") and val is True and key not in seen:
+            requested.append(key)
+            seen.add(key)
+    return requested
+
+
+class McpClient:
+    """单会话 Streamable HTTP MCP 客户端，复用 mcp-session-id 避免 HTTP 500（优先选存活 PID 最新连接）。"""
+
+    def __init__(
+        self,
+        conn_dir: Path,
+        *,
+        pid_alive_checker: Any = None,
+        prune_stale: bool = False,
+    ):
+        live, stale = discover_mcp_connections(
+            conn_dir,
+            pid_alive_checker=pid_alive_checker,
+            prune_stale=prune_stale,
+        )
+        self.skipped_stale_connections: list[dict[str, Any]] = stale
+        if not live:
+            stale_note = f"（已跳过 {len(stale)} 个已退出或无效的陈旧连接文件）" if stale else ""
             raise RuntimeError(
-                f"未检测到运行中的 ok-ap MCP 连接文件（目录：{conn_dir}）。"
+                f"未检测到存活的 ok-ap MCP 连接文件（目录：{conn_dir}）{stale_note}。"
                 "请先运行 okap_daily.py launch 或确认 Basic Options 中已开启 Enable MCP Server。"
             )
-        conn = json.loads(Path(files[0]).read_text(encoding="utf-8"))
-        self.url: str = conn["url"]
-        self.pid: int | None = conn.get("pid")
-        self._token: str = str(conn["token"])
-        # 令牌仅保留于内存请求头，不打印也不序列化输出
-        self._headers: dict[str, str] = {
-            "Authorization": f"Bearer {self._token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        self._id = 1
-        self._initialize()
+        last_exc: Exception | None = None
+        for candidate in live:
+            self.conn_file: Path = candidate["path"]
+            self.url: str = candidate["url"]
+            self.pid: int | None = candidate["pid"]
+            self._token: str = candidate["token"]
+            # 令牌仅保留于内存请求头，不打印也不序列化输出
+            self._headers: dict[str, str] = {
+                "Authorization": f"Bearer {self._token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            }
+            self._id = 1
+            try:
+                self._initialize()
+                return
+            except Exception as exc:
+                last_exc = exc
+                continue
+        raise RuntimeError(f"所有存活 PID 的 MCP 连接均初始化失败：{last_exc}") from None
 
     def __repr__(self) -> str:
         return f"McpClient(url={self.url!r}, pid={self.pid!r})"
@@ -1140,7 +1652,13 @@ class McpClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            host = (urlparse(self.url).hostname or "").strip().lower()
+            if host in _LOOPBACK_HOSTS:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                resp_ctx = opener.open(req, timeout=timeout)
+            else:
+                resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+            with resp_ctx as resp:
                 sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
                 if sid:
                     self._headers["mcp-session-id"] = sid
@@ -1668,20 +2186,25 @@ def launch_stack(
     wait_mcp: int = DEFAULT_WAIT_MCP_SEC,
     allow_emulator_coexist: bool = False,
     extra_emulator_processes: Iterable[str] | None = None,
+    prune_stale_mcp: bool = False,
     poll_interval: float = 2.0,
     restart_settle_sec: float = 1.5,
     process_lister: Any = None,
     ap_ok_inspector: Any = None,
     task_launcher: Any = None,
     ok_ap_stopper: Any = None,
+    pid_alive_checker: Any = None,
+    mcp_prober: Any = None,
     sleep_fn: Any = None,
     monotonic_fn: Any = None,
 ) -> tuple[dict[str, Any], int]:
-    """拉起 ok-ap 与游戏，内置模拟器互斥防卡死守卫与升级版权模态框阻塞 MCP 1 次自愈。"""
+    """拉起 ok-ap 与游戏，内置模拟器互斥防卡死守卫、陈旧 MCP 连接过滤探活与版权模态框 1 次自愈。"""
     list_procs = process_lister or _query_running_processes
     inspect_ap_ok = ap_ok_inspector or _query_ap_and_ok_ap_processes
     launch_task = task_launcher or _launch_via_interactive_task
     stop_ok_ap = ok_ap_stopper or _stop_ok_ap_processes
+    check_pid_alive = pid_alive_checker or is_pid_alive
+    probe_mcp = mcp_prober or probe_mcp_connection
     do_sleep = sleep_fn or time.sleep
     now_mono = monotonic_fn or time.monotonic
 
@@ -1820,7 +2343,7 @@ def launch_stack(
             )
             launched.append("AzurPromilia")
 
-    # 2. 等待 MCP 就绪（默认 90s）+ 升级版权模态框阻塞 MCP 1 次安全重启自愈
+    # 2. 等待 MCP 就绪（默认 180s，过滤死 PID 陈旧文件并实际探活）+ 升级版权模态框 1 次安全重启自愈
     copyright_recovery: dict[str, Any] = {
         "triggered": False,
         "restarted_ok_ap": False,
@@ -1832,11 +2355,42 @@ def launch_stack(
     }
 
     mcp_ready = False
+    ready_conn: dict[str, Any] | None = None
+    seen_stale: dict[str, dict[str, Any]] = {}
+    last_probe_error: str | None = None
     wait_budget = max(0, int(wait_mcp))
     deadline = now_mono() + wait_budget
     while True:
-        if glob.glob(str(conn_dir / "*.json")):
-            mcp_ready = True
+        live_conns, stale_conns = discover_mcp_connections(
+            conn_dir,
+            pid_alive_checker=check_pid_alive,
+            prune_stale=prune_stale_mcp,
+        )
+        for st_entry in stale_conns:
+            seen_stale[st_entry["path"]] = st_entry
+
+        for conn in live_conns:
+            try:
+                probe_res = probe_mcp(conn["url"], conn["token"])
+                if isinstance(probe_res, tuple):
+                    probe_ok, probe_err = bool(probe_res[0]), probe_res[1]
+                else:
+                    probe_ok, probe_err = bool(probe_res), None
+            except Exception as exc:
+                probe_ok, probe_err = False, redact_secrets(f"{type(exc).__name__}: {exc}", (conn["token"],))
+            if probe_ok:
+                mcp_ready = True
+                ready_conn = {
+                    "url": conn["url"],
+                    "pid": conn["pid"],
+                    "file": str(conn["path"]),
+                }
+                last_probe_error = None
+                break
+            if probe_err:
+                last_probe_error = str(probe_err)
+
+        if mcp_ready:
             break
 
         if copyright_recovery["attempts"] < MAX_COPYRIGHT_MODAL_RESTARTS:
@@ -1901,9 +2455,12 @@ def launch_stack(
         "wait_mcp_sec": wait_budget,
         "copyright_modal_recovery": copyright_recovery,
         "mcp_ready": mcp_ready,
+        "mcp_connection": ready_conn,
+        "stale_mcp_files": list(seen_stale.values()),
+        "last_mcp_probe_error": last_probe_error,
         "mcp_conn_dir": str(conn_dir),
     }
-    return out, (0 if mcp_ready else 2)
+    return redact_secrets(out), (0 if mcp_ready else 2)
 
 
 def cmd_launch(args: argparse.Namespace) -> int:
@@ -1918,6 +2475,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         wait_mcp=args.wait_mcp,
         allow_emulator_coexist=bool(args.allow_emulator_coexist),
         extra_emulator_processes=args.emulator_process,
+        prune_stale_mcp=bool(args.prune_stale_mcp),
     )
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return exit_code
@@ -1948,7 +2506,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     cli = McpClient(conn_dir)
     if args.run_id:
         st = cli.call_tool("get_run_status", {"run_id": args.run_id})
-        print(json.dumps(redact_secrets(st, cli._secrets), ensure_ascii=False, indent=2))
+        cleaned_st = redact_secrets(_redact_pii_recursive(st), cli._secrets)
+        print(json.dumps(cleaned_st, ensure_ascii=False, indent=2))
         return 0
     if not _is_game_running():
         # 游戏未运行时不调用 run_code，防止 ok-ap prepare() 自动拉起游戏
@@ -1982,8 +2541,302 @@ boxes = t.ocr(frame=f)
 }
 """
     st = cli.run_code_wait(snippet, timeout_sec=25, poll_interval=1.0)
-    print(json.dumps(redact_secrets(st, cli._secrets), ensure_ascii=False, indent=2))
+    cleaned_st = redact_secrets(_redact_pii_recursive(st), cli._secrets)
+    print(json.dumps(cleaned_st, ensure_ascii=False, indent=2))
     return 0 if st.get("state") == "succeeded" else 1
+
+
+_FOREGROUND_HELPER_SNIPPET = """
+def _is_valid_hwnd(val):
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+def _resolve_task_hwnd(task):
+    getter = getattr(task, "get_game_hwnd", None)
+    if callable(getter):
+        try:
+            h = getter()
+            if _is_valid_hwnd(h):
+                return h
+        except Exception as exc:
+            if type(exc).__name__ == "TaskDisabledException":
+                raise
+    exec_obj = getattr(task, "executor", None)
+    dm = getattr(exec_obj, "device_manager", None)
+    hw = getattr(dm, "hwnd_window", None)
+    for obj in (hw, getattr(exec_obj, "interaction", None), task):
+        h = getattr(obj, "hwnd", None)
+        if _is_valid_hwnd(h):
+            return h
+    return 0
+
+def _ensure_game_foreground(task):
+    hwnd = _resolve_task_hwnd(task)
+    try:
+        from src.interaction.mouse import ensure_foreground
+        if hwnd and ensure_foreground(hwnd, activate=True):
+            return True
+    except ImportError:
+        pass
+    except Exception as exc:
+        if type(exc).__name__ == "TaskDisabledException":
+            raise
+    interaction = getattr(getattr(task, "executor", None), "interaction", None)
+    act = getattr(interaction, "activate", None)
+    if callable(act):
+        try:
+            act()
+            return True
+        except Exception as exc:
+            if type(exc).__name__ == "TaskDisabledException":
+                raise
+    return False
+"""
+
+_ENSURE_MAIN_HELPER_SNIPPET = """
+def _ensure_main_with_wgc_fallback(task, timeout_sec=150.0, retry_timeout_sec=45.0):
+    _ensure_game_foreground(task)
+    ensure_fn = getattr(task, "ensure_main", None)
+    if not callable(ensure_fn):
+        task.ui_ensure(page_main, time_out=timeout_sec)
+        return {"ok": True, "attempts": 1, "recovered": False, "via": "ui_ensure"}
+    try:
+        ensure_fn(time_out=timeout_sec)
+        return {"ok": True, "attempts": 1, "recovered": False, "via": "ensure_main"}
+    except Exception as exc:
+        if type(exc).__name__ == "TaskDisabledException":
+            raise
+        # 冷进大世界或 WGC->BitBlt 回退超时后，先二次核验窗口是否已在主界面
+        _ensure_game_foreground(task)
+        try:
+            task.next_frame()
+        except Exception as nf_exc:
+            if type(nf_exc).__name__ == "TaskDisabledException":
+                raise
+        if task.ui_page_appear(page_main):
+            return {"ok": True, "attempts": 1, "recovered": True, "via": "ui_page_appear_check"}
+        # 允许最多 1 次有界重试
+        task.sleep(1.5)
+        _ensure_game_foreground(task)
+        try:
+            ensure_fn(time_out=retry_timeout_sec)
+            return {"ok": True, "attempts": 2, "recovered": True, "via": "retry"}
+        except Exception as retry_exc:
+            if type(retry_exc).__name__ == "TaskDisabledException":
+                raise
+            try:
+                task.next_frame()
+            except Exception as nf_exc2:
+                if type(nf_exc2).__name__ == "TaskDisabledException":
+                    raise
+            if task.ui_page_appear(page_main):
+                return {"ok": True, "attempts": 2, "recovered": True, "via": "post_retry_check"}
+            raise
+"""
+
+_WEEKLY_AUDIT_HELPER_SNIPPET = """
+def _is_page_not_found_exc(exc):
+    return type(exc).__name__ == "PageNotFoundError" or "Unknown page" in str(exc)
+
+def _wait_page_fade_grace(task, pages, max_wait=5.0, poll_interval=0.5):
+    t_start = time.monotonic()
+    while True:
+        try:
+            task.next_frame()
+        except Exception as exc:
+            if type(exc).__name__ == "TaskDisabledException":
+                raise
+        for pg in pages:
+            try:
+                if task.ui_page_appear(pg):
+                    return True
+            except Exception as exc:
+                if type(exc).__name__ == "TaskDisabledException":
+                    raise
+        if time.monotonic() - t_start >= max_wait:
+            return False
+        task.sleep(poll_interval)
+
+def _scrub_ocr_uid(text):
+    import re as _re
+    out = _re.sub(
+        r"(?i)(?<![A-Za-z0-9_])(?:uid|u\\.?i\\.?d|账号(?:id)?|玩家id)\\s*[:：#\\-_]?\\s*\\d{5,14}(?!\\d)",
+        "UID:[REDACTED_UID]",
+        str(text or ""),
+    )
+    out = _re.sub(r"\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b", "[REDACTED_EMAIL]", out)
+    out = _re.sub(r"(?<!\\d)1[3-9]\\d{9}(?!\\d)", "[REDACTED_PHONE]", out)
+    out = _re.sub(r"(?<!\\d)\\d{8,14}(?!\\d)", "[REDACTED_UID]", out)
+    return out.strip()
+
+def _safe_ocr_texts(task):
+    frame = task.next_frame()
+    out = []
+    for box in (task.ocr(frame=frame) or []):
+        raw = str(getattr(box, "name", "") or "").strip()
+        if not raw:
+            continue
+        cleaned = _scrub_ocr_uid(raw)
+        if not cleaned or cleaned in ("[REDACTED_UID]", "UID:[REDACTED_UID]"):
+            continue
+        out.append(cleaned)
+    return out
+
+def _parse_compact_weekly_audit_remote(daily_clean, weekly_clean, comm_clean, returned_to_main):
+    import re as _re
+    ratio_re = _re.compile(r"(\\d+)\\s*[/／]\\s*(\\d+)")
+    ui_noise = {
+        "日常", "周常", "活跃", "活跃度", "日常活跃", "周常活跃",
+        "每日", "每周", "前往", "领取", "一键领取", "全部领取",
+        "已完成", "未完成", "奖励", "刷新", "关闭", "返回",
+    }
+
+    def _pick_ratio(texts, min_max=1, max_max=None, prefer_max_ge=None):
+        cands = []
+        for s in texts:
+            for m in ratio_re.finditer(s):
+                cur, tot = int(m.group(1)), int(m.group(2))
+                if tot < min_max:
+                    continue
+                if max_max is not None and tot > max_max:
+                    continue
+                cands.append((cur, tot, f"{cur}/{tot}"))
+        if not cands:
+            return {"current": None, "max": None, "raw": None}
+        if prefer_max_ge is not None:
+            pref = [c for c in cands if c[1] >= prefer_max_ge]
+            if pref:
+                c = pref[0]
+                return {"current": c[0], "max": c[1], "raw": c[2]}
+        c = cands[0]
+        return {"current": c[0], "max": c[1], "raw": c[2]}
+
+    daily_active = _pick_ratio(daily_clean, min_max=50, max_max=1000, prefer_max_ge=100)
+    weekly_active = _pick_ratio(weekly_clean, min_max=100, max_max=5000, prefer_max_ge=300)
+
+    weekly_tasks = []
+    seen = set()
+    for idx, line in enumerate(weekly_clean):
+        if line in ui_noise or ratio_re.fullmatch(line) or line.isdigit():
+            continue
+        if "[REDACTED_UID]" in line and len(line.replace("[REDACTED_UID]", "").strip(" :：")) == 0:
+            continue
+        if len(line) < 3:
+            continue
+        short_line = line[:16]
+        if short_line in seen:
+            continue
+        seen.add(short_line)
+        progress = None
+        status = "unknown"
+        m = ratio_re.search(line)
+        if m:
+            cur, tot = int(m.group(1)), int(m.group(2))
+            progress = f"{cur}/{tot}"
+            status = "completed" if cur >= tot else "in_progress"
+        else:
+            for look in weekly_clean[idx + 1 : idx + 3]:
+                if look in ("已完成", "已领取"):
+                    status = "completed"
+                    break
+                if look in ("前往", "未完成"):
+                    status = "in_progress"
+                    break
+                lm = ratio_re.fullmatch(look)
+                if lm:
+                    cur, tot = int(lm.group(1)), int(lm.group(2))
+                    if tot < 100:
+                        progress = f"{cur}/{tot}"
+                        status = "completed" if cur >= tot else "in_progress"
+                        break
+        entry = {"text": short_line, "progress": progress, "status": status}
+        if len(repr(weekly_tasks)) + len(repr(entry)) > 480:
+            break
+        weekly_tasks.append(entry)
+        if len(weekly_tasks) >= 12:
+            break
+
+    wang_e_idx = next((i for i, t in enumerate(comm_clean) if "往厄残影" in t or "往厄" in t), None)
+    wang_e = {"found": wang_e_idx is not None, "remaining": None, "max": None, "raw": None}
+    if wang_e_idx is not None:
+        win = comm_clean[max(0, wang_e_idx - 1) : min(len(comm_clean), wang_e_idx + 5)]
+        ri = _pick_ratio(win, min_max=1, max_max=20)
+        wang_e["remaining"] = ri["current"]
+        wang_e["max"] = ri["max"]
+        wang_e["raw"] = ri["raw"]
+
+    return {
+        "read_only": True,
+        "daily_active": daily_active,
+        "weekly_active": weekly_active,
+        "weekly_tasks": weekly_tasks,
+        "wang_e_can_ying": wang_e,
+        "returned_to_main": bool(returned_to_main),
+    }
+
+def _click_norm_box(task, x1, y1, x2, y2):
+    box_fn = getattr(task, "box_of_screen", None)
+    if callable(box_fn):
+        task.click(box_fn(x1, y1, x2, y2))
+    else:
+        task.click((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+
+def _run_readonly_weekly_audit(task, page_active_obj, page_commission_obj, page_main_obj, fade_grace=5.0, fade_poll=0.5):
+    daily_ocr = []
+    weekly_ocr = []
+    commission_ocr = []
+    audit_error = None
+    _disabled = False
+    try:
+        _ensure_game_foreground(task)
+        task.ui_ensure(page_active_obj)
+        task.sleep(0.5)
+        _click_norm_box(task, 0.4104, 0.0296, 0.4500, 0.0537)
+        task.sleep(0.6)
+        daily_ocr = _safe_ocr_texts(task)
+        _click_norm_box(task, 0.5500, 0.0315, 0.5891, 0.0537)
+        task.sleep(0.8)
+        weekly_ocr = _safe_ocr_texts(task)
+        for _att in range(2):
+            try:
+                _ensure_game_foreground(task)
+                task.ui_ensure(page_commission_obj)
+                break
+            except Exception as exc:
+                if type(exc).__name__ == "TaskDisabledException":
+                    raise
+                if _att == 0 and _is_page_not_found_exc(exc):
+                    if _wait_page_fade_grace(task, (page_commission_obj, page_main_obj), max_wait=fade_grace, poll_interval=fade_poll):
+                        if task.ui_page_appear(page_commission_obj):
+                            break
+                        continue
+                raise
+        task.sleep(0.6)
+        commission_ocr = _safe_ocr_texts(task)
+    except Exception as exc:
+        if type(exc).__name__ == "TaskDisabledException":
+            _disabled = True
+            raise
+        audit_error = f"{type(exc).__name__}: {str(exc)[:120]}"
+    finally:
+        if not _disabled:
+            try:
+                _ensure_game_foreground(task)
+                task.ui_ensure(page_main_obj)
+            except Exception as exc:
+                if type(exc).__name__ == "TaskDisabledException":
+                    raise
+    returned_to_main = False
+    try:
+        returned_to_main = bool(task.ui_page_appear(page_main_obj))
+    except Exception as exc:
+        if type(exc).__name__ == "TaskDisabledException":
+            raise
+        returned_to_main = False
+    res = _parse_compact_weekly_audit_remote(daily_ocr, weekly_ocr, commission_ocr, returned_to_main)
+    if audit_error:
+        res["error"] = audit_error
+    return res
+"""
 
 
 def build_scan_xingci_snippet(
@@ -1997,15 +2850,18 @@ def build_scan_xingci_snippet(
     save_tab_fail_frame_path: str | None = None,
     save_missing_src_frame_path: str | None = None,
 ) -> str:
-    """构造带弱加载 OCR 到达守卫、动态分辨率缩放与 try/finally 归位的星赐巡检代码片段。"""
-    return f"""
+    """构造带前台置前守卫、弱加载 OCR 到达守卫、动态分辨率缩放与 try/finally 归位的星赐巡检代码片段。"""
+    return (
+        """
 import os
 import time
 from src.tasks.onetime.daily_task import DailyTask
 from src.data.page import page_main
-
+"""
+        + _FOREGROUND_HELPER_SNIPPET
+        + f"""
 t = self.get_task_by_class(DailyTask)
-t.executor.interaction.activate()
+_ensure_game_foreground(t)
 t.sleep(0.4)
 
 CHAR_PAGE_MARKERS = {CHAR_PAGE_ARRIVAL_MARKERS!r}
@@ -2110,20 +2966,23 @@ def ensure_back_to_main():
         try:
             click_norm(0.973, 0.037)
             t.sleep(0.8)
-        except Exception:
-            pass
+        except Exception as exc:
+            if type(exc).__name__ == "TaskDisabledException":
+                raise
         if t.ui_page_appear(page_main):
             return True
         try:
             t.send_key("esc")
             t.sleep(0.8)
-        except Exception:
-            pass
+        except Exception as exc:
+            if type(exc).__name__ == "TaskDisabledException":
+                raise
         if t.ui_page_appear(page_main):
             return True
     return bool(t.ui_page_appear(page_main))
 
 result_payload = None
+_aborted_by_disable = False
 try:
     if t.ui_page_appear(page_main):
         t.send_key("c")
@@ -2277,6 +3136,9 @@ try:
                 "slots": report,
             }}
 except Exception as exc:
+    if type(exc).__name__ == "TaskDisabledException":
+        _aborted_by_disable = True
+        raise
     result_payload = {{
         "ok": False,
         "error_code": "SCAN_XINGCI_EXCEPTION",
@@ -2288,12 +3150,14 @@ except Exception as exc:
         "slots": [],
     }}
 finally:
-    on_main_after = ensure_back_to_main()
-    if isinstance(result_payload, dict):
-        result_payload["on_main"] = bool(on_main_after)
+    if not _aborted_by_disable:
+        on_main_after = ensure_back_to_main()
+        if isinstance(result_payload, dict):
+            result_payload["on_main"] = bool(on_main_after)
 
 result_payload
 """
+    )
 
 
 def _has_missing_source_btn(parsed: dict[str, Any] | None) -> bool:
@@ -2616,7 +3480,7 @@ def run_scan_xingci(
     if local_ai_info is not None:
         output["local_ai_diag"] = local_ai_info
     extra_secrets = tuple(secrets) + (active_ai_cli._secrets if active_ai_cli is not None else ())
-    return redact_secrets(output, extra_secrets, redact_ips=bool(local_ai_diag)), (0 if ok else 1)
+    return redact_secrets(_redact_pii_recursive(output), extra_secrets, redact_ips=bool(local_ai_diag)), (0 if ok else 1)
 
 
 def cmd_scan_xingci(args: argparse.Namespace) -> int:
@@ -2954,38 +3818,84 @@ def build_daily_run_snippet(
     homestead: bool,
     commission: bool,
     claim: bool,
+    mill: bool = False,
+    orders: bool = False,
+    include_normal_orders: bool = False,
+    max_orders: int = DEFAULT_MAX_ORDERS,
+    seed_shop: bool = False,
+    audit_weekly: bool = False,
     stage_override: str | None = None,
     in_game_auto: bool | None = None,
+    ensure_main_timeout_sec: float = DEFAULT_ENSURE_MAIN_TIMEOUT_SEC,
+    commission_fade_grace_sec: float = DEFAULT_COMMISSION_FADE_GRACE_SEC,
+    commission_fade_poll_sec: float = DEFAULT_COMMISSION_FADE_POLL_SEC,
 ) -> str:
-    """构造日常主流程 MCP 代码片段（家园每日 -> 委托每日 -> 每日收菜）。"""
-    return f"""
+    """构造日常主流程 MCP 代码片段（前台置前 + ensure_main -> 家园 -> 磨坊 -> 现成订单 -> 种子店 -> 委托 -> 收菜 -> 周常审计）。"""
+    bounded_max_orders = max(0, int(max_orders))
+    seed_shop_only = bool(
+        seed_shop and not (homestead or mill or orders or commission or claim or audit_weekly)
+    )
+    return (
+        """
+import time
 from src.tasks.onetime.daily_task import DailyTask
 from src.tasks.onetime.home_daily_task import HomeDailyTask
 from src.tasks.onetime.commission_daily_task import CommissionDailyTask, COMMISSION_COSTS
 from src.tasks.onetime.claim_daily_task import ClaimDailyTask
+import src.data.page as page_mod
 from src.data.page import page_main, page_home, page_menu, page_commission
+"""
+        + _FOREGROUND_HELPER_SNIPPET
+        + _ENSURE_MAIN_HELPER_SNIPPET
+        + _WEEKLY_AUDIT_HELPER_SNIPPET
+        + f"""
+def _mem_cfg_set(cfg, key, val):
+    if isinstance(cfg, dict):
+        dict.__setitem__(cfg, key, val)
+    else:
+        cfg[key] = val
+
+def _mem_cfg_pop(cfg, key):
+    if isinstance(cfg, dict):
+        dict.pop(cfg, key, None)
+    elif hasattr(cfg, "pop"):
+        cfg.pop(key, None)
 
 d = self.get_task_by_class(DailyTask)
 h = self.get_task_by_class(HomeDailyTask)
 c = self.get_task_by_class(CommissionDailyTask)
 cl = self.get_task_by_class(ClaimDailyTask)
 
-c.executor.interaction.activate()
-c.sleep(0.5)
-
 stage_override = {stage_override!r}
-if stage_override:
-    c.config["选择委托"] = stage_override
 in_game_auto = {in_game_auto!r}
-if in_game_auto is not None:
-    c.config["使用游戏内自动战斗"] = in_game_auto
+ENSURE_MAIN_TIMEOUT = {float(ensure_main_timeout_sec)!r}
+ENSURE_MAIN_RETRY_TIMEOUT = {float(DEFAULT_ENSURE_MAIN_RETRY_TIMEOUT_SEC)!r}
+COMMISSION_FADE_GRACE = {float(commission_fade_grace_sec)!r}
+COMMISSION_FADE_POLL = {float(commission_fade_poll_sec)!r}
+MAX_ORDERS = {bounded_max_orders!r}
+INCLUDE_NORMAL_ORDERS = {bool(include_normal_orders)!r}
+MAX_ORDER_ROUNDS = {int(MAX_ORDER_SCAN_ROUNDS)!r}
+SEED_SHOP_ONLY = {seed_shop_only!r}
 
 summary = {{
+    "ensure_main": "pending",
+    "ensure_main_attempts": 0,
     "homestead": "skipped",
+    "mill": "skipped",
+    "mill_started": 0,
+    "orders": "skipped",
+    "orders_delivered": [],
+    "orders_delivered_count": 0,
+    "orders_rounds": 0,
+    "seed_shop": "skipped",
+    "seed_shop_requested": [],
     "commission": "skipped",
+    "commission_fade_retried": False,
     "claim": "skipped",
     "big_month_card": "skipped",
-    "stage": c.commission_name,
+    "audit_weekly": "skipped",
+    "weekly_audit": None,
+    "stage": stage_override or c.commission_name,
     "homestead_leveled_up": False,
     "warnings": [],
 }}
@@ -3002,77 +3912,415 @@ def clear_popups_to_known():
         d.sleep(1.0)
     return False
 
-# 1. 若已在委托战斗副本内，先收尾当前本轮
-f0 = c.next_frame()
-in_combat = c._game_auto_combat_enabled(f0)
-if in_combat is not None and {bool(commission)!r}:
-    cost = COMMISSION_COSTS[c.commission_type]
-    c._finish_commission(bool(in_combat), cost)
-
-# 2. 家园每日（带升级弹窗自愈）
-if {bool(homestead)!r}:
-    clear_popups_to_known()
+# 单独 --seed-shop 快速跳过路径：0 勾选种子时不置前、不进 ensure_main、零点击零消费
+_skip_all_steps = False
+if SEED_SHOP_ONLY:
     try:
-        h.run_home_daily()
-        summary["homestead"] = "ok"
+        from src.tasks.onetime.seed_shop_task import SeedShopTask as _EarlySeedShopTask
+        _early_ss = self.get_task_by_class(_EarlySeedShopTask)
+        if _early_ss is not None:
+            _early_req = list(_early_ss._requested() or [])
+            summary["seed_shop_requested"] = _early_req
+            if not _early_req:
+                summary["ensure_main"] = "skipped"
+                summary["seed_shop"] = "skipped_no_seeds_configured"
+                _skip_all_steps = True
     except Exception as exc:
-        # 收获/家园升级弹窗延迟弹出时清空弹窗并二次确认
-        clear_popups_to_known()
-        if d.ui_page_appear(page_home) or d.ui_page_appear(page_menu):
-            d.ui_ensure(page_main)
-            summary["homestead"] = f"recovered_after_popup: {{type(exc).__name__}}"
-        else:
+        if type(exc).__name__ == "TaskDisabledException":
             raise
 
-# 3. 委托每日（支持 F4 超时但已入 page_commission 的自动续跑）
-if {bool(commission)!r}:
-    for attempt in range(2):
-        try:
-            c.run()
-            summary["commission"] = "ok"
-            break
-        except Exception as exc:
-            if attempt == 0 and (c.ui_page_appear(page_commission) or c.ui_page_appear(page_main)):
-                c.sleep(1.5)
-                continue
-            raise
-
-# 4. 每日收菜（大月卡超时由宿主层有界自愈处理，绝不重跑前置家园/委托）
-if {bool(claim)!r}:
+if not _skip_all_steps:
+    c_cfg = c.config
+    _c_had_stage = "选择委托" in c_cfg
+    _c_orig_stage = c_cfg.get("选择委托")
+    _c_had_auto = "使用游戏内自动战斗" in c_cfg
+    _c_orig_auto = c_cfg.get("使用游戏内自动战斗")
     try:
-        cl.run()
-        summary["claim"] = "ok"
-        summary["big_month_card"] = "ok"
-    except Exception as exc:
-        err_msg = f"{{type(exc).__name__}}: {{exc}}"
-        summary["claim"] = f"failed: {{err_msg}}"
-        if "page_big_month_card" in err_msg.lower() or "big_month_card" in err_msg.lower() or "大月卡" in err_msg:
-            summary["big_month_card"] = f"timeout: {{err_msg}}"
-        try:
-            cl.ui_ensure(page_main)
-        except Exception:
-            pass
+        if stage_override:
+            _mem_cfg_set(c_cfg, "选择委托", stage_override)
+        if in_game_auto is not None:
+            _mem_cfg_set(c_cfg, "使用游戏内自动战斗", in_game_auto)
+        summary["stage"] = c.commission_name
+
+        _ensure_game_foreground(d)
+        d.sleep(0.4)
+
+        # 1. 冷启动自动登录与 WGC 回退容错：在 clear_popups_to_known 之前先 ensure_main(time_out=150)
+        em_res = _ensure_main_with_wgc_fallback(
+            d,
+            timeout_sec=ENSURE_MAIN_TIMEOUT,
+            retry_timeout_sec=ENSURE_MAIN_RETRY_TIMEOUT,
+        )
+        summary["ensure_main"] = "ok" if not em_res.get("recovered") else f"recovered:{{em_res.get('via')}}"
+        summary["ensure_main_attempts"] = int(em_res.get("attempts", 1))
+
+        # 2. 家园每日（带升级弹窗自愈）
+        homestead_ran = False
+        if {bool(homestead)!r}:
+            _ensure_game_foreground(h)
+            clear_popups_to_known()
+            try:
+                h.run_home_daily()
+                summary["homestead"] = "ok"
+                homestead_ran = True
+            except Exception as exc:
+                if type(exc).__name__ == "TaskDisabledException":
+                    raise
+                # 收获/家园升级弹窗延迟弹出时清空弹窗并二次确认
+                clear_popups_to_known()
+                if d.ui_page_appear(page_home) or d.ui_page_appear(page_menu):
+                    d.ui_ensure(page_main)
+                    summary["homestead"] = f"recovered_after_popup: {{type(exc).__name__}}"
+                    homestead_ran = True
+                else:
+                    raise
+
+        # 3. 磨坊单轮排产（内存覆写 循环执行=False，零磁盘写入；同次已跑家园则覆盖 先执行家园每日收菜=False）
+        if {bool(mill)!r}:
+            try:
+                from src.tasks.onetime.home_mill_task import HomeMillTask
+                hm = self.get_task_by_class(HomeMillTask)
+                if hm is None:
+                    summary["mill"] = "failed: HomeMillTask unavailable"
+                else:
+                    _ensure_game_foreground(hm)
+                    hm_cfg = hm.config
+                    had_loop = "循环执行" in hm_cfg
+                    orig_loop = hm_cfg.get("循环执行")
+                    had_claim = "先执行家园每日收菜" in hm_cfg
+                    orig_claim = hm_cfg.get("先执行家园每日收菜")
+                    _mem_cfg_set(hm_cfg, "循环执行", False)
+                    if homestead_ran or {bool(homestead)!r}:
+                        _mem_cfg_set(hm_cfg, "先执行家园每日收菜", False)
+                    _mill_disabled = False
+                    try:
+                        hm.run()
+                        summary["mill"] = "ok"
+                        summary["mill_started"] = int(getattr(hm, "total_started", 0) or 0)
+                    except Exception as exc:
+                        if type(exc).__name__ == "TaskDisabledException":
+                            _mill_disabled = True
+                        raise
+                    finally:
+                        if had_loop:
+                            _mem_cfg_set(hm_cfg, "循环执行", orig_loop)
+                        else:
+                            _mem_cfg_pop(hm_cfg, "循环执行")
+                        if had_claim:
+                            _mem_cfg_set(hm_cfg, "先执行家园每日收菜", orig_claim)
+                        else:
+                            _mem_cfg_pop(hm_cfg, "先执行家园每日收菜")
+                        if not _mill_disabled:
+                            try:
+                                _ensure_game_foreground(d)
+                                d.ui_ensure(page_main)
+                            except Exception as exc:
+                                if type(exc).__name__ == "TaskDisabledException":
+                                    raise
+            except Exception as exc:
+                if type(exc).__name__ == "TaskDisabledException":
+                    raise
+                summary["mill"] = f"failed: {{type(exc).__name__}}: {{str(exc)[:120]}}"
+                try:
+                    d.ui_ensure(page_main)
+                except Exception as back_exc:
+                    if type(back_exc).__name__ == "TaskDisabledException":
+                        raise
+
+        # 4. 现成家园订单（仅提交库存已满的现成订单，默认排除 normal，捕获列位移 OrderReadError 重扫，finally 持久化已交订单）
+        if {bool(orders)!r}:
+            try:
+                from src.tasks.onetime.home_order_task import HomeOrderTask
+                ho = self.get_task_by_class(HomeOrderTask)
+                if ho is None:
+                    summary["orders"] = "failed: HomeOrderTask unavailable"
+                else:
+                    delivered_orders = []
+                    delivered_count = 0
+                    rounds_scanned = 0
+                    _orders_disabled = False
+                    try:
+                        for _round_idx in range(MAX_ORDER_ROUNDS):
+                            if delivered_count >= MAX_ORDERS:
+                                break
+                            _ensure_game_foreground(ho)
+                            ho._board()
+                            cards = ho._scan_board() or []
+                            rounds_scanned += 1
+                            ready_cards = [
+                                card for card in cards
+                                if bool(getattr(card, "ready", False))
+                                and (INCLUDE_NORMAL_ORDERS or getattr(card, "tier", "") != "normal")
+                            ]
+                            if not ready_cards:
+                                break
+                            round_submitted = 0
+                            for card in ready_cards:
+                                if delivered_count >= MAX_ORDERS:
+                                    break
+                                _ensure_game_foreground(ho)
+                                try:
+                                    if ho._submit(card):
+                                        delivered_count += 1
+                                        order_item = {{
+                                            "title": str(getattr(card, "title", ""))[:16],
+                                            "tier": str(getattr(card, "tier", "")),
+                                            "total": int(getattr(card, "total", 0) or 0),
+                                        }}
+                                        if len(repr(delivered_orders)) + len(repr(order_item)) <= 280:
+                                            delivered_orders.append(order_item)
+                                        round_submitted += 1
+                                except Exception as sub_exc:
+                                    if type(sub_exc).__name__ == "TaskDisabledException":
+                                        _orders_disabled = True
+                                        raise
+                                    if type(sub_exc).__name__ == "OrderReadError" and round_submitted > 0:
+                                        break
+                                    raise
+                            if round_submitted == 0:
+                                break
+                        summary["orders"] = "ok"
+                    except Exception as exc:
+                        if type(exc).__name__ == "TaskDisabledException":
+                            _orders_disabled = True
+                        raise
+                    finally:
+                        summary["orders_delivered"] = delivered_orders
+                        summary["orders_delivered_count"] = delivered_count
+                        summary["orders_rounds"] = rounds_scanned
+                        if not _orders_disabled:
+                            try:
+                                _ensure_game_foreground(d)
+                                d.ui_ensure(page_main)
+                            except Exception as exc:
+                                if type(exc).__name__ == "TaskDisabledException":
+                                    raise
+            except Exception as exc:
+                if type(exc).__name__ == "TaskDisabledException":
+                    raise
+                summary["orders"] = f"failed: {{type(exc).__name__}}: {{str(exc)[:120]}}"
+                try:
+                    d.ui_ensure(page_main)
+                except Exception as back_exc:
+                    if type(back_exc).__name__ == "TaskDisabledException":
+                        raise
+
+        # 5. 已配置种子购买（0 勾选零点击零消费直接跳过）
+        if {bool(seed_shop)!r}:
+            try:
+                from src.tasks.onetime.seed_shop_task import SeedShopTask
+                ss = self.get_task_by_class(SeedShopTask)
+                if ss is None:
+                    summary["seed_shop"] = "failed: SeedShopTask unavailable"
+                else:
+                    requested_seeds = list(ss._requested() or [])
+                    summary["seed_shop_requested"] = requested_seeds
+                    if not requested_seeds:
+                        summary["seed_shop"] = "skipped_no_seeds_configured"
+                    else:
+                        _seed_disabled = False
+                        try:
+                            _ensure_game_foreground(ss)
+                            ss.run()
+                            summary["seed_shop"] = "ok"
+                        except Exception as exc:
+                            if type(exc).__name__ == "TaskDisabledException":
+                                _seed_disabled = True
+                            raise
+                        finally:
+                            if not _seed_disabled:
+                                try:
+                                    _ensure_game_foreground(d)
+                                    d.ui_ensure(page_main)
+                                except Exception as exc:
+                                    if type(exc).__name__ == "TaskDisabledException":
+                                        raise
+            except Exception as exc:
+                if type(exc).__name__ == "TaskDisabledException":
+                    raise
+                summary["seed_shop"] = f"failed: {{type(exc).__name__}}: {{str(exc)[:120]}}"
+                try:
+                    d.ui_ensure(page_main)
+                except Exception as back_exc:
+                    if type(back_exc).__name__ == "TaskDisabledException":
+                        raise
+
+        # 6. 委托每日（ensure_main 之后检测副本残局 + F4 -> page_commission 5s PageNotFoundError 淡入宽限与确定性续跑）
+        if {bool(commission)!r}:
+            _ensure_game_foreground(c)
+            try:
+                f0 = c.next_frame()
+            except Exception as exc:
+                if type(exc).__name__ == "TaskDisabledException":
+                    raise
+                f0 = None
+            if f0 is not None:
+                in_combat = c._game_auto_combat_enabled(f0)
+                if in_combat is not None:
+                    cost = COMMISSION_COSTS[c.commission_type]
+                    c._finish_commission(bool(in_combat), cost)
+            comm_watch_pages = [page_commission, page_main]
+            for _pname in ("page_commission_daily_material", "page_commission_daily_boss", "page_commission_daily_equipment"):
+                _pobj = getattr(page_mod, _pname, None)
+                if _pobj is not None:
+                    comm_watch_pages.append(_pobj)
+            for attempt in range(2):
+                try:
+                    c.run()
+                    summary["commission"] = "ok"
+                    break
+                except Exception as exc:
+                    if type(exc).__name__ == "TaskDisabledException":
+                        raise
+                    if attempt == 0 and _is_page_not_found_exc(exc):
+                        if _wait_page_fade_grace(
+                            c,
+                            tuple(comm_watch_pages),
+                            max_wait=COMMISSION_FADE_GRACE,
+                            poll_interval=COMMISSION_FADE_POLL,
+                        ):
+                            summary["commission_fade_retried"] = True
+                            _ensure_game_foreground(c)
+                            continue
+                    if (
+                        attempt == 0
+                        and type(exc).__name__ not in ("CombatTeamError", "TaskDisabledException")
+                        and (c.ui_page_appear(page_commission) or c.ui_page_appear(page_main))
+                    ):
+                        c.sleep(1.5)
+                        _ensure_game_foreground(c)
+                        continue
+                    raise
+
+        # 7. 每日收菜（大月卡超时由宿主层有界自愈处理，绝不重跑前置家园/委托）
+        if {bool(claim)!r}:
+            _ensure_game_foreground(cl)
+            try:
+                cl.run()
+                summary["claim"] = "ok"
+                summary["big_month_card"] = "ok"
+            except Exception as exc:
+                if type(exc).__name__ == "TaskDisabledException":
+                    raise
+                raw_err = f"{{type(exc).__name__}}: {{exc}}"
+                err_msg = f"{{type(exc).__name__}}: {{str(exc)[:100]}}"
+                summary["claim"] = f"failed: {{err_msg}}"
+                if "page_big_month_card" in raw_err.lower() or "big_month_card" in raw_err.lower() or "大月卡" in raw_err:
+                    summary["big_month_card"] = "timeout: page_big_month_card"
+                try:
+                    cl.ui_ensure(page_main)
+                except Exception as back_exc:
+                    if type(back_exc).__name__ == "TaskDisabledException":
+                        raise
+
+        # 8. 只读周常审计（远端精简解析，不回传全屏原始 OCR，确保 repr(summary) < 1500 防 2000 截断）
+        if {bool(audit_weekly)!r}:
+            page_active_obj = getattr(page_mod, "page_active", None)
+            if page_active_obj is None:
+                summary["audit_weekly"] = "failed: page_active unavailable"
+            else:
+                wa_res = _run_readonly_weekly_audit(
+                    d,
+                    page_active_obj,
+                    page_commission,
+                    page_main,
+                    fade_grace=COMMISSION_FADE_GRACE,
+                    fade_poll=COMMISSION_FADE_POLL,
+                )
+                summary["weekly_audit"] = wa_res
+                summary["audit_weekly"] = "ok" if not wa_res.get("error") else f"failed: {{wa_res.get('error')}}"
+    finally:
+        if stage_override:
+            if _c_had_stage:
+                _mem_cfg_set(c_cfg, "选择委托", _c_orig_stage)
+            else:
+                _mem_cfg_pop(c_cfg, "选择委托")
+        if in_game_auto is not None:
+            if _c_had_auto:
+                _mem_cfg_set(c_cfg, "使用游戏内自动战斗", _c_orig_auto)
+            else:
+                _mem_cfg_pop(c_cfg, "使用游戏内自动战斗")
+
+# 硬兜底不变量：确保任意满载+超时组合均满足 len(repr(summary)) < 1800，防 mcp_runner[:2000] 截断
+while len(repr(summary)) > 1750:
+    _wa_obj = summary.get("weekly_audit")
+    if isinstance(_wa_obj, dict) and isinstance(_wa_obj.get("weekly_tasks"), list) and _wa_obj["weekly_tasks"]:
+        _wa_obj["weekly_tasks"].pop()
+        _wa_obj["weekly_tasks_truncated"] = True
+        continue
+    if isinstance(summary.get("orders_delivered"), list) and summary["orders_delivered"]:
+        summary["orders_delivered"].pop()
+        summary["orders_delivered_truncated"] = True
+        continue
+    if isinstance(summary.get("seed_shop_requested"), list) and len(summary["seed_shop_requested"]) > 3:
+        summary["seed_shop_requested"].pop()
+        summary["seed_shop_truncated"] = True
+        continue
+    _claim_val = summary.get("claim")
+    if isinstance(_claim_val, str) and len(_claim_val) > 64:
+        summary["claim"] = _claim_val[:64]
+        continue
+    break
 
 summary
 """
+    )
+
+
+def build_weekly_audit_snippet(
+    *,
+    ensure_main_timeout_sec: float = DEFAULT_ENSURE_MAIN_TIMEOUT_SEC,
+    commission_fade_grace_sec: float = DEFAULT_COMMISSION_FADE_GRACE_SEC,
+    commission_fade_poll_sec: float = DEFAULT_COMMISSION_FADE_POLL_SEC,
+) -> str:
+    """构造独立只读周常审计 MCP 代码片段（巡检 page_active 与 page_commission 往厄残影并回 page_main）。"""
+    return (
+        """
+import time
+from src.tasks.onetime.daily_task import DailyTask
+from src.data.page import page_active, page_commission, page_main
+"""
+        + _FOREGROUND_HELPER_SNIPPET
+        + _ENSURE_MAIN_HELPER_SNIPPET
+        + _WEEKLY_AUDIT_HELPER_SNIPPET
+        + f"""
+d = self.get_task_by_class(DailyTask)
+_ensure_main_with_wgc_fallback(
+    d,
+    timeout_sec={float(ensure_main_timeout_sec)!r},
+    retry_timeout_sec={float(DEFAULT_ENSURE_MAIN_RETRY_TIMEOUT_SEC)!r},
+)
+_run_readonly_weekly_audit(
+    d,
+    page_active,
+    page_commission,
+    page_main,
+    fade_grace={float(commission_fade_grace_sec)!r},
+    fade_poll={float(commission_fade_poll_sec)!r},
+)
+"""
+    )
 
 
 def build_big_month_card_recovery_snippet() -> str:
     """构造大月卡超时后的有界自愈 MCP 代码片段。
 
-    严格只执行：清弹窗 / Esc 回 page_main -> 核验主界面就绪 -> 单独补领大月卡，
+    严格只执行：前台置前 -> 清弹窗 / Esc 回 page_main -> 核验主界面就绪 -> 单独补领大月卡，
     严禁导入或重复运行 HomeDailyTask 与 CommissionDailyTask。
     """
-    return """
+    return (
+        """
 from src.tasks.onetime.daily_task import DailyTask
 from src.tasks.onetime.claim_daily_task import ClaimDailyTask
 import src.data.page as page_mod
 from src.data.page import page_main
-
+"""
+        + _FOREGROUND_HELPER_SNIPPET
+        + """
 d = self.get_task_by_class(DailyTask)
 cl = self.get_task_by_class(ClaimDailyTask)
 
-d.executor.interaction.activate()
+_ensure_game_foreground(d)
 d.sleep(0.4)
 
 # 1. 清弹窗 + Esc 返回 page_main
@@ -3135,16 +4383,20 @@ else:
         recovery_result["big_month_card"] = "ok"
         recovery_result["recovered"] = True
     except Exception as exc:
+        if type(exc).__name__ == "TaskDisabledException":
+            raise
         recovery_result["big_month_card"] = f"timeout: {type(exc).__name__}: {exc}"
         try:
             d.send_key("esc")
             d.sleep(0.6)
             d.ui_ensure(page_main)
-        except Exception:
-            pass
+        except Exception as back_exc:
+            if type(back_exc).__name__ == "TaskDisabledException":
+                raise
 
 recovery_result
 """
+    )
 
 
 def _extract_completed_summary(
@@ -3153,15 +4405,23 @@ def _extract_completed_summary(
     homestead: bool,
     commission: bool,
     claim: bool,
+    mill: bool = False,
+    orders: bool = False,
+    seed_shop: bool = False,
+    audit_weekly: bool = False,
 ) -> dict[str, Any]:
     """从初始 MCP 状态中提取已完成的任务状态，绝不抹掉前置已完成日常记录。"""
     parsed = parse_run_summary(initial_st.get("result"))
     if parsed is not None:
         summary = dict(parsed)
         summary.setdefault("homestead", "ok" if homestead else "skipped")
+        summary.setdefault("mill", "ok" if mill else "skipped")
+        summary.setdefault("orders", "ok" if orders else "skipped")
+        summary.setdefault("seed_shop", "ok" if seed_shop else "skipped")
         summary.setdefault("commission", "ok" if commission else "skipped")
         summary.setdefault("claim", "skipped")
         summary.setdefault("big_month_card", "skipped")
+        summary.setdefault("audit_weekly", "ok" if audit_weekly else "skipped")
         summary.setdefault("warnings", [])
         return summary
 
@@ -3173,6 +4433,9 @@ def _extract_completed_summary(
         or "homestead" in completed
         or "HomeDailyTask" in log_text
     )
+    mill_done = "HomeMillTask" in completed or "mill" in completed or "HomeMillTask" in log_text
+    orders_done = "HomeOrderTask" in completed or "orders" in completed or "HomeOrderTask" in log_text
+    seed_done = "SeedShopTask" in completed or "seed_shop" in completed or "SeedShopTask" in log_text
     comm_done = (
         "CommissionDailyTask" in completed
         or "commission" in completed
@@ -3180,9 +4443,13 @@ def _extract_completed_summary(
     )
     return {
         "homestead": "ok" if (homestead and home_done) else ("unknown" if homestead else "skipped"),
+        "mill": "ok" if (mill and mill_done) else ("unknown" if mill else "skipped"),
+        "orders": "ok" if (orders and orders_done) else ("unknown" if orders else "skipped"),
+        "seed_shop": "ok" if (seed_shop and seed_done) else ("unknown" if seed_shop else "skipped"),
         "commission": "ok" if (commission and comm_done) else ("unknown" if commission else "skipped"),
         "claim": f"failed: {initial_st.get('error') or 'unknown'}" if claim else "skipped",
         "big_month_card": "timeout" if is_big_month_card_timeout(initial_st) else ("unknown" if claim else "skipped"),
+        "audit_weekly": "unknown" if audit_weekly else "skipped",
         "warnings": [],
     }
 
@@ -3271,24 +4538,76 @@ def _attach_local_ai_failure_diag(
                 pass
 
 
+_PII_REDACT_PRESERVE_KEYS = frozenset({"run_id", "recovery_run_id"})
+
+
+def _redact_pii_recursive(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return redact_pii_text(obj)
+    if isinstance(obj, dict):
+        return {
+            k: (v if str(k).strip().lower() in _PII_REDACT_PRESERVE_KEYS else _redact_pii_recursive(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_redact_pii_recursive(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [_redact_pii_recursive(x) for x in obj]
+    return obj
+
+
+def run_weekly_audit(
+    cli: Any,
+    *,
+    timeout_sec: int = 120,
+    poll_interval: float = 2.0,
+    ensure_main_timeout_sec: float = DEFAULT_ENSURE_MAIN_TIMEOUT_SEC,
+) -> tuple[dict[str, Any], int]:
+    """独立执行只读周常审计（page_active 日/周常 + page_commission 往厄残影），返回脱敏结构化结果。"""
+    secrets = getattr(cli, "_secrets", ())
+    snippet = build_weekly_audit_snippet(ensure_main_timeout_sec=ensure_main_timeout_sec)
+    st = cli.run_code_wait(snippet, timeout_sec=timeout_sec, poll_interval=poll_interval)
+    parsed = parse_run_summary(st.get("result"))
+    ok = st.get("state") == "succeeded" and isinstance(parsed, dict) and not parsed.get("error")
+    weekly_audit = sanitize_weekly_audit(parsed, secrets=secrets)
+    out: dict[str, Any] = {
+        "ok": ok,
+        "state": st.get("state"),
+        "run_id": st.get("run_id"),
+        "weekly_audit": weekly_audit,
+    }
+    if not ok:
+        out["error"] = redact_pii_text(str(st.get("error") or (parsed.get("error") if isinstance(parsed, dict) else "周常审计返回不可解析")))
+    return redact_secrets(out, secrets, redact_ips=True), (0 if ok else 1)
+
+
 def run_daily_with_recovery(
     cli: Any,
     *,
     homestead: bool,
     commission: bool,
     claim: bool,
+    mill: bool = False,
+    orders: bool = False,
+    include_normal_orders: bool = False,
+    max_orders: int = DEFAULT_MAX_ORDERS,
+    seed_shop: bool = False,
+    audit_weekly: bool = False,
     stage_override: str | None = None,
     in_game_auto: bool | None = None,
     watch: bool = True,
     timeout_sec: int = 900,
     poll_interval: float = 10.0,
     max_bmc_retries: int = MAX_BIG_MONTH_CARD_RETRIES,
+    ensure_main_timeout_sec: float = DEFAULT_ENSURE_MAIN_TIMEOUT_SEC,
+    commission_fade_grace_sec: float = DEFAULT_COMMISSION_FADE_GRACE_SEC,
+    commission_fade_poll_sec: float = DEFAULT_COMMISSION_FADE_POLL_SEC,
     local_ai_diag: bool = False,
     local_ai_client: LocalAiSuiteClient | None = None,
     diag_screenshot: Path | None = None,
     frame_capturer: Any = None,
 ) -> tuple[dict[str, Any], int]:
-    """执行日常流水线并在命中 page_big_month_card 超时时触发有界（最多 1 次）自愈。"""
+    """执行日常与有界家园流水线，并在命中 page_big_month_card 超时时触发有界（最多 1 次）自愈。"""
     secrets = getattr(cli, "_secrets", ())
     active_ai_cli = local_ai_client or (LocalAiSuiteClient() if local_ai_diag else None)
     extra_secrets = tuple(secrets) + (active_ai_cli._secrets if active_ai_cli is not None else ())
@@ -3296,8 +4615,17 @@ def run_daily_with_recovery(
         homestead=homestead,
         commission=commission,
         claim=claim,
+        mill=mill,
+        orders=orders,
+        include_normal_orders=include_normal_orders,
+        max_orders=max_orders,
+        seed_shop=seed_shop,
+        audit_weekly=audit_weekly,
         stage_override=stage_override,
         in_game_auto=in_game_auto,
+        ensure_main_timeout_sec=ensure_main_timeout_sec,
+        commission_fade_grace_sec=commission_fade_grace_sec,
+        commission_fade_poll_sec=commission_fade_poll_sec,
     )
     started = cli.run_code_async(snippet)
     run_id = started.get("run_id")
@@ -3310,14 +4638,29 @@ def run_daily_with_recovery(
         homestead=homestead,
         commission=commission,
         claim=claim,
+        mill=mill,
+        orders=orders,
+        seed_shop=seed_shop,
+        audit_weekly=audit_weekly,
     )
+
+    if summary.get("weekly_audit") is not None:
+        summary["weekly_audit"] = sanitize_weekly_audit(summary["weekly_audit"], secrets=extra_secrets)
+
+    def _has_failed_step(sm: dict[str, Any]) -> bool:
+        for step_key in ("homestead", "mill", "orders", "seed_shop", "commission", "claim", "audit_weekly"):
+            val = sm.get(step_key)
+            if isinstance(val, str) and val.startswith("failed:"):
+                return True
+        return False
 
     if not (claim and is_big_month_card_timeout(final_st)):
         output = dict(final_st)
         output["summary"] = summary
+        if summary.get("weekly_audit") is not None:
+            output["weekly_audit"] = summary["weekly_audit"]
         output.setdefault("warnings", list(summary.get("warnings") or []))
-        claim_failed = isinstance(summary.get("claim"), str) and summary["claim"].startswith("failed:")
-        ok = output.get("state") == "succeeded" and not claim_failed
+        ok = output.get("state") == "succeeded" and not _has_failed_step(summary)
         if not ok:
             _attach_local_ai_failure_diag(
                 output,
@@ -3327,7 +4670,13 @@ def run_daily_with_recovery(
                 diag_screenshot=diag_screenshot,
                 frame_capturer=frame_capturer,
             )
-        cleaned = redact_secrets(output, extra_secrets, redact_ips=bool(local_ai_diag))
+        if audit_weekly or summary.get("weekly_audit") is not None:
+            output = _redact_pii_recursive(output)
+        cleaned = redact_secrets(
+            output,
+            extra_secrets,
+            redact_ips=bool(local_ai_diag or audit_weekly or summary.get("weekly_audit") is not None),
+        )
         return cleaned, (0 if ok else 1)
 
     # 命中 page_big_month_card 超时：触发有界自愈（硬上限 1 次），绝不重跑家园/委托
@@ -3370,14 +4719,26 @@ def run_daily_with_recovery(
             summary["warnings"] = []
             recovery_info["recovered"] = True
             recovery_info["main_ready"] = bool(rec_parsed.get("main_ready", True))
-            out = {
+            out: dict[str, Any] = {
                 "state": "succeeded",
                 "run_id": run_id,
                 "summary": summary,
                 "warnings": [],
                 "big_month_card_recovery": recovery_info,
             }
-            return redact_secrets(out, extra_secrets), 0
+            if summary.get("weekly_audit") is not None:
+                out["weekly_audit"] = summary["weekly_audit"]
+            if audit_weekly or summary.get("weekly_audit") is not None:
+                out = _redact_pii_recursive(out)
+            step_ok = not _has_failed_step(summary)
+            if not step_ok:
+                out["state"] = "partial_failure"
+                out["all_succeeded"] = False
+            return redact_secrets(
+                out,
+                extra_secrets,
+                redact_ips=bool(local_ai_diag or audit_weekly or summary.get("weekly_audit") is not None),
+            ), (0 if step_ok else 1)
 
         recovery_info["last_error"] = (
             rec_st.get("error")
@@ -3404,6 +4765,8 @@ def run_daily_with_recovery(
         "warnings": warnings,
         "big_month_card_recovery": recovery_info,
     }
+    if summary.get("weekly_audit") is not None:
+        out["weekly_audit"] = summary["weekly_audit"]
     _attach_local_ai_failure_diag(
         out,
         cli=cli,
@@ -3412,13 +4775,25 @@ def run_daily_with_recovery(
         diag_screenshot=diag_screenshot,
         frame_capturer=frame_capturer,
     )
-    return redact_secrets(out, extra_secrets, redact_ips=bool(local_ai_diag)), 1
+    if audit_weekly or summary.get("weekly_audit") is not None:
+        out = _redact_pii_recursive(out)
+    return redact_secrets(
+        out,
+        extra_secrets,
+        redact_ips=bool(local_ai_diag or audit_weekly or summary.get("weekly_audit") is not None),
+    ), 1
 
 
 def cmd_run(args: argparse.Namespace) -> int:
     ok_ap_dir = resolve_ok_ap_dir(args.ok_ap_dir) if (args.ok_ap_dir or os.environ.get("OK_AP_DIR")) else None
-    conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
-    cli = McpClient(conn_dir)
+    all_home = bool(args.all_homestead)
+    homestead_flag = bool(args.homestead or all_home)
+    mill_flag = bool(args.mill or all_home)
+    orders_flag = bool(args.orders or all_home)
+    seed_shop_flag = bool(args.seed_shop or all_home)
+    commission_flag = bool(args.commission)
+    claim_flag = bool(args.claim)
+    audit_weekly_flag = bool(args.audit_weekly)
 
     stage_override = args.stage
     if stage_override and not is_stage_allowed(stage_override, exclude_basic_training=not args.allow_basic_training):
@@ -3426,6 +4801,55 @@ def cmd_run(args: argparse.Namespace) -> int:
             f"错误：关卡「{stage_override}」无效或属于被排除的基础训练；"
             "如需允许基础训练请加 --allow-basic-training。"
         )
+
+    # [P1-3] 单独 run --seed-shop 时若宿主可只读核实 SeedShopTask.json 0 勾选，直接零 MCP 跳过
+    seed_shop_only = seed_shop_flag and not (
+        homestead_flag or mill_flag or orders_flag or commission_flag or claim_flag or audit_weekly_flag
+    )
+    if seed_shop_only and ok_ap_dir is not None:
+        cfg_seeds = read_seed_shop_requested_from_config(ok_ap_dir)
+        if cfg_seeds == []:
+            out_skip = {
+                "state": "succeeded",
+                "skipped_mcp": True,
+                "summary": {
+                    "ensure_main": "skipped",
+                    "ensure_main_attempts": 0,
+                    "homestead": "skipped",
+                    "mill": "skipped",
+                    "orders": "skipped",
+                    "seed_shop": "skipped_no_seeds_configured",
+                    "seed_shop_requested": [],
+                    "commission": "skipped",
+                    "claim": "skipped",
+                    "big_month_card": "skipped",
+                    "audit_weekly": "skipped",
+                    "warnings": [],
+                },
+                "warnings": [],
+            }
+            print(json.dumps(out_skip, ensure_ascii=False, indent=2))
+            return 0
+
+    conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
+    wait_mcp_sec = int(getattr(args, "wait_mcp", 0) or 0)
+    if wait_mcp_sec > 0:
+        wait_res = wait_for_live_mcp_connection(conn_dir, wait_sec=wait_mcp_sec)
+        if not wait_res.get("ready"):
+            print(json.dumps({
+                "ok": False,
+                "state": "mcp_not_ready",
+                "mcp_ready": False,
+                "wait_mcp_sec": wait_mcp_sec,
+                "mcp_conn_dir": str(conn_dir),
+                "stale_mcp_files": wait_res.get("stale_mcp_files", []),
+                "last_mcp_probe_error": wait_res.get("last_probe_error"),
+                "error": f"等待存活 MCP 就绪超时（{wait_mcp_sec}s），未建立连接",
+            }, ensure_ascii=False, indent=2))
+            return 2
+
+    cli = McpClient(conn_dir)
+
     in_game_auto_val = args.in_game_auto.lower() in ("1", "true", "yes", "on") if args.in_game_auto else None
     ai_cli = (
         LocalAiSuiteClient(cli_path=resolve_local_ai_suite_cli(args.local_ai_cli))
@@ -3435,9 +4859,15 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     result, exit_code = run_daily_with_recovery(
         cli,
-        homestead=bool(args.homestead),
-        commission=bool(args.commission),
-        claim=bool(args.claim),
+        homestead=homestead_flag,
+        mill=mill_flag,
+        orders=orders_flag,
+        include_normal_orders=bool(args.include_normal_orders),
+        max_orders=args.max_orders,
+        seed_shop=seed_shop_flag,
+        commission=commission_flag,
+        claim=claim_flag,
+        audit_weekly=audit_weekly_flag,
         stage_override=stage_override,
         in_game_auto=in_game_auto_val,
         watch=bool(args.watch),
@@ -3452,12 +4882,26 @@ def cmd_run(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def cmd_audit_weekly(args: argparse.Namespace) -> int:
+    ok_ap_dir = resolve_ok_ap_dir(args.ok_ap_dir) if (args.ok_ap_dir or os.environ.get("OK_AP_DIR")) else None
+    conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
+    cli = McpClient(conn_dir)
+    out, code = run_weekly_audit(
+        cli,
+        timeout_sec=args.timeout,
+        poll_interval=args.poll_interval,
+    )
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return code
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     ok_ap_dir = resolve_ok_ap_dir(args.ok_ap_dir) if (args.ok_ap_dir or os.environ.get("OK_AP_DIR")) else None
     conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
     cli = McpClient(conn_dir)
     st = cli.watch(args.run_id, timeout_sec=args.timeout, poll_interval=args.poll_interval)
-    print(json.dumps(redact_secrets(st, cli._secrets), ensure_ascii=False, indent=2))
+    cleaned_st = redact_secrets(_redact_pii_recursive(st), cli._secrets)
+    print(json.dumps(cleaned_st, ensure_ascii=False, indent=2))
     return 0 if st.get("state") == "succeeded" else 1
 
 
@@ -3498,6 +4942,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="追加检测的安卓模拟器进程名（可重复或逗号分隔，亦可经 OK_AP_EMULATOR_PROCESSES 扩展）",
+    )
+    p_launch.add_argument(
+        "--prune-stale-mcp",
+        action="store_true",
+        default=False,
+        help="可选，等待就绪时顺带清理已退出 PID 残留的陈旧 MCP 连接 JSON（默认仅跳过忽略）",
     )
     p_launch.set_defaults(func=cmd_launch)
 
@@ -3546,14 +4996,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--allow-basic-training", action="store_true", help="允许配置基础训练关卡")
     p_cfg.set_defaults(func=cmd_configure)
 
-    p_run = sub.add_parser("run", help="执行家园每日 / 委托每日 / 每日收菜（内置弹窗与切页自愈）")
+    p_run = sub.add_parser("run", help="执行家园每日 / 磨坊 / 现成订单 / 买种子 / 委托每日 / 每日收菜 / 周常审计")
     p_run.add_argument("--homestead", action="store_true", help="执行家园每日")
+    p_run.add_argument("--mill", action="store_true", default=False, help="单轮运行 HomeMillTask（强制循环执行=False）")
+    p_run.add_argument("--orders", action="store_true", default=False, help="仅提交库存已满的现成家园订单（默认排除 normal，严禁等待制作）")
+    p_run.add_argument("--include-normal-orders", action="store_true", default=False, help="配合 --orders 允许提交 normal 普通订单（默认关闭）")
+    p_run.add_argument("--max-orders", type=int, default=DEFAULT_MAX_ORDERS, help=f"配合 --orders 单次最多提交的订单数（默认 {DEFAULT_MAX_ORDERS}）")
+    p_run.add_argument("--seed-shop", action="store_true", default=False, help="仅在 SeedShopTask 已勾选种子时购买，0 勾选零点击跳过")
+    p_run.add_argument("--all-homestead", action="store_true", default=False, help="快捷预设：等价于 --homestead --mill --orders --seed-shop")
     p_run.add_argument("--commission", action="store_true", help="执行委托每日")
     p_run.add_argument("--claim", action="store_true", help="执行每日收菜")
+    p_run.add_argument("--audit-weekly", action="store_true", default=False, help="收菜后只读 OCR 巡检 page_active 日/周常与 page_commission 往厄残影并脱敏输出")
     p_run.add_argument("--stage", help="可选，覆盖本次运行的委托关卡名")
     p_run.add_argument("--in-game-auto", choices=["true", "false"], help="可选，覆盖游戏内自动战斗开关")
     p_run.add_argument("--allow-basic-training", action="store_true", help="允许运行基础训练关卡")
     p_run.add_argument("--watch", action="store_true", help="阻塞监听直至任务结束")
+    p_run.add_argument(
+        "--wait-mcp",
+        type=int,
+        default=0,
+        help="可选，执行前等待存活 MCP 探活就绪的最长秒数（默认 0 不额外等待，兼容外部编排脚本调用）",
+    )
     p_run.add_argument("--timeout", type=int, default=900, help="watch 最长等待秒数（默认 900）")
     p_run.add_argument("--poll-interval", type=float, default=10.0, help="watch 轮询间隔秒数（默认 10）")
     p_run.add_argument(
@@ -3571,6 +5034,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--diag-screenshot", default=None, help="可选，配合 --local-ai-diag 使用的本地最新截图路径")
     p_run.add_argument("--local-ai-cli", default=None, help="可选，覆盖 local_ai_suite.py 脚本路径")
     p_run.set_defaults(func=cmd_run)
+
+    p_audit = sub.add_parser("audit-weekly", help="独立只读 OCR 巡检 page_active 日/周常活跃与 page_commission 往厄残影剩余次数")
+    p_audit.add_argument("--timeout", type=int, default=120, help="审计超时秒数（默认 120）")
+    p_audit.add_argument("--poll-interval", type=float, default=2.0, help="轮询间隔秒数（默认 2）")
+    p_audit.set_defaults(func=cmd_audit_weekly)
 
     p_watch = sub.add_parser("watch", help="监听已有 run_id 至结束")
     p_watch.add_argument("--run-id", required=True)

@@ -15,11 +15,14 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from okap_daily import (  # noqa: E402
+    DEFAULT_MAX_ORDERS,
     DEFAULT_WAIT_MCP_SEC,
     LOCAL_AI_EXIT_FALLBACK,
     LOCAL_AI_EXIT_UNCONFIGURED,
+    SKILL_VERSION,
     XINGCI_TAB_FALLBACK_POS,
     LocalAiSuiteClient,
+    McpClient,
     _build_interactive_task_ps_script,
     _build_query_ap_and_ok_ap_ps_script,
     _build_stop_ok_ap_ps_script,
@@ -30,16 +33,29 @@ from okap_daily import (  # noqa: E402
     _stop_ok_ap_processes,
     _try_one_shot_local_ai_locate,
     build_big_month_card_recovery_snippet,
+    build_daily_run_snippet,
     build_parser,
     build_scan_xingci_snippet,
+    build_weekly_audit_snippet,
+    cmd_run,
+    cmd_status,
+    cmd_watch,
     configure_commission_file,
     detect_copyright_modal_block,
+    discover_mcp_connections,
+    extract_conn_pid,
     is_big_month_card_timeout,
+    is_pid_alive,
     is_stage_allowed,
     launch_stack,
     match_emulator_processes,
     match_stages_in_texts,
     parse_emulator_process_patterns,
+    parse_run_summary,
+    parse_weekly_audit_ocr,
+    probe_mcp_connection,
+    read_seed_shop_requested_from_config,
+    redact_pii_text,
     redact_secrets,
     resolve_game_exe,
     resolve_main_window_config_path,
@@ -50,7 +66,10 @@ from okap_daily import (  # noqa: E402
     run_daily_with_recovery,
     run_locate,
     run_scan_xingci,
+    run_weekly_audit,
+    sanitize_weekly_audit,
     validate_locate_click_candidate,
+    wait_for_live_mcp_connection,
 )
 
 
@@ -557,6 +576,8 @@ class TestOkapDaily(unittest.TestCase):
                 process_lister=lambda: [{"Name": "MuMuNxDevice.exe", "ProcessId": 8888}],
                 ap_ok_inspector=lambda: ([], []),
                 task_launcher=lambda *a: launched_calls.append(a),
+                pid_alive_checker=lambda pid: True,
+                mcp_prober=lambda url, token: (True, None),
                 sleep_fn=clock.sleep,
                 monotonic_fn=clock.monotonic,
             )
@@ -580,6 +601,8 @@ class TestOkapDaily(unittest.TestCase):
                 process_lister=lambda: [{"Name": "MuMuNxDevice.exe", "ProcessId": 8888}],
                 ap_ok_inspector=lambda: ([], []),
                 task_launcher=lambda *a: launched_no_game.append(a),
+                pid_alive_checker=lambda pid: True,
+                mcp_prober=lambda url, token: (True, None),
                 sleep_fn=clock.sleep,
                 monotonic_fn=clock.monotonic,
             )
@@ -591,23 +614,26 @@ class TestOkapDaily(unittest.TestCase):
     # v1.2.0 场景 2：ok-ap 升级首次版权模态框阻塞 MCP 自愈
     # ------------------------------------------------------------------
 
-    def test_v120_parser_launch_defaults_wait_mcp_90s_and_guard_flags(self):
+    def test_v120_parser_launch_defaults_wait_mcp_180s_and_guard_flags(self):
         parser = build_parser()
         ns = parser.parse_args(["launch"])
-        self.assertEqual(DEFAULT_WAIT_MCP_SEC, 90)
-        self.assertEqual(ns.wait_mcp, 90)
+        self.assertEqual(DEFAULT_WAIT_MCP_SEC, 180)
+        self.assertEqual(ns.wait_mcp, 180)
         self.assertFalse(ns.allow_emulator_coexist)
+        self.assertFalse(ns.prune_stale_mcp)
         self.assertEqual(ns.emulator_process, [])
 
         ns_custom = parser.parse_args([
             "launch",
             "--allow-emulator-coexist",
+            "--prune-stale-mcp",
             "--emulator-process",
             "CustomEmu",
             "--wait-mcp",
             "120",
         ])
         self.assertTrue(ns_custom.allow_emulator_coexist)
+        self.assertTrue(ns_custom.prune_stale_mcp)
         self.assertEqual(ns_custom.emulator_process, ["CustomEmu"])
         self.assertEqual(ns_custom.wait_mcp, 120)
 
@@ -721,6 +747,8 @@ class TestOkapDaily(unittest.TestCase):
                 ap_ok_inspector=lambda: ([], []),
                 task_launcher=lambda name, exe, args, cwd: launched_tasks.append((name, exe, args)),
                 ok_ap_stopper=_fake_stop_ok_ap,
+                pid_alive_checker=lambda pid: pid == 5555,
+                mcp_prober=lambda url, token: (True, None),
                 sleep_fn=_fake_sleep,
                 monotonic_fn=clock.monotonic,
             )
@@ -2070,6 +2098,8 @@ class TestOkapDaily(unittest.TestCase):
                 ap_ok_inspector=lambda: ([], []),
                 task_launcher=_fake_launch,
                 ok_ap_stopper=_fake_stop,
+                pid_alive_checker=lambda pid: pid == 9001,
+                mcp_prober=lambda url, token: (True, None),
                 sleep_fn=clock.sleep,
                 monotonic_fn=clock.monotonic,
             )
@@ -2124,6 +2154,1743 @@ class TestOkapDaily(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(json.loads(proc.stdout.strip()), [101, 102, 103])
+
+    # ------------------------------------------------------------------
+    # v1.3.0 升级单测与对抗用例
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _build_fake_daily_runtime(
+        *,
+        clock: _FakeClock,
+        hwnd: int = 987654,
+        with_mouse_module: bool = True,
+        ensure_main_side_effect=None,
+        home_daily_side_effect=None,
+        mill_config: dict | None = None,
+        mill_side_effect=None,
+        order_rounds: list[list] | None = None,
+        seed_requested: list[str] | None = None,
+        commission_side_effect=None,
+        claim_side_effect=None,
+        page_appear_fn=None,
+        ocr_frames: list[list[_FakeOcrBox]] | None = None,
+    ) -> dict:
+        """构建离线模拟 ok-ap 运行时，用于真实 exec 验证生成的 MCP 代码片段。"""
+        events: list[str] = []
+        fg_calls: list[tuple[int, bool]] = []
+        ui_ensure_calls: list[str] = []
+
+        src_mod = types.ModuleType("src")
+        tasks_mod = types.ModuleType("src.tasks")
+        onetime_mod = types.ModuleType("src.tasks.onetime")
+        daily_mod = types.ModuleType("src.tasks.onetime.daily_task")
+        home_mod = types.ModuleType("src.tasks.onetime.home_daily_task")
+        mill_mod = types.ModuleType("src.tasks.onetime.home_mill_task")
+        order_mod = types.ModuleType("src.tasks.onetime.home_order_task")
+        seed_mod = types.ModuleType("src.tasks.onetime.seed_shop_task")
+        comm_mod = types.ModuleType("src.tasks.onetime.commission_daily_task")
+        claim_mod = types.ModuleType("src.tasks.onetime.claim_daily_task")
+        data_mod = types.ModuleType("src.data")
+        page_mod = types.ModuleType("src.data.page")
+
+        class PageNotFoundError(Exception):
+            pass
+
+        class _FakePage:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def __repr__(self) -> str:
+                return f"Page({self.name})"
+
+        page_main = _FakePage("page_main")
+        page_home = _FakePage("page_home")
+        page_menu = _FakePage("page_menu")
+        page_commission = _FakePage("page_commission")
+        page_commission_daily_material = _FakePage("page_commission_daily_material")
+        page_commission_daily_boss = _FakePage("page_commission_daily_boss")
+        page_commission_daily_equipment = _FakePage("page_commission_daily_equipment")
+        page_active = _FakePage("page_active")
+        page_big_month_card = _FakePage("page_big_month_card")
+
+        page_mod.PageNotFoundError = PageNotFoundError
+        page_mod.page_main = page_main
+        page_mod.page_home = page_home
+        page_mod.page_menu = page_menu
+        page_mod.page_commission = page_commission
+        page_mod.page_commission_daily_material = page_commission_daily_material
+        page_mod.page_commission_daily_boss = page_commission_daily_boss
+        page_mod.page_commission_daily_equipment = page_commission_daily_equipment
+        page_mod.page_active = page_active
+        page_mod.page_big_month_card = page_big_month_card
+
+        state = {
+            "current_page": page_main,
+            "frame_idx": 0,
+            "ensure_main_calls": [],
+            "mill_seen_configs": [],
+            "order_submitted": [],
+            "order_produce_calls": 0,
+            "order_wait_existing_calls": 0,
+            "order_run_calls": 0,
+            "order_scan_calls": 0,
+            "seed_run_calls": 0,
+            "seed_clicks": 0,
+            "commission_run_calls": 0,
+            "claim_run_calls": 0,
+        }
+        frames_pool = list(ocr_frames or [[]])
+
+        class _BaseFakeTask:
+            def __init__(self) -> None:
+                self.executor = _FakeExecutor()
+                self.safe_box = (0.5, 0.9)
+                self.clicks: list = []
+                self.keys: list[str] = []
+                self.config: dict = {}
+
+            def get_game_hwnd(self) -> int:
+                return hwnd
+
+            def sleep(self, sec: float) -> None:
+                clock.sleep(sec)
+
+            def next_frame(self):
+                idx = state["frame_idx"]
+                state["frame_idx"] += 1
+                return idx
+
+            def ocr(self, frame=None):
+                idx = frame if isinstance(frame, int) else 0
+                if idx < len(frames_pool):
+                    return frames_pool[idx]
+                return frames_pool[-1] if frames_pool else []
+
+            def click(self, *args, **kwargs):
+                self.clicks.append(args)
+                return True
+
+            def send_key(self, key: str, **kwargs):
+                self.keys.append(key)
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return (x1, y1, x2, y2)
+
+            def ui_page_appear(self, page) -> bool:
+                if page_appear_fn is not None:
+                    return bool(page_appear_fn(page, state, clock))
+                return state["current_page"] is page
+
+            def ui_ensure(self, page, time_out=30.0) -> bool:
+                ui_ensure_calls.append(getattr(page, "name", str(page)))
+                state["current_page"] = page
+                return True
+
+        class DailyTask(_BaseFakeTask):
+            def ensure_main(self, esc=True, time_out=90, after_sleep=0):
+                state["ensure_main_calls"].append(time_out)
+                events.append("ensure_main")
+                if ensure_main_side_effect is not None:
+                    return ensure_main_side_effect(self, state, clock, time_out)
+                state["current_page"] = page_main
+                return None
+
+        class HomeDailyTask(_BaseFakeTask):
+            def run_home_daily(self):
+                events.append("homestead")
+                if home_daily_side_effect is not None:
+                    return home_daily_side_effect(self, state)
+                state["current_page"] = page_main
+
+        class HomeMillTask(_BaseFakeTask):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = dict(
+                    mill_config if mill_config is not None else {"循环执行": True, "先执行家园每日收菜": True}
+                )
+                self.total_started = 0
+
+            def run(self):
+                events.append("mill")
+                state["mill_seen_configs"].append(dict(self.config))
+                if mill_side_effect is not None:
+                    return mill_side_effect(self, state)
+                self.total_started = 2
+
+        class HomeOrderTask(_BaseFakeTask):
+            def _board(self):
+                state["current_page"] = "page_home_order"
+
+            def _scan_board(self):
+                idx = state["order_scan_calls"]
+                state["order_scan_calls"] += 1
+                if not order_rounds:
+                    return []
+                if idx < len(order_rounds):
+                    return list(order_rounds[idx])
+                return list(order_rounds[-1])
+
+            def _submit(self, card):
+                if not events or events[-1] != "orders":
+                    events.append("orders")
+                state["order_submitted"].append(card)
+                return True
+
+            def _produce(self, *args, **kwargs):
+                state["order_produce_calls"] += 1
+                raise AssertionError("严禁调用 HomeOrderTask._produce()")
+
+            def _wait_existing(self, *args, **kwargs):
+                state["order_wait_existing_calls"] += 1
+                raise AssertionError("严禁调用 HomeOrderTask._wait_existing()")
+
+            def run(self):
+                state["order_run_calls"] += 1
+                raise AssertionError("严禁调用 HomeOrderTask.run()")
+
+        class SeedShopTask(_BaseFakeTask):
+            def _requested(self):
+                return list(seed_requested or [])
+
+            def click(self, *args, **kwargs):
+                state["seed_clicks"] += 1
+                return super().click(*args, **kwargs)
+
+            def run(self):
+                events.append("seed_shop")
+                state["seed_run_calls"] += 1
+
+        class CommissionDailyTask(_BaseFakeTask):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = {"选择委托": "焚灼之域", "使用游戏内自动战斗": True}
+
+            @property
+            def commission_name(self):
+                return self.config["选择委托"]
+
+            @property
+            def commission_type(self):
+                return "daily_boss"
+
+            def _game_auto_combat_enabled(self, frame):
+                return None
+
+            def _finish_commission(self, auto_flag, cost):
+                pass
+
+            def run(self):
+                state["commission_run_calls"] += 1
+                if not events or events[-1] != "commission":
+                    events.append("commission")
+                if commission_side_effect is not None:
+                    return commission_side_effect(self, state, clock, PageNotFoundError)
+                state["current_page"] = page_main
+
+        class ClaimDailyTask(_BaseFakeTask):
+            def run(self):
+                events.append("claim")
+                state["claim_run_calls"] += 1
+                if claim_side_effect is not None:
+                    return claim_side_effect(self, state)
+                state["current_page"] = page_main
+
+            def claim_big_month_card(self):
+                events.append("claim_big_month_card")
+                state["current_page"] = page_main
+
+        daily_mod.DailyTask = DailyTask
+        home_mod.HomeDailyTask = HomeDailyTask
+        mill_mod.HomeMillTask = HomeMillTask
+        order_mod.HomeOrderTask = HomeOrderTask
+        seed_mod.SeedShopTask = SeedShopTask
+        comm_mod.CommissionDailyTask = CommissionDailyTask
+        comm_mod.COMMISSION_COSTS = {"daily_material": 30, "daily_boss": 30, "daily_equipment": 40}
+        claim_mod.ClaimDailyTask = ClaimDailyTask
+
+        instances = {
+            DailyTask: DailyTask(),
+            HomeDailyTask: HomeDailyTask(),
+            HomeMillTask: HomeMillTask(),
+            HomeOrderTask: HomeOrderTask(),
+            SeedShopTask: SeedShopTask(),
+            CommissionDailyTask: CommissionDailyTask(),
+            ClaimDailyTask: ClaimDailyTask(),
+        }
+
+        class _FakeSelf:
+            def get_task_by_class(self, cls):
+                return instances.get(cls)
+
+        fake_modules: dict = {
+            "src": src_mod,
+            "src.tasks": tasks_mod,
+            "src.tasks.onetime": onetime_mod,
+            "src.tasks.onetime.daily_task": daily_mod,
+            "src.tasks.onetime.home_daily_task": home_mod,
+            "src.tasks.onetime.home_mill_task": mill_mod,
+            "src.tasks.onetime.home_order_task": order_mod,
+            "src.tasks.onetime.seed_shop_task": seed_mod,
+            "src.tasks.onetime.commission_daily_task": comm_mod,
+            "src.tasks.onetime.claim_daily_task": claim_mod,
+            "src.data": data_mod,
+            "src.data.page": page_mod,
+        }
+        if with_mouse_module:
+            inter_mod = types.ModuleType("src.interaction")
+            mouse_mod = types.ModuleType("src.interaction.mouse")
+
+            def _fake_ensure_foreground(h, *, activate=True):
+                fg_calls.append((int(h), bool(activate)))
+                return True
+
+            mouse_mod.ensure_foreground = _fake_ensure_foreground
+            fake_modules["src.interaction"] = inter_mod
+            fake_modules["src.interaction.mouse"] = mouse_mod
+
+        return {
+            "self_obj": _FakeSelf(),
+            "modules": fake_modules,
+            "instances": instances,
+            "classes": {
+                "DailyTask": DailyTask,
+                "HomeDailyTask": HomeDailyTask,
+                "HomeMillTask": HomeMillTask,
+                "HomeOrderTask": HomeOrderTask,
+                "SeedShopTask": SeedShopTask,
+                "CommissionDailyTask": CommissionDailyTask,
+                "ClaimDailyTask": ClaimDailyTask,
+            },
+            "pages": {
+                "page_main": page_main,
+                "page_home": page_home,
+                "page_menu": page_menu,
+                "page_commission": page_commission,
+                "page_active": page_active,
+            },
+            "events": events,
+            "fg_calls": fg_calls,
+            "ui_ensure_calls": ui_ensure_calls,
+            "state": state,
+        }
+
+    def test_v130_stale_mcp_conn_skipped_pruned_alive_probed_and_mcp_client_selection(self):
+        self.assertEqual(SKILL_VERSION, "1.3.0")
+        self.assertEqual(DEFAULT_WAIT_MCP_SEC, 180)
+        self.assertTrue(is_pid_alive(os.getpid()))
+        self.assertFalse(is_pid_alive(0))
+        self.assertFalse(is_pid_alive(-42))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_dir = Path(tmp) / "ok-ap"
+            ok_dir.mkdir(parents=True)
+            (ok_dir / "ok-ap.cmd").write_text("@echo off\n", encoding="utf-8")
+            conn_dir = ok_dir / "logs" / "mcp" / "connections"
+            conn_dir.mkdir(parents=True)
+
+            # 创建死 PID（较新 mtime）与存活 PID（稍旧 mtime）
+            alive_file = conn_dir / "2222-8002.json"
+            dead_file = conn_dir / "1111-8001.json"
+            dead_tok = "tok-dead-secret-1111"
+            alive_tok = "tok-alive-secret-2222"
+            alive_file.write_text(
+                json.dumps({"url": "http://127.0.0.1:8002/mcp", "pid": 2222, "token": alive_tok}),
+                encoding="utf-8",
+            )
+            dead_file.write_text(
+                json.dumps({"url": "http://127.0.0.1:8001/mcp", "pid": 1111, "token": dead_tok}),
+                encoding="utf-8",
+            )
+            os.utime(alive_file, (1700000100, 1700000100))
+            os.utime(dead_file, (1700000200, 1700000200))
+
+            self.assertEqual(extract_conn_pid(dead_file, None), 1111)
+
+            # 1) discover_mcp_connections 过滤死 PID，仅返回存活 PID
+            live, stale = discover_mcp_connections(conn_dir, pid_alive_checker=lambda pid: pid == 2222)
+            self.assertEqual([c["pid"] for c in live], [2222])
+            self.assertEqual([s["pid"] for s in stale], [1111])
+            self.assertTrue(dead_file.exists())
+
+            # 2) McpClient 优先跳过更新但死掉的 1111，选中存活的 2222（回环地址经 ProxyHandler({}) 绕过系统代理）
+            init_urls: list[str] = []
+
+            class _FakeResp:
+                status = 200
+                headers = {"mcp-session-id": "sid-2222"}
+
+                def read(self) -> bytes:
+                    return b'data: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"ok-ap"}}}\n'
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            class _FakeLoopbackOpener:
+                def open(self, req, timeout=30):
+                    init_urls.append(req.full_url)
+                    return _FakeResp()
+
+            with mock.patch("urllib.request.build_opener", return_value=_FakeLoopbackOpener()):
+                cli = McpClient(conn_dir, pid_alive_checker=lambda pid: pid == 2222)
+            self.assertEqual(cli.pid, 2222)
+            self.assertEqual(cli.url, "http://127.0.0.1:8002/mcp")
+            self.assertEqual(init_urls[0], "http://127.0.0.1:8002/mcp")
+            self.assertEqual(len(cli.skipped_stale_connections), 1)
+
+            # 全部为死 PID 时 McpClient 抛出明确 RuntimeError
+            with self.assertRaises(RuntimeError) as ctx_dead:
+                McpClient(conn_dir, pid_alive_checker=lambda pid: False)
+            self.assertIn("陈旧连接文件", str(ctx_dead.exception))
+
+            # 3) launch_stack：仅有死 PID 时绝不提前返回 mcp_ready=True；存活 PID 须经探活成功才就绪
+            alive_file.unlink()
+            clock = _FakeClock()
+            probe_attempts = {"n": 0}
+            poll_step = {"n": 0}
+
+            def _fake_sleep(sec: float) -> None:
+                clock.sleep(sec)
+                poll_step["n"] += 1
+                if poll_step["n"] == 2:
+                    # 第 2 轮写入新存活 PID 连接文件，但首次探活故意失败（服务监听未就绪）
+                    alive_file.write_text(
+                        json.dumps({"url": "http://127.0.0.1:8002/mcp", "pid": 2222, "token": alive_tok}),
+                        encoding="utf-8",
+                    )
+
+            def _fake_probe(url: str, token: str):
+                probe_attempts["n"] += 1
+                if probe_attempts["n"] == 1:
+                    return False, f"Connection refused Bearer {token}"
+                return True, None
+
+            out, code = launch_stack(
+                ok_ap_dir=ok_dir,
+                conn_dir=conn_dir,
+                game_exe=None,
+                no_game=True,
+                wait_mcp=180,
+                prune_stale_mcp=True,
+                poll_interval=2.0,
+                ap_ok_inspector=lambda: ([], [2222]),
+                pid_alive_checker=lambda pid: pid == 2222,
+                mcp_prober=_fake_probe,
+                sleep_fn=_fake_sleep,
+                monotonic_fn=clock.monotonic,
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(out["mcp_ready"])
+            self.assertEqual(out["wait_mcp_sec"], 180)
+            self.assertEqual(out["mcp_connection"]["pid"], 2222)
+            self.assertEqual(probe_attempts["n"], 2)
+            self.assertFalse(dead_file.exists())  # prune_stale_mcp=True 已清理死 PID 文件
+            self.assertTrue(alive_file.exists())
+            dumped = json.dumps(out, ensure_ascii=False)
+            self.assertNotIn(dead_tok, dumped)
+            self.assertNotIn(alive_tok, dumped)
+
+            # 4) probe_mcp_connection 真实解析 SSE/JSON 及脱敏失败原因
+            class _ProbeOpener:
+                def __init__(self, body: str) -> None:
+                    self._body = body
+
+                def open(self, req, timeout=5.0):
+                    r = _FakeResp()
+                    r.read = lambda: self._body.encode("utf-8")
+                    return r
+
+            with mock.patch(
+                "urllib.request.build_opener",
+                return_value=_ProbeOpener('data: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}\n'),
+            ):
+                ok_p, err_p = probe_mcp_connection("http://127.0.0.1:8002/mcp", alive_tok)
+            self.assertTrue(ok_p)
+            self.assertIsNone(err_p)
+
+            with mock.patch(
+                "urllib.request.build_opener",
+                return_value=_ProbeOpener(f'{{"jsonrpc":"2.0","id":1,"error":"unauthorized Bearer {alive_tok}"}}'),
+            ):
+                ok_bad, err_bad = probe_mcp_connection("http://127.0.0.1:8002/mcp", alive_tok)
+            self.assertFalse(ok_bad)
+            self.assertIsNotNone(err_bad)
+            self.assertNotIn(alive_tok, err_bad or "")
+
+    def test_v130_foreground_guard_prefers_ensure_foreground_and_falls_back_on_import_error(self):
+        # 1) 存在 src.interaction.mouse.ensure_foreground 时优先调用 ensure_foreground(hwnd, activate=True)
+        clock1 = _FakeClock()
+        rt1 = self._build_fake_daily_runtime(clock=clock1, hwnd=556677, with_mouse_module=True)
+        snippet_daily = build_daily_run_snippet(homestead=True, commission=False, claim=False)
+        self.assertIn("from src.interaction.mouse import ensure_foreground", snippet_daily)
+        self.assertIn("ensure_foreground(hwnd, activate=True)", snippet_daily)
+
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet_daily, "<daily_fg_ok>", "exec"), ns1)
+        self.assertGreaterEqual(len(rt1["fg_calls"]), 2)
+        self.assertTrue(all(call == (556677, True) for call in rt1["fg_calls"]))
+        # 成功调用 ensure_foreground 时无需退回 activate()
+        d1 = rt1["instances"][rt1["classes"]["DailyTask"]]
+        self.assertEqual(d1.executor.interaction.activated, 0)
+
+        # 2) 旧版 ok-ap 无 src.interaction.mouse 时优雅回退 interaction.activate()
+        clock2 = _FakeClock()
+        rt2 = self._build_fake_daily_runtime(clock=clock2, hwnd=556677, with_mouse_module=False)
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet_daily, "<daily_fg_fallback>", "exec"), ns2)
+        d2 = rt2["instances"][rt2["classes"]["DailyTask"]]
+        self.assertGreaterEqual(d2.executor.interaction.activated, 1)
+
+        # 3) scan-xingci 与 big_month_card_recovery 同样内置 ensure_foreground(hwnd, activate=True)
+        scan_snippet = build_scan_xingci_snippet([0.140])
+        bmc_snippet = build_big_month_card_recovery_snippet()
+        self.assertIn("ensure_foreground(hwnd, activate=True)", scan_snippet)
+        self.assertIn("ensure_foreground(hwnd, activate=True)", bmc_snippet)
+
+    def test_v130_ensure_main_cold_login_wgc_fallback_check_and_bounded_retry(self):
+        # 1) 首次 ensure_main(time_out=150) 成功，且严格在 homestead 之前执行
+        clock1 = _FakeClock()
+        rt1 = self._build_fake_daily_runtime(clock=clock1)
+        snippet = build_daily_run_snippet(homestead=True, commission=False, claim=False)
+        self.assertIn("ENSURE_MAIN_TIMEOUT = 150.0", snippet)
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet, "<em_ok>", "exec"), ns1)
+        self.assertEqual(rt1["state"]["ensure_main_calls"], [150.0])
+        self.assertEqual(rt1["events"][:2], ["ensure_main", "homestead"])
+        self.assertEqual(ns1["summary"]["ensure_main"], "ok")
+
+        # 2) 首次因 WGC->BitBlt 回退超时抛错，但二次核验 ui_page_appear(page_main) 为 True -> 立即恢复
+        clock2 = _FakeClock()
+
+        def _wgc_timeout_but_already_main(task, st, clk, timeout):
+            st["current_page"] = rt2["pages"]["page_main"]
+            raise RuntimeError("Failed to ensure main.")
+
+        rt2 = self._build_fake_daily_runtime(clock=clock2, ensure_main_side_effect=_wgc_timeout_but_already_main)
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet, "<em_check_recover>", "exec"), ns2)
+        self.assertEqual(rt2["state"]["ensure_main_calls"], [150.0])
+        self.assertEqual(ns2["summary"]["ensure_main"], "recovered:ui_page_appear_check")
+        self.assertEqual(ns2["summary"]["homestead"], "ok")
+
+        # 3) 首次失败且不在主界面 -> 最多 1 次有界重试后成功
+        clock3 = _FakeClock()
+
+        def _retry_once_then_ok(task, st, clk, timeout):
+            if len(st["ensure_main_calls"]) == 1:
+                st["current_page"] = None
+                raise RuntimeError("WGC capture timeout")
+            st["current_page"] = rt3["pages"]["page_main"]
+
+        rt3 = self._build_fake_daily_runtime(clock=clock3, ensure_main_side_effect=_retry_once_then_ok)
+        ns3 = {"self": rt3["self_obj"]}
+        with mock.patch.dict(sys.modules, rt3["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock3.monotonic):
+                exec(compile(snippet, "<em_retry_ok>", "exec"), ns3)
+        self.assertEqual(len(rt3["state"]["ensure_main_calls"]), 2)
+        self.assertEqual(ns3["summary"]["ensure_main"], "recovered:retry")
+        self.assertEqual(ns3["summary"]["ensure_main_attempts"], 2)
+
+        # 4) 连续两次均失败且不在主界面 -> 严格限制最多重试 1 次（共 2 次）并抛出异常
+        clock4 = _FakeClock()
+
+        def _always_fail(task, st, clk, timeout):
+            st["current_page"] = None
+            raise RuntimeError("still stuck on login")
+
+        rt4 = self._build_fake_daily_runtime(clock=clock4, ensure_main_side_effect=_always_fail)
+        ns4 = {"self": rt4["self_obj"]}
+        with self.assertRaises(RuntimeError):
+            with mock.patch.dict(sys.modules, rt4["modules"]):
+                with mock.patch("time.monotonic", side_effect=clock4.monotonic):
+                    exec(compile(snippet, "<em_retry_exhausted>", "exec"), ns4)
+        self.assertEqual(len(rt4["state"]["ensure_main_calls"]), 2)
+
+    def test_v130_f4_commission_5s_fade_grace_retries_and_times_out_cleanly(self):
+        # 1) 首次抛 PageNotFoundError("Unknown page.")，前 3 次轮询未到，第 4 次（2.0s 内）到达 page_commission -> 立即重试成功
+        clock1 = _FakeClock()
+        poll_hits = {"n": 0}
+
+        def _comm_fade_once(task, st, clk, pnf_cls):
+            if st["commission_run_calls"] == 1:
+                st["current_page"] = None
+                raise pnf_cls("Unknown page.")
+            st["current_page"] = rt1["pages"]["page_main"]
+
+        def _appear_after_fade(page, st, clk):
+            if st["commission_run_calls"] == 1 and page is rt1["pages"]["page_commission"]:
+                poll_hits["n"] += 1
+                if poll_hits["n"] >= 4:
+                    st["current_page"] = page
+                    return True
+                return False
+            return st["current_page"] is page
+
+        rt1 = self._build_fake_daily_runtime(
+            clock=clock1,
+            commission_side_effect=_comm_fade_once,
+            page_appear_fn=_appear_after_fade,
+        )
+        snippet = build_daily_run_snippet(homestead=False, commission=True, claim=False)
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet, "<f4_fade_recover>", "exec"), ns1)
+        self.assertEqual(rt1["state"]["commission_run_calls"], 2)
+        self.assertEqual(ns1["summary"]["commission"], "ok")
+        self.assertTrue(ns1["summary"]["commission_fade_retried"])
+
+        # 2) 对抗用例：5.0s 淡入宽限期满仍未到达已知页面 -> 抛出 PageNotFoundError，绝不盲目重试
+        clock2 = _FakeClock()
+
+        def _comm_stuck_unknown(task, st, clk, pnf_cls):
+            st["current_page"] = None
+            raise pnf_cls("Unknown page.")
+
+        rt2 = self._build_fake_daily_runtime(
+            clock=clock2,
+            commission_side_effect=_comm_stuck_unknown,
+        )
+        ns2 = {"self": rt2["self_obj"]}
+        start_t = clock2.monotonic()
+        with self.assertRaises(Exception) as ctx_pnf:
+            with mock.patch.dict(sys.modules, rt2["modules"]):
+                with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                    exec(compile(snippet, "<f4_fade_timeout>", "exec"), ns2)
+        self.assertIn("Unknown page", str(ctx_pnf.exception))
+        self.assertEqual(rt2["state"]["commission_run_calls"], 1)
+        self.assertGreaterEqual(clock2.monotonic() - start_t, 5.0)
+
+    def test_v130_orders_ready_only_excludes_normal_never_calls_produce_or_wait_existing(self):
+        snippet = build_daily_run_snippet(
+            homestead=False,
+            commission=False,
+            claim=False,
+            orders=True,
+            include_normal_orders=False,
+            max_orders=10,
+        )
+        # 硬性静态防线：严禁出现 _produce / _wait_existing / _read_catalog / ho.run()
+        self.assertNotIn("_produce", snippet)
+        self.assertNotIn("_wait_existing", snippet)
+        self.assertNotIn("_read_catalog", snippet)
+        self.assertNotIn("ho.run()", snippet)
+
+        class _FakeCard:
+            def __init__(self, title: str, tier: str, total: int, ready: bool) -> None:
+                self.title = title
+                self.tier = tier
+                self.total = total
+                self.ready = ready
+
+        # 1) 默认排除 normal 且仅提交 ready=True，完成后返回 page_main
+        clock1 = _FakeClock()
+        rt1 = self._build_fake_daily_runtime(
+            clock=clock1,
+            order_rounds=[
+                [
+                    _FakeCard("普通面粉单", "normal", 5, True),
+                    _FakeCard("中级盐单", "intermediate", 8, True),
+                    _FakeCard("高级茄酱单", "advanced", 12, True),
+                    _FakeCard("高级缺料单", "advanced", 10, False),
+                ],
+                [
+                    _FakeCard("普通面粉单", "normal", 5, True),
+                    _FakeCard("高级缺料单", "advanced", 10, False),
+                ],
+            ],
+        )
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet, "<orders_default>", "exec"), ns1)
+        sm1 = ns1["summary"]
+        self.assertEqual(sm1["orders"], "ok")
+        self.assertEqual(sm1["orders_delivered_count"], 2)
+        self.assertEqual([o["title"] for o in sm1["orders_delivered"]], ["中级盐单", "高级茄酱单"])
+        self.assertEqual(rt1["state"]["order_produce_calls"], 0)
+        self.assertEqual(rt1["state"]["order_wait_existing_calls"], 0)
+        self.assertEqual(rt1["state"]["order_run_calls"], 0)
+        self.assertEqual(rt1["ui_ensure_calls"][-1], "page_main")
+
+        # 2) --include-normal-orders + --max-orders 2 + 无限订单对抗上限（最多 3 轮）
+        snippet_inc = build_daily_run_snippet(
+            homestead=False,
+            commission=False,
+            claim=False,
+            orders=True,
+            include_normal_orders=True,
+            max_orders=2,
+        )
+        clock2 = _FakeClock()
+        rt2 = self._build_fake_daily_runtime(
+            clock=clock2,
+            order_rounds=[[_FakeCard("普通面粉单", "normal", 5, True)]],
+        )
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet_inc, "<orders_cap>", "exec"), ns2)
+        self.assertEqual(ns2["summary"]["orders_delivered_count"], 2)
+        self.assertEqual(ns2["summary"]["orders_delivered"][0]["tier"], "normal")
+
+        # 3) 对抗：每轮都有 1 张现成高级订单且 max_orders=10 -> 严格最多扫描 3 轮即停
+        clock3 = _FakeClock()
+        rt3 = self._build_fake_daily_runtime(
+            clock=clock3,
+            order_rounds=[[_FakeCard("循环高级单", "advanced", 3, True)]],
+        )
+        ns3 = {"self": rt3["self_obj"]}
+        with mock.patch.dict(sys.modules, rt3["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock3.monotonic):
+                exec(compile(snippet, "<orders_max_rounds>", "exec"), ns3)
+        self.assertEqual(ns3["summary"]["orders_rounds"], 3)
+        self.assertEqual(ns3["summary"]["orders_delivered_count"], 3)
+
+    def test_v130_mill_forces_single_round_and_dedupes_home_claim_when_homestead_ran(self):
+        # 1) 同次 run 同时跑 --homestead 与 --mill：强制 循环执行=False 且 先执行家园每日收菜=False，结束后恢复原配置
+        clock1 = _FakeClock()
+        rt1 = self._build_fake_daily_runtime(
+            clock=clock1,
+            mill_config={"循环执行": True, "先执行家园每日收菜": True},
+        )
+        snippet_both = build_daily_run_snippet(homestead=True, mill=True, commission=False, claim=False)
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet_both, "<mill_with_home>", "exec"), ns1)
+        self.assertEqual(ns1["summary"]["mill"], "ok")
+        self.assertEqual(ns1["summary"]["mill_started"], 2)
+        self.assertEqual(
+            rt1["state"]["mill_seen_configs"],
+            [{"循环执行": False, "先执行家园每日收菜": False}],
+        )
+        hm1 = rt1["instances"][rt1["classes"]["HomeMillTask"]]
+        self.assertTrue(hm1.config["循环执行"])
+        self.assertTrue(hm1.config["先执行家园每日收菜"])
+        self.assertEqual(rt1["ui_ensure_calls"][-1], "page_main")
+
+        # 2) 仅跑 --mill 不跑 --homestead：仍强制 循环执行=False，但保留用户原本的 先执行家园每日收菜=True
+        clock2 = _FakeClock()
+        rt2 = self._build_fake_daily_runtime(
+            clock=clock2,
+            mill_config={"循环执行": True, "先执行家园每日收菜": True},
+        )
+        snippet_only = build_daily_run_snippet(homestead=False, mill=True, commission=False, claim=False)
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet_only, "<mill_only>", "exec"), ns2)
+        self.assertEqual(
+            rt2["state"]["mill_seen_configs"],
+            [{"循环执行": False, "先执行家园每日收菜": True}],
+        )
+
+    def test_v130_seed_shop_skips_with_zero_clicks_when_unconfigured_and_runs_when_configured(self):
+        snippet = build_daily_run_snippet(homestead=False, seed_shop=True, commission=False, claim=False)
+
+        # 1) 0 勾选 -> 零点击零消费、不置前、不进 ensure_main，直接返回 skipped_no_seeds_configured
+        clock1 = _FakeClock()
+        rt1 = self._build_fake_daily_runtime(clock=clock1, seed_requested=[])
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet, "<seed_skip>", "exec"), ns1)
+        self.assertEqual(ns1["summary"]["ensure_main"], "skipped")
+        self.assertEqual(ns1["summary"]["seed_shop"], "skipped_no_seeds_configured")
+        self.assertEqual(ns1["summary"]["seed_shop_requested"], [])
+        self.assertEqual(rt1["state"]["ensure_main_calls"], [])
+        self.assertEqual(rt1["fg_calls"], [])
+        self.assertEqual(rt1["state"]["seed_run_calls"], 0)
+        self.assertEqual(rt1["state"]["seed_clicks"], 0)
+
+        # 2) 已勾选种子 -> 正常执行并回到 page_main
+        clock2 = _FakeClock()
+        rt2 = self._build_fake_daily_runtime(clock=clock2, seed_requested=["金麦种子", "红茄种子"])
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet, "<seed_run>", "exec"), ns2)
+        self.assertEqual(ns2["summary"]["seed_shop"], "ok")
+        self.assertEqual(ns2["summary"]["seed_shop_requested"], ["金麦种子", "红茄种子"])
+        self.assertEqual(rt2["state"]["seed_run_calls"], 1)
+        self.assertEqual(rt2["ui_ensure_calls"][-1], "page_main")
+
+    def test_v130_full_pipeline_execution_order_and_weekly_audit_redaction(self):
+        class _FakeCard:
+            def __init__(self, title: str, tier: str, total: int, ready: bool) -> None:
+                self.title = title
+                self.tier = tier
+                self.total = total
+                self.ready = ready
+
+        mock_ip = ".".join(["198", "51", "100", "99"])
+        secret_tok = "mcp-weekly-secret-998877"
+        fake_uid = "100234567"
+        fake_bare_uid = "987654321"
+        fake_email = "tester@example.com"
+        fake_phone = "13812345678"
+
+        # 构造全链路执行（含顺序核验与带敏感水印的周常审计 OCR）
+        clock = _FakeClock()
+        ocr_frames = [
+            # f0 in_combat check（跳过不消耗 ocr）
+            # daily tab OCR
+            [
+                _FakeOcrBox(100, 100, "日常活跃"),
+                _FakeOcrBox(200, 100, "100/100"),
+                _FakeOcrBox(1700, 1040, f"UID: {fake_uid}"),
+            ],
+            # weekly tab OCR
+            [
+                _FakeOcrBox(100, 100, "周常活跃"),
+                _FakeOcrBox(200, 100, "350/500"),
+                _FakeOcrBox(300, 300, "完成家园订单 2/3"),
+                _FakeOcrBox(300, 400, "参与每日委托"),
+                _FakeOcrBox(800, 400, "5/5"),
+                _FakeOcrBox(1700, 1040, fake_bare_uid),
+                _FakeOcrBox(1600, 1040, fake_email),
+            ],
+            # commission page OCR
+            [
+                _FakeOcrBox(1600, 40, "180/300"),
+                _FakeOcrBox(400, 500, "往厄残影"),
+                _FakeOcrBox(420, 560, "剩余奖励次数 3/3"),
+                _FakeOcrBox(1700, 1040, f"UID:{fake_uid} {fake_phone}"),
+            ],
+        ]
+        # frame 0 被 f0 = c.next_frame() 消耗，所以前置 1 帧空占位
+        rt = self._build_fake_daily_runtime(
+            clock=clock,
+            order_rounds=[[_FakeCard("高级注文", "advanced", 5, True)], []],
+            seed_requested=["金麦种子"],
+            ocr_frames=[[], *ocr_frames],
+        )
+        snippet = build_daily_run_snippet(
+            homestead=True,
+            mill=True,
+            orders=True,
+            seed_shop=True,
+            commission=True,
+            claim=True,
+            audit_weekly=True,
+        )
+        ns = {"self": rt["self_obj"]}
+        with mock.patch.dict(sys.modules, rt["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock.monotonic):
+                exec(compile(snippet, "<full_order>", "exec"), ns)
+
+        # 验证固定执行顺序：ensure_main -> homestead -> mill -> orders -> seed_shop -> commission -> claim -> audit_weekly
+        self.assertEqual(
+            rt["events"],
+            ["ensure_main", "homestead", "mill", "orders", "seed_shop", "commission", "claim"],
+        )
+        self.assertEqual(ns["summary"]["audit_weekly"], "ok")
+        self.assertTrue(ns["summary"]["weekly_audit"]["returned_to_main"])
+        self.assertEqual(rt["ui_ensure_calls"][-1], "page_main")
+
+        # 宿主侧 run_daily_with_recovery + sanitize_weekly_audit 脱敏与结构化校验
+        raw_summary = dict(ns["summary"])
+        # 对抗注入：即使远端未脱敏原样带回 UID/邮箱/手机/IP/Token，宿主层仍须彻底脱敏
+        raw_summary["weekly_audit"] = {
+            "read_only": True,
+            "daily_ocr": ["日常活跃", "100/100", f"UID: {fake_uid}", f"host {mock_ip}:8080"],
+            "weekly_ocr": [
+                "周常活跃",
+                "350/500",
+                "完成家园订单 2/3",
+                "参与每日委托",
+                "5/5",
+                fake_bare_uid,
+                fake_email,
+            ],
+            "commission_ocr": [
+                "180/300",
+                "往厄残影",
+                "剩余次数 3/3",
+                f"Bearer {secret_tok}",
+                fake_phone,
+            ],
+            "returned_to_main": True,
+        }
+        fake_cli = _FakeMcpClient(
+            token=secret_tok,
+            responses=[{"state": "succeeded", "result": json.dumps(raw_summary, ensure_ascii=False)}],
+        )
+        res, code = run_daily_with_recovery(
+            fake_cli,
+            homestead=True,
+            mill=True,
+            orders=True,
+            seed_shop=True,
+            commission=True,
+            claim=True,
+            audit_weekly=True,
+            watch=True,
+            poll_interval=0.1,
+        )
+        self.assertEqual(code, 0)
+        wa = res["weekly_audit"]
+        self.assertTrue(wa["read_only"])
+        self.assertTrue(wa["returned_to_main"])
+        self.assertEqual(wa["daily_active"], {"current": 100, "max": 100, "raw": "100/100"})
+        self.assertEqual(wa["weekly_active"], {"current": 350, "max": 500, "raw": "350/500"})
+        self.assertEqual(wa["wang_e_can_ying"], {"found": True, "remaining": 3, "max": 3, "raw": "3/3"})
+        self.assertTrue(any("完成家园订单" in t["text"] for t in wa["weekly_tasks"]))
+
+        dumped = json.dumps(res, ensure_ascii=False)
+        for leak in (fake_uid, fake_bare_uid, fake_email, fake_phone, mock_ip, secret_tok):
+            self.assertNotIn(leak, dumped)
+
+        # 独立 audit-weekly 子命令与 run_weekly_audit 校验
+        wa_snippet = build_weekly_audit_snippet()
+        self.assertIn("ensure_foreground(hwnd, activate=True)", wa_snippet)
+        self.assertIn("page_active", wa_snippet)
+        self.assertIn("page_commission", wa_snippet)
+        fake_wa_cli = _FakeMcpClient(
+            token=secret_tok,
+            responses=[{"state": "succeeded", "result": json.dumps(raw_summary["weekly_audit"], ensure_ascii=False)}],
+        )
+        wa_out, wa_code = run_weekly_audit(fake_wa_cli, poll_interval=0.1)
+        self.assertEqual(wa_code, 0)
+        self.assertTrue(wa_out["ok"])
+        self.assertEqual(wa_out["weekly_audit"]["wang_e_can_ying"]["remaining"], 3)
+        wa_dumped = json.dumps(wa_out, ensure_ascii=False)
+        for leak in (fake_uid, fake_bare_uid, fake_email, fake_phone, mock_ip, secret_tok):
+            self.assertNotIn(leak, wa_dumped)
+
+    def test_v130_parser_homestead_and_weekly_audit_defaults_and_presets(self):
+        parser = build_parser()
+        ns_def = parser.parse_args(["run", "--homestead", "--commission", "--claim"])
+        self.assertFalse(ns_def.mill)
+        self.assertFalse(ns_def.orders)
+        self.assertFalse(ns_def.include_normal_orders)
+        self.assertEqual(ns_def.max_orders, DEFAULT_MAX_ORDERS)
+        self.assertFalse(ns_def.seed_shop)
+        self.assertFalse(ns_def.all_homestead)
+        self.assertFalse(ns_def.audit_weekly)
+
+        ns_full = parser.parse_args([
+            "run",
+            "--all-homestead",
+            "--include-normal-orders",
+            "--max-orders",
+            "6",
+            "--commission",
+            "--claim",
+            "--audit-weekly",
+        ])
+        self.assertTrue(ns_full.all_homestead)
+        self.assertTrue(ns_full.include_normal_orders)
+        self.assertEqual(ns_full.max_orders, 6)
+        self.assertTrue(ns_full.audit_weekly)
+
+        ns_audit = parser.parse_args(["audit-weekly", "--timeout", "90"])
+        self.assertEqual(ns_audit.command, "audit-weekly")
+        self.assertEqual(ns_audit.timeout, 90)
+
+        # 纯函数单元测试：redact_pii_text & parse_weekly_audit_ocr & sanitize_weekly_audit
+        self.assertNotIn("100987654", redact_pii_text("UID: 100987654"))
+        parsed_ocr = parse_weekly_audit_ocr(
+            ["日常活跃 100/100"],
+            ["周常活跃 500/500", "完成家园订单 3/3"],
+            ["往厄残影", "0/3"],
+        )
+        self.assertEqual(parsed_ocr["wang_e_can_ying"]["remaining"], 0)
+        self.assertEqual(parsed_ocr["wang_e_can_ying"]["max"], 3)
+        self.assertEqual(sanitize_weekly_audit(None)["weekly_tasks"], [])
+
+    # ------------------------------------------------------------------
+    # v1.3.0 红队复审清零回归单测（P0-1..P0-3 / P1-1..P1-5 / P2-1..P2-3）
+    # ------------------------------------------------------------------
+
+    def test_rt_p0_1_run_wait_mcp_parser_and_cmd_run_polling(self):
+        parser = build_parser()
+        ns_default = parser.parse_args(["run", "--homestead", "--commission", "--claim"])
+        self.assertEqual(ns_default.wait_mcp, 0)
+
+        ns_compat = parser.parse_args([
+            "run",
+            "--homestead",
+            "--commission",
+            "--claim",
+            "--wait-mcp",
+            "180",
+            "--watch",
+        ])
+        self.assertEqual(ns_compat.wait_mcp, 180)
+        self.assertTrue(ns_compat.watch)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_dir = Path(tmp) / "ok-ap-plus"
+            (ok_dir / "main.py").parent.mkdir(parents=True)
+            (ok_dir / "main.py").write_text("# ok-ap-plus\n", encoding="utf-8")
+            conn_dir = ok_dir / "logs" / "mcp" / "connections"
+            conn_dir.mkdir(parents=True)
+            (conn_dir / "1111-8001.json").write_text(
+                json.dumps({"url": "http://127.0.0.1:8001/mcp", "pid": 1111, "token": "tok-dead"}),
+                encoding="utf-8",
+            )
+
+            # 1) wait_for_live_mcp_connection 忽略死 PID，等待存活 PID 并经探活通过
+            clock = _FakeClock()
+            step = {"n": 0}
+            probe_calls = {"n": 0}
+
+            def _sleep(sec: float) -> None:
+                clock.sleep(sec)
+                step["n"] += 1
+                if step["n"] == 1:
+                    (conn_dir / "3333-8003.json").write_text(
+                        json.dumps({"url": "http://127.0.0.1:8003/mcp", "pid": 3333, "token": "tok-live"}),
+                        encoding="utf-8",
+                    )
+
+            def _probe(url: str, token: str):
+                probe_calls["n"] += 1
+                if probe_calls["n"] == 1:
+                    return False, "initializing"
+                return True, None
+
+            wait_ok = wait_for_live_mcp_connection(
+                conn_dir,
+                wait_sec=20,
+                poll_interval=2.0,
+                pid_alive_checker=lambda pid: pid == 3333,
+                mcp_prober=_probe,
+                sleep_fn=_sleep,
+                monotonic_fn=clock.monotonic,
+            )
+            self.assertTrue(wait_ok["ready"])
+            self.assertEqual(wait_ok["connection"]["pid"], 3333)
+            self.assertEqual(probe_calls["n"], 2)
+
+            # 2) cmd_run --wait-mcp 超时返回退出码 2 且绝不构造 McpClient
+            ns_timeout = parser.parse_args([
+                "--ok-ap-dir",
+                str(ok_dir),
+                "run",
+                "--homestead",
+                "--wait-mcp",
+                "15",
+            ])
+            buf = io.StringIO()
+            with mock.patch(
+                "okap_daily.wait_for_live_mcp_connection",
+                return_value={"ready": False, "connection": None, "stale_mcp_files": [], "last_probe_error": "timeout"},
+            ) as mock_wait:
+                with mock.patch("okap_daily.McpClient", side_effect=AssertionError("未就绪不得建 McpClient")):
+                    with mock.patch("sys.stdout", buf):
+                        rc = cmd_run(ns_timeout)
+            self.assertEqual(rc, 2)
+            mock_wait.assert_called_once()
+            parsed_out = json.loads(buf.getvalue())
+            self.assertEqual(parsed_out["state"], "mcp_not_ready")
+
+    def test_rt_p0_2_config_in_memory_override_zero_disk_writes(self):
+        class _FakePersistentConfig(dict):
+            """模拟 ok.util.config.Config(dict)：任何直接 __setitem__/pop/update 都会落盘 save_file()。"""
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.save_file_calls = 0
+
+            def save_file(self):
+                self.save_file_calls += 1
+
+            def __setitem__(self, key, val):
+                super().__setitem__(key, val)
+                self.save_file()
+
+            def pop(self, *args):
+                res = super().pop(*args)
+                self.save_file()
+                return res
+
+            def update(self, *args, **kwargs):
+                super().update(*args, **kwargs)
+                self.save_file()
+
+        clock = _FakeClock()
+        rt = self._build_fake_daily_runtime(clock=clock)
+        hm = rt["instances"][rt["classes"]["HomeMillTask"]]
+        comm = rt["instances"][rt["classes"]["CommissionDailyTask"]]
+        hm.config = _FakePersistentConfig({"循环执行": True, "先执行家园每日收菜": True})
+        comm.config = _FakePersistentConfig({"选择委托": "焚灼之域", "使用游戏内自动战斗": False})
+
+        seen_comm_cfg: list[dict] = []
+        orig_comm_run = comm.run
+
+        def _capture_comm_run():
+            seen_comm_cfg.append(dict(comm.config))
+            return orig_comm_run()
+
+        comm.run = _capture_comm_run
+
+        snippet = build_daily_run_snippet(
+            homestead=True,
+            mill=True,
+            commission=True,
+            claim=False,
+            stage_override="苍雷之卫",
+            in_game_auto=True,
+        )
+        ns = {"self": rt["self_obj"]}
+        with mock.patch.dict(sys.modules, rt["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock.monotonic):
+                exec(compile(snippet, "<p0_2_zero_disk>", "exec"), ns)
+
+        # 运行时确实生效
+        self.assertEqual(rt["state"]["mill_seen_configs"], [{"循环执行": False, "先执行家园每日收菜": False}])
+        self.assertEqual(seen_comm_cfg, [{"选择委托": "苍雷之卫", "使用游戏内自动战斗": True}])
+        # 运行结束后恢复原值
+        self.assertTrue(hm.config["循环执行"])
+        self.assertTrue(hm.config["先执行家园每日收菜"])
+        self.assertEqual(comm.config["选择委托"], "焚灼之域")
+        self.assertFalse(comm.config["使用游戏内自动战斗"])
+        # 全程 0 次落盘 save_file()
+        self.assertEqual(hm.config.save_file_calls, 0)
+        self.assertEqual(comm.config.save_file_calls, 0)
+
+    def test_rt_p0_3_weekly_audit_remote_compact_survives_2000_char_truncation(self):
+        # 每屏 50 条 OCR 噪声与长文本（共 150 条）模拟 1080p 真实满屏 OCR
+        daily_50 = [
+            _FakeOcrBox(100, 100, "日常活跃"),
+            _FakeOcrBox(200, 100, "100/100"),
+            _FakeOcrBox(1700, 1040, "玩家UID:1234567890"),
+        ] + [_FakeOcrBox(50, 150 + i * 10, f"日常冗余条目信息文本超长描述段落编号_{i:02d}_补充内容") for i in range(47)]
+
+        weekly_50 = [
+            _FakeOcrBox(100, 100, "周常活跃"),
+            _FakeOcrBox(200, 100, "420/500"),
+            _FakeOcrBox(1700, 1040, "账号987654321012"),
+        ] + [_FakeOcrBox(50, 150 + i * 10, f"周常任务超长描述标题测试编号_{i:02d}_含大量附加文字 {i % 3}/3") for i in range(47)]
+
+        comm_50 = [
+            _FakeOcrBox(1600, 40, "240/300"),
+            _FakeOcrBox(400, 500, "往厄残影"),
+            _FakeOcrBox(420, 560, "剩余奖励次数 2/3"),
+            _FakeOcrBox(1700, 1040, "玩家ID：1122334455"),
+        ] + [_FakeOcrBox(50, 150 + i * 10, f"委托页面其他副本名称与长说明文字条目_{i:02d}_额外文本") for i in range(46)]
+
+        # 1) build_daily_run_snippet(..., audit_weekly=True)
+        clock1 = _FakeClock()
+        rt1 = self._build_fake_daily_runtime(
+            clock=clock1,
+            ocr_frames=[daily_50, weekly_50, comm_50],
+        )
+        snippet_daily = build_daily_run_snippet(
+            homestead=True,
+            commission=False,
+            claim=True,
+            audit_weekly=True,
+        )
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet_daily, "<p0_3_daily>", "exec"), ns1)
+        summary = ns1["summary"]
+        wa = summary["weekly_audit"]
+        self.assertNotIn("daily_ocr", wa)
+        self.assertNotIn("weekly_ocr", wa)
+        self.assertNotIn("commission_ocr", wa)
+        self.assertLessEqual(len(wa["weekly_tasks"]), 12)
+        self.assertEqual(wa["daily_active"], {"current": 100, "max": 100, "raw": "100/100"})
+        self.assertEqual(wa["weekly_active"], {"current": 420, "max": 500, "raw": "420/500"})
+        self.assertEqual(wa["wang_e_can_ying"], {"found": True, "remaining": 2, "max": 3, "raw": "2/3"})
+
+        # 模拟 ok-script mcp_runner.py:365 `repr(result.value)[:2000]` 截断检验
+        repr_summary = repr(summary)
+        self.assertLess(len(repr_summary), 1500)
+        reparsed = parse_run_summary(repr_summary[:2000])
+        self.assertEqual(reparsed, summary)
+        for leak in ("1234567890", "987654321012", "1122334455"):
+            self.assertNotIn(leak, repr_summary)
+
+        # 2) 独立 build_weekly_audit_snippet() 同样紧凑且经 [:2000] 可完整解析
+        clock2 = _FakeClock()
+        rt2 = self._build_fake_daily_runtime(
+            clock=clock2,
+            ocr_frames=[daily_50, weekly_50, comm_50],
+        )
+        wa_snippet = build_weekly_audit_snippet()
+        ns2 = {"self": rt2["self_obj"]}
+        # 将最后一个表达式赋值给 __res__ 模拟 MCP Runner 捕获返回值
+        wrapped_wa = wa_snippet.rstrip()
+        idx_last = wrapped_wa.rfind("_run_readonly_weekly_audit(")
+        wrapped_wa = wrapped_wa[:idx_last] + "__wa_res__ = " + wrapped_wa[idx_last:]
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(wrapped_wa, "<p0_3_standalone>", "exec"), ns2)
+        wa_res = ns2["__wa_res__"]
+        repr_wa = repr(wa_res)
+        self.assertLess(len(repr_wa), 1500)
+        self.assertEqual(parse_run_summary(repr_wa[:2000]), wa_res)
+
+    def test_rt_p1_1_orders_order_read_error_rescan_and_finally_persists_delivered(self):
+        class OrderReadError(RuntimeError):
+            pass
+
+        class _FakeCard:
+            def __init__(self, title: str, tier: str, total: int, ready: bool) -> None:
+                self.title = title
+                self.tier = tier
+                self.total = total
+                self.ready = ready
+
+        # 1) 同轮多单提交第 2 张遇列位移 OrderReadError -> 内层 break 触发外层重扫续交成功
+        clock1 = _FakeClock()
+        card_a = _FakeCard("高级注文A", "advanced", 5, True)
+        card_b = _FakeCard("高级注文B", "advanced", 8, True)
+        rt1 = self._build_fake_daily_runtime(
+            clock=clock1,
+            order_rounds=[[card_a, card_b], [card_b], []],
+        )
+        ho1 = rt1["instances"][rt1["classes"]["HomeOrderTask"]]
+        sub_calls = {"n": 0}
+
+        def _submit_shift(card):
+            sub_calls["n"] += 1
+            if sub_calls["n"] == 2:
+                raise OrderReadError("Order moved or disappeared: 高级注文B")
+            rt1["state"]["order_submitted"].append(card)
+            return True
+
+        ho1._submit = _submit_shift
+        snippet = build_daily_run_snippet(homestead=False, orders=True, commission=False, claim=False)
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet, "<p1_1_shift>", "exec"), ns1)
+        self.assertEqual(ns1["summary"]["orders"], "ok")
+        self.assertEqual(ns1["summary"]["orders_delivered_count"], 2)
+        self.assertEqual([o["title"] for o in ns1["summary"]["orders_delivered"]], ["高级注文A", "高级注文B"])
+        self.assertEqual(ns1["summary"]["orders_rounds"], 3)
+
+        # 2) 中途遇不可恢复异常时，finally 仍持久化之前已交订单数与列表，且回到 page_main
+        clock2 = _FakeClock()
+        rt2 = self._build_fake_daily_runtime(
+            clock=clock2,
+            order_rounds=[[card_a], [card_b]],
+        )
+        ho2 = rt2["instances"][rt2["classes"]["HomeOrderTask"]]
+        sub_calls2 = {"n": 0}
+
+        def _submit_boom(card):
+            sub_calls2["n"] += 1
+            if sub_calls2["n"] == 1:
+                rt2["state"]["order_submitted"].append(card)
+                return True
+            raise RuntimeError("unexpected board crash")
+
+        ho2._submit = _submit_boom
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet, "<p1_1_persist>", "exec"), ns2)
+        self.assertTrue(ns2["summary"]["orders"].startswith("failed: RuntimeError"))
+        self.assertEqual(ns2["summary"]["orders_delivered_count"], 1)
+        self.assertEqual([o["title"] for o in ns2["summary"]["orders_delivered"]], ["高级注文A"])
+        self.assertEqual(rt2["ui_ensure_calls"][-1], "page_main")
+
+    def test_rt_p1_2_non_commission_skips_c_next_frame_and_stage0_wgc_safe(self):
+        # 1) 不跑 commission 时绝不调用 c.next_frame()
+        clock1 = _FakeClock()
+        rt1 = self._build_fake_daily_runtime(clock=clock1)
+        comm1 = rt1["instances"][rt1["classes"]["CommissionDailyTask"]]
+        comm_frame_calls = {"n": 0}
+
+        def _spy_comm_frame():
+            comm_frame_calls["n"] += 1
+            raise AssertionError("未开启 --commission 不得调用 c.next_frame()")
+
+        comm1.next_frame = _spy_comm_frame
+        snippet_no_comm = build_daily_run_snippet(
+            homestead=False,
+            mill=True,
+            orders=True,
+            commission=False,
+            claim=False,
+        )
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet_no_comm, "<p1_2_no_comm>", "exec"), ns1)
+        self.assertEqual(comm_frame_calls["n"], 0)
+
+        # 2) 开启 commission 时 ensure_main 严格早于 c.next_frame()；c.next_frame() 抛错时置 None 不前置崩溃
+        clock2 = _FakeClock()
+        rt2 = self._build_fake_daily_runtime(clock=clock2)
+        comm2 = rt2["instances"][rt2["classes"]["CommissionDailyTask"]]
+
+        def _comm_frame_wgc_err():
+            rt2["events"].append("c.next_frame")
+            raise RuntimeError("WGC frame unavailable")
+
+        comm2.next_frame = _comm_frame_wgc_err
+        snippet_comm = build_daily_run_snippet(homestead=False, commission=True, claim=False)
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet_comm, "<p1_2_wgc_safe>", "exec"), ns2)
+        self.assertEqual(ns2["summary"]["ensure_main"], "ok")
+        self.assertEqual(ns2["summary"]["commission"], "ok")
+        self.assertLess(rt2["events"].index("ensure_main"), rt2["events"].index("c.next_frame"))
+
+        # 3) c.next_frame() 返回 None 时安全跳过 _game_auto_combat_enabled 并正常执行 c.run()
+        clock3 = _FakeClock()
+        rt3 = self._build_fake_daily_runtime(clock=clock3)
+        comm3 = rt3["instances"][rt3["classes"]["CommissionDailyTask"]]
+        comm3.next_frame = lambda: (rt3["events"].append("c.next_frame") or None)
+        comm3._game_auto_combat_enabled = lambda f: (_ for _ in ()).throw(AssertionError("f0 为 None 时不得调用"))
+        ns3 = {"self": rt3["self_obj"]}
+        with mock.patch.dict(sys.modules, rt3["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock3.monotonic):
+                exec(compile(snippet_comm, "<p1_2_none_frame>", "exec"), ns3)
+        self.assertEqual(ns3["summary"]["commission"], "ok")
+        self.assertLess(rt3["events"].index("ensure_main"), rt3["events"].index("c.next_frame"))
+
+        # 4) _finish_commission 抛出真实战斗异常（如 CombatTeamError）绝不被吞，必须向上传播
+        class CombatTeamError(RuntimeError):
+            pass
+
+        clock4 = _FakeClock()
+        rt4 = self._build_fake_daily_runtime(clock=clock4)
+        comm4 = rt4["instances"][rt4["classes"]["CommissionDailyTask"]]
+        comm4._game_auto_combat_enabled = lambda f: True
+        comm4._finish_commission = lambda auto, cost: (_ for _ in ()).throw(CombatTeamError("avatar not bound"))
+        ns4 = {"self": rt4["self_obj"]}
+        with self.assertRaises(CombatTeamError):
+            with mock.patch.dict(sys.modules, rt4["modules"]):
+                with mock.patch("time.monotonic", side_effect=clock4.monotonic):
+                    exec(compile(snippet_comm, "<p1_2_finish_err>", "exec"), ns4)
+
+    def test_rt_p1_3_seed_shop_only_host_local_skip_without_mcp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_dir = Path(tmp) / "ok-ap-plus"
+            (ok_dir / "configs").mkdir(parents=True)
+            (ok_dir / "main.py").write_text("# fork\n", encoding="utf-8")
+
+            # 缺 SeedShopTask.json 但存在 configs/ -> []
+            self.assertEqual(read_seed_shop_requested_from_config(ok_dir), [])
+
+            seed_cfg = ok_dir / "configs" / "SeedShopTask.json"
+            seed_cfg.write_text(json.dumps({"金麦种子": False, "红茄种子": False}, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(read_seed_shop_requested_from_config(ok_dir), [])
+
+            # 单独 cmd_run --seed-shop：0 勾选直接本地跳过，不调 wait_mcp 也不建 McpClient
+            parser = build_parser()
+            ns = parser.parse_args(["--ok-ap-dir", str(ok_dir), "run", "--seed-shop", "--wait-mcp", "180"])
+            buf = io.StringIO()
+            with mock.patch("okap_daily.wait_for_live_mcp_connection", side_effect=AssertionError("不得等 MCP")):
+                with mock.patch("okap_daily.McpClient", side_effect=AssertionError("不得建 McpClient")):
+                    with mock.patch("sys.stdout", buf):
+                        rc = cmd_run(ns)
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["skipped_mcp"])
+            self.assertEqual(out["summary"]["seed_shop"], "skipped_no_seeds_configured")
+            self.assertEqual(out["summary"]["ensure_main"], "skipped")
+
+            # 勾选 1 种种子 -> 返回 ["金麦种子"]
+            seed_cfg.write_text(json.dumps({"金麦种子": True, "红茄种子": False}, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(read_seed_shop_requested_from_config(ok_dir), ["金麦种子"])
+
+            # 损坏 JSON -> 返回 None（交由远端兜底）
+            seed_cfg.write_text("{broken", encoding="utf-8")
+            self.assertIsNone(read_seed_shop_requested_from_config(ok_dir))
+
+    def test_rt_p1_4_task_disabled_exception_never_swallowed(self):
+        class TaskDisabledException(Exception):
+            pass
+
+        class _FakeCard:
+            title = "高级单"
+            tier = "advanced"
+            total = 5
+            ready = True
+
+        # 依次验证各关键阶段抛出 TaskDisabledException 均必须立即向外传播，绝不被吞
+        cases = [
+            ("ensure_main", dict(homestead=True, commission=False, claim=False), dict(ensure_main_side_effect=lambda *a: (_ for _ in ()).throw(TaskDisabledException("stopped")))),
+            ("homestead", dict(homestead=True, commission=False, claim=False), dict(home_daily_side_effect=lambda *a: (_ for _ in ()).throw(TaskDisabledException("stopped")))),
+            ("mill", dict(homestead=False, mill=True, commission=False, claim=False), dict(mill_side_effect=lambda *a: (_ for _ in ()).throw(TaskDisabledException("stopped")))),
+            ("commission", dict(homestead=False, commission=True, claim=False), dict(commission_side_effect=lambda *a: (_ for _ in ()).throw(TaskDisabledException("stopped")))),
+            ("claim", dict(homestead=False, commission=False, claim=True), dict(claim_side_effect=lambda *a: (_ for _ in ()).throw(TaskDisabledException("stopped")))),
+        ]
+        for label, run_kw, rt_kw in cases:
+            clock = _FakeClock()
+            rt = self._build_fake_daily_runtime(clock=clock, **rt_kw)
+            snippet = build_daily_run_snippet(**run_kw)
+            ns = {"self": rt["self_obj"]}
+            with self.assertRaises(TaskDisabledException, msg=f"{label} 吞掉了 TaskDisabledException"):
+                with mock.patch.dict(sys.modules, rt["modules"]):
+                    with mock.patch("time.monotonic", side_effect=clock.monotonic):
+                        exec(compile(snippet, f"<tde_{label}>", "exec"), ns)
+
+        # orders._submit 抛出 TaskDisabledException 必须立即传播
+        clock_o = _FakeClock()
+        rt_o = self._build_fake_daily_runtime(clock=clock_o, order_rounds=[[_FakeCard()]])
+        ho = rt_o["instances"][rt_o["classes"]["HomeOrderTask"]]
+        ho._submit = lambda card: (_ for _ in ()).throw(TaskDisabledException("stopped"))
+        with self.assertRaises(TaskDisabledException):
+            with mock.patch.dict(sys.modules, rt_o["modules"]):
+                with mock.patch("time.monotonic", side_effect=clock_o.monotonic):
+                    exec(compile(build_daily_run_snippet(homestead=False, orders=True, commission=False, claim=False), "<tde_orders>", "exec"), {"self": rt_o["self_obj"]})
+
+        # audit_weekly 阶段抛出 TaskDisabledException 必须立即传播
+        clock_w = _FakeClock()
+        rt_w = self._build_fake_daily_runtime(clock=clock_w)
+        d_w = rt_w["instances"][rt_w["classes"]["DailyTask"]]
+        d_w.ui_ensure = lambda pg, time_out=30.0: (_ for _ in ()).throw(TaskDisabledException("stopped"))
+        with self.assertRaises(TaskDisabledException):
+            with mock.patch.dict(sys.modules, rt_w["modules"]):
+                with mock.patch("time.monotonic", side_effect=clock_w.monotonic):
+                    exec(compile(build_daily_run_snippet(homestead=False, commission=False, claim=False, audit_weekly=True), "<tde_audit>", "exec"), {"self": rt_w["self_obj"]})
+
+        # big_month_card_recovery 抛出 TaskDisabledException 必须立即传播
+        clock_b = _FakeClock()
+        rt_b = self._build_fake_daily_runtime(clock=clock_b)
+        cl_b = rt_b["instances"][rt_b["classes"]["ClaimDailyTask"]]
+        cl_b.claim_big_month_card = lambda: (_ for _ in ()).throw(TaskDisabledException("stopped"))
+        with self.assertRaises(TaskDisabledException):
+            with mock.patch.dict(sys.modules, rt_b["modules"]):
+                with mock.patch("time.monotonic", side_effect=clock_b.monotonic):
+                    exec(compile(build_big_month_card_recovery_snippet(), "<tde_bmc>", "exec"), {"self": rt_b["self_obj"]})
+
+        # scan-xingci 抛出 TaskDisabledException 必须立即传播且不再执行回主界面点击
+        clock_s = _FakeClock()
+        task_s = _FakeDailyTask([[]], clock_s, start_on_main=True)
+        task_s.ocr = lambda frame: (_ for _ in ()).throw(TaskDisabledException("stopped"))
+        with self.assertRaises(TaskDisabledException):
+            _exec_scan_xingci_snippet(build_scan_xingci_snippet([0.140]), task_s, clock_s)
+        self.assertEqual(task_s.clicks, [])
+
+    def test_rt_p1_5_chinese_adjacent_uid_and_status_scan_xingci_redaction(self):
+        # 1) 中文紧邻 UID / 账号 / 玩家ID 与 14 位数字均须脱敏
+        samples = [
+            ("玩家UID:123456789", "123456789"),
+            ("昵称账号987654321", "987654321"),
+            ("当前玩家ID：55667788", "55667788"),
+            ("水印12345678901234尾部", "12345678901234"),
+        ]
+        for raw, secret_num in samples:
+            cleaned = redact_pii_text(raw)
+            self.assertNotIn(secret_num, cleaned, f"未能脱敏：{raw!r} -> {cleaned!r}")
+
+        # 2) run_scan_xingci 输出中 raw_result 含中文紧邻 UID 时必须脱敏
+        fake_scan_cli = _FakeMcpClient(responses=[{
+            "state": "succeeded",
+            "result": json.dumps({
+                "ok": True,
+                "char_page_ready": True,
+                "xingci_tab_ready": True,
+                "on_main": True,
+                "slots": [{"slot": 1, "texts": ["玩家UID:109876543", "12345678901234"], "missing_details": []}],
+            }, ensure_ascii=False),
+        }])
+        scan_out, scan_code = run_scan_xingci(fake_scan_cli, slots_count=1)
+        self.assertEqual(scan_code, 0)
+        scan_dumped = json.dumps(scan_out, ensure_ascii=False)
+        self.assertNotIn("109876543", scan_dumped)
+        self.assertNotIn("12345678901234", scan_dumped)
+
+        # 3) cmd_status 输出中 ocr_preview 含中文紧邻 UID 时必须脱敏
+        fake_st_cli = _FakeMcpClient(responses=[{
+            "state": "succeeded",
+            "result": json.dumps({
+                "foreground_window": "AzurPromilia",
+                "ocr_preview": ["主界面", "玩家UID:209876543", "账号99887766554433"],
+            }, ensure_ascii=False),
+        }])
+        parser = build_parser()
+        ns_st = parser.parse_args(["--mcp-conn-dir", "dummy", "status"])
+        buf = io.StringIO()
+        with mock.patch("okap_daily.McpClient", return_value=fake_st_cli):
+            with mock.patch("okap_daily._is_game_running", return_value=True):
+                with mock.patch("sys.stdout", buf):
+                    rc_st = cmd_status(ns_st)
+        self.assertEqual(rc_st, 0)
+        st_dumped = buf.getvalue()
+        self.assertNotIn("209876543", st_dumped)
+        self.assertNotIn("99887766554433", st_dumped)
+
+    def test_rt_p2_1_p2_2_p2_3_ctypes_64bit_probe_result_and_hwnd_type_guard(self):
+        import ctypes as _ctypes
+
+        # [P2-1] 64 位 Windows kernel32 argtypes/restype 显式声明 + ERROR_ACCESS_DENIED(5) / ERROR_INVALID_PARAMETER(87)
+        class _FakeWinFunc:
+            def __init__(self, ret):
+                self.argtypes = None
+                self.restype = None
+                self._ret = ret
+
+            def __call__(self, *args):
+                return self._ret
+
+        class _FakeKernel32:
+            def __init__(self, open_ret: int) -> None:
+                self.OpenProcess = _FakeWinFunc(open_ret)
+                self.GetExitCodeProcess = _FakeWinFunc(1)
+                self.CloseHandle = _FakeWinFunc(1)
+
+        if os.name == "nt":
+            k_denied = _FakeKernel32(open_ret=0)
+            with mock.patch("ctypes.WinDLL", return_value=k_denied):
+                with mock.patch("ctypes.get_last_error", return_value=5):
+                    self.assertTrue(is_pid_alive(12345))
+            self.assertEqual(k_denied.OpenProcess.restype, _ctypes.c_void_p)
+            self.assertEqual(k_denied.OpenProcess.argtypes, [_ctypes.c_uint32, _ctypes.c_int, _ctypes.c_uint32])
+            self.assertEqual(k_denied.CloseHandle.argtypes, [_ctypes.c_void_p])
+
+            k_invalid = _FakeKernel32(open_ret=0)
+            with mock.patch("ctypes.WinDLL", return_value=k_invalid):
+                with mock.patch("ctypes.get_last_error", return_value=87):
+                    self.assertFalse(is_pid_alive(12345))
+
+        # [P2-2] probe_mcp_connection 拒绝缺少 result 字段的 200 JSON
+        class _EmptyJsonResp:
+            status = 200
+
+            def read(self) -> bytes:
+                return b'{"jsonrpc":"2.0","id":1}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _OpenerNoResult:
+            def open(self, req, timeout=5.0):
+                return _EmptyJsonResp()
+
+        with mock.patch("urllib.request.build_opener", return_value=_OpenerNoResult()):
+            ok_no_res, err_no_res = probe_mcp_connection("http://127.0.0.1:8002/mcp", "tok-probe")
+        self.assertFalse(ok_no_res)
+        self.assertIn("result", err_no_res or "")
+
+        # [P2-3] _resolve_task_hwnd 拒绝非 int / bool / HwndWindow 对象，优雅回退 interaction.activate()
+        class _FakeHwndWindowObj:
+            pass
+
+        clock = _FakeClock()
+        rt = self._build_fake_daily_runtime(clock=clock, hwnd=0, with_mouse_module=True)
+        d_task = rt["instances"][rt["classes"]["DailyTask"]]
+        d_task.get_game_hwnd = lambda: True  # bool 是 int 子类，必须拒绝
+        d_task.executor.interaction.hwnd = _FakeHwndWindowObj()
+        snippet = build_daily_run_snippet(homestead=True, commission=False, claim=False)
+        ns = {"self": rt["self_obj"]}
+        with mock.patch.dict(sys.modules, rt["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock.monotonic):
+                exec(compile(snippet, "<p2_3_hwnd_guard>", "exec"), ns)
+        self.assertEqual(rt["fg_calls"], [])
+        self.assertGreaterEqual(d_task.executor.interaction.activated, 1)
+
+    def test_rt_r2_p2_1_status_run_id_and_watch_redact_uid_but_preserve_run_id(self):
+        numeric_run_id = "20261215123456"
+        secret_tok = "tok-watch-status-9988"
+
+        class _StubCli:
+            _secrets = (secret_tok,)
+
+            def call_tool(self, name, args):
+                return {
+                    "run_id": numeric_run_id,
+                    "state": "succeeded",
+                    "result": f"玩家UID:109876543 Bearer {secret_tok}",
+                    "logs": ["账号987654321012 完成"],
+                }
+
+            def watch(self, run_id, timeout_sec=900, poll_interval=10.0):
+                return {
+                    "run_id": run_id,
+                    "recovery_run_id": "20261215999999",
+                    "state": "succeeded",
+                    "result": f"玩家UID:209876543 Bearer {secret_tok}",
+                }
+
+        parser = build_parser()
+        # 1) status --run-id
+        ns_st = parser.parse_args(["--mcp-conn-dir", "dummy", "status", "--run-id", numeric_run_id])
+        buf_st = io.StringIO()
+        with mock.patch("okap_daily.McpClient", return_value=_StubCli()):
+            with mock.patch("sys.stdout", buf_st):
+                rc_st = cmd_status(ns_st)
+        self.assertEqual(rc_st, 0)
+        out_st = json.loads(buf_st.getvalue())
+        self.assertEqual(out_st["run_id"], numeric_run_id)
+        dumped_st = buf_st.getvalue()
+        self.assertNotIn("109876543", dumped_st)
+        self.assertNotIn("987654321012", dumped_st)
+        self.assertNotIn(secret_tok, dumped_st)
+
+        # 2) watch --run-id
+        ns_w = parser.parse_args(["--mcp-conn-dir", "dummy", "watch", "--run-id", numeric_run_id])
+        buf_w = io.StringIO()
+        with mock.patch("okap_daily.McpClient", return_value=_StubCli()):
+            with mock.patch("sys.stdout", buf_w):
+                rc_w = cmd_watch(ns_w)
+        self.assertEqual(rc_w, 0)
+        out_w = json.loads(buf_w.getvalue())
+        self.assertEqual(out_w["run_id"], numeric_run_id)
+        self.assertEqual(out_w["recovery_run_id"], "20261215999999")
+        dumped_w = buf_w.getvalue()
+        self.assertNotIn("209876543", dumped_w)
+        self.assertNotIn(secret_tok, dumped_w)
+
+    def test_rt_r2_p2_2_and_p2_3_help_hygiene_and_full_load_summary_under_1800(self):
+        # [P2-2] CLI --help 文案不得泄露私有脚本名
+        parser = build_parser()
+        run_help = parser._subparsers._group_actions[0].choices["run"].format_help()
+        self.assertNotIn("game_ops_switch.py", run_help)
+
+        # [P2-3] 满载：10 单超长标题订单 + 全 12 种子 + 150 条 OCR 夹具下 repr(summary) < 1800 且可完整解析
+        class _LongCard:
+            def __init__(self, idx: int) -> None:
+                self.title = f"超长高级家园订单商品名称编号第{idx:02d}号附带极长补充修饰后缀"
+                self.tier = "advanced"
+                self.total = 99
+                self.ready = True
+
+        all_12_seeds = [
+            "金麦种子", "新月薯种子", "丰盈玉米种子", "脆心红萝种子",
+            "红茄种子", "糖心包菜种子", "狼椒种子", "水灵瓜种子",
+            "金沙南瓜种子", "派派种子", "月麻种子", "云棉种子",
+        ]
+        daily_50 = [_FakeOcrBox(100, 100, "日常活跃"), _FakeOcrBox(200, 100, "100/100")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"日常满载长文案_{i:02d}_额外说明文字内容") for i in range(48)
+        ]
+        weekly_50 = [_FakeOcrBox(100, 100, "周常活跃"), _FakeOcrBox(200, 100, "500/500")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"周常任务超长描述标题_{i:02d}_补充文字 {i % 3}/3") for i in range(48)
+        ]
+        comm_50 = [_FakeOcrBox(400, 500, "往厄残影"), _FakeOcrBox(420, 560, "剩余次数 3/3")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"委托页满载文本_{i:02d}_附加说明") for i in range(48)
+        ]
+
+        clock = _FakeClock()
+        rt = self._build_fake_daily_runtime(
+            clock=clock,
+            order_rounds=[[_LongCard(i) for i in range(1, 11)], []],
+            seed_requested=all_12_seeds,
+            # frame 0 被 commission 内 c.next_frame() 消耗，后 3 帧给 audit_weekly
+            ocr_frames=[[], daily_50, weekly_50, comm_50],
+        )
+        snippet = build_daily_run_snippet(
+            homestead=True,
+            mill=True,
+            orders=True,
+            max_orders=10,
+            seed_shop=True,
+            commission=True,
+            claim=True,
+            audit_weekly=True,
+        )
+        ns = {"self": rt["self_obj"]}
+        with mock.patch.dict(sys.modules, rt["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock.monotonic):
+                exec(compile(snippet, "<r2_full_load>", "exec"), ns)
+
+        summary = ns["summary"]
+        self.assertEqual(summary["orders"], "ok")
+        self.assertEqual(summary["orders_delivered_count"], 10)
+        self.assertEqual(len(summary["seed_shop_requested"]), 12)
+        self.assertEqual(summary["audit_weekly"], "ok")
+        repr_summary = repr(summary)
+        self.assertLess(len(repr_summary), 1800, f"满载 summary 过长：{len(repr_summary)}")
+        self.assertEqual(parse_run_summary(repr_summary[:2000]), summary)
+
+    def test_rt_r3_p2_3_dense_10char_full_load_and_big_month_card_timeout_under_1800(self):
+        class _DenseCard:
+            def __init__(self, idx: int) -> None:
+                # 10 字高密度中文标题，覆盖 10 单高频截断边界
+                self.title = f"高密家园高级订单{idx:02d}"
+                self.tier = "advanced"
+                self.total = 99
+                self.ready = True
+
+        all_12_seeds = [
+            "金麦种子", "新月薯种子", "丰盈玉米种子", "脆心红萝种子",
+            "红茄种子", "糖心包菜种子", "狼椒种子", "水灵瓜种子",
+            "金沙南瓜种子", "派派种子", "月麻种子", "云棉种子",
+        ]
+        daily_50 = [_FakeOcrBox(100, 100, "日常活跃"), _FakeOcrBox(200, 100, "100/100")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"日常高密文本_{i:02d}_补充") for i in range(48)
+        ]
+        weekly_50 = [_FakeOcrBox(100, 100, "周常活跃"), _FakeOcrBox(200, 100, "500/500")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"高密周常任务条目{i:02d} {i % 3}/3") for i in range(48)
+        ]
+        comm_50 = [_FakeOcrBox(400, 500, "往厄残影"), _FakeOcrBox(420, 560, "剩余次数 3/3")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"委托高密条目_{i:02d}_补充") for i in range(48)
+        ]
+        snippet = build_daily_run_snippet(
+            homestead=True,
+            mill=True,
+            orders=True,
+            max_orders=10,
+            seed_shop=True,
+            commission=True,
+            claim=True,
+            audit_weekly=True,
+        )
+
+        # 1) 10 字高密度 10 单 + 12 种子 + 150 OCR 全 ok
+        clock1 = _FakeClock()
+        rt1 = self._build_fake_daily_runtime(
+            clock=clock1,
+            order_rounds=[[_DenseCard(i) for i in range(1, 11)], []],
+            seed_requested=all_12_seeds,
+            ocr_frames=[[], daily_50, weekly_50, comm_50],
+        )
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet, "<r3_dense_ok>", "exec"), ns1)
+        sm1 = ns1["summary"]
+        r1 = repr(sm1)
+        self.assertEqual(sm1["orders_delivered_count"], 10)
+        self.assertEqual(sm1["claim"], "ok")
+        self.assertLess(len(r1), 1800, f"高密满载全 ok 超限：{len(r1)}")
+        self.assertEqual(parse_run_summary(r1[:2000]), sm1)
+
+        # 2) 同满载夹具叠加 page_big_month_card 30s 超时 -> 仍 < 1800 且大月卡超时信号完整保留
+        clock2 = _FakeClock()
+
+        def _bmc_timeout_exc(task, st):
+            raise TimeoutError(
+                "WaitFailedException: UI goto page_big_month_card timed out after 30.0s "
+                "while waiting for big_month_card_task_check with long diagnostic context " + ("x" * 180)
+            )
+
+        rt2 = self._build_fake_daily_runtime(
+            clock=clock2,
+            order_rounds=[[_DenseCard(i) for i in range(1, 11)], []],
+            seed_requested=all_12_seeds,
+            claim_side_effect=_bmc_timeout_exc,
+            ocr_frames=[[], daily_50, weekly_50, comm_50],
+        )
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet, "<r3_dense_bmc_timeout>", "exec"), ns2)
+        sm2 = ns2["summary"]
+        r2 = repr(sm2)
+        self.assertEqual(sm2["orders_delivered_count"], 10)
+        self.assertEqual(sm2["big_month_card"], "timeout: page_big_month_card")
+        self.assertLess(len(r2), 1800, f"满载+大月卡超时超限：{len(r2)}")
+        self.assertEqual(parse_run_summary(r2[:2000]), sm2)
+        self.assertTrue(is_big_month_card_timeout({"state": "succeeded", "result": r2[:2000]}))
 
 
 if __name__ == "__main__":
