@@ -1,13 +1,13 @@
-# weicoz-epic-seven：《第七史诗》操作 SOP 与 `e7-ops-engine` 入口（v2.2.0）
+# weicoz-epic-seven：《第七史诗》操作 SOP 与 `e7-ops-engine` 入口（v2.3.0）
 
 面向人类玩家与维护者的使用手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
-自 **v2.0.0** 起，《第七史诗》（Epic Seven，国际服 Origin 版本）全部自动化脚本、规则单一真源（`gear_rules.json` v2.2）、配装策略模板（`regear-policy-template.json`）与视觉图标资产（`stat_icons/`、`blessing_icons/`）已迁移至独立工程仓 **`e7-ops-engine`**，由统一 CLI **`e7ctl`** 对外提供服务。**v2.1.0** 进一步沉淀了全账号一体化扩编、逐级技能强化、378+ 神器/知识罐与金币/成长素材总账 SOP；**v2.2.0** 新增 Origin 8.8 完整日常 / 周常 / 双周 / 月常操作规范、已移除旧日常防过时清单、国际服多子区服重置时间规范、MuMu 与大型 3D PC 游戏互斥护栏及「关键节点状态核验 + 提速不降标」准则。
+自 **v2.0.0** 起，《第七史诗》（Epic Seven，国际服 Origin 版本）全部自动化脚本、规则单一真源（`gear_rules.json` v2.2）、配装策略模板（`regear-policy-template.json`）与视觉图标资产（`stat_icons/`、`blessing_icons/`）已迁移至独立工程仓 **`e7-ops-engine`**，由统一 CLI **`e7ctl`** 对外提供服务。**v2.1.0** 进一步沉淀了全账号一体化扩编、逐级技能强化、378+ 神器/知识罐与金币/成长素材总账 SOP；**v2.2.0** 新增 Origin 8.8 完整日常 / 周常 / 双周 / 月常操作规范、已移除旧日常防过时清单、国际服多子区服重置时间规范、MuMu 与大型 3D PC 游戏互斥护栏及「关键节点状态核验 + 提速不降标」准则；**v2.3.0** 新增「次元探查（星之旅程·归途）」跨账号通用与高速通关 SOP（1–5 阶 `e7ctl dim-explore` 全自动硬锁与刷满舰桥/攻防研究/主题 + 6–10 阶手控机制速查表）。
 
 本 Skill 聚焦三件事：
-1. **作业流程与决策 SOP**：Origin 8.8 日/周/双周/月常闭环与多区服重置排程、6 步装备整理流水线、ES/GS 换算口径、`AccountProfile` 阶段基线，以及全账号一体化扩编、逐级技能强化、378+ 神器与知识罐、金币与成长素材总账规范。
-2. **不可违背的安全红线**：萃取/出售前置明细授权、金丝雀校验、单源派生 HTML 审核与防回归红队自检、天空石永久硬禁、MuMu/3D 游戏互斥、提速不降标核验与 Fail-Closed 熔断规则。
-3. **向后兼容转发桩**：`scripts/` 下仅保留 126 行纯 Python 标准库薄转发桩 `scripts/e7_cli.py`（零第三方依赖），将旧调用透传至 `e7ctl`；历史 57 个重型 `.py` 脚本、`golden_cases.json` 及已迁入 `e7-ops-engine/assets/` 的规则 JSON 与图标资产已彻底删除，`references/` 维护 9 份规则、养成、日常与操作 SOP 文档。
+1. **作业流程与决策 SOP**：Origin 8.8 日/周/双周/月常闭环与多区服重置排程、次元探查（星之旅程·归途）跨账号 1–5 阶速推与 6–10 阶手控机制速查、6 步装备整理流水线、ES/GS 换算口径、`AccountProfile` 阶段基线，以及全账号一体化扩编、逐级技能强化、378+ 神器与知识罐、金币与成长素材总账规范。
+2. **不可违背的安全红线**：萃取/出售前置明细授权、金丝雀校验、单源派生 HTML 审核与防回归红队自检、天空石永久硬禁、次元探查 `MAX_AUTO_STAGE=5` 硬锁与零耗边界、MuMu/3D 游戏互斥、提速不降标核验与 Fail-Closed 熔断规则。
+3. **向后兼容转发桩**：`scripts/` 下仅保留 126 行纯 Python 标准库薄转发桩 `scripts/e7_cli.py`（零第三方依赖），将旧调用（含 `dim-explore` 等全量命令）透传至 `e7ctl`；历史 57 个重型 `.py` 脚本、`golden_cases.json` 及已迁入 `e7-ops-engine/assets/` 的规则 JSON 与图标资产已彻底删除，`references/` 维护 10 份规则、养成、日常、探查与操作 SOP 文档。
 
 ---
 
@@ -23,12 +23,12 @@
                    │ 透传 argv / stdio / 退出码
                    ▼
 ┌─────────────────────────────────────────────────────────┐
-│  e7-ops-engine (独立工程仓，CLI: e7ctl，32 个子命令)      │
+│  e7-ops-engine (独立工程仓，CLI: e7ctl，35 个子命令)      │
 │  - assets/ : gear_rules.json (v2.2)、模板与图标真源      │
 │  - rules/  : 0 第三方依赖离线评估、多波次配装与 15 项审核 │
 │  - driver/ : nemu_ipc 截屏、持久 ADB、pktmon 抓包、故障单 │
 │  - vision/ : CPU OCR 与图标 ZNCC 匹配（按需选装 extras）  │
-│  - flows/  : 装备、远征、降临、托管、日清、自愈等状态机   │
+│  - flows/  : 装备、远征、降临、次元探查、托管、日清、自愈 │
 └───────────┬─────────────────────────────┬───────────────┘
             ▼                             ▼
 ┌───────────────────────┐     ┌───────────────────────────┐
@@ -105,10 +105,11 @@ $env:E7_OPS_ENGINE_DIR = "/path/to/e7-ops-engine"
 5. **终版抓包与一体化配装/养成决策**：打开一次保管箱只读 `capture` 抓全量包（提醒核对英雄等待室）→ 一次性扩编新抽角色（一手查源 + 专武库交叉核验）→ Fribbels 配装 + 378+ 神器同步配置 + 逐级 `enhance[]` 技能规划 + 双项卸装费与成长素材总账 → `regear-report --strict-exit` 15 项机械审核 + 独立只读子代理 7 维度对抗审查 + 6 项交付防回归红队自检 → 用户批复完整确认卡与 HTML 报告后再 `equip` 实机换装（换下二档 `+15` 梯次下放给 PvE 或仓管）。
 6. **变换石后置微调**：仅对最终上场高收益成品在 `min_reserve` 底线内（默认留 2、速度留 3）执行 `mod` / `apply-mod`。
 
-### 4. 全账号一体化与日常 SOP 文档导航（`references/` 共 9 份）
+### 4. 全账号一体化、日常与探查 SOP 文档导航（`references/` 共 10 份）
 
 | 文档 | 覆盖范围与关键硬口径 |
 | :--- | :--- |
+| [`references/DIM_EXPLORE_SOP.md`](./references/DIM_EXPLORE_SOP.md) | 「次元探查（星之旅程·归途）」跨账号通用与高速通关 SOP：1–5 阶 `e7ctl dim-explore` 全自动边界（`MAX_AUTO_STAGE=5` 硬锁、0 体力/门票/天空石、零账号英雄硬编码动态选满装 4 人、自动刷满舰桥 Lv.5 / 攻防技术研究 / 主题等级 Lv.50）；4 条换号标准命令（`status` / `farm` / `continue --assume-stage`）；雇佣契约流派、高速避战路线（`BOSS > 缺心营火 > 宝箱 > 营火 > 事件 > 商店 > 普通战 > 精英战`）与战利品/事件/营火铁律；6–10 阶人工手控机制速查表（一心死亡惩罚、克属 `-25`/非克属 `-8`/免疫剧毒、1 王倒数 1 换人、2 王点名换前排防拘留、3 王四阶段、狂气罗库鲁斯与 20 魂复活怪） |
 | [`references/daily-weekly-routine-sop.md`](./references/daily-weekly-routine-sop.md) | Origin 8.8 已移除旧日常防过时清单（深渊净化/欧勒毕斯之心旧每日收菜［建筑重做为圣域月常遗物净化 `SanctuaryMonthly`］/指挥总部/迷宫罗盘）；每日 11 项闭环（`Burnout` 0 叶 0 石 + 按 `AccountProfile`/`gear_rules.json` + `e7ctl sync-aes` 分档自动萃取：`early/mid_late` 为 24 分/紫 `>=3` 速/红 `>=3` 速、`endgame` 为 26 分/紫 `>=4` 速/红 `>=3` 速、全档关右三固值/保异界传说、秘密商店 `OnlyFree=true`、竞技场 `IgnoreUngearedHeroPopup` 默认 `false` 与 0 天空石禁词拦截、日常商店/骑士团/免费圣约/宠物/圣域/声望 100 分/邮箱 `<=1d`/网页活动）；每周 6 项（含遗物净化周推进）；双周 2 项（欧多马顿塔 0 石/默认 0 叶 + 考验殿堂）与月常 4 项（团月店/圣域月常遗物净化/三远征 `once_per_room=True`/星座试炼）；国际服子区服重置时区（Global `18:00` / 亚韩日 `02:00` / 欧服 `11:00`）、MuMu 与大型 3D PC 游戏互斥及提速不降标铁律 |
 | [`references/hero-roster-skill-sop.md`](./references/hero-roster-skill-sop.md) | 只读抓包 + 英雄等待室提醒；`e7calc`/`CeciliaBot`/STOVE 一手查源（禁搜索 AI 摘要）；缺高绑定专武暂缓/持亲妈专武加权；逐级 `enhance[]` 防浪费（禁辅助/奶/固伤点纯伤害尾档） |
 | [`references/artifact-powder-sop.md`](./references/artifact-powder-sop.md) | 378+ 神器 0 冲突/0 职业错配/0 拆现役锁定 PvE 关键神器（如 16 锁核心队，默认保护名单见 [`pve-safety.md`](./references/pve-safety.md)）；Tier S0（`raw_eq=None && plan_eq=None && level==0 && 同 code`，`>=+1` 人工复核）、Tier S1（**知识罐默认先不动，全部由用户亲自安排**，仅授权评估时先查官方标签并按仅联动/限定 5★ + 一步 `+30` + 留 `>=2` 罐提供「默认不动 / 保守档 / 进阶档」只读参考）、Tier B（禁常驻 5★ 与零技能成长型）；`ARTIFACT_5STAR_CUM_EXP` + `9.6` 金币/EXP |
@@ -151,11 +152,13 @@ e7ctl eval --single "lv=85 rank=紫 enh=9 set=暴击套 gear=项链 main=暴击�
 e7ctl regear-plan --policy "<policy.json>" --base "<base.json>" --raw "<raw.json>" --dry-run
 e7ctl regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --out-html "<review.html>" --strict-exit
 e7ctl expedition --bosses all --levels 1,2,3 --max-runs 30 --dry-run
+e7ctl dim-explore --mode status --json-out
+e7ctl dim-explore --mode farm --max-stage 5 --auto-upgrade --route-profile fast --max-runs 5 --max-steps 260 --dry-run --json-out
 e7ctl recover --target expedition_map --wait-reconnect --dry-run --json-out
 e7ctl faults list --status OPEN --json-out
 ```
 
-全量 32 个子命令参数说明以 `e7ctl --help` 与 `e7ctl <subcommand> --help` 为准。
+全量 35 个子命令参数说明以 `e7ctl --help` 与 `e7ctl <subcommand> --help` 为准。
 
 ---
 
@@ -171,6 +174,7 @@ e7ctl faults list --status OPEN --json-out
 8. **天空石永久硬禁、生命之叶双确认与 3 重像素硬锁、远征单房只打 1 次四重硬锁**。
 9. **重登自愈永久硬禁消费入口，客户端强更（`APP_UPDATE_REQUIRED`）0 点击 Fail-Closed**，故障单全程脱敏。
 10. **严守 Origin 8.8 日常防过时、国际服子区服重置时区、MuMu 与大型 3D PC 游戏互斥及提速不降标铁律**：不照搬已移除旧日常，按所属子区服锚定定时调度（防 Global `18:00` 被误配为亚服 `02:00` 错日），`IgnoreUngearedHeroPopup` 默认 `false` 且内置 0 天空石禁词硬拦截，提速仅删无效长等与重复导航、绝不跳过关键节点核验（详见 [`references/daily-weekly-routine-sop.md`](./references/daily-weekly-routine-sop.md)）。
+11. **严守次元探查 1–5 阶硬锁与 6–10 阶手控边界**：`dim-explore` 锁定 `MAX_AUTO_STAGE = 5`（`>5` 严格 Fail-Closed）、`0` 体力/`0` 门票/`0` 天空石与零账号英雄硬编码，默认 `--dry-run`，局内续打必传 `--assume-stage <1..5>`；刷满舰桥 Lv.5 / 攻防技术研究 / 主题等级 Lv.50 后转 6–10 阶人工逐回合手控（详见 [`references/DIM_EXPLORE_SOP.md`](./references/DIM_EXPLORE_SOP.md)）。
 
 ---
 
@@ -192,6 +196,7 @@ uv --directory /path/to/e7-ops-engine run ruff check src tests tools
 
 ## 七、版本演进摘要
 
+- **v2.3.0（次元探查跨账号通用与高速通关 SOP 沉淀）**：新增 `references/DIM_EXPLORE_SOP.md`，沉淀「次元探查（星之旅程·归途）」1–5 阶自动化边界（`MAX_AUTO_STAGE=5` 硬锁、0 体力/门票/天空石、零英雄硬编码与自动刷满舰桥/攻防研究/主题 Lv.50）、4 条换号标准命令、雇佣契约流派与高速避战选卡铁律及 6–10 阶手控机制速查表；确认 `scripts/e7_cli.py` 薄转发直达 `e7ctl dim-explore`，并同步更新 `SKILL.md`、`README.md` 与仓根 `README.md`。
 - **v2.2.0（Origin 8.8 日常/周常/双周/月常与运行护栏 SOP 沉淀）**：新增 `references/daily-weekly-routine-sop.md`，结构化沉淀 Origin 8.8 已移除旧日常防过时清单（区分欧勒毕斯之心旧每日收菜移除与新版圣域月常遗物净化保留）、每日 11 项闭环、每周 6 项清单、双周 2 项（欧多马顿塔 + 考验殿堂）与月常 4 项（骑士团月店 + 圣域月常遗物净化 + 月度三远征 + 星座试炼）、国际服子区服重置时间规范、MuMu 与大型 3D PC 游戏互斥护栏及「关键节点状态核验 + 提速不降标」准则；同步更新 `SKILL.md`（9 份参考文档导航 + 红线 #20）、`README.md` 与仓根 `README.md`。
 - **v2.1.0（全账号一体化养成/神器/总账与交付防回归 SOP 沉淀）**：沉淀 v4.0/v4.1 实盘验证通过的 6 大操作流程与红线，新增 `references/hero-roster-skill-sop.md`、`references/artifact-powder-sop.md`、`references/cost-materials-ledger-sop.md`，扩展 `references/regear-review-checklist.md` 加入 6 项交付防回归红队自检清单，修复 `references/enhance-rules.md` 遗留旧相对链接，并在 `SKILL.md` 与 `README.md` 建立 8 份参考文档导航索引。
 - **v2.0.0（Phase 4–5 解耦与清零封板）**：57 个历史重型 `.py` 脚本、`golden_cases.json`、`gear_rules.json` v2.2、`regear-policy-template.json` 与视觉图标资产（`stat_icons/`、`blessing_icons/`）全部迁至独立工程仓 `e7-ops-engine`（`e7ctl`）并从本仓清零；`scripts/` 仅保留 126 行纯标准库薄转发桩 `scripts/e7_cli.py`，`references/` 仅保留 5 份规则与操作文档，同步瘦身文档与环境变量模板。
