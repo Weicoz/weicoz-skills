@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **100 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **93 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -125,18 +125,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.0.0 | 产品从 0 到 1 选品与首单流程总导航：运行 `status.mjs` 扫描 `.0to1/state.json` 判定阶段、输出唯一推荐下一步与红线提醒 |
 | [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.0.0 | 需求挖掘、跨平台痛点验证与商业筛查：内置 KDRoi CSV 批筛脚本、8 条一票否决与多维评分，锁定唯一主标的 |
 | [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.0.0 | 0→1 首单验证、MVP 交付、定价毛利测算与出海收款合规启动：内置 `unit_economics.mjs` 与 30 天单标的闭环 |
-| [`weicoz-ai-product-opportunity`](skills/weicoz-ai-product-opportunity/) | 1.0.0 | 用购买理由、供需失衡、MVP 闭环、Alpha 窗口评估 AI 产品机会 |
-| [`weicoz-startup-pressure-test`](skills/weicoz-startup-pressure-test/) | 1.0.0 | 用早期创业框架压测想法，给 strong / weak / pivot 判定与两周计划 |
-| [`weicoz-always-on-track-founder`](skills/weicoz-always-on-track-founder/) | 1.0.0 | 把创业直播笔记转成可执行的决策与行动系统 |
-| [`weicoz-brd-market-research`](skills/weicoz-brd-market-research/) | 1.0.0 | 3 小时 BRD 流程评估产品机会，输出 GO / NO-GO 决策 |
-| [`weicoz-brd-kdroi-fusion`](skills/weicoz-brd-kdroi-fusion/) | 1.0.0 | KDRoi 关键词 Gate + 6 步 BRD，一体评估出海产品机会 |
-| [`weicoz-demand-mining-kdroi`](skills/weicoz-demand-mining-kdroi/) | 1.0.0 | 基于搜索量、CPC、KD 做工具站需求挖掘与四步验证 |
 | [`weicoz-first-keyword-free-tools`](skills/weicoz-first-keyword-free-tools/) | 1.0.1 | 用免费工具从一个种子词里选出值得先做的第一个关键词 |
-| [`weicoz-liu-xiaopai-perspective`](skills/weicoz-liu-xiaopai-perspective/) | 1.0.0 | 以刘小排的思维框架与表达方式做产品决策与效率诊断 |
-| [`weicoz-cn-demand-liu-xiaopai`](skills/weicoz-cn-demand-liu-xiaopai/) | 1.0.0 | 中文平台近 30 天痛点挖掘，再用刘小排视角判断可持续交易 |
-| [`weicoz-reddit-pain-evidence`](skills/weicoz-reddit-pain-evidence/) | 1.0.0 | 从 Reddit 帖子与评论挖真实痛点，按抱怨型标准判定真需求 |
-| [`weicoz-reddit-pain-liu-xiaopai`](skills/weicoz-reddit-pain-liu-xiaopai/) | 1.0.0 | Reddit 痛点证据 + 刘小排视角 + 可持续交易判断一体化 |
-| [`weicoz-reddit-opportunity-semrush`](skills/weicoz-reddit-opportunity-semrush/) | 1.0.0 | Reddit 需求交叉验证后用 Semrush 门槛筛选，输出机会报告 |
 | [`weicoz-reddit-research-automation`](skills/weicoz-reddit-research-automation/) | 1.1.0 | 可定时、可重复的 Reddit 研究流水线，产出带证据的 Markdown 报告 |
 | [`weicoz-toolify-month-rank-filter`](skills/weicoz-toolify-month-rank-filter/) | 2.0.0 | 查 Toolify 月度 AI 工具榜，按访问量、增长、类型筛选（ego-browser v2） |
 | [`weicoz-semrush-ego-browser`](skills/weicoz-semrush-ego-browser/) | 2.0.0 | 用真实浏览器操作 Semrush，按 KD / Volume / CPC 阈值提取数据（ego-browser v2） |
@@ -263,7 +252,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | **2 星** ⭐⭐ | **低频备用 / 辅助转换**（偶发专项任务或辅助工具） | `ascii-art`, `baoyu-comic`, `airtable`, `cloudflare`, `resend-cli` |
 | **1 星** ⭐ | **按需专项 / 领域收纳**（L3 领域 Hub 收纳，按需检索调用） | 各垂直领域专业库（SEO 纵深审查、竞品深度挖掘、特定社媒采集等） |
 
-> 👉 **查看完整 249 项 Skill 清单与来源链接**：[INSTALLED_SKILLS.md](./INSTALLED_SKILLS.md)
+> 👉 **查看完整 241 项 Skill 清单与来源链接**：[INSTALLED_SKILLS.md](./INSTALLED_SKILLS.md)
 
 ---
 
