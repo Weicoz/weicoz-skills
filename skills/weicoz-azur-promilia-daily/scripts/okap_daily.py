@@ -2506,7 +2506,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     cli = McpClient(conn_dir)
     if args.run_id:
         st = cli.call_tool("get_run_status", {"run_id": args.run_id})
-        print(json.dumps(redact_secrets(st, cli._secrets), ensure_ascii=False, indent=2))
+        cleaned_st = redact_secrets(_redact_pii_recursive(st), cli._secrets)
+        print(json.dumps(cleaned_st, ensure_ascii=False, indent=2))
         return 0
     if not _is_game_running():
         # 游戏未运行时不调用 run_code，防止 ok-ap prepare() 自动拉起游戏
@@ -2748,7 +2749,7 @@ def _parse_compact_weekly_audit_remote(daily_clean, weekly_clean, comm_clean, re
                         status = "completed" if cur >= tot else "in_progress"
                         break
         entry = {"text": short_line, "progress": progress, "status": status}
-        if len(repr(weekly_tasks)) + len(repr(entry)) > 720:
+        if len(repr(weekly_tasks)) + len(repr(entry)) > 640:
             break
         weekly_tasks.append(entry)
         if len(weekly_tasks) >= 12:
@@ -3944,19 +3945,6 @@ if not _skip_all_steps:
         _ensure_game_foreground(d)
         d.sleep(0.4)
 
-        # 0. 仅开启 commission 时先检测是否已在委托战斗副本内（防冷启 WGC 抓帧前置崩溃）
-        if {bool(commission)!r}:
-            try:
-                f0 = c.next_frame()
-                if f0 is not None:
-                    in_combat = c._game_auto_combat_enabled(f0)
-                    if in_combat is not None:
-                        cost = COMMISSION_COSTS[c.commission_type]
-                        c._finish_commission(bool(in_combat), cost)
-            except Exception as exc:
-                if type(exc).__name__ == "TaskDisabledException":
-                    raise
-
         # 1. 冷启动自动登录与 WGC 回退容错：在 clear_popups_to_known 之前先 ensure_main(time_out=150)
         em_res = _ensure_main_with_wgc_fallback(
             d,
@@ -4048,11 +4036,12 @@ if not _skip_all_steps:
                     summary["orders"] = "failed: HomeOrderTask unavailable"
                 else:
                     delivered_orders = []
+                    delivered_count = 0
                     rounds_scanned = 0
                     _orders_disabled = False
                     try:
                         for _round_idx in range(MAX_ORDER_ROUNDS):
-                            if len(delivered_orders) >= MAX_ORDERS:
+                            if delivered_count >= MAX_ORDERS:
                                 break
                             _ensure_game_foreground(ho)
                             ho._board()
@@ -4067,16 +4056,19 @@ if not _skip_all_steps:
                                 break
                             round_submitted = 0
                             for card in ready_cards:
-                                if len(delivered_orders) >= MAX_ORDERS:
+                                if delivered_count >= MAX_ORDERS:
                                     break
                                 _ensure_game_foreground(ho)
                                 try:
                                     if ho._submit(card):
-                                        delivered_orders.append({{
-                                            "title": str(getattr(card, "title", ""))[:32],
+                                        delivered_count += 1
+                                        order_item = {{
+                                            "title": str(getattr(card, "title", ""))[:16],
                                             "tier": str(getattr(card, "tier", "")),
                                             "total": int(getattr(card, "total", 0) or 0),
-                                        }})
+                                        }}
+                                        if len(repr(delivered_orders)) + len(repr(order_item)) <= 420:
+                                            delivered_orders.append(order_item)
                                         round_submitted += 1
                                 except Exception as sub_exc:
                                     if type(sub_exc).__name__ == "TaskDisabledException":
@@ -4094,7 +4086,7 @@ if not _skip_all_steps:
                         raise
                     finally:
                         summary["orders_delivered"] = delivered_orders
-                        summary["orders_delivered_count"] = len(delivered_orders)
+                        summary["orders_delivered_count"] = delivered_count
                         summary["orders_rounds"] = rounds_scanned
                         if not _orders_disabled:
                             try:
@@ -4153,9 +4145,20 @@ if not _skip_all_steps:
                     if type(back_exc).__name__ == "TaskDisabledException":
                         raise
 
-        # 6. 委托每日（F4 -> page_commission 5s PageNotFoundError 淡入宽限与确定性续跑）
+        # 6. 委托每日（ensure_main 之后检测副本残局 + F4 -> page_commission 5s PageNotFoundError 淡入宽限与确定性续跑）
         if {bool(commission)!r}:
             _ensure_game_foreground(c)
+            try:
+                f0 = c.next_frame()
+            except Exception as exc:
+                if type(exc).__name__ == "TaskDisabledException":
+                    raise
+                f0 = None
+            if f0 is not None:
+                in_combat = c._game_auto_combat_enabled(f0)
+                if in_combat is not None:
+                    cost = COMMISSION_COSTS[c.commission_type]
+                    c._finish_commission(bool(in_combat), cost)
             comm_watch_pages = [page_commission, page_main]
             for _pname in ("page_commission_daily_material", "page_commission_daily_boss", "page_commission_daily_equipment"):
                 _pobj = getattr(page_mod, _pname, None)
@@ -4513,11 +4516,17 @@ def _attach_local_ai_failure_diag(
                 pass
 
 
+_PII_REDACT_PRESERVE_KEYS = frozenset({"run_id", "recovery_run_id"})
+
+
 def _redact_pii_recursive(obj: Any) -> Any:
     if isinstance(obj, str):
         return redact_pii_text(obj)
     if isinstance(obj, dict):
-        return {k: _redact_pii_recursive(v) for k, v in obj.items()}
+        return {
+            k: (v if str(k).strip().lower() in _PII_REDACT_PRESERVE_KEYS else _redact_pii_recursive(v))
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [_redact_pii_recursive(x) for x in obj]
     if isinstance(obj, tuple):
@@ -4869,7 +4878,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
     conn_dir = resolve_mcp_conn_dir(ok_ap_dir, args.mcp_conn_dir)
     cli = McpClient(conn_dir)
     st = cli.watch(args.run_id, timeout_sec=args.timeout, poll_interval=args.poll_interval)
-    print(json.dumps(redact_secrets(st, cli._secrets), ensure_ascii=False, indent=2))
+    cleaned_st = redact_secrets(_redact_pii_recursive(st), cli._secrets)
+    print(json.dumps(cleaned_st, ensure_ascii=False, indent=2))
     return 0 if st.get("state") == "succeeded" else 1
 
 
@@ -4983,7 +4993,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--wait-mcp",
         type=int,
         default=0,
-        help="可选，执行前等待存活 MCP 探活就绪的最长秒数（默认 0 不额外等待，兼容 game_ops_switch.py）",
+        help="可选，执行前等待存活 MCP 探活就绪的最长秒数（默认 0 不额外等待，兼容外部编排脚本调用）",
     )
     p_run.add_argument("--timeout", type=int, default=900, help="watch 最长等待秒数（默认 900）")
     p_run.add_argument("--poll-interval", type=float, default=10.0, help="watch 轮询间隔秒数（默认 10）")

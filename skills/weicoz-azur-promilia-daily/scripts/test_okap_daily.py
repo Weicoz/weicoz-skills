@@ -39,6 +39,7 @@ from okap_daily import (  # noqa: E402
     build_weekly_audit_snippet,
     cmd_run,
     cmd_status,
+    cmd_watch,
     configure_commission_file,
     detect_copyright_modal_block,
     discover_mcp_connections,
@@ -3428,11 +3429,16 @@ class TestOkapDaily(unittest.TestCase):
                 exec(compile(snippet_no_comm, "<p1_2_no_comm>", "exec"), ns1)
         self.assertEqual(comm_frame_calls["n"], 0)
 
-        # 2) 开启 commission 且冷启 WGC 阶段 c.next_frame() 抛错或返回 None -> 不前置崩溃，继续 ensure_main + commission
+        # 2) 开启 commission 时 ensure_main 严格早于 c.next_frame()；c.next_frame() 抛错时置 None 不前置崩溃
         clock2 = _FakeClock()
         rt2 = self._build_fake_daily_runtime(clock=clock2)
         comm2 = rt2["instances"][rt2["classes"]["CommissionDailyTask"]]
-        comm2.next_frame = lambda: (_ for _ in ()).throw(RuntimeError("WGC frame unavailable"))
+
+        def _comm_frame_wgc_err():
+            rt2["events"].append("c.next_frame")
+            raise RuntimeError("WGC frame unavailable")
+
+        comm2.next_frame = _comm_frame_wgc_err
         snippet_comm = build_daily_run_snippet(homestead=False, commission=True, claim=False)
         ns2 = {"self": rt2["self_obj"]}
         with mock.patch.dict(sys.modules, rt2["modules"]):
@@ -3440,6 +3446,35 @@ class TestOkapDaily(unittest.TestCase):
                 exec(compile(snippet_comm, "<p1_2_wgc_safe>", "exec"), ns2)
         self.assertEqual(ns2["summary"]["ensure_main"], "ok")
         self.assertEqual(ns2["summary"]["commission"], "ok")
+        self.assertLess(rt2["events"].index("ensure_main"), rt2["events"].index("c.next_frame"))
+
+        # 3) c.next_frame() 返回 None 时安全跳过 _game_auto_combat_enabled 并正常执行 c.run()
+        clock3 = _FakeClock()
+        rt3 = self._build_fake_daily_runtime(clock=clock3)
+        comm3 = rt3["instances"][rt3["classes"]["CommissionDailyTask"]]
+        comm3.next_frame = lambda: (rt3["events"].append("c.next_frame") or None)
+        comm3._game_auto_combat_enabled = lambda f: (_ for _ in ()).throw(AssertionError("f0 为 None 时不得调用"))
+        ns3 = {"self": rt3["self_obj"]}
+        with mock.patch.dict(sys.modules, rt3["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock3.monotonic):
+                exec(compile(snippet_comm, "<p1_2_none_frame>", "exec"), ns3)
+        self.assertEqual(ns3["summary"]["commission"], "ok")
+        self.assertLess(rt3["events"].index("ensure_main"), rt3["events"].index("c.next_frame"))
+
+        # 4) _finish_commission 抛出真实战斗异常（如 CombatTeamError）绝不被吞，必须向上传播
+        class CombatTeamError(RuntimeError):
+            pass
+
+        clock4 = _FakeClock()
+        rt4 = self._build_fake_daily_runtime(clock=clock4)
+        comm4 = rt4["instances"][rt4["classes"]["CommissionDailyTask"]]
+        comm4._game_auto_combat_enabled = lambda f: True
+        comm4._finish_commission = lambda auto, cost: (_ for _ in ()).throw(CombatTeamError("avatar not bound"))
+        ns4 = {"self": rt4["self_obj"]}
+        with self.assertRaises(CombatTeamError):
+            with mock.patch.dict(sys.modules, rt4["modules"]):
+                with mock.patch("time.monotonic", side_effect=clock4.monotonic):
+                    exec(compile(snippet_comm, "<p1_2_finish_err>", "exec"), ns4)
 
     def test_rt_p1_3_seed_shop_only_host_local_skip_without_mcp(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3662,6 +3697,119 @@ class TestOkapDaily(unittest.TestCase):
                 exec(compile(snippet, "<p2_3_hwnd_guard>", "exec"), ns)
         self.assertEqual(rt["fg_calls"], [])
         self.assertGreaterEqual(d_task.executor.interaction.activated, 1)
+
+    def test_rt_r2_p2_1_status_run_id_and_watch_redact_uid_but_preserve_run_id(self):
+        numeric_run_id = "20261215123456"
+        secret_tok = "tok-watch-status-9988"
+
+        class _StubCli:
+            _secrets = (secret_tok,)
+
+            def call_tool(self, name, args):
+                return {
+                    "run_id": numeric_run_id,
+                    "state": "succeeded",
+                    "result": f"玩家UID:109876543 Bearer {secret_tok}",
+                    "logs": ["账号987654321012 完成"],
+                }
+
+            def watch(self, run_id, timeout_sec=900, poll_interval=10.0):
+                return {
+                    "run_id": run_id,
+                    "recovery_run_id": "20261215999999",
+                    "state": "succeeded",
+                    "result": f"玩家UID:209876543 Bearer {secret_tok}",
+                }
+
+        parser = build_parser()
+        # 1) status --run-id
+        ns_st = parser.parse_args(["--mcp-conn-dir", "dummy", "status", "--run-id", numeric_run_id])
+        buf_st = io.StringIO()
+        with mock.patch("okap_daily.McpClient", return_value=_StubCli()):
+            with mock.patch("sys.stdout", buf_st):
+                rc_st = cmd_status(ns_st)
+        self.assertEqual(rc_st, 0)
+        out_st = json.loads(buf_st.getvalue())
+        self.assertEqual(out_st["run_id"], numeric_run_id)
+        dumped_st = buf_st.getvalue()
+        self.assertNotIn("109876543", dumped_st)
+        self.assertNotIn("987654321012", dumped_st)
+        self.assertNotIn(secret_tok, dumped_st)
+
+        # 2) watch --run-id
+        ns_w = parser.parse_args(["--mcp-conn-dir", "dummy", "watch", "--run-id", numeric_run_id])
+        buf_w = io.StringIO()
+        with mock.patch("okap_daily.McpClient", return_value=_StubCli()):
+            with mock.patch("sys.stdout", buf_w):
+                rc_w = cmd_watch(ns_w)
+        self.assertEqual(rc_w, 0)
+        out_w = json.loads(buf_w.getvalue())
+        self.assertEqual(out_w["run_id"], numeric_run_id)
+        self.assertEqual(out_w["recovery_run_id"], "20261215999999")
+        dumped_w = buf_w.getvalue()
+        self.assertNotIn("209876543", dumped_w)
+        self.assertNotIn(secret_tok, dumped_w)
+
+    def test_rt_r2_p2_2_and_p2_3_help_hygiene_and_full_load_summary_under_1800(self):
+        # [P2-2] CLI --help 文案不得泄露私有脚本名
+        parser = build_parser()
+        run_help = parser._subparsers._group_actions[0].choices["run"].format_help()
+        self.assertNotIn("game_ops_switch.py", run_help)
+
+        # [P2-3] 满载：10 单超长标题订单 + 全 12 种子 + 150 条 OCR 夹具下 repr(summary) < 1800 且可完整解析
+        class _LongCard:
+            def __init__(self, idx: int) -> None:
+                self.title = f"超长高级家园订单商品名称编号第{idx:02d}号附带极长补充修饰后缀"
+                self.tier = "advanced"
+                self.total = 99
+                self.ready = True
+
+        all_12_seeds = [
+            "金麦种子", "新月薯种子", "丰盈玉米种子", "脆心红萝种子",
+            "红茄种子", "糖心包菜种子", "狼椒种子", "水灵瓜种子",
+            "金沙南瓜种子", "派派种子", "月麻种子", "云棉种子",
+        ]
+        daily_50 = [_FakeOcrBox(100, 100, "日常活跃"), _FakeOcrBox(200, 100, "100/100")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"日常满载长文案_{i:02d}_额外说明文字内容") for i in range(48)
+        ]
+        weekly_50 = [_FakeOcrBox(100, 100, "周常活跃"), _FakeOcrBox(200, 100, "500/500")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"周常任务超长描述标题_{i:02d}_补充文字 {i % 3}/3") for i in range(48)
+        ]
+        comm_50 = [_FakeOcrBox(400, 500, "往厄残影"), _FakeOcrBox(420, 560, "剩余次数 3/3")] + [
+            _FakeOcrBox(50, 150 + i * 10, f"委托页满载文本_{i:02d}_附加说明") for i in range(48)
+        ]
+
+        clock = _FakeClock()
+        rt = self._build_fake_daily_runtime(
+            clock=clock,
+            order_rounds=[[_LongCard(i) for i in range(1, 11)], []],
+            seed_requested=all_12_seeds,
+            # frame 0 被 commission 内 c.next_frame() 消耗，后 3 帧给 audit_weekly
+            ocr_frames=[[], daily_50, weekly_50, comm_50],
+        )
+        snippet = build_daily_run_snippet(
+            homestead=True,
+            mill=True,
+            orders=True,
+            max_orders=10,
+            seed_shop=True,
+            commission=True,
+            claim=True,
+            audit_weekly=True,
+        )
+        ns = {"self": rt["self_obj"]}
+        with mock.patch.dict(sys.modules, rt["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock.monotonic):
+                exec(compile(snippet, "<r2_full_load>", "exec"), ns)
+
+        summary = ns["summary"]
+        self.assertEqual(summary["orders"], "ok")
+        self.assertEqual(summary["orders_delivered_count"], 10)
+        self.assertEqual(len(summary["seed_shop_requested"]), 12)
+        self.assertEqual(summary["audit_weekly"], "ok")
+        repr_summary = repr(summary)
+        self.assertLess(len(repr_summary), 1800, f"满载 summary 过长：{len(repr_summary)}")
+        self.assertEqual(parse_run_summary(repr_summary[:2000]), summary)
 
 
 if __name__ == "__main__":
