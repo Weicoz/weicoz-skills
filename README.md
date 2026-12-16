@@ -124,10 +124,10 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
-| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.1.0 | 产品从 0 到 1 选品、首单与放量总导航：运行 `status.mjs` 扫描 `0to1/state.yaml` 判定阶段、输出唯一主推荐 Skill 与红线提醒 |
-| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.1.0 | 需求挖掘、跨平台痛点验证与商业筛查：内置中英 CSV/TSV 批筛、8 条一票否决、30 天锁定校验与透明评分，锁定唯一主标的 |
-| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.1.0 | 0→1 首单验证、MVP 交付、P95 单位经济与 14/30 天止损（含 `N5_ARCHIVED` 归档重置）：内置单周期口径 `unit_economics.mjs` |
-| [`weicoz-0to1-grow`](skills/weicoz-0to1-grow/) | 1.0.0 | ≥10 笔陌生人实付后的放量增长、SEO/GEO 编排、反机翻多语种试点、留存防退订与矩阵复制门禁：内置 `growth_gate.mjs` |
+| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.2.0 | 产品从 0 到 1 选品、首单与放量总导航（V4.3）：运行 `status.mjs` 判定阶段，内置 People Market Fit/双 MoR/A7s.ai/Founder Mode/权限隔离/反过度 Harness/gain mindset 总控纪律 |
+| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.2.0 | 需求挖掘、跨平台痛点验证与选品门禁（V4.3）：新增 People Market Fit 第 0 问、Proven/Better/New、Almost Possible、接化发×结构洞×Primitive、A/B 分类与 5 组魔鬼代言人 Prompt |
+| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.2.0 | 0→1 首单破冰、P95 单位经济与上线门禁（V4.3）：升级 Waffo+Dodo 双 MoR 容灾、A7s.ai 统计、$20 极简栈、Goal Coding/悬案取证、130+ 生产上线审计与前 10 客 7 步笨功夫 |
+| [`weicoz-0to1-grow`](skills/weicoz-0to1-grow/) | 1.1.0 | ≥10 笔陌生人实付后的放量增长门禁（V4.3）：新增 A7s.ai 远程 MCP 数据→代码闭环、自然搜+直访双引擎、慢工提留存、B 类品牌复利信任容器与自增强飞轮判据 |
 | [`weicoz-first-keyword-free-tools`](skills/weicoz-first-keyword-free-tools/) | 1.0.1 | 用免费工具从一个种子词里选出值得先做的第一个关键词 |
 | [`weicoz-reddit-research-automation`](skills/weicoz-reddit-research-automation/) | 1.1.0 | 可定时、可重复的 Reddit 研究流水线，产出带证据的 Markdown 报告 |
 | [`weicoz-toolify-month-rank-filter`](skills/weicoz-toolify-month-rank-filter/) | 2.0.0 | 查 Toolify 月度 AI 工具榜，按访问量、增长、类型筛选（ego-browser v2） |

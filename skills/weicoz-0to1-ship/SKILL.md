@@ -1,13 +1,13 @@
 ---
 name: weicoz-0to1-ship
-version: 1.1.0
+version: 1.2.0
 description: >
-  0→1 首单破冰、产品形态裁决、P95 单位经济核算、上线前技术地基与 14/30 天止损门禁：在选品锁定后决定走 48h Web、人工服务还是 5 天托管 Agent，用脚本算清毛利与免费额度上限，核对支付合规与防薅羊毛，并按 Day 14 诊断与 Day 30 硬结算防沉没拖延。用于“怎么收第一笔钱”“该做 Web 还是先卖服务”“算 AI 产品定价与免费次数”“产品上线 14 天没付费怎么诊断”。
+  0→1 首单破冰、产品形态裁决、P95 单位经济核算、双 MoR 收款容灾、AI 工程上线门禁与 14/30 天止损（V4.3）：锁定选品后裁决 48h Web/人工服务/托管 Agent，贯彻 $20 最穷栈与沙箱 CPU 秒计费，用脚本算清 P95 毛利与免费上限，接入 Waffo+Dodo 双 MoR 与 A7s.ai 统计，过 130+ 生产级审查 Prompt 后用前 10 客 7 步非自动化笨功夫拿首单，按 Day 14/30 硬结算。用于“怎么收第一笔钱”“选海外收款通道”“上线前安全工程审计”“算 AI 定价与免费次数”“上线 14 天没付费怎么诊断”。
 ---
 
-# 首单破冰、经济模型与 14/30 天止损（weicoz-0to1-ship）
+# 首单破冰、经济模型与上线门禁（weicoz-0to1-ship · V4.3）
 
-一句话：**开发可以并行，验证必须串行；先收真金白银首单，再谈扩张与放量。**
+一句话：**开发可以并行，验证必须串行；先压低固定成本并备好双收款通道，过上线审计后用笨功夫收下真金白银首单。**
 
 ## 唯一产物与状态契约
 
@@ -33,13 +33,13 @@ description: >
 
 ## 执行流程
 
-### Step 1：首单形态裁决（防重工程逃避卖货）
+### Step 1：首单形态裁决与极简工程协作
 
-详细判据见 [references/validation-and-mvp.md](references/validation-and-mvp.md)，按唯一问题切分：
+形态判据见 [references/validation-and-mvp.md](references/validation-and-mvp.md)，AI 工程开发纪律（**Goal Coding 8 要素完成契约**、**两阶段交接**：探索期放手发散→定型期人夺方向盘刻入品味、**悬案取证法**：复杂 Bug 禁让 AI 猜而先设计取证监控）见 [references/engineering-launch-audit.md](references/engineering-launch-audit.md)：
 
-1. **周末内可标准化交付确定结果** → **48h 单页 Web MVP**（首页免登录即用核心功能 + 预设示例 + 1 档一次性支付链接，暂不做复杂月订阅与长文库）。
-2. **需理解场景、来回沟通、交付因人而异** → **零代码先卖人工服务/报告**（用现成支付链接收款，跑通 3–5 单抽共性后再产品化）。
-3. **存在已有重复 SOP 且做错有实际损失** → **5 天托管 Agent 轻验证**（Day 2 手工交付结果给 3 人 → Day 3 报价收钱手工跑 → Day 4 把 SOP 封装 Skill 挂独立主机 → Day 5 接通讯渠道并保留发送前人工确认；首版严禁自动写操作）。
+1. **周末内可标准化交付确定结果** → **48h 单页 Web MVP**（贯彻 **`$20` 最穷技术栈**如单机 VPS + SQLite WAL + 轻量静态栈压成本分母获无限 Runway；免登录出首张结果 + 预设示例 + 1 档一次性支付/点数包破订阅疲劳）。
+2. **需理解场景、来回沟通、交付因人而异** → **零代码先卖人工服务/报告**（现成支付链接先跑 3–5 单，按“重复 3 次分水岭”抽共性再写代码）。
+3. **存在已有重复 SOP 且做错有实际损失** → **5 天托管 Agent 轻验证**（Day 2 手工交付 3 人 → Day 3 报价收钱手工跑 → Day 4 封 Skill 挂主机 → Day 5 接通讯渠道并保留人工确认；首版严禁自动写操作；需沙箱时优先 CPU 秒计费如 Cloudflare，警惕 E2B 吐字空转烧时长）。
 
 ### Step 2：运行 P95 单位经济与免费额度脚本
 
@@ -56,17 +56,17 @@ node <本skill目录>/scripts/unit_economics.mjs \
 - **API 成本占总收入比（连续四档，含浮点容差）**：`<=20%` 安全（≥×5） / `20%–33.3%` 警戒（×3–×5） / `33.3%–50%` 压缩（×2–×3） / `>50%` 阻断（<×2）。
 - **单免费用户成本上限与免费次数上限**：`net_ltv × free_to_paid_rate / cost_per_free_call`（`0.5%` 为免费试玩池保守反薅假设，刻意严于 Day 30 整站访客付费率 `>= 1%` 硬线）。
 
-### Step 3：上线前 ≤1 天技术地基、防薅羊毛与合规检查单
+### Step 3：双 MoR 容灾、统计基建、防薅与上线前 130+ 生产审计
 
-完整参考与易变平台注意事项见 [references/compliance-payments.md](references/compliance-payments.md)（所有第三方条款以官网最新文档为准）：
+支付/统计/防薅细则见 [references/compliance-payments.md](references/compliance-payments.md)，130+ 条生产级审查清单与前置 Prompt 见 [references/engineering-launch-audit.md](references/engineering-launch-audit.md)：
 
-- **反薅羊毛 4 联防**：① **严禁“每日重置”免费额度**（改“首周共 N 次”或“每月 N 次不累积”）；② 发起生成请求点挂 Turnstile Managed（委派 `turnstile-spin`）；③ 后端按账号+IP+设备指纹+支付方式四维限流；④ API Key 仅存后端。
-- **合规最小集**：隐私政策 / 服务条款 / 退款政策三页与产品真实行为逐条一致；用户上传文件尽量浏览器本地解析或处理后不落库；显眼放退款入口、可疑单主动全退防拒付（Chargeback）；出海统计优先无 Cookie 的轻量工具（如 Plausible / OpenPanel）规避隐私争议。
-- **上线前 ≤1 天技术地基（归本阶段必做，不额外超 1 天）**：仅对公开介绍/案例/示例页做 SSR（登录后工具页勿硬做）；检查模板未默认屏蔽 AI 爬虫并在 `robots.txt` 放行 `Bingbot` / `Googlebot` / AI 搜索 Bot；提交 `sitemap.xml` 至 GSC & Bing；补 `/llms.txt`；首屏不滚动即见 H1 问题与 40–120 字独立直答。
+- **海外收款双 MoR 容灾（严禁单押 Creem）**：警示 Creem 自 2026-05 自建风控后合法 AI 产品支付/续费拒付飙升；个人无主体优先 **`Waffo Pancake` + `Dodo Payments`**（免公司主体、支持微信支付，Dodo 含 AI 计费与 MCP），公司化复杂订阅/Agent 可选 **`Clinkbill`**（支持 PayPal）；**铁律：收款命脉不得只有一条，必须预备双通道并小额自测跑通收款与提现**（均以官网最新费率与条款为准）。
+- **统计闭环与反薅 4 联防**：统计首选 **`A7s.ai`**（免费 5 站 10 万真人 PV + 100 万 AI 爬虫不计费 + 零代码收入归因 + GSC 雷达 + Cloudflare 存档 + 41 工具远程 MCP）+ **`Microsoft Clarity`**（Plausible / OpenPanel 备选）；反薅坚持①禁“每日重置”免费额度、②生成点挂 Turnstile Managed、③后端四维限流、④API Key 隔离与消费熔断告警。
+- **≤1 天技术地基与 130+ 上线审计**：公开页 SSR、`robots.txt` 放行 `Googlebot`/`Bingbot`/AI 爬虫、提交 GSC & Bing、补 `/llms.txt`、三合规页一致；正式收钱前**必跑一轮 130+ 生产级审查 Prompt**（重点扫认证越权、金额整数化与支付幂等防双扣、密钥轮换、Agent 死循环成本熔断）。
 
-### Step 4：前 10 单冷启动与 14/30 天硬裁决
+### Step 4：前 10 客非自动化冷启动与 14/30 天硬裁决
 
-- **首两周每日必做**：每天看 GSC 抓取与索引（遇“已发现未索引”当日排查）；在 1–2 个目标垂直社区合规发干货并埋 4 收费站（邮件订阅、导航入口、可分享结果图、署名）；挂 Clarity 专看**愤怒点击**与 `feedback@` 邮箱。
+- **前 10 客 7 步笨功夫（严禁沉迷自动发帖/自动外链）**：按 [references/validation-and-mvp.md](references/validation-and-mvp.md) 执行——1h 客户时间审计 → 一度/二度热引荐（熟人不计入陌生人实付）→ 线下/小会/小晚宴与公开吐槽区真人出没 → `≤75` 词人话触达（先给 20 分钟真实诊断再要 30 分钟）；首两周每日查 GSC、`A7s.ai` 与 Clarity 愤怒点击。
 - **Day 14 诊断线**：最多调 **2 轮**（第 1 轮查购买理由与价格锚点、第 2 轮查付费墙位置），且**必须在 Day 14 前用完**；14 天内 0 次“用户主动问怎么买”即判需求不痛（若核实流量全为羊毛党则先换源重算 14 天）。
 - **Day 30 判决死线（严禁滑坡延期；提前达标可立即毕业）**：
   - 达到 **`stranger_paid_orders >= 10` 且 `visitor_conversion_rate >= 1%` 且 `refund_rate <= 10%`** → 写入 `graduated_at` 并置 `stage: N4_GROWTH_SCALE`，正式转交 **`weicoz-0to1-grow`** 进入放量期；

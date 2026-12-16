@@ -1,11 +1,11 @@
 ---
 name: weicoz-0to1-help
-version: 1.1.0
+version: 1.2.0
 description: >
-  0→1 产品选品、首单验证与放量增长套件的只读总导航：先通过脚本探测当前目录 0to1/state.yaml 节点，再给出唯一主推荐 Skill、1 条可直接复制发送的提示词与排障依据。用于用户问“0到1现在该干什么”“选品/首单/增长卡住了怎么办”“该用哪个 0to1 skill”“这套 0to1 流程怎么走”时；只指路不擅自开工。
+  0→1 产品选品、首单验证与放量增长套件（V4.3）的只读总导航：先通过脚本探测当前目录 0to1/state.yaml 节点，再结合 V4.3 全局纪律（People Market Fit 第 0 问、双 MoR 容灾、A7s.ai 闭环、Founder Mode、权限而非职位、反过度 Harness、gain mindset）给出唯一主推荐 Skill、1 条可直接复制发送的提示词与排障依据。用于用户问“0到1现在该干什么”“选品/首单/增长卡住了怎么办”“该用哪个 0to1 skill”“这套 0to1 流程怎么走”时；只指路不擅自开工。
 ---
 
-# 0→1 套件总导航（weicoz-0to1-help）
+# 0→1 套件总导航（weicoz-0to1-help · V4.3）
 
 一句话：**先看节点、再指路、给一条可直接发送的 Prompt，不擅自替用户开工。**
 
@@ -24,7 +24,17 @@ description: >
 - 基础模型官方原生覆盖了核心功能
 - 收款拒付飙升 / 提现失败 / 账号复审
 - 免费额度或 API 被脚本刷爆
-- 手上已上线产品 0 陌生付费，却又想开新项目、写新 Skill 或重做脚手架
+- 手上已上线产品 0 陌生付费，却又想开新项目、堆叠 Skill、重做脚手架或搭多 Bot 群聊
+
+## 0.5 V4.3 全局总控七大纪律（指路必校，细则见 `references/troubleshooting.md`）
+
+1. **`People Market Fit` 第 0 问**：立项前先答清“产品 100% 可被 AI 复刻时，为什么是我能持续触达并建立长期信任”。
+2. **双 MoR 收款容灾**：警惕 Creem 拒付风险；海外收款命脉不得单通道，个人优先 `Waffo Pancake + Dodo Payments`（公司可选 `Clinkbill`）并先自测跑通。
+3. **`A7s.ai` 统计闭环**：首选 `A7s.ai`（真人+AI 爬虫分计、零代码收入归因、GSC 雷达、远程 MCP）+ Clarity，形成数据→代码闭环。
+4. **`Founder Mode`**：核心需求判断、关键代码 Diff 与产品品味不得外包，创始人须亲临一线听炮火声。
+5. **`权限而非职位`（防 Lethal Trifecta）**：按资源读写权限而非头衔拆 Agent，严禁单 Agent 同时持有“读私密数据 + 接陌生人输入 + 对外发声”，对外动作强制人工审批。
+6. **`反过度 Harness / 删保姆微操`**：模型升级就拆旧补丁，少写死过程步骤、多定义可验收终点；严禁靠堆叠 Skill 逃避卖货。
+7. **`gain mindset` 心力续航**：无限游戏稀缺的是心力，停掉滑向自我 PUA 的高频每日复盘，改每天写 **「3 个今日收获 + 3 个明日任务」**。
 
 ## 1. 探测当前阶段节点（只读）
 
@@ -55,30 +65,18 @@ node <本skill目录>/scripts/status.mjs --dir <项目目录>
 
 | 职责 | 归属 Skill | 核心产出 |
 | :--- | :--- | :--- |
-| 总导航、状态探测与排障（本文件） | `weicoz-0to1-help` | 节点判断 + 1 条现成 Prompt |
-| 选品、词簇过滤、红队一票否决与舍九取一 | `weicoz-0to1-scout` | `0to1/opportunity-pool.md` + 更新 `0to1/state.yaml` |
-| 首单形态裁决、P95 单位经济、上线前 ≤1 天技术地基与 14/30 天止损 | `weicoz-0to1-ship` | `0to1/ship-card.md` + 更新 `0to1/state.yaml` |
-| ≥10 实付后的 SEO/GEO 放量、多语种试点、留存与矩阵扩张 | `weicoz-0to1-grow` | `0to1/growth-plan.md`（只读校验 `0to1/state.yaml`） |
+| 总导航、状态探测、V4.3 全局纪律与排障（本文件） | `weicoz-0to1-help` | 节点判断 + 1 条现成 Prompt |
+| 选品、PMF 第 0 问、5 组泼冷水与舍九取一 | `weicoz-0to1-scout` | `0to1/opportunity-pool.md` + 更新 `0to1/state.yaml` |
+| 首单形态、P95 经济、双 MoR、130+ 上线审计与 14/30 天止损 | `weicoz-0to1-ship` | `0to1/ship-card.md` + 更新 `0to1/state.yaml` |
+| ≥10 实付后的 `A7s.ai` 闭环、SEO/GEO、慢工留存、信任容器与矩阵扩张 | `weicoz-0to1-grow` | `0to1/growth-plan.md`（只读校验 `0to1/state.yaml`） |
 | 定时/持续 Reddit 信号归档 | `weicoz-reddit-research-automation` | 独立周期归档目录（非单次选品打分） |
 | 底层数据采集 | `weicoz-semrush-ego-browser` / `weicoz-toolify-month-rank-filter` / `weicoz-first-keyword-free-tools` / `weicoz-ego-browser-reddit` | 原始数据表与证据文件 |
 | 独立站部署上线 / Turnstile 防刷 | `standalone-site-launch` / `turnstile-spin` | 专项执行，不在本套件重复实现 |
 | 付费墙、文案、退订挽留与冷启动外联 | `paywalls` / `copywriting` / `churn-prevention` / `community-marketing` / `cold-email` / `cro` / `ab-testing` | 专项执行（`weicoz-hub-marketing`） |
 | 深度 SEO / GEO / 外链与目录站审计 | `seo-audit` / `technical-seo-checker` / `geo-content-optimizer` / `ai-seo` / `backlink-analyzer` / `directory-submissions` / `competitors` | 专项执行（`weicoz-hub-seo`） |
 
-## 3. 6 组易混边界速判
+## 3. 易混边界速判与回复格式
 
-详细说明见 [references/troubleshooting.md](references/troubleshooting.md)：
+6 组易混边界（48h Web vs 服务 vs 托管 Agent；开发并行 vs 验证串行；14 天诊断 vs 30 天判决；上线前 ≤1 天地基 vs ≥10 单放量；改付费墙 vs 换流量源；单次选品 vs 周期监控）详见 [references/troubleshooting.md](references/troubleshooting.md)。
 
-- **48h Web vs 人工服务 vs 5 天托管 Agent**：周末内能否标准化交付确定结果？能做 Web；需来回沟通先卖服务；已有重复 SOP 且做错有损失做 5 天轻托管 Agent（首版只读/人工审批）。
-- **开发并行 vs 验证串行**：0 用户素材库允许多个；同一时间只允许 **1 个** 项目处于上线验证期，其余仅挂着观察。
-- **14 天诊断 vs 30 天判决**：付费墙与锚点最多调 **2 轮且必须在 14 天内用完**；后 16 天只验证明确假设，Day 30 硬结算（提前同时满足三项指标可立即毕业进 `N4`）。
-- **上线前 ≤1 天技术地基 vs ≥10 单再放量 SEO/GEO**：公开页 SSR、`robots.txt` 放行搜索 Bot（含 `Bingbot`）与首两周每日查 GSC 归 `ship` 上线前完成；大规模外链、多语种与内容工程必须等到 ≥10 笔陌生人实付后交 `weicoz-0to1-grow`。
-- **改付费墙 vs 换流量源**：14 天内 0 主动询价先核查流量是否全为羊毛党；若精准仍 0 询价则是需求不痛，非付费墙问题。
-- **单次选品 vs 定时监控**：单次打分与舍九取一用 `weicoz-0to1-scout`；周期性 Reddit 归档用 `weicoz-reddit-research-automation`。
-
-## 4. 回复格式（严格精炼）
-
-1. **当前节点与依据**：贴出 `status.mjs` 探测结果（或说明命中了哪条口述事故分支）。
-2. **下一步动作**：给出 **1 个** 主执行 Skill 及原因（处于排障或放量细分场景时，可附对应专项委派 Skill）。
-3. **可直接复制发送的 Prompt**：用 1 个代码块给出清晰提示词（附 `/skill-name` 或 Codex `$skill-name`）。
-4. **依据来源**：附对应 `SKILL.md` 或 `references/` 相对路径。
+回复严格精炼 4 项：**① 当前节点与依据**（贴 `status.mjs` 输出或命中的事故/纪律分支）→ **② 下一步动作**（唯一主执行 Skill + 可选专项委派）→ **③ 1 条可直接复制发送的 Prompt**（附 `/skill-name` 或 Codex `$skill-name`）→ **④ 依据来源**（相对路径）。

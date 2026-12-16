@@ -241,3 +241,45 @@ test('CLI subprocess smoke tests including missing --state fail-closed exit 2', 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('V4.3 People Market Fit (pmf_why_me / people_market_fit) and product_class stay 100% backward compatible', () => {
+  // Legacy input without pmf_why_me or product_class remains eligible with a non-blocking PMF reminder
+  const legacy = evaluateCandidate(baseSeoCandidate());
+  assert.equal(legacy.eligible, true);
+  assert.equal(legacy.pmf_why_me, undefined);
+  assert.equal(legacy.product_class, undefined);
+  assert.ok(legacy.warnings.some((w) => w.includes('People Market Fit')));
+
+  // Providing pmf_why_me clears the PMF warning and echoes the rationale
+  const withPmf = evaluateCandidate(baseSeoCandidate({
+    pmf_why_me: '深耕跨境财税圈层3年，手握200+活跃卖家社群与真实账务痛点',
+    product_class: 'b',
+  }));
+  assert.equal(withPmf.eligible, true);
+  assert.equal(withPmf.product_class, 'B');
+  assert.equal(withPmf.pmf_why_me, '深耕跨境财税圈层3年，手握200+活跃卖家社群与真实账务痛点');
+  assert.equal(withPmf.warnings.some((w) => w.includes('People Market Fit')), false);
+
+  // Explicit blank pmf_why_me warns without breaking compatibility
+  const blankPmf = evaluateCandidate(baseSeoCandidate({ pmf_why_me: '   ' }));
+  assert.equal(blankPmf.eligible, true);
+  assert.ok(blankPmf.warnings.some((w) => w.includes('pmf_why_me 为空')));
+
+  // Explicit veto_checks.people_market_fit=false deterministically vetoes with V0
+  const cNoPmf = baseSeoCandidate();
+  cNoPmf.veto_checks.people_market_fit = false;
+  const vetoed = evaluateCandidate(cNoPmf);
+  assert.equal(vetoed.eligible, false);
+  assert.ok(vetoed.vetoes.some((v) => v.startsWith('V0:')));
+
+  // Product class A warns about copy risk; invalid class/type throws
+  const classA = evaluateCandidate(baseSeoCandidate({
+    pmf_why_me: '已有垂直流量入口',
+    product_class: 'A',
+  }));
+  assert.equal(classA.product_class, 'A');
+  assert.ok(classA.warnings.some((w) => w.includes('A 类爆品信息差')));
+
+  assert.throws(() => evaluateCandidate(baseSeoCandidate({ product_class: 'C' })), /Invalid product_class/);
+  assert.throws(() => evaluateCandidate(baseSeoCandidate({ pmf_why_me: 123 })), /Invalid pmf_why_me/);
+});

@@ -1,13 +1,13 @@
 ---
 name: weicoz-0to1-grow
-version: 1.0.0
+version: 1.1.0
 description: >
-  0→1 跨过 ≥10 笔陌生人实付后的放量增长、SEO/GEO 扩张、多语种试点、留存防退订与矩阵复制门禁：先运行 growth_gate.mjs 核验 0to1/state.yaml 是否满足 N4 放量准入及集中度/流失/机翻风险，再按 20%–30% 精力上限编排上游 SEO 与营销专项 Skill。用于“产品已经拿到10单以上怎么放量”“如何做多语种和 GEO 增长”“订阅次月流失太高怎么优化”“什么时候可以开第二个产品”。未达 10 笔陌生人实付时自动拦截回 weicoz-0to1-ship。
+  0→1 跨过 ≥10 笔陌生人实付后的放量增长、A7s.ai 数据→代码闭环、SEO/GEO 扩张、B 类品牌复利、留存与矩阵复制门禁（V4.3）：先运行 growth_gate.mjs 核验 N4 准入与风险红灯，再按 20%–30% 精力上限用 A7s.ai 远程 MCP 抓低垂果实与坏链、构建自然搜+直访双引擎、慢工打磨关键路径提留存、沉淀信任容器并按自增强飞轮判据扩张。用于“产品已经拿到10单以上怎么放量”“如何用数据找 SEO/GEO 机会”“次月流失高怎么优化”“什么时候开第二个产品”。未达 10 笔陌生人实付时自动拦截回 weicoz-0to1-ship。
 ---
 
-# 放量增长、GEO 多语种与留存门禁（weicoz-0to1-grow）
+# 放量增长、数据闭环与品牌复利门禁（weicoz-0to1-grow · V4.3）
 
-一句话：**未达 10 笔陌生人实付严禁放量；达标后先控流失与单一渠道风险，再把 20%–30% 精力投向可复利的 SEO/GEO 与单语种原生试点。**
+一句话：**未达 10 笔陌生人实付严禁放量；达标后先止漏并控单点风险，再靠 `A7s.ai` 数据→代码闭环、慢工提留存、信任容器与自增强飞轮做长期复利。**
 
 ## 唯一产物与状态契约
 
@@ -49,31 +49,30 @@ node <本skill目录>/scripts/growth_gate.mjs \
   3. `MULTILANG_SPAM_RISK`（首批试点语种数 `> 1` 或启用整站批量机翻）→ 阻断批量机翻，强制收敛为单语种 Top 5 转化页母语级重写试点；
   4. `MATRIX_NOT_READY`（当前主力站每周运维 `>= 2` 小时，或未显式提供 `monthly_churn` / `top_channel_share` / `weekly_maint_hours` 核验项）→ `matrix_expansion_ready: false`，先工程自动化减负并补齐核验项再谈产品 #2。
 
-### Step 1：20%–30% 精力配额执行 SEO / GEO 复利扩张
+### Step 1：20%–30% 精力配额执行 `A7s.ai` 数据闭环与双引擎 SEO/GEO
 
-详细清单见 [references/seo-geo-multilang.md](references/seo-geo-multilang.md)：
+详细清单见 [references/seo-geo-multilang.md](references/seo-geo-multilang.md)，目标是压低付费投放（广告 `< 1%`）、构建 **自然搜索 + 直接访问 `> 85%`** 双引擎：
 
-1. **先补商业意图页**：优先围绕已成交用户的真实搜索词做 `竞品 Alternative` 对比页（委派 `competitors`）与同任务词簇矩阵（委派 `content-gap-analysis` / `site-architecture`），不写无转化泛科普。
-2. **GEO 引用结构化（双引擎对等）**：用 `geo-content-optimizer` 重构核心转化页——首屏 40–120 字独立直答、可验证的一手实测数据/对比表、FAQ/HowTo Schema、同步提交 **Bing Webmaster / IndexNow**（确保 AI 搜索检索链路可见）并维护 `/llms.txt`。
-3. **外链与信任背书**：用 `directory-submissions` 跑高权重目录站提交，用 `backlink-analyzer` 拆解前 3 名竞品可复刻外链源，配合 `technical-seo-checker` 保持抓取与 CWV 健康。
-4. **防单点跌流防火墙**：任何单一 Google 关键词或单一渠道占比超过 `70%` 时，在每个核心结果页固定放置邮件订阅/社区入口，把搜索流量沉淀为自有触达池。
+1. **`A7s.ai` 远程 MCP 数据→代码闭环**：通过 `https://a7s.ai/mcp`（41 工具）或 `Ask AI` 19 模块一键导出喂给编码 Agent，每周自动巡检并直改 4 类信号——**低垂果实词**（排名第 4–20 冲前 3）、**关键词内耗**（同词多页合并）、**AI 摘要截胡**（转交互/一手对比承接）、**404/5xx 与谷歌点击对照**（修坏链止掉流）。
+2. **商业意图页与 GEO 结构化**：优先做 `竞品 Alternative` 对比页（`competitors`）与同任务词簇（`content-gap-analysis` / `site-architecture`）；用 `geo-content-optimizer` 补首屏 40–120 字直答、一手对比数据、Schema、**Bing/IndexNow** 与 `/llms.txt`。
+3. **外链背书与防单点跌流**：用 `directory-submissions` / `backlink-analyzer` / `technical-seo-checker` 补外链与健康度；单一渠道/主词占比 `> 70%` 时，在核心结果页强制加邮件订阅与社区入口沉淀自有池。
 
 ### Step 2：反机翻多语种扩张试点
 
 - **硬红线**：严禁一次性批量机翻 50–100 页上线（易触发搜索引擎大规模低质内容降权与 `hreflang`/canonical 冲突）。
 - **单语种试点 SOP**：按搜索量与低 KD 缺口挑 **1 个**目标语种（常见优先西语/日语/德语/法语/葡语）→ 仅重写转化最高的 **Top 5 页面**（母语级术语、本地货币与合规页对齐）→ 配置双向自指 `hreflang` 与独立 `canonical` → 观察 30 天收录与实付转化达标后，再扩第 2 个语种。
 
-### Step 3：留存、防退订与 LTV 扩张
+### Step 3：慢工提留存、B 类品牌复利与 LTV 扩张
 
-详细框架见 [references/retention-ltv.md](references/retention-ltv.md)：
+详细框架（含 10→100 单 5 步严格顺序与信任容器清单）见 [references/retention-ltv.md](references/retention-ltv.md)：
 
-1. **触发源复检**：区分“外部周期触发（真订阅）”与“单次完成即走（买断/赛季包/点数包）”，切忌把单次需求硬塞月订阅制造 60%–80% 次月退订。
-2. **Cancel Flow 与扣款挽回**：委派 `churn-prevention` 上线“**首推暂停 1 个月（不立刻打折）+ 开放式退订原因文本框**”与 `0 / 3 / 7` 天失败扣款自动提醒（Dunning）。
-3. **付费墙与定价阶梯实验**：跨过稳定流量与 ≥10 单后，才委派 `paywalls` / `cro` / `ab-testing` 做年付锚点、团队档或按量增购实验，并每次同步用 `../weicoz-0to1-ship/scripts/unit_economics.mjs` 复核 P95 毛利安全线。
+1. **触发源与 Cancel Flow 止漏**：区分周期订阅 vs 一次性/点数包；委派 `churn-prevention` 上线「首推暂停 1 个月 + 开放退订原因框」与 `0/3/7` 天 Dunning；改价前必重跑 `../weicoz-0to1-ship/scripts/unit_economics.mjs` 复核 P95 毛利。
+2. **慢工打磨关键路径与底层一致性**：进入 N4 后切向「更慢地更好」，慢改关键路径拉升人均访问页数与直访留存；针对核心退订痛点（如生图多轮改图崩坏/文字错乱/抠图割裂）升级底层一致性能力直接修补退订漏斗。
+3. **B 类品牌复利与信任容器**：对抗大盘 22% 躺平与老客 +6% 低净扩——持续沉淀**长期私域/邮件列表**、**外围小工具开源降共创门槛**、**YouMind 式 AI 持续更新 GitHub `Awesome-xxx` 资源仓导流**，以及用高密度实操内容养成**高纯度筛选容器**。
 
-### Step 4：矩阵复制判定（何时启动产品 #2）
+### Step 4：自增强飞轮校验与矩阵复制判定（何时启动产品 #2）
 
-仅当主力产品同时满足以下条件（且 `growth_gate.mjs` 输出 `matrix_expansion_ready: true`）时，才允许复制通用底座（收款/登录/SSR/统计模板），**并在新的独立项目目录**新建 `0to1/state.yaml` 后调用 `weicoz-0to1-scout` 开第 2 个标的（严禁在产品 #1 目录原地覆盖状态）：
+扩张或开产品 #2 前先过**自增强飞轮判据**（「**今天做一遍是否让明天再做一遍更容易？**」——远离每天归零消耗创意库存的套壳内容营销，聚焦越用越强的产品/模板/案例飞轮）。仅当主力产品同时满足以下条件（且 `growth_gate.mjs` 输出 `matrix_expansion_ready: true`）时，才允许复制通用底座，**并在新的独立项目目录**新建 `0to1/state.yaml` 后调用 `weicoz-0to1-scout` 开第 2 个标的（严禁在产品 #1 目录原地覆盖状态）：
 - 主力产品每周日常运维 `< 2` 小时（无高频人工救火）；
 - `monthly_churn`、`top_channel_share`、`weekly_maint_hours` 三项均已显式核验且全部脱离红灯区间；
 - 明确采用与当前产品共用同一批目标人群或同一套技术底座的相邻切口，避免每次从零重来。

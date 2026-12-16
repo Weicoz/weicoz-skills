@@ -232,6 +232,41 @@ export function evaluateCandidate(candidate, cfgInput = {}) {
   const warnings = [];
   const checks = candidate.veto_checks || {};
 
+  // Gate 0 (V4.3 People Market Fit): optional for 100% backward compatibility with legacy schemas.
+  let pmfWhyMe = null;
+  if (candidate.pmf_why_me !== undefined && candidate.pmf_why_me !== null) {
+    if (typeof candidate.pmf_why_me !== 'string') {
+      throw new Error(`Invalid pmf_why_me for ${id} (expected string)`);
+    }
+    const trimmedPmf = candidate.pmf_why_me.trim();
+    if (trimmedPmf) {
+      pmfWhyMe = trimmedPmf;
+    } else {
+      warnings.push('第 0 问 pmf_why_me 为空，立项前须写清具体触达通道与不可复制的长期信任依据');
+    }
+  }
+  if (checks.people_market_fit === false) {
+    vetoes.push('V0:未过第 0 立项闸门 People Market Fit（无法证明为什么是我能持续触达并建立长期信任）');
+  } else if (!pmfWhyMe && checks.people_market_fit !== true && candidate.pmf_why_me === undefined) {
+    warnings.push('未填写第 0 问 pmf_why_me（People Market Fit：为什么是我能持续触达并赢得长期信任），立项前建议补齐');
+  }
+
+  // Optional V4.3 product_class ("A" = info-arbitrage hit, "B" = brand compounding)
+  let productClass = null;
+  if (candidate.product_class !== undefined && candidate.product_class !== null) {
+    if (typeof candidate.product_class !== 'string') {
+      throw new Error(`Invalid product_class for ${id} (expected "A" | "B")`);
+    }
+    const cls = candidate.product_class.trim().toUpperCase();
+    if (cls !== 'A' && cls !== 'B') {
+      throw new Error(`Invalid product_class=${JSON.stringify(candidate.product_class)} for ${id} (expected "A" | "B")`);
+    }
+    productClass = cls;
+    if (cls === 'A') {
+      warnings.push('A 类爆品信息差：见效快但易被 AI 复刻，须严控 48h 交付与低成本分母，勿误当 B 类品牌复利');
+    }
+  }
+
   for (const [code, key, desc] of VETO_RULES) {
     if (checks[key] !== true) vetoes.push(`${code}:${desc}`);
   }
@@ -314,6 +349,8 @@ export function evaluateCandidate(candidate, cfgInput = {}) {
     id,
     name: candidate.name || id,
     acquisition_mode: mode,
+    ...(productClass ? { product_class: productClass } : {}),
+    ...(pmfWhyMe ? { pmf_why_me: pmfWhyMe } : {}),
     score: total,
     score_breakdown: breakdown,
     eligible,
@@ -512,7 +549,8 @@ function main() {
         console.log(`决策动作：${res.action}｜唯一推进项：${res.active_id || (res.tied_ids?.length ? `平局待裁决(${res.tied_ids.join(', ')})` : '无（全部否决，回到采集）')}`);
         console.log(`透明公式：${res.formula}（及格线 >= ${res.min_pass_score}）`);
         for (const r of res.ranked) {
-          console.log(`- [${r.status}] ${r.id} (${r.name}, mode=${r.acquisition_mode}) => ${r.score} 分`);
+          const clsTag = r.product_class ? `, class=${r.product_class}` : '';
+          console.log(`- [${r.status}] ${r.id} (${r.name}, mode=${r.acquisition_mode}${clsTag}) => ${r.score} 分`);
           for (const v of r.vetoes) console.log(`    否决：${v}`);
           for (const w of r.warnings) console.log(`    提示：${w}`);
         }

@@ -1,13 +1,13 @@
 ---
 name: weicoz-0to1-scout
-version: 1.1.0
+version: 1.2.0
 description: >
-  0→1 产品选品、关键词词簇筛选与红队一票否决门禁：通过四格填空、多源痛点与词簇过滤、3 组反方红队追问、8 条硬红线和透明加权脚本，把至多 10 个候选压缩为 1 个唯一推进项（或全否决重采）。用于“帮我找需求/做选品”“评估这个创业点子值不值得做”“筛 Semrush/Ahrefs 词表”“给候选方向泼冷水排序”。
+  0→1 产品选品、关键词词簇筛选与红队一票否决门禁（V4.3）：先过 People Market Fit 第 0 问（为什么是我）与 A/B 类显式定性，结合 Proven/Better/New、What's almost possible、接化发×结构洞×Primitive、/office-hours 6 问、5 组魔鬼代言人泼冷水 Prompt、8 条硬红线和透明加权脚本，把至多 10 个候选压缩为 1 个唯一推进项（或全否决重采）。用于“帮我找需求/做选品”“评估这个创业点子值不值得做”“筛 Semrush/Ahrefs 词表”“给候选方向泼冷水排序”。
 ---
 
-# 选品与红队门禁（weicoz-0to1-scout）
+# 选品与红队门禁（weicoz-0to1-scout · V4.3）
 
-一句话：**先证伪、再打分、舍九取一；全部不过则输出 `0` 个推进项并回到采集，绝不从烂选项里矮子拔将军。**
+一句话：**先答“为什么是我（People Market Fit）”，再证伪打分、舍九取一；全部不过则输出 `0` 个推进项并回到采集，绝不从烂选项里矮子拔将军。**
 
 ## 唯一产物与状态契约
 
@@ -30,9 +30,10 @@ description: >
 
 ## 执行流水线（单次选品硬上限 ≤ 3 小时）
 
-### Step 0：前置防重开检查
+### Step 0：防重开检查与第 0 立项闸门（People Market Fit）
 
-若项目已存在 `0to1/state.yaml`，先核对其是否处于未满 30 天的锁定态（或已上线未完成 Day 30 归档 `N5_ARCHIVED`）。未满 30 天且未止损归档时，禁止开启新一轮选品，直接提醒用户回到 `weicoz-0to1-ship`。
+1. **防重开检查**：若项目已存在 `0to1/state.yaml`，先核对其是否处于未满 30 天的锁定态（或已上线未完成 Day 30 归档 `N5_ARCHIVED`）。未满 30 天且未止损归档时，禁止开启新一轮选品，直接提醒用户回到 `weicoz-0to1-ship`。
+2. **第 0 问 `People Market Fit` 与选品前置框架**：AI 拉平产品供给、大盘应用增速躺平（22%，老客净扩 +6%）的现实下，开工前必须先过「**为什么是我能持续触达并赢得不可抄走的长期信任？**」。完整选品框架（`Proven / Better / New`、`What's almost possible`、`接化发×结构洞×Primitive`、`/office-hours` 开工前 6 问、`A 类爆品信息差 vs B 类品牌复利`、`好名字在前`、视频 AIGC 负毛利警示、杰文斯悖论失效红利与伪 FDE 祛魅）见 [references/selection-frameworks-v43.md](references/selection-frameworks-v43.md)。
 
 ### Step 1：收集候选（上限 10 个）与 CSV/TSV 粗筛
 
@@ -50,13 +51,13 @@ node <本skill目录>/scripts/filter_keywords_csv.mjs \
 - 仅筛选 `seo` 类候选时使用此脚本；**非 SEO 类（`social_direct` / `managed_agent`）不得拿搜索量指标误杀**。
 - 新手 SEO 最关键判据是 **“首页存在老旧简陋站点 + 同任务词簇”**，单个小词养不活产品。
 
-### Step 2：红队泼冷水与 8 条硬红线预审
+### Step 2：5 组魔鬼代言人泼冷水与红线预审
 
-完整细则与 3 组反方追问模板见 [references/redteam-veto.md](references/redteam-veto.md)。每个候选在打分前必须逐项核验：
+完整细则与 5 组可复制反方 Prompt 见 [references/redteam-veto.md](references/redteam-veto.md)。每个候选在打分前必须逐项核验：
 
-1. **四格填空**：具体是谁（说得出人/岗位而非泛标签）、具体场景、目前如何凑合与付出什么代价、解决什么具体问题。
-2. **反方红队 3 问**：以挑剔投资人找 3 个拒绝理由、对照赛道 5 年常见死法对号入座、设想失败后最隐蔽的自欺点。
-3. **合规与商标零成本核验**：严禁无 `LICENSE` 仓库/未授权爬虫数据商用（无许可证默认保留所有权利）；上线前把候选产品名与域名去 **USPTO 与欧盟商标库** 查重；避开 4 类 SERP 禁区（搜索页直出视频、AI 摘要直答、官方内置工具、强品牌 Sitelinks）。
+1. **第 0 问 + 四格填空 + A/B 分类**：写清 `pmf_why_me`（为什么是我）、具体是谁/具体场景/现行凑合代价/解决何问题，显式标明 **A 类（信息差快打）或 B 类（品牌复利）** 并认领对应代价，先定好名字与购买理由再写代码。
+2. **5 组魔鬼代言人泼冷水 Prompt**：依次执行需求苏格拉底追问、技术方案零情绪 CR、偏见投资人挑刺、赛道 5 年死法对照、5 年后后悔的自己写信，直到泼不出致命硬伤。
+3. **经济红线与合规核验**：避开视频 AIGC 负毛利陷阱与无重产品的伪 FDE，优先按月/按结果收费承接上游 Token 降价红利；严禁无 `LICENSE` 仓库/未授权爬虫商用；产品名与域名须先查 **USPTO 与 EUIPO 商标库**；避开 4 类 SERP 禁区。
 
 ### Step 3：运行确定性打分与舍九取一脚本
 
@@ -69,7 +70,7 @@ node <本skill目录>/scripts/score_opportunity.mjs \
 
 脚本强制执行以下可复核 fail-closed 逻辑（严禁手工拍脑袋改分）：
 - 校验候选 `id` 非空唯一与显式 `acquisition_mode`，若传入 `--state` 且存在未满 30 天未归档的活跃标的直接输出 `LOCKED_ACTIVE_PROJECT`；
-- 逐条校验 **8 条一票否决红线** 与跨平台证据门槛（提及 `≥ 3` 次且来源 `≥ 2` 平台，或存在明确付费交易实证）；
+- 逐条校验 **第 0 闸门 `V0`（可选 `pmf_why_me` / `people_market_fit` 与 `product_class`，100% 兼容旧 JSON）+ 8 条一票否决红线** 与跨平台证据门槛（提及 `≥ 3` 次且来源 `≥ 2` 平台，或存在明确付费交易实证）；
 - 按 `acquisition_mode` 分支校验：`seo` 严格允许 `data_source_type === "real"`、`hits_serp_no_go_zone === false` 与闭区间阈值（支持 `--min-volume/--max-volume/--max-kd/--min-cpc/--min-score` 覆写）；`managed_agent` 校验 SOP + 只读/审批 + 目标客群池 + 高替代价值；`social_direct` 校验可触达社区 + 现存人工代价锚点；
 - 透明加权公式（满分 100）：`总分 = 3×付费意图 + 3×分发清晰度 + 2×个人优势 + 1×交付轻便度 + 1×长期复利`；同分按 `付费意图 → 分发清晰度 → 个人优势` 决胜，仍平局则输出 `TIE_NEEDS_HUMAN` 交人拍板；
 - 仅在最高分候选项无否决且 `≥ 60` 分时标为唯一 `ACTIVE`，其余标 `WATCH` / `REJECTED`；**全部不过时输出 `active_id: null` 与 `RETURN_TO_COLLECTION`**（加 `--strict-exit` 时非 `PROCEED_TO_SHIP` 退出码 `3`）。
