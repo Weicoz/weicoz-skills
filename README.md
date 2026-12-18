@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **94 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **96 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -120,14 +120,16 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 #### 产品机会与市场调研
 
-> 注：本组 `weicoz-0to1-{help,scout,ship,grow}` 四件套已整合取代旧版 11 个重叠选品旧壳（如需单独抓取 YouTube 字幕可用 `yt-dlp --write-auto-sub --skip-download` 替代）。
+> 注：本组 `weicoz-0to1-{help,scout,ship,grow,logic-map,funnel-probe}` 六件套已整合取代旧版 11 个重叠选品旧壳（如需单独抓取 YouTube 字幕可用 `yt-dlp --write-auto-sub --skip-download` 替代）。
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
-| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.2.0 | 产品从 0 到 1 选品、首单与放量总导航（V4.3）：运行 `status.mjs` 判定阶段，内置 People Market Fit/双 MoR/A7s.ai/Founder Mode/权限隔离/反过度 Harness/gain mindset 总控纪律 |
-| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.2.0 | 需求挖掘、跨平台痛点验证与选品门禁（V4.3）：新增 People Market Fit 第 0 问、Proven/Better/New、Almost Possible、接化发×结构洞×Primitive、A/B 分类与 5 组魔鬼代言人 Prompt |
-| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.2.0 | 0→1 首单破冰、P95 单位经济与上线门禁（V4.3）：升级 Waffo+Dodo 双 MoR 容灾、A7s.ai 统计、$20 极简栈、Goal Coding/悬案取证、130+ 生产上线审计与前 10 客 7 步笨功夫 |
-| [`weicoz-0to1-grow`](skills/weicoz-0to1-grow/) | 1.1.0 | ≥10 笔陌生人实付后的放量增长门禁（V4.3）：新增 A7s.ai 远程 MCP 数据→代码闭环、自然搜+直访双引擎、慢工提留存、B 类品牌复利信任容器与自增强飞轮判据 |
+| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.3.0 | 产品从 0 到 1 选品、首单与放量总导航（V4.4，6 件套）：运行 `status.mjs` 判定阶段，内置 V4.4 七大纪律与 10 类线上/工程事故排障，可路由核心四件套及同系列 `logic-map`/`funnel-probe` |
+| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.3.0 | 需求挖掘、跨平台痛点验证与选品门禁（V4.4）：含 People Market Fit 第 0 问、自传播 30 分表、2025 后新域名闸门、Google 裸搜 2 指标、A/B 分类、「脏碎近」毛利红线与 5 组魔鬼代言人 Prompt |
+| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.3.0 | 0→1 首单破冰、P95 单位经济与上线门禁（V4.4）：含 Waffo+Dodo 双 MoR 容灾与防前端开权/防测卡/防机刷 5 红线、A7s.ai、$20 极简栈与价格刺客预警、130+ 生产审计与 4 道人性阻力 |
+| [`weicoz-0to1-grow`](skills/weicoz-0to1-grow/) | 1.2.0 | ≥10 笔陌生人实付后的放量增长门禁（V4.4）：含 A7s.ai 远程 MCP 数据→代码闭环、GSC 前 5 伪词死刑线、AITDK 5 项硬指标、扩页防 K 限速、慢工提留存、B 类信任容器与自增强飞轮判据 |
+| [`weicoz-0to1-logic-map`](skills/weicoz-0to1-logic-map/) | 1.0.0 | 0→1 系列 AI 编程防改坏逻辑地图（V1.0）：6 层 9 类编号节点（CAP/PAGE/UI/ACT/FLOW + API/STORE/RULE/TEST）、规则必读化 `INDEX.md` 与改前 4 问影响面门禁脚本 |
+| [`weicoz-0to1-funnel-probe`](skills/weicoz-0to1-funnel-probe/) | 1.0.0 | 0→1 系列前 100 付费漏斗归因与精准探针（V1.0）：四环转化定瓶颈、200 欧美样本标尺、$5/天精准 Search 探针护栏、低价测卡盗刷自动标红与可选飞书 Webhook 每日快报 |
 | [`weicoz-first-keyword-free-tools`](skills/weicoz-first-keyword-free-tools/) | 1.0.1 | 用免费工具从一个种子词里选出值得先做的第一个关键词 |
 | [`weicoz-reddit-research-automation`](skills/weicoz-reddit-research-automation/) | 1.1.0 | 可定时、可重复的 Reddit 研究流水线，产出带证据的 Markdown 报告 |
 | [`weicoz-toolify-month-rank-filter`](skills/weicoz-toolify-month-rank-filter/) | 2.0.0 | 查 Toolify 月度 AI 工具榜，按访问量、增长、类型筛选（ego-browser v2） |

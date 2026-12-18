@@ -1,11 +1,11 @@
 ---
 name: weicoz-0to1-help
-version: 1.2.0
+version: 1.3.0
 description: >
-  0→1 产品选品、首单验证与放量增长套件（V4.3）的只读总导航：先通过脚本探测当前目录 0to1/state.yaml 节点，再结合 V4.3 全局纪律（People Market Fit 第 0 问、双 MoR 容灾、A7s.ai 闭环、Founder Mode、权限而非职位、反过度 Harness、gain mindset）给出唯一主推荐 Skill、1 条可直接复制发送的提示词与排障依据。用于用户问“0到1现在该干什么”“选品/首单/增长卡住了怎么办”“该用哪个 0to1 skill”“这套 0to1 流程怎么走”时；只指路不擅自开工。
+  0→1 产品选品、首单验证与放量增长系列套件（V4.4，6 件套）的只读总导航：先通过脚本探测当前目录 0to1/state.yaml 节点，再结合 V4.4 全局纪律（People Market Fit 第 0 问、双 MoR 容灾、A7s.ai 闭环、Founder Mode、权限而非职位、反过度 Harness、gain mindset）与 10 类线上/工程事故排障，给出唯一主推荐 Skill（核心四件套或同系列专项 logic-map / funnel-probe）、1 条可直接复制发送的提示词与排障依据。用于用户问“0到1现在该干什么”“选品/首单/增长卡住了怎么办”“该用哪个 0to1 skill”“这套 0to1 流程怎么走”时；只指路不擅自开工。
 ---
 
-# 0→1 套件总导航（weicoz-0to1-help · V4.3）
+# 0→1 套件总导航（weicoz-0to1-help · V4.4）
 
 一句话：**先看节点、再指路、给一条可直接发送的 Prompt，不擅自替用户开工。**
 
@@ -13,7 +13,7 @@ description: >
 
 1. 用户在问路、求诊断或排卡壳时，**只做只读状态探测与指路，严禁修改项目文件、严禁擅自启动选品调研或写代码**。
 2. 仅当用户明确下达执行指令（例如“帮我用 0to1 套件筛题 / 算单位经济 / 做放量计划”）时，才转交对应执行 Skill。
-3. 本套件 4 个 Skill 位于 `weicoz-hub-opportunity`（L3）。若调用被宿主拒绝或找不到，直接读取 `$HOME/.agents/skill-tiers/library/<skill名>/SKILL.md` 执行，不得判定未安装。
+3. 本系列 6 个 Skill（4 个阶段主干 + 2 个同系列专项：`weicoz-0to1-logic-map`、`weicoz-0to1-funnel-probe`）均位于 `weicoz-hub-opportunity`（L3）。若调用被宿主拒绝或找不到，直接读取 `$HOME/.agents/skill-tiers/library/<skill名>/SKILL.md` 执行，不得判定未安装。
 4. 给出示例 Prompt 时，同步兼顾自然语言与调用语法（`/skill-name`，Codex 为 `$skill-name`）。
 
 ## 0. 最高优先：口述事故与卡壳覆盖（不走文件探测）
@@ -22,11 +22,12 @@ description: >
 
 - Google 流量腰斩 / 索引掉量
 - 基础模型官方原生覆盖了核心功能
-- 收款拒付飙升 / 提现失败 / 账号复审
-- 免费额度或 API 被脚本刷爆
+- 收款拒付飙升 / 提现失败 / 账号复审 / 疑似测卡盗刷异常单
+- 免费额度或 API 被脚本刷爆 / 托管认证或 Serverless 连接池账单暴涨
+- AI 改代码反复改坏旧功能（缺逻辑地图与影响面门禁）
 - 手上已上线产品 0 陌生付费，却又想开新项目、堆叠 Skill、重做脚手架或搭多 Bot 群聊
 
-## 0.5 V4.3 全局总控七大纪律（指路必校，细则见 `references/troubleshooting.md`）
+## 0.5 V4.4 全局总控七大纪律（指路必校，细则见 `references/troubleshooting.md`）
 
 1. **`People Market Fit` 第 0 问**：立项前先答清“产品 100% 可被 AI 复刻时，为什么是我能持续触达并建立长期信任”。
 2. **双 MoR 收款容灾**：警惕 Creem 拒付风险；海外收款命脉不得单通道，个人优先 `Waffo Pancake + Dodo Payments`（公司可选 `Clinkbill`）并先自测跑通。
@@ -61,15 +62,19 @@ node <本skill目录>/scripts/status.mjs --dir <项目目录>
 4. 产品已上线，但没访客 / 没付费 / 退订高，想诊断止损
 5. 已稳定拿到 `≥ 10` 笔陌生人付费（或线上遇跌流/模型覆盖/拒付/被刷爆），想放量或 72h 止血
 
-## 2. 四件套分工与外部委派
+## 2. `weicoz-0to1-*` 六件套分工与外部委派
 
 | 职责 | 归属 Skill | 核心产出 |
 | :--- | :--- | :--- |
-| 总导航、状态探测、V4.3 全局纪律与排障（本文件） | `weicoz-0to1-help` | 节点判断 + 1 条现成 Prompt |
-| 选品、PMF 第 0 问、5 组泼冷水与舍九取一 | `weicoz-0to1-scout` | `0to1/opportunity-pool.md` + 更新 `0to1/state.yaml` |
-| 首单形态、P95 经济、双 MoR、130+ 上线审计与 14/30 天止损 | `weicoz-0to1-ship` | `0to1/ship-card.md` + 更新 `0to1/state.yaml` |
-| ≥10 实付后的 `A7s.ai` 闭环、SEO/GEO、慢工留存、信任容器与矩阵扩张 | `weicoz-0to1-grow` | `0to1/growth-plan.md`（只读校验 `0to1/state.yaml`） |
+| 总导航、状态探测、V4.4 全局纪律与 10 类排障（本文件） | `weicoz-0to1-help` | 节点判断 + 1 条现成 Prompt |
+| 选品、PMF 第 0 问、自传播 30 分表、5 组泼冷水与舍九取一 | `weicoz-0to1-scout` | `0to1/opportunity-pool.md` + 更新 `0to1/state.yaml` |
+| 首单形态、P95 经济、双 MoR、防刷红线、130+ 上线审计与 14/30 天止损 | `weicoz-0to1-ship` | `0to1/ship-card.md` + 更新 `0to1/state.yaml` |
+| ≥10 实付后的 `A7s.ai` 闭环、SEO/GEO、GSC 死刑线、慢工留存与矩阵扩张 | `weicoz-0to1-grow` | `0to1/growth-plan.md`（只读校验 `0to1/state.yaml`） |
+| **同系列专项·AI 编程防改坏逻辑地图**（6 层 9 类编号索引 + 改前 4 问门禁） | `weicoz-0to1-logic-map` | `docs/logic-map/map.json` + `INDEX.md` + 影响面校验报告 |
+| **同系列专项·前 100 付费漏斗诊断与 `$5/天` 广告探针**（含测卡预警与飞书日报） | `weicoz-0to1-funnel-probe` | 漏斗归因诊断报告 + 广告护栏核查 + 飞书日报载荷 |
 | 定时/持续 Reddit 信号归档 | `weicoz-reddit-research-automation` | 独立周期归档目录（非单次选品打分） |
+
+*(注：首单破冰后按需启用的系列预留槽位为 `weicoz-0to1-api-preflight` 与 `weicoz-0to1-fde-delivery`，当前未创建，严禁未破首单前提前造轮子。)*
 | 底层数据采集 | `weicoz-semrush-ego-browser` / `weicoz-toolify-month-rank-filter` / `weicoz-first-keyword-free-tools` / `weicoz-ego-browser-reddit` | 原始数据表与证据文件 |
 | 独立站部署上线 / Turnstile 防刷 | `standalone-site-launch` / `turnstile-spin` | 专项执行，不在本套件重复实现 |
 | 付费墙、文案、退订挽留与冷启动外联 | `paywalls` / `copywriting` / `churn-prevention` / `community-marketing` / `cold-email` / `cro` / `ab-testing` | 专项执行（`weicoz-hub-marketing`） |

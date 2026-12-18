@@ -1,11 +1,11 @@
 ---
 name: weicoz-0to1-scout
-version: 1.2.0
+version: 1.3.0
 description: >
-  0→1 产品选品、关键词词簇筛选与红队一票否决门禁（V4.3）：先过 People Market Fit 第 0 问（为什么是我）与 A/B 类显式定性，结合 Proven/Better/New、What's almost possible、接化发×结构洞×Primitive、/office-hours 6 问、5 组魔鬼代言人泼冷水 Prompt、8 条硬红线和透明加权脚本，把至多 10 个候选压缩为 1 个唯一推进项（或全否决重采）。用于“帮我找需求/做选品”“评估这个创业点子值不值得做”“筛 Semrush/Ahrefs 词表”“给候选方向泼冷水排序”。
+  0→1 产品选品、关键词词簇筛选与红队一票否决门禁（V4.4）：先过 People Market Fit 第 0 问（为什么是我）与 A/B 类显式定性，结合 Proven/Better/New、What's almost possible、接化发×结构洞×Primitive、/office-hours 6 问、自传播一句话 30 分表、2025 后新域名榜单闸门、Google 裸搜 2 指标、5 组魔鬼代言人泼冷水 Prompt、8 条硬红线和透明加权脚本，把至多 10 个候选压缩为 1 个唯一推进项（或全否决重采）。用于“帮我找需求/做选品”“评估这个创业点子值不值得做”“筛 Semrush/Ahrefs 词表”“给候选方向泼冷水排序”。
 ---
 
-# 选品与红队门禁（weicoz-0to1-scout · V4.3）
+# 选品与红队门禁（weicoz-0to1-scout · V4.4）
 
 一句话：**先答“为什么是我（People Market Fit）”，再证伪打分、舍九取一；全部不过则输出 `0` 个推进项并回到采集，绝不从烂选项里矮子拔将军。**
 
@@ -33,7 +33,7 @@ description: >
 ### Step 0：防重开检查与第 0 立项闸门（People Market Fit）
 
 1. **防重开检查**：若项目已存在 `0to1/state.yaml`，先核对其是否处于未满 30 天的锁定态（或已上线未完成 Day 30 归档 `N5_ARCHIVED`）。未满 30 天且未止损归档时，禁止开启新一轮选品，直接提醒用户回到 `weicoz-0to1-ship`。
-2. **第 0 问 `People Market Fit` 与选品前置框架**：AI 拉平产品供给、大盘应用增速躺平（22%，老客净扩 +6%）的现实下，开工前必须先过「**为什么是我能持续触达并赢得不可抄走的长期信任？**」。完整选品框架（`Proven / Better / New`、`What's almost possible`、`接化发×结构洞×Primitive`、`/office-hours` 开工前 6 问、`A 类爆品信息差 vs B 类品牌复利`、`好名字在前`、视频 AIGC 负毛利警示、杰文斯悖论失效红利与伪 FDE 祛魅）见 [references/selection-frameworks-v43.md](references/selection-frameworks-v43.md)。
+2. **第 0 问 `People Market Fit` 与选品前置框架**：AI 拉平产品供给、大盘应用增速躺平（22%，老客净扩 +6%）的现实下，开工前必须先过「**为什么是我能持续触达并赢得不可抄走的长期信任？**」。完整选品框架（`Proven / Better / New`、`What's almost possible`、`接化发×结构洞×Primitive`、`/office-hours` 开工前 6 问、自传播一句话 30 分表、2025 后新域名榜单闸门、高时薪人群担责避险、`A 类爆品信息差 vs B 类品牌复利`、视频 AIGC 负毛利警示与「脏、碎、近」50%–70% 毛利重算）见 [references/selection-frameworks-v43.md](references/selection-frameworks-v43.md)。
 
 ### Step 1：收集候选（上限 10 个）与 CSV/TSV 粗筛
 
