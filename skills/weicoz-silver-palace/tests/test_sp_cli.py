@@ -166,12 +166,13 @@ class TestSpCli(unittest.TestCase):
             mock.patch.object(stub.shutil, "which", return_value=None),
             contextlib.redirect_stderr(stderr_buf),
         ):
-            rc = stub.main(["paths", "--redact"])
+            rc = stub.main(["paths", "--json"])
         output = stderr_buf.getvalue()
         self.assertEqual(rc, 127)
         self.assertIn("SP_CTL_BIN", output)
         self.assertIn("SP_OPS_ENGINE_DIR", output)
         self.assertIn("uv run --project", output)
+        self.assertIn("spctl paths --json", output)
         self.assertIn("spctl doctor", output)
 
     def test_forwards_args_and_subprocess_exit_codes(self) -> None:

@@ -89,8 +89,8 @@ $env:SP_CTL_BIN = "/path/to/spctl"
 在不触发任何鼠标点击或按键的前提下，验证引擎路径、依赖缓存与游戏窗口护栏（进程名、16:9 比例、UIPI 权限）：
 
 ```powershell
-# 通过薄转发桩或直接调用 spctl
-python skills/weicoz-silver-palace/scripts/sp_cli.py paths --redact
+# 通过薄转发桩或直接调用 spctl（paths 输出默认已脱敏）
+python skills/weicoz-silver-palace/scripts/sp_cli.py paths --json
 python skills/weicoz-silver-palace/scripts/sp_cli.py doctor
 
 # 游戏已打开时，执行单帧只读抓取（0 键鼠输入）
@@ -103,8 +103,8 @@ spctl inspect --live --snapshot-only
 
 ```powershell
 spctl inspect --from-shots "<shots_dir>"
-spctl plan --from-snapshot "<snapshot.json>"
-spctl bench --from-shots "<shots_dir>"
+spctl plan --snapshot "<snapshot.json>"
+spctl bench --shots-dir "<shots_dir>"
 ```
 
 ### 3. 受控实机只读巡检与状态同步
@@ -118,11 +118,11 @@ spctl inspect --live --confirm-readonly-nav --live-scope summary
 # 全量只读巡检
 spctl inspect --live --confirm-readonly-nav --live-scope full
 
-# 预览脱敏后的 STATUS.md 变更（默认 --dry-run，0 文件写入）
-spctl sync-status --dry-run
+# 预览脱敏后的 STATUS.md 变更（默认即 dry-run，0 文件写入；确认差异后加 --write 落盘）
+spctl sync-status --snapshot "<snapshot.json>" --target "<STATUS.md>"
 
-# 预览兑换码校验结果（默认 --dry-run，0 实机输入）
-spctl redeem --dry-run
+# 预览兑换码校验结果（默认即 dry-run，0 实机输入；显式授权后加 --execute 执行）
+spctl redeem --codes "<CODE1>"
 ```
 
 ---

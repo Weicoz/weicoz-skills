@@ -37,7 +37,7 @@ _INSTALL_GUIDE = """\
   export SP_CTL_BIN="/path/to/spctl"                  # PowerShell: $env:SP_CTL_BIN = ...
 
 验证就绪：
-  spctl paths --redact
+  spctl paths --json
   spctl doctor
 """
 
