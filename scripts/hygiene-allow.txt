@@ -3,3 +3,4 @@ wx6ac3f5090a6b99c5
 198\.18\.0\.0/15
 /Users/developer/
 Chrome/[0-9.]+
+公测 1\.0\.0\.30
