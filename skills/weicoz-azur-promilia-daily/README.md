@@ -24,8 +24,8 @@
 
 5. **有界「家园任务」自动完成与脱敏只读周常审计**
    - `run` 新增向后兼容开关（默认全部 `False`，不破坏原有 `--homestead --commission --claim`）：
-     - `--mill`：单轮运行 `HomeMillTask`，运行时强制覆盖 `"循环执行": False`（若同次已跑 `--homestead`，同步覆盖 `"先执行家园每日收菜": False` 避免重复进家园），结束后恢复原配置并回 `page_main`。
-     - `--orders`：进入订单看板（`HomeOrderTask._board()` + `_scan_board()`），仅提交库存已满的现成订单（默认 `card.ready and card.tier != "normal"`，可选 `--include-normal-orders`、`--max-orders` 默认 `10`、最多扫描 `3` 轮），**严禁**调用 `_produce()` 或 `_wait_existing()`（防 24h 制作等待死卡），完成后返回 `page_main` 并记录已提交列表与数量。
+     - `--mill`：兼容双版——旧版 `HomeMillTask` 存在时单轮运行并内存覆写 `"循环执行": False`（若同次已跑 `--homestead`，同步覆写 `"先执行家园每日收菜": False` 避免重复进家园），结束后恢复原配置并回 `page_main`；`ok-ap` v0.11.3+ 移除独立 `home_mill_task` 并由新版家园终端 `src.home` 替代后，返回 `skipped: replaced_by_upstream_home_terminal` 安全跳过（零点击、不改动终端排产、不触发失败退出码）。
+     - `--orders`：优先适配 v0.11.3+ `src.home.orders.board.OrderBoard`，旧版自动回退 `HomeOrderTask._board()` + `_scan_board()` + `_submit()`；仅提交库存已满的现成订单（默认排除 `tier == 1` / `normal`，可选 `--include-normal-orders`、`--max-orders` 默认 `10`、最多扫描 `3` 轮），**严禁**调用 `HomeOrderTask.run()`、`TerminalRunner`、`_produce()` 或 `_wait_existing()`（防触发新生产或 24h 制作等待死卡），完成后返回 `page_main` 并记录已提交列表与数量。
      - `--seed-shop`：先检查 `SeedShopTask._requested()`；启用种子数为 `0` 时零点击零消费直接返回 `skipped_no_seeds_configured`，仅当用户在配置中勾选了种子才执行购买。
      - `--all-homestead`：快捷预设，等价于 `--homestead --mill --orders --seed-shop`。
      - `--audit-weekly`（及独立只读子命令 `audit-weekly`）：在 `claim` 结束后只读 OCR 巡检 `page_active`（日常活跃、周常活跃与周常任务列表）与 `page_commission`（「往厄残影」剩余次数），对游戏 UID、邮箱、手机号、Bearer Token 与非回环 IP 全量脱敏后返回结构化 `weekly_audit` 并回到 `page_main`。

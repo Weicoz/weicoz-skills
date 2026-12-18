@@ -71,8 +71,8 @@ python "$CLI" stop --run-id <run_id>
    - 打开角色页（`c`）后最长 `15s` OCR 轮询命中 `星赐`/`DETAILS`/`临阶度`；优先 OCR 坐标点「星赐」页签（回退 `(0.165, 0.955)`）并核验进入后扫 4 槽位；超时 Fail-Closed（`CHAR_PAGE_LOAD_TIMEOUT` / `XINGCI_TAB_NOT_READY`），绝不误报全 0。
    - 仅对 `未赐予` 查「前往获取」匹配 `daily_boss`（30 体力）或 `daily_equipment`（40 体力）；`daily_material` 默认排除（需基础材料须显式传 `--allow-basic-training`）；全满时汇报现状请用户定夺。
 2. **有界家园任务（默认关闭，按需开启）**：
-   - `--mill`：单轮运行 `HomeMillTask`，运行时强制覆盖 `"循环执行": False`（若同次已跑 `--homestead`，同步覆盖 `"先执行家园每日收菜": False` 防重复进家园），结束后恢复配置并回 `page_main`。
-   - `--orders`：直调 `HomeOrderTask._board()` + `_scan_board()` + `_submit()`，仅交库存已满的现成订单（默认 `card.ready and card.tier != "normal"`，可选 `--include-normal-orders`、`--max-orders` 默认 `10`、最多扫描 `3` 轮），**严禁**调用 `_produce()` / `_wait_existing()`（杜绝 24h 等待死卡），完成后回 `page_main`。
+   - `--mill`：兼容双版——旧版 `HomeMillTask` 存在时单轮运行并内存覆写 `"循环执行": False`（若同次已跑 `--homestead`，同步覆写 `"先执行家园每日收菜": False` 防重复进家园），结束后恢复配置并回 `page_main`；`ok-ap` v0.11.3+ 移除独立磨坊并由新版家园终端 `src.home` 接管后，以 `skipped: replaced_by_upstream_home_terminal` 安全跳过（不触发失败退出码、不改动终端排产）。
+   - `--orders`：优先适配 v0.11.3+ `src.home.orders.board.OrderBoard`（逐行扫描并仅提交库存已满的现成订单，默认排除 `tier == 1` / `normal`，支持 `--include-normal-orders`、`--max-orders` 默认 `10`、`HomeReadError` 重扫），旧版自动回退 `HomeOrderTask._board()` + `_scan_board()` + `_submit()`；**严禁**调用 `HomeOrderTask.run()`、`TerminalRunner`、`_produce()` 或 `_wait_existing()`（杜绝触发新生产或 24h 等待死卡），完成后回 `page_main`。
    - `--seed-shop`：先查 `SeedShopTask._requested()`；启用种子数为 `0` 时零点击零消费直接返回 `skipped_no_seeds_configured`。
    - `--audit-weekly` / `audit-weekly`：只读 OCR 巡检 `page_active`（日常/周常活跃与周常任务列表）及 `page_commission`（「往厄残影」剩余次数），对 UID/邮箱/手机/Token/非回环 IP 全量脱敏后返回 `weekly_audit` 并回 `page_main`。
 

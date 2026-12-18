@@ -3975,48 +3975,55 @@ if not _skip_all_steps:
                 else:
                     raise
 
-        # 3. 磨坊单轮排产（内存覆写 循环执行=False，零磁盘写入；同次已跑家园则覆盖 先执行家园每日收菜=False）
+        # 3. 磨坊单轮排产（旧版 HomeMillTask 内存覆写 循环执行=False 零落盘；v0.11.3+ 已由新版家园终端 src.home 替代时安全跳过且不改排产）
         if {bool(mill)!r}:
             try:
-                from src.tasks.onetime.home_mill_task import HomeMillTask
-                hm = self.get_task_by_class(HomeMillTask)
-                if hm is None:
-                    summary["mill"] = "failed: HomeMillTask unavailable"
+                try:
+                    from src.tasks.onetime.home_mill_task import HomeMillTask
+                except ImportError:
+                    HomeMillTask = None
+                if HomeMillTask is None:
+                    summary["mill"] = "skipped: replaced_by_upstream_home_terminal"
+                    summary["mill_started"] = 0
                 else:
-                    _ensure_game_foreground(hm)
-                    hm_cfg = hm.config
-                    had_loop = "循环执行" in hm_cfg
-                    orig_loop = hm_cfg.get("循环执行")
-                    had_claim = "先执行家园每日收菜" in hm_cfg
-                    orig_claim = hm_cfg.get("先执行家园每日收菜")
-                    _mem_cfg_set(hm_cfg, "循环执行", False)
-                    if homestead_ran or {bool(homestead)!r}:
-                        _mem_cfg_set(hm_cfg, "先执行家园每日收菜", False)
-                    _mill_disabled = False
-                    try:
-                        hm.run()
-                        summary["mill"] = "ok"
-                        summary["mill_started"] = int(getattr(hm, "total_started", 0) or 0)
-                    except Exception as exc:
-                        if type(exc).__name__ == "TaskDisabledException":
-                            _mill_disabled = True
-                        raise
-                    finally:
-                        if had_loop:
-                            _mem_cfg_set(hm_cfg, "循环执行", orig_loop)
-                        else:
-                            _mem_cfg_pop(hm_cfg, "循环执行")
-                        if had_claim:
-                            _mem_cfg_set(hm_cfg, "先执行家园每日收菜", orig_claim)
-                        else:
-                            _mem_cfg_pop(hm_cfg, "先执行家园每日收菜")
-                        if not _mill_disabled:
-                            try:
-                                _ensure_game_foreground(d)
-                                d.ui_ensure(page_main)
-                            except Exception as exc:
-                                if type(exc).__name__ == "TaskDisabledException":
-                                    raise
+                    hm = self.get_task_by_class(HomeMillTask)
+                    if hm is None:
+                        summary["mill"] = "failed: HomeMillTask unavailable"
+                    else:
+                        _ensure_game_foreground(hm)
+                        hm_cfg = hm.config
+                        had_loop = "循环执行" in hm_cfg
+                        orig_loop = hm_cfg.get("循环执行")
+                        had_claim = "先执行家园每日收菜" in hm_cfg
+                        orig_claim = hm_cfg.get("先执行家园每日收菜")
+                        _mem_cfg_set(hm_cfg, "循环执行", False)
+                        if homestead_ran or {bool(homestead)!r}:
+                            _mem_cfg_set(hm_cfg, "先执行家园每日收菜", False)
+                        _mill_disabled = False
+                        try:
+                            hm.run()
+                            summary["mill"] = "ok"
+                            summary["mill_started"] = int(getattr(hm, "total_started", 0) or 0)
+                        except Exception as exc:
+                            if type(exc).__name__ == "TaskDisabledException":
+                                _mill_disabled = True
+                            raise
+                        finally:
+                            if had_loop:
+                                _mem_cfg_set(hm_cfg, "循环执行", orig_loop)
+                            else:
+                                _mem_cfg_pop(hm_cfg, "循环执行")
+                            if had_claim:
+                                _mem_cfg_set(hm_cfg, "先执行家园每日收菜", orig_claim)
+                            else:
+                                _mem_cfg_pop(hm_cfg, "先执行家园每日收菜")
+                            if not _mill_disabled:
+                                try:
+                                    _ensure_game_foreground(d)
+                                    d.ui_ensure(page_main)
+                                except Exception as exc:
+                                    if type(exc).__name__ == "TaskDisabledException":
+                                        raise
             except Exception as exc:
                 if type(exc).__name__ == "TaskDisabledException":
                     raise
@@ -4027,7 +4034,8 @@ if not _skip_all_steps:
                     if type(back_exc).__name__ == "TaskDisabledException":
                         raise
 
-        # 4. 现成家园订单（仅提交库存已满的现成订单，默认排除 normal，捕获列位移 OrderReadError 重扫，finally 持久化已交订单）
+        # 4. 现成家园订单（优先适配 v0.11.3+ OrderBoard，回退旧版 HomeOrderTask._board/_scan_board/_submit；
+        #    仅提交库存已满的现成订单，默认排除 normal/tier=1，绝不触发新生产或等待，finally 持久化已交订单）
         if {bool(orders)!r}:
             try:
                 from src.tasks.onetime.home_order_task import HomeOrderTask
@@ -4039,46 +4047,175 @@ if not _skip_all_steps:
                     delivered_count = 0
                     rounds_scanned = 0
                     _orders_disabled = False
+                    _tier_names = {{1: "normal", 2: "intermediate", 3: "advanced"}}
                     try:
-                        for _round_idx in range(MAX_ORDER_ROUNDS):
-                            if delivered_count >= MAX_ORDERS:
-                                break
-                            _ensure_game_foreground(ho)
-                            ho._board()
-                            cards = ho._scan_board() or []
-                            rounds_scanned += 1
-                            ready_cards = [
-                                card for card in cards
-                                if bool(getattr(card, "ready", False))
-                                and (INCLUDE_NORMAL_ORDERS or getattr(card, "tier", "") != "normal")
-                            ]
-                            if not ready_cards:
-                                break
-                            round_submitted = 0
-                            for card in ready_cards:
-                                if delivered_count >= MAX_ORDERS:
-                                    break
-                                _ensure_game_foreground(ho)
-                                try:
-                                    if ho._submit(card):
-                                        delivered_count += 1
-                                        order_item = {{
-                                            "title": str(getattr(card, "title", ""))[:16],
-                                            "tier": str(getattr(card, "tier", "")),
-                                            "total": int(getattr(card, "total", 0) or 0),
-                                        }}
-                                        if len(repr(delivered_orders)) + len(repr(order_item)) <= 280:
-                                            delivered_orders.append(order_item)
-                                        round_submitted += 1
-                                except Exception as sub_exc:
-                                    if type(sub_exc).__name__ == "TaskDisabledException":
-                                        _orders_disabled = True
-                                        raise
-                                    if type(sub_exc).__name__ == "OrderReadError" and round_submitted > 0:
+                        if MAX_ORDERS > 0:
+                            try:
+                                from src.home.orders.board import OrderBoard as _OrderBoard
+                            except ImportError:
+                                _OrderBoard = None
+
+                            if _OrderBoard is not None:
+                                _board = _OrderBoard(ho)
+                                _page_home_order = getattr(page_mod, "page_home_order", None)
+                                _has_row_api = (
+                                    _page_home_order is not None
+                                    and callable(getattr(_board, "_read_count", None))
+                                    and callable(getattr(_board, "_row", None))
+                                    and callable(getattr(_board, "_submit", None))
+                                )
+                                if _has_row_api:
+                                    for _round_idx in range(MAX_ORDER_ROUNDS):
+                                        if delivered_count >= MAX_ORDERS:
+                                            break
+                                        _ensure_game_foreground(ho)
+                                        if not ho.ui_ensure(_page_home_order):
+                                            raise RuntimeError("Could not open the order board")
+                                        _initial = _remaining = int(_board._read_count())
+                                        rounds_scanned += 1
+                                        if _initial <= 0:
+                                            break
+                                        round_submitted = 0
+                                        _need_rescan = False
+                                        _previous_y = None
+                                        for _offset in range(0, _initial, 4):
+                                            if delivered_count >= MAX_ORDERS:
+                                                break
+                                            _ensure_game_foreground(ho)
+                                            try:
+                                                _row_res = _board._row(
+                                                    _offset // 4,
+                                                    min(4, _initial - _offset),
+                                                    _previous_y,
+                                                )
+                                            except Exception as _row_exc:
+                                                if type(_row_exc).__name__ == "TaskDisabledException":
+                                                    _orders_disabled = True
+                                                    raise
+                                                if type(_row_exc).__name__ in ("HomeReadError", "OrderReadError") and round_submitted > 0:
+                                                    _need_rescan = True
+                                                    break
+                                                raise
+                                            _cards = list(_row_res[1] if isinstance(_row_res, tuple) and len(_row_res) >= 2 else (_row_res or []))
+                                            if not _cards:
+                                                break
+                                            _previous_y = getattr(_cards[0], "y", None)
+                                            for card in _cards:
+                                                if delivered_count >= MAX_ORDERS:
+                                                    break
+                                                if not bool(getattr(card, "ready", False)):
+                                                    continue
+                                                _raw_tier = getattr(card, "tier", "")
+                                                if not INCLUDE_NORMAL_ORDERS and (_raw_tier == 1 or str(_raw_tier) == "normal"):
+                                                    continue
+                                                _ensure_game_foreground(ho)
+                                                try:
+                                                    _sub_res = _board._submit(card, _remaining, None)
+                                                except Exception as sub_exc:
+                                                    if type(sub_exc).__name__ == "TaskDisabledException":
+                                                        _orders_disabled = True
+                                                        raise
+                                                    if type(sub_exc).__name__ in ("HomeReadError", "OrderReadError") and round_submitted > 0:
+                                                        _need_rescan = True
+                                                        break
+                                                    raise
+                                                _delivered = bool(_sub_res[0]) if isinstance(_sub_res, tuple) else bool(_sub_res)
+                                                if _delivered:
+                                                    _remaining = max(0, _remaining - 1)
+                                                    delivered_count += 1
+                                                    round_submitted += 1
+                                                    _tier_str = _tier_names.get(_raw_tier, str(_raw_tier))
+                                                    _title_raw = getattr(card, "title", "")
+                                                    if not _title_raw:
+                                                        _title_raw = f"tier{{_raw_tier}}" if _raw_tier != "" else "order"
+                                                    order_item = {{
+                                                        "title": str(_title_raw)[:16],
+                                                        "tier": _tier_str,
+                                                        "total": int(getattr(card, "total", 0) or 0),
+                                                    }}
+                                                    if len(repr(delivered_orders)) + len(repr(order_item)) <= 280:
+                                                        delivered_orders.append(order_item)
+                                            if _need_rescan:
+                                                break
+                                        if _need_rescan and delivered_count < MAX_ORDERS and (_round_idx + 1) < MAX_ORDER_ROUNDS:
+                                            try:
+                                                _ensure_game_foreground(ho)
+                                                ho.ui_ensure(page_home)
+                                            except Exception as _reopen_exc:
+                                                if type(_reopen_exc).__name__ == "TaskDisabledException":
+                                                    _orders_disabled = True
+                                                    raise
+                                            continue
                                         break
-                                    raise
-                            if round_submitted == 0:
-                                break
+                                elif callable(getattr(_board, "scan", None)):
+                                    _ensure_game_foreground(ho)
+                                    rounds_scanned = 1
+                                    _cb_submitted = [0]
+                                    def _on_board_submit(_n):
+                                        _cb_submitted[0] = max(_cb_submitted[0], int(_n or 0))
+                                    try:
+                                        _scan_res = _board.scan(
+                                            ordinary=INCLUDE_NORMAL_ORDERS,
+                                            on_submit=_on_board_submit,
+                                        )
+                                        delivered_count = max(
+                                            _cb_submitted[0],
+                                            int(getattr(_scan_res, "submitted", 0) or 0),
+                                        )
+                                    finally:
+                                        delivered_count = max(delivered_count, _cb_submitted[0])
+                                else:
+                                    raise RuntimeError("OrderBoard API unavailable")
+                            elif (
+                                callable(getattr(ho, "_board", None))
+                                and callable(getattr(ho, "_scan_board", None))
+                                and callable(getattr(ho, "_submit", None))
+                            ):
+                                for _round_idx in range(MAX_ORDER_ROUNDS):
+                                    if delivered_count >= MAX_ORDERS:
+                                        break
+                                    _ensure_game_foreground(ho)
+                                    ho._board()
+                                    cards = ho._scan_board() or []
+                                    rounds_scanned += 1
+                                    ready_cards = [
+                                        card for card in cards
+                                        if bool(getattr(card, "ready", False))
+                                        and (
+                                            INCLUDE_NORMAL_ORDERS
+                                            or (getattr(card, "tier", "") != "normal" and getattr(card, "tier", "") != 1)
+                                        )
+                                    ]
+                                    if not ready_cards:
+                                        break
+                                    round_submitted = 0
+                                    for card in ready_cards:
+                                        if delivered_count >= MAX_ORDERS:
+                                            break
+                                        _ensure_game_foreground(ho)
+                                        try:
+                                            if ho._submit(card):
+                                                delivered_count += 1
+                                                _raw_tier = getattr(card, "tier", "")
+                                                order_item = {{
+                                                    "title": str(getattr(card, "title", ""))[:16],
+                                                    "tier": _tier_names.get(_raw_tier, str(_raw_tier)),
+                                                    "total": int(getattr(card, "total", 0) or 0),
+                                                }}
+                                                if len(repr(delivered_orders)) + len(repr(order_item)) <= 280:
+                                                    delivered_orders.append(order_item)
+                                                round_submitted += 1
+                                        except Exception as sub_exc:
+                                            if type(sub_exc).__name__ == "TaskDisabledException":
+                                                _orders_disabled = True
+                                                raise
+                                            if type(sub_exc).__name__ == "OrderReadError" and round_submitted > 0:
+                                                break
+                                            raise
+                                    if round_submitted == 0:
+                                        break
+                            else:
+                                raise RuntimeError("HomeOrderTask board API unavailable")
                         summary["orders"] = "ok"
                     except Exception as exc:
                         if type(exc).__name__ == "TaskDisabledException":
@@ -4157,8 +4294,20 @@ if not _skip_all_steps:
             if f0 is not None:
                 in_combat = c._game_auto_combat_enabled(f0)
                 if in_combat is not None:
-                    cost = COMMISSION_COSTS[c.commission_type]
-                    c._finish_commission(bool(in_combat), cost)
+                    try:
+                        _comm_type = c.commission_type
+                    except KeyError:
+                        _comm_type = None
+                    cost = COMMISSION_COSTS.get(_comm_type)
+                    if cost is not None:
+                        c._finish_commission(bool(in_combat), cost)
+                    else:
+                        _log_fn = getattr(c, "log_warning", None) or getattr(c, "log_info", None)
+                        if callable(_log_fn):
+                            _log_fn(
+                                f"Skip combat resume before c.run(): commission_type={{_comm_type!r}} not in COMMISSION_COSTS (dynamic cost, e.g. event 20/30)"
+                            )
+                        summary["commission_resume_skipped"] = f"unknown_cost:{{_comm_type}}"
             comm_watch_pages = [page_commission, page_main]
             for _pname in ("page_commission_daily_material", "page_commission_daily_boss", "page_commission_daily_equipment"):
                 _pobj = getattr(page_mod, _pname, None)
@@ -4434,7 +4583,13 @@ def _extract_completed_summary(
         or "HomeDailyTask" in log_text
     )
     mill_done = "HomeMillTask" in completed or "mill" in completed or "HomeMillTask" in log_text
-    orders_done = "HomeOrderTask" in completed or "orders" in completed or "HomeOrderTask" in log_text
+    orders_done = (
+        "HomeOrderTask" in completed
+        or "OrderBoard" in completed
+        or "orders" in completed
+        or "HomeOrderTask" in log_text
+        or "OrderBoard" in log_text
+    )
     seed_done = "SeedShopTask" in completed or "seed_shop" in completed or "SeedShopTask" in log_text
     comm_done = (
         "CommissionDailyTask" in completed
@@ -4998,7 +5153,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="执行家园每日 / 磨坊 / 现成订单 / 买种子 / 委托每日 / 每日收菜 / 周常审计")
     p_run.add_argument("--homestead", action="store_true", help="执行家园每日")
-    p_run.add_argument("--mill", action="store_true", default=False, help="单轮运行 HomeMillTask（强制循环执行=False）")
+    p_run.add_argument("--mill", action="store_true", default=False, help="单轮运行 HomeMillTask（旧版强制循环执行=False；v0.11.3+ 由新版家园终端替代时安全跳过）")
     p_run.add_argument("--orders", action="store_true", default=False, help="仅提交库存已满的现成家园订单（默认排除 normal，严禁等待制作）")
     p_run.add_argument("--include-normal-orders", action="store_true", default=False, help="配合 --orders 允许提交 normal 普通订单（默认关闭）")
     p_run.add_argument("--max-orders", type=int, default=DEFAULT_MAX_ORDERS, help=f"配合 --orders 单次最多提交的订单数（默认 {DEFAULT_MAX_ORDERS}）")
