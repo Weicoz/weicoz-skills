@@ -3892,6 +3892,482 @@ class TestOkapDaily(unittest.TestCase):
         self.assertEqual(parse_run_summary(r2[:2000]), sm2)
         self.assertTrue(is_big_month_card_timeout({"state": "succeeded", "result": r2[:2000]}))
 
+    # ------------------------------------------------------------------
+    # ok-ap-plus v0.11.3 (43c683c) 跨仓兼容性回归单测（P0-1 / P0-2 / P2-1）
+    # ------------------------------------------------------------------
+
+    def _build_v0113_runtime(
+        self,
+        *,
+        clock: _FakeClock,
+        board_rows_by_round: list[list[list]] | None = None,
+        board_counts: list[int] | None = None,
+        submit_side_effect=None,
+        row_side_effect=None,
+        scan_only_board: bool = False,
+        scan_side_effect=None,
+        commission_stage: str = "焚灼之域",
+        commission_type_val: str = "daily_boss",
+        in_combat_flag=None,
+    ) -> dict:
+        """构造模拟上游 ok-ap-plus v0.11.3 的离线运行态：
+        - 无 src.tasks.onetime.home_mill_task（已由家园终端替代）
+        - HomeOrderTask 仅保留 __init__ / run()，看板逻辑迁入 src.home.orders.board::OrderBoard
+        - CommissionDailyTask 支持 event: 祖灵战歌，但 COMMISSION_COSTS 不含 event
+        """
+        rt = self._build_fake_daily_runtime(clock=clock)
+        modules = dict(rt["modules"])
+        # 模拟上游删除 home_mill_task.py
+        modules["src.tasks.onetime.home_mill_task"] = None
+
+        page_mod = modules["src.data.page"]
+
+        class _FakePageV113:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def __repr__(self) -> str:
+                return f"Page({self.name})"
+
+        page_home_order = _FakePageV113("page_home_order")
+        page_mod.page_home_order = page_home_order
+
+        # 新版 HomeOrderTask：仅 __init__ / run()，不再提供 _board / _scan_board / _submit
+        base_cls = rt["classes"]["HomeDailyTask"].__mro__[1]
+
+        class V0113HomeOrderTask(base_cls):
+            def run(self):
+                rt["state"]["order_run_calls"] += 1
+                raise AssertionError("严禁调用新版 HomeOrderTask.run()（会触发 TerminalRunner 排产）")
+
+        v113_ho = V0113HomeOrderTask()
+        modules["src.tasks.onetime.home_order_task"].HomeOrderTask = V0113HomeOrderTask
+        rt["classes"]["HomeOrderTask"] = V0113HomeOrderTask
+        rt["instances"][V0113HomeOrderTask] = v113_ho
+
+        class HomeReadError(RuntimeError):
+            pass
+
+        v113_state = {
+            "board_inits": 0,
+            "read_count_calls": 0,
+            "row_calls": [],
+            "submit_calls": [],
+            "orders_called": 0,
+            "scan_calls": [],
+            "comm_logs": [],
+            "finish_commission_calls": [],
+        }
+
+        rounds_data = list(board_rows_by_round or [])
+        counts_iter = iter(board_counts if board_counts is not None else [
+            sum(len(r) for r in rnd) for rnd in rounds_data
+        ])
+
+        if scan_only_board:
+            class _BoardScan:
+                def __init__(self, orders, submitted: int) -> None:
+                    self.orders = orders
+                    self.submitted = submitted
+
+            class OrderBoard:
+                def __init__(self, task) -> None:
+                    v113_state["board_inits"] += 1
+                    self.task = task
+
+                def scan(self, *, ordinary=False, planned=None, on_delivery=None, on_submit=None):
+                    v113_state["scan_calls"].append({"ordinary": ordinary, "planned": planned})
+                    if scan_side_effect is not None:
+                        return scan_side_effect(self, ordinary=ordinary, on_submit=on_submit)
+                    if on_submit is not None:
+                        on_submit(2)
+                    return _BoardScan([], 2)
+        else:
+            class OrderBoard:
+                def __init__(self, task) -> None:
+                    v113_state["board_inits"] += 1
+                    self.task = task
+                    self._round_cursor = -1
+
+                def _read_count(self) -> int:
+                    v113_state["read_count_calls"] += 1
+                    self._round_cursor += 1
+                    try:
+                        return next(counts_iter)
+                    except StopIteration:
+                        return 0
+
+                def _row(self, row: int, size: int, previous_y=None):
+                    v113_state["row_calls"].append((self._round_cursor, row, size, previous_y))
+                    if row_side_effect is not None:
+                        return row_side_effect(self, self._round_cursor, row, size, previous_y, HomeReadError)
+                    if 0 <= self._round_cursor < len(rounds_data):
+                        rows = rounds_data[self._round_cursor]
+                        if row < len(rows):
+                            return (f"frame_{self._round_cursor}_{row}", list(rows[row]))
+                    return (f"frame_{self._round_cursor}_{row}", [])
+
+                def _orders(self, frame, cards):
+                    v113_state["orders_called"] += 1
+                    raise AssertionError("现成订单模式不应因未就绪卡片调用 OrderBoard._orders()")
+
+                def _submit(self, card, remaining, pending):
+                    if not rt["events"] or rt["events"][-1] != "orders":
+                        rt["events"].append("orders")
+                    v113_state["submit_calls"].append((card, remaining, pending))
+                    if submit_side_effect is not None:
+                        return submit_side_effect(self, card, remaining, pending, HomeReadError)
+                    rt["state"]["order_submitted"].append(card)
+                    return (True, None, [])
+
+        home_pkg = types.ModuleType("src.home")
+        home_orders_pkg = types.ModuleType("src.home.orders")
+        board_mod = types.ModuleType("src.home.orders.board")
+        board_mod.OrderBoard = OrderBoard
+        modules["src.home"] = home_pkg
+        modules["src.home.orders"] = home_orders_pkg
+        modules["src.home.orders.board"] = board_mod
+
+        # 配置委托任务（支持 event 祖灵战歌）
+        comm_cls = rt["classes"]["CommissionDailyTask"]
+        comm_inst = rt["instances"][comm_cls]
+        comm_inst.config = {"选择委托": commission_stage, "使用游戏内自动战斗": True}
+        comm_inst.log_warning = lambda msg: v113_state["comm_logs"].append(("warning", str(msg)))
+        comm_inst.log_info = lambda msg: v113_state["comm_logs"].append(("info", str(msg)))
+        comm_inst._game_auto_combat_enabled = lambda frame: in_combat_flag
+        comm_inst._finish_commission = lambda auto_flag, cost: v113_state["finish_commission_calls"].append((auto_flag, cost))
+        type(comm_inst).commission_type = property(lambda _self: commission_type_val)
+
+        rt["modules"] = modules
+        rt["v113_state"] = v113_state
+        rt["HomeReadError"] = HomeReadError
+        return rt
+
+    def test_v0113_p0_1_mill_skips_cleanly_without_failing_step_and_preserves_legacy(self):
+        # 1) v0.11.3+ 环境：无 home_mill_task -> 安全跳过且不触发 _has_failed_step（exit_code == 0）
+        clock = _FakeClock()
+        rt = self._build_v0113_runtime(clock=clock)
+        snippet = build_daily_run_snippet(
+            homestead=True,
+            mill=True,
+            orders=False,
+            commission=False,
+            claim=False,
+        )
+        ns = {"self": rt["self_obj"]}
+        with mock.patch.dict(sys.modules, rt["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock.monotonic):
+                exec(compile(snippet, "<v0113_mill_skip>", "exec"), ns)
+
+        sm = ns["summary"]
+        self.assertEqual(sm["homestead"], "ok")
+        self.assertEqual(sm["mill"], "skipped: replaced_by_upstream_home_terminal")
+        self.assertEqual(sm["mill_started"], 0)
+        self.assertEqual(sm["warnings"], [])
+
+        # 宿主侧 run_daily_with_recovery 验证：skipped: replaced_by_upstream_home_terminal 不触发失败退出码
+        fake_cli = _FakeMcpClient(
+            responses=[{"state": "succeeded", "result": repr(sm)}],
+        )
+        out, rc = run_daily_with_recovery(
+            fake_cli,
+            homestead=True,
+            mill=True,
+            commission=False,
+            claim=False,
+            watch=True,
+            poll_interval=0.1,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["summary"]["mill"], "skipped: replaced_by_upstream_home_terminal")
+
+        # 2) 旧版 ok-ap-plus 回退：HomeMillTask 存在时保持原单轮排产语义
+        clock_leg = _FakeClock()
+        rt_leg = self._build_fake_daily_runtime(
+            clock=clock_leg,
+            mill_config={"循环执行": True, "先执行家园每日收菜": True},
+        )
+        ns_leg = {"self": rt_leg["self_obj"]}
+        with mock.patch.dict(sys.modules, rt_leg["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock_leg.monotonic):
+                exec(compile(snippet, "<legacy_mill_ok>", "exec"), ns_leg)
+        self.assertEqual(ns_leg["summary"]["mill"], "ok")
+        self.assertEqual(ns_leg["summary"]["mill_started"], 2)
+        self.assertEqual(
+            rt_leg["state"]["mill_seen_configs"],
+            [{"循环执行": False, "先执行家园每日收菜": False}],
+        )
+
+    def test_v0113_p0_2_orders_adapts_order_board_ready_only_and_falls_back_to_legacy(self):
+        class _V113Card:
+            def __init__(self, x: int, y: int, tier: int, ready: bool) -> None:
+                self.x = x
+                self.y = y
+                self.tier = tier
+                self.ready = ready
+
+        snippet = build_daily_run_snippet(
+            homestead=False,
+            commission=False,
+            claim=False,
+            orders=True,
+            include_normal_orders=False,
+            max_orders=10,
+        )
+        # 静态防线：严禁出现触发新生产或等待的调用
+        for forbidden in ("_produce", "_wait_existing", "_read_catalog", "ho.run()", "TerminalRunner", "fulfil_orders", "terminal_store"):
+            self.assertNotIn(forbidden, snippet)
+
+        # 1) v0.11.3 OrderBoard 默认排除 tier=1 (normal) 与 ready=False，仅提交 tier=2/3 且 ready=True，且不调 _orders/run
+        clock1 = _FakeClock()
+        row0 = [
+            _V113Card(793, 290, 1, True),   # normal -> 排除
+            _V113Card(1095, 290, 2, True),  # intermediate -> 提交
+            _V113Card(1398, 290, 3, False), # advanced 未就绪 -> 跳过，且不调 _orders()
+            _V113Card(1700, 290, 3, True),  # advanced -> 提交
+        ]
+        row1 = [
+            _V113Card(793, 590, 1, True),   # normal -> 排除
+            _V113Card(1095, 590, 2, False), # 未就绪 -> 跳过
+        ]
+        rt1 = self._build_v0113_runtime(
+            clock=clock1,
+            board_rows_by_round=[[row0, row1]],
+            board_counts=[6],
+        )
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet, "<v0113_orders_default>", "exec"), ns1)
+        sm1 = ns1["summary"]
+        self.assertEqual(sm1["orders"], "ok")
+        self.assertEqual(sm1["orders_delivered_count"], 2)
+        self.assertEqual([o["tier"] for o in sm1["orders_delivered"]], ["intermediate", "advanced"])
+        self.assertEqual(sm1["orders_rounds"], 1)
+        self.assertEqual(rt1["state"]["order_run_calls"], 0)
+        self.assertEqual(rt1["v113_state"]["orders_called"], 0)
+        self.assertEqual([c[1] for c in rt1["v113_state"]["submit_calls"]], [6, 5])
+        self.assertEqual(rt1["ui_ensure_calls"][-1], "page_main")
+
+        # 2) --include-normal-orders + --max-orders 2：允许 tier=1 且严格止步于 2 单
+        snippet_inc = build_daily_run_snippet(
+            homestead=False,
+            commission=False,
+            claim=False,
+            orders=True,
+            include_normal_orders=True,
+            max_orders=2,
+        )
+        clock2 = _FakeClock()
+        rt2 = self._build_v0113_runtime(
+            clock=clock2,
+            board_rows_by_round=[[row0, row1]],
+            board_counts=[6],
+        )
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet_inc, "<v0113_orders_cap>", "exec"), ns2)
+        self.assertEqual(ns2["summary"]["orders"], "ok")
+        self.assertEqual(ns2["summary"]["orders_delivered_count"], 2)
+        self.assertEqual([o["tier"] for o in ns2["summary"]["orders_delivered"]], ["normal", "intermediate"])
+        # 未滚动到第 2 行即停止
+        self.assertEqual(len(rt2["v113_state"]["row_calls"]), 1)
+
+        # 3) --max-orders 0：零进板零点击直接 ok
+        snippet_zero = build_daily_run_snippet(
+            homestead=False,
+            commission=False,
+            claim=False,
+            orders=True,
+            max_orders=0,
+        )
+        clock_z = _FakeClock()
+        rt_z = self._build_v0113_runtime(clock=clock_z, board_rows_by_round=[[row0]], board_counts=[4])
+        ns_z = {"self": rt_z["self_obj"]}
+        with mock.patch.dict(sys.modules, rt_z["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock_z.monotonic):
+                exec(compile(snippet_zero, "<v0113_orders_zero>", "exec"), ns_z)
+        self.assertEqual(ns_z["summary"]["orders"], "ok")
+        self.assertEqual(ns_z["summary"]["orders_delivered_count"], 0)
+        self.assertEqual(rt_z["v113_state"]["board_inits"], 0)
+
+        # 4) 同轮提交第 1 张后遇 HomeReadError -> 离板重进收拢空位并在第 2 轮续交第 2 张成功
+        clock3 = _FakeClock()
+        c_a = _V113Card(793, 290, 2, True)
+        c_b = _V113Card(1095, 290, 3, True)
+        sub_n = {"n": 0}
+
+        def _submit_shift(_board, card, remaining, pending, err_cls):
+            sub_n["n"] += 1
+            if sub_n["n"] == 2:
+                raise err_cls("Order count changed unexpectedly")
+            return (True, None, [])
+
+        rt3 = self._build_v0113_runtime(
+            clock=clock3,
+            board_rows_by_round=[[[c_a, c_b]], [[c_b]]],
+            board_counts=[2, 1],
+            submit_side_effect=_submit_shift,
+        )
+        ns3 = {"self": rt3["self_obj"]}
+        with mock.patch.dict(sys.modules, rt3["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock3.monotonic):
+                exec(compile(snippet, "<v0113_orders_rescan>", "exec"), ns3)
+        self.assertEqual(ns3["summary"]["orders"], "ok")
+        self.assertEqual(ns3["summary"]["orders_delivered_count"], 2)
+        self.assertEqual(ns3["summary"]["orders_rounds"], 2)
+        self.assertIn("page_home", rt3["ui_ensure_calls"])
+        self.assertEqual(rt3["ui_ensure_calls"][-1], "page_main")
+
+        # 5) 仅暴露公开 OrderBoard.scan() 的精简实现仍可安全提交且在异常时保留 on_submit 计数
+        clock4 = _FakeClock()
+        rt4 = self._build_v0113_runtime(clock=clock4, scan_only_board=True)
+        ns4 = {"self": rt4["self_obj"]}
+        with mock.patch.dict(sys.modules, rt4["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock4.monotonic):
+                exec(compile(snippet, "<v0113_orders_scan_only>", "exec"), ns4)
+        self.assertEqual(ns4["summary"]["orders"], "ok")
+        self.assertEqual(ns4["summary"]["orders_delivered_count"], 2)
+        self.assertEqual(rt4["v113_state"]["scan_calls"], [{"ordinary": False, "planned": None}])
+
+        # 6) 新版 OrderBoard._submit 抛出 TaskDisabledException 必须立即向上传播且不被吞
+        class TaskDisabledException(Exception):
+            pass
+
+        clock5 = _FakeClock()
+        rt5 = self._build_v0113_runtime(
+            clock=clock5,
+            board_rows_by_round=[[[c_a]]],
+            board_counts=[1],
+            submit_side_effect=lambda *a: (_ for _ in ()).throw(TaskDisabledException("stopped")),
+        )
+        with self.assertRaises(TaskDisabledException):
+            with mock.patch.dict(sys.modules, rt5["modules"]):
+                with mock.patch("time.monotonic", side_effect=clock5.monotonic):
+                    exec(compile(snippet, "<v0113_orders_tde>", "exec"), {"self": rt5["self_obj"]})
+
+        # 7) 旧版回退：无 src.home.orders.board 时走 HomeOrderTask._board/_scan_board/_submit
+        class _LegacyCard:
+            def __init__(self, title: str, tier: str, total: int, ready: bool) -> None:
+                self.title = title
+                self.tier = tier
+                self.total = total
+                self.ready = ready
+
+        clock_leg = _FakeClock()
+        rt_leg = self._build_fake_daily_runtime(
+            clock=clock_leg,
+            order_rounds=[[_LegacyCard("中级旧单", "intermediate", 5, True)], []],
+        )
+        mods_leg = dict(rt_leg["modules"])
+        mods_leg["src.home.orders.board"] = None
+        ns_leg = {"self": rt_leg["self_obj"]}
+        with mock.patch.dict(sys.modules, mods_leg):
+            with mock.patch("time.monotonic", side_effect=clock_leg.monotonic):
+                exec(compile(snippet, "<legacy_orders_fallback>", "exec"), ns_leg)
+        self.assertEqual(ns_leg["summary"]["orders"], "ok")
+        self.assertEqual(ns_leg["summary"]["orders_delivered_count"], 1)
+        self.assertEqual(ns_leg["summary"]["orders_delivered"][0]["title"], "中级旧单")
+
+    def test_v0113_p2_1_commission_event_combat_resume_avoids_keyerror_and_keeps_daily_resume(self):
+        snippet = build_daily_run_snippet(
+            homestead=False,
+            commission=True,
+            claim=False,
+        )
+
+        # 1) event (祖灵战歌) 处于残局战斗中（in_combat=True）且 COMMISSION_COSTS 无 event 键 -> 不崩 KeyError、写明日志、继续 c.run()
+        clock1 = _FakeClock()
+        rt1 = self._build_v0113_runtime(
+            clock=clock1,
+            commission_stage="祖灵战歌",
+            commission_type_val="event",
+            in_combat_flag=True,
+        )
+        ns1 = {"self": rt1["self_obj"]}
+        with mock.patch.dict(sys.modules, rt1["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock1.monotonic):
+                exec(compile(snippet, "<v0113_event_resume>", "exec"), ns1)
+        sm1 = ns1["summary"]
+        self.assertEqual(sm1["commission"], "ok")
+        self.assertEqual(sm1["stage"], "祖灵战歌")
+        self.assertEqual(sm1.get("commission_resume_skipped"), "unknown_cost:event")
+        self.assertEqual(rt1["v113_state"]["finish_commission_calls"], [])
+        self.assertEqual(rt1["state"]["commission_run_calls"], 1)
+        self.assertTrue(
+            any("event" in msg and "COMMISSION_COSTS" in msg for _lvl, msg in rt1["v113_state"]["comm_logs"]),
+            f"应记录跳过残局续跑告警日志，实际：{rt1['v113_state']['comm_logs']}",
+        )
+        self.assertLess(len(repr(sm1)), 1500)
+
+        # 2) 常规每日委托（daily_boss）残局战斗中 -> 仍正常按 COMMISSION_COSTS['daily_boss']=30 调 _finish_commission
+        clock2 = _FakeClock()
+        rt2 = self._build_v0113_runtime(
+            clock=clock2,
+            commission_stage="焚灼之域",
+            commission_type_val="daily_boss",
+            in_combat_flag=True,
+        )
+        ns2 = {"self": rt2["self_obj"]}
+        with mock.patch.dict(sys.modules, rt2["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock2.monotonic):
+                exec(compile(snippet, "<v0113_daily_resume>", "exec"), ns2)
+        self.assertEqual(ns2["summary"]["commission"], "ok")
+        self.assertNotIn("commission_resume_skipped", ns2["summary"])
+        self.assertEqual(rt2["v113_state"]["finish_commission_calls"], [(True, 30)])
+        self.assertEqual(rt2["state"]["commission_run_calls"], 1)
+
+        # 3) 全链路 v0.11.3 (--all-homestead + --commission(event) + --claim) 端到端离线运行 exit_code == 0
+        class _V113Card:
+            def __init__(self, x: int, y: int, tier: int, ready: bool) -> None:
+                self.x = x
+                self.y = y
+                self.tier = tier
+                self.ready = ready
+
+        clock3 = _FakeClock()
+        rt3 = self._build_v0113_runtime(
+            clock=clock3,
+            board_rows_by_round=[[[_V113Card(793, 290, 3, True)]]],
+            board_counts=[1],
+            commission_stage="祖灵战歌",
+            commission_type_val="event",
+            in_combat_flag=False,
+        )
+        snippet_all = build_daily_run_snippet(
+            homestead=True,
+            mill=True,
+            orders=True,
+            seed_shop=True,
+            commission=True,
+            claim=True,
+        )
+        ns3 = {"self": rt3["self_obj"]}
+        with mock.patch.dict(sys.modules, rt3["modules"]):
+            with mock.patch("time.monotonic", side_effect=clock3.monotonic):
+                exec(compile(snippet_all, "<v0113_all_pipeline>", "exec"), ns3)
+        sm3 = ns3["summary"]
+        self.assertEqual(sm3["homestead"], "ok")
+        self.assertEqual(sm3["mill"], "skipped: replaced_by_upstream_home_terminal")
+        self.assertEqual(sm3["orders"], "ok")
+        self.assertEqual(sm3["orders_delivered_count"], 1)
+        self.assertEqual(sm3["commission"], "ok")
+        self.assertEqual(sm3["claim"], "ok")
+        fake_cli_all = _FakeMcpClient(responses=[{"state": "succeeded", "result": repr(sm3)}])
+        _out3, rc3 = run_daily_with_recovery(
+            fake_cli_all,
+            homestead=True,
+            mill=True,
+            orders=True,
+            seed_shop=True,
+            commission=True,
+            claim=True,
+            watch=True,
+            poll_interval=0.1,
+        )
+        self.assertEqual(rc3, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
