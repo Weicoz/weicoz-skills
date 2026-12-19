@@ -4,10 +4,27 @@
 
 | 维度 | Tailscale | EasyTier `2.6.4` | 选型结论 |
 | :--- | :--- | :--- | :--- |
-| **直连通信机制** | WireGuard 按需直连，无业务时 peer 进入 `idle` | 维护全网 OSPF、持续打洞与探活心跳 | Tailscale 空载常驻 CPU 明显更低 |
-| **穿网能力** | 自动通过路由器 UPnP/NAT-PMP 映射端口 | 依赖配置列表中的 STUN 与参数调优 | 被控端在家用路由下 Tailscale 极易直连 |
-| **突发流量稳定性** | WireGuard 批处理稳定，高码率串流抗突发强 | macOS 上 `2.6.4` 偶发高突发写满队列假死（`#2440`） | macOS 客户端串流主用 Tailscale，EasyTier 作多机全互联与兜底 |
+| **直连通信机制** | WireGuard（纯 UDP）按需直连，无业务时 peer 进入 `idle` | 维护全网 OSPF，同时支持 `udp` / `wg` / `tcp` 监听与 `mapped_listeners` 公告 | Tailscale 空载 CPU 更低；禁 UDP 办公网下仅有 EasyTier 可靠 `tcp://` 直连穿透 |
+| **穿网能力（UDP 受限时）** | 依赖 `UDP 3478` STUN + UDP 打洞，无 TCP 直连监听模式；一旦 `netcheck` 出现 `UDP: false` 即锁死 TCP DERP 中继 | 可对具备公网 IPv4 + UPnP 的被控端公告 `mapped_listeners = ["tcp://<PUBLIC_IP>:11010"]`，客户端经信令自动建立 `p2p tcp` | 正常 UDP 环境优先比对直连质量；办公网拦 UDP/禁 IPv6 时改用 EasyTier TCP P2P |
+| **突发流量稳定性** | WireGuard 直连稳定；但退回 DERP 中继时受中继带宽上限与 TCP-over-TCP 队头阻塞限制（实测高码率易丢包 80%+） | macOS 上 `2.6.4` 漏设 `multi_thread = true` 易阻塞事件循环，偶发高突发写满队列假死（`#2440`） | 先看实际是否 `direct`/`p2p`：Tailscale 为 DERP 时不得跑高码率串流；EasyTier 务必开启 `multi_thread` |
 | **移动端双开冲突** | 原生 App 独占系统 VPN；代理内核可内嵌节点 | 移动端单独开启也会与代理软件争抢 VPN 位 | 手机与代理同开需走内嵌出站方案 |
+
+### 常见疑问：为什么同一网络下 EasyTier 能直连而 Tailscale 不行？
+
+在「办公网拦截 `UDP 3478` STUN / 未建链出站 UDP、且家网有公网 IPv4 + UPnP」环境下，两者的本质差异在**传输协议栈**：
+
+1. **EasyTier 在此场景下实际走的是 `p2p tcp`，未必是 UDP 打洞**：被控端开放 `tcp://0.0.0.0:11010` + 路由器 UPnP `TCP 11010` + `mapped_listeners` 后，控制端直接向家网公网 TCP 端口发起三次握手建连（绕过被拦截的 UDP 路径）。
+2. **Tailscale 只支持 WireGuard（UDP）直连**：即使被控端已成功映射 `UDP 41641` 且自身 `netcheck` 显示 `UDP: true`，只要办公网控制端 `netcheck` 为 `UDP: false`（`IPv4: (no addr found)`），Tailscale 便无法建立任何直连，只能永久退回 DERP（TCP 中继）。
+3. **易混的例外**：同处家网路由下若某台设备（如 NAS）未挂代理 TUN 且能先发包打开锥形映射，EasyTier 仍可能与办公网个别节点建立 `p2p udp`；但这属于双向状态打洞特例，不能据此推断 Tailscale 也能直连。
+
+### Tailscale 退回 DERP 卡顿的 4 项常见根因
+
+| 根因 | 判定证据 | 处理方向 |
+| :--- | :--- | :--- |
+| **办公网拦 `UDP 3478` STUN / 未建链 UDP** | 绑定物理网卡直测公共 STUN 超时（中继机对照正常），`tailscale netcheck` 显示 `UDP: false` | 非网管权限下无法强行直连 Tailscale；大流量改走 EasyTier `p2p tcp`，Tailscale 仅留作 SSH/管理备援 |
+| **代理 TUN 覆写 `endpoint-independent-nat`** | 客户端订阅 YAML 为 `true`，但桌面壳 `config.json` 中 `patchClashConfig.tun.endpoint-independent-nat` 为 `false` 压过订阅 | 改为 `true` 并重建 TUN 后复测 `tailscale netcheck`（若仍 `UDP: false` 则属上游网络拦截） |
+| **DERP 域名被 Fake-IP 劫持** | `dig +short <DERP_DOMAIN> A` 返回 `198.18.0.0/15`，`netcheck` 丢失自定义 DERP 延迟 | 将 DERP 域名加入 `fake-ip-filter` 与 `DIRECT`，并排除 `route-exclude-address` |
+| **DERP 云主机带宽打满与 TCP-over-TCP 阻塞** | 小包 ping 正常（10–20 ms），但高码率 UDP 压测/实流丢包飙升、大包 DF 探测高丢包 | 客户端码率须控制在 DERP 上限 60%–75% 以内，或彻底切换至无中继的 P2P 通道 |
 
 ## 2. 配置 Tailscale 固定 / 自定义 IPv4
 

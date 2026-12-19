@@ -35,8 +35,34 @@
 | **Windows GUI 静默升级遗漏 CLI 与服务** | 官方 `x64-setup.exe /S` 更新 `easytier-gui.exe`，不一定附带最新 `easytier-cli.exe` 与 `--daemon` 系统服务 | 升级后从同版本压缩包补齐 `easytier-cli.exe` 并核对 `--version`；用 `sc.exe` 注册服务加载 `config.d`，并移除 `HKCU\...\Run` 中旧自启项防止端口与虚拟 IP 冲突 |
 | **配置了 `route-exclude-address` 反而无法直连** | 只排除了目标对端公网 IP 而没有同步让 STUN 域名/端口直连，导致 STUN 探测走物理口、打洞包却走代理口或相反，两侧公网映射端口完全不一致 | 代理排除策略中确保控制面中继、STUN 域名解析与 P2P 进程遵循同一路径口径，避免把单个对端公网 IP 孤立塞入 TUN 排除列表 |
 | **Bettbox / Mihomo `route-exclude-address` 或 EIM 不生效/重启丢失** | macOS 仅 `PATCH /configs` 更新排除列表不重建内核路由表；桌面壳 `config.json` 中 `patchClashConfig.tun.endpoint-independent-nat: false` 会覆盖订阅 YAML 的 `true`；Windows 开启 `bypassPrivateRoute=true` 会用 `route-address` 覆盖 `route-exclude-address` | macOS 通过 API 切换 `tun.enable` `false -> true` 触发重建并同步持久化进 `config.json`；Windows 物理网卡补低 metric 持久化主机路由绕过中继 IP |
+| **macOS 单线程事件循环在高码率下阻塞（连同局域网都高延迟）** | 客户端 `[flags]` 漏设 `multi_thread = true`（且常与第二实例共进程 + `use_smoltcp = true`），大码率串流时内核 `Recv-Q` 积压数万字节，连同局域网 UDP 对端 RTT 也一起飙升数倍、甚至 `rpc-portal` 短暂报 `Timeout: deadline has elapsed` | 在 `[flags]` 补齐 `multi_thread = true` 与 `multi_thread_count = 4`，并重启守护进程（macOS：`sudo launchctl kickstart -k system/easytier-gui`）清理累积状态与残留重复连接 |
+| **多出口 CGNAT 下两台设备同在办公网却对家网表现迥异** | 同一家网路由下，未挂代理 TUN 的设备（如 NAS）直发外网建立真实 NAT 映射且 TCP NAT 为锥形；挂了代理 TUN（`find-process-mode: off`）的 PC 出站被捕获，导致 `tcp_nat_type` 变为 `Symmetric` 且 UDP 打洞易失败 | 用中继机 `easytier-cli -v peer` 对照全网各端真实公网 `IP:端口` 与 `nat_type`，必要时在代理排除清单或主机路由中放行对端公网网段，或直接启用第 4 节的 TCP 直连监听 |
 
-## 3. 脱敏配置模板
+## 4. 纯 IPv4 禁 UDP/无 IPv6 办公网：UPnP TCP 直连 + `p2p_only` 方案
+
+当办公网出口丢弃 `UDP 3478` STUN 与未建链出站 UDP、且无法使用 IPv6 或联系网管时，只要**被控端具备公网 IPv4 且家网路由支持 UPnP/NAT-PMP**，可用 TCP 直连绕过 UDP 封锁并彻底消除中继流量：
+
+1. **先用最小探针证实「TCP 入站通、UDP 被拦」**：
+   - 在公网中继机与办公网两端同时向已知公共 STUN（`UDP 3478`）发包，确认中继机可收包而办公网端超时。
+   - 在被控端路由器临时添加 `UPnP TCP` 映射并监听测试端口，由办公网控制端（绑定物理网卡）直连测 RTT 与下行吞吐（区分 `bypass=false` 与 `bypass=true` 是否受代理 TUN 影响）。
+2. **被控端开启 `tcp://` 监听与永久 UPnP 映射**：
+   - 路由器添加 `lease=0` 的永久 UPnP 映射：`TCP 11010`、`UDP 11010`、`UDP 11011` → `<HOST_LAN_IP>`。
+   - 被控端 `config.d/*.toml` 的 `listeners` 补齐 `"tcp://0.0.0.0:11010"`，并配置：
+     ```toml
+     mapped_listeners = [
+         "tcp://<HOST_PUBLIC_IP>:11010",
+     ]
+     ```
+   - 重启被控端服务后，其余节点经中继信令会自动发现 `tcp://<HOST_PUBLIC_IP>:11010` 并建连，无需逐台硬编码 IP。
+   - 控制端代理 TUN 的 `route-exclude-address` 需加入 `<HOST_PUBLIC_IP>/32`，确保 TCP 直连不经代理绕行。
+3. **动态公网 IP 自愈（针对宽带 PPPoE 重拨）**：
+   - 在被控端部署每 15 分钟运行的定时脚本：查询路由器 UPnP `GetExternalIPAddress`，自动续期 `lease=0` 映射；若公网 IP 变更，同时调用 `easytier-cli -p 127.0.0.1:<RPC_PORT> mapped-listener remove/add` 热更新并回写 `.toml`。
+4. **验收零中继后再锁定 `p2p_only = true`**：
+   - 压测期间对照 `easytier-cli -v peer` 的 `rx/tx` 增量：直连对端承载全部流量，中继节点仅增长 KB 级信令心跳。
+   - 仅在确认**所有需互通的对端均已为 `cost = p2p`** 后，才在 `[flags]` 写入 `p2p_only = true`；**严禁**在目标仍为 `relay(2)` 时开启 `p2p_only = true`，否则会立即中断 SSH 与串流。
+   - 若控制端仍需访问少量尚未直连的 `relay(2)` 节点（如远端 NAS 或备用云主机），可仅在被控端开启 `p2p_only = true`、暂不在控制端全局开启。
+
+## 5. 脱敏配置模板
 
 ### 客户端参考模板（macOS / Linux / Windows 通用基线）
 

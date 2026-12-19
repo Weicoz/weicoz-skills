@@ -94,3 +94,19 @@ ping -c 10 -i 0.2 <STREAM_TARGET_IP>
    - 若主被控端同时装有旧组网工具（如 ZeroTier 历史私网），被控端 mDNS（`<HOST>.local.`）可能会将慢路径虚拟 IP 自动写入 Moonlight `hosts.<n>.localaddress`，导致重连后绕回高延迟隧道；应通过 `route -n get <localaddress>` 与 `ping` 核查真实出接口（必要时停用旧虚拟网或固定走手动地址）。
 6. **中继云主机 UDP 缓冲区检查**：
    - 中继节点长期运行出现 `UdpRcvbufErrors` 激增或突发 UDP 丢包时，检查 `net.core.rmem_default` / `rmem_max` / `wmem_default` / `wmem_max`（Linux 默认常仅 `212992` B ≈ `208 KB`）；建议持久化调大至 `rmem_default=2097152`、`rmem_max=8388608`、`netdev_max_backlog=4096`（`/etc/sysctl.d/99-relay-udp.conf`），低峰重启中继服务后新 socket 全面生效。
+
+## 6. 「直连已通但实流仍高 loss」的四向对照定位法
+
+当 `easytier-cli peer` 已显示 `p2p`（含 `p2p tcp`）、空闲 `ping` 正常，但串流时仍报高丢包或百毫秒级抖动时，用以下四向对照在 1 分钟内锁定瓶颈层级：
+
+| 对照测试 | 异常特征 | 真正瓶颈所在 |
+| :--- | :--- | :--- |
+| **1. 物理 LAN ping（网关 / 同局域网主机）** | 物理直连本身高抖动或丢包 | Wi-Fi 节能、射频干扰、AP/路由器问题 |
+| **2. 经虚拟网 ping 同局域网对端（如 `en0` 仅数 ms，虚拟网却飙升至数十至数百 ms）** | 物理 LAN 平稳、但串流期间**所有虚拟网对端（含同局域网 UDP 节点）延迟一起飙升**，且 `netstat` 可见隧道 `Recv-Q` 非零积压 | **本机 VPN 守护进程事件循环阻塞**（典型为 macOS EasyTier 未开 `multi_thread = true`、双实例共进程或累积状态异常/残留重复 TCP 连接）；停止串流后延迟会瞬间回落 |
+| **3. 另选一台同办公网参考机 ping / 测速同一家网被控端** | 参考机稳定 `10–17 ms / 0%` 丢包，仅控制端抖动 | 控制端本机问题（进程单线程阻塞、代理/防火墙拦截、或控制端无线链路） |
+| **4. 阶梯 UDP 突发与 60 fps 帧突发模拟（12 / 18 / 25 / 35 Mbps + 每 16.6 ms 连发 38 包）** | 低码率正常、高码率或帧突发时 `max_gap > 50 ms` 或出现乱序（`ooo > 0`） | 上行带宽上限、TCP-over-TCP 队头阻塞或并行双隧道乱序；应排查重复 `ESTABLISHED` TCP 连接、核对并发 `rx/tx` 是否在双连接间切换，并按实测拐点控制码率 |
+
+排查细节：
+- **抓 live 现场优于复盘空闲状态**：单线程事件循环阻塞在串流停止后瞬间消失，须在串流高负载**进行中**同步采样 `netstat -an -p tcp`（关注 `Recv-Q`/`Send-Q` 与同一对端是否出现多条 `ESTABLISHED`）、`easytier-cli -v peer` 单连接字节增量与同局域网 `ping`。
+- **中继机交叉验证 STUN 与入站端口**：测试公网端口可达性或 STUN 可用性时，必须同时由公网中继机发包作对照组，区分「被控端路由/防火墙/进程未放行」与「办公网出口拦截」。
+- **核对「假 `p2p` vs 真实零中继」**：压测前后采样 `easytier-cli -v peer` 的 `rx_bytes`/`tx_bytes`，确认被控端增量等于测试总量、中继机增量仅剩 KB 级心跳。

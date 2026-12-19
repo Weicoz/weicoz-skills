@@ -1,6 +1,6 @@
 ---
 name: weicoz-mesh-p2p-ops
-version: 1.1.1
+version: 1.2.0
 description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay 中继或打洞失败）、macOS 广播风暴与 utun 假死诊断、代理 TUN/Fake-IP 冲突与 WebRTC 云串流排障、Moonlight/Sunshine 串流网络链路验收，以及 Tailscale 固定 IP 与移动端单 VPN 共存配置。涉及虚拟局域网传输层排障或串流链路核验时使用；代理订阅维护转 weicoz-claude-citadel-routing，显卡与画质帧时间调校转 weicoz-gaming-optimization。
 ---
 
@@ -26,7 +26,8 @@ description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay �
 
 2. **虚拟网路由与 NAT/STUN 状态**
    - 检查本端 `node`、`peer`、`route` 与 STUN 结果，确认当前链路是 `p2p`（`udp`/`wg`/`tcp`）还是 `relay` 中继。
-   - 对 Tailscale 检查 `tailscale status` 与 `tailscale ping`，核对为 `direct` 还是经 DERP 中继，再以 `tailscale netcheck` 核实 NAT 映射与 DERP 延迟；若出现 `UDP: false` 且 `IPv4: (no addr found)`，须用物理网卡绑定发包直测 `UDP/3478` STUN，区分「代理 TUN 劫持」还是「办公网/防火墙屏蔽出站 UDP 3478」。
+   - 对 Tailscale 检查 `tailscale status` 与 `tailscale ping`，核对为 `direct` 还是经 DERP 中继，再以 `tailscale netcheck` 核实 NAT 映射与 DERP 延迟；若出现 `UDP: false` 且 `IPv4: (no addr found)`，须用物理网卡绑定发包直测 `UDP/3478` STUN（同时在中继机用同脚本交叉确认 STUN 服务本身存活），区分「代理 TUN 劫持」还是「办公网/防火墙屏蔽出站 UDP 3478」。
+   - **纯 IPv4 禁 UDP 场景判别**：若办公网仅放通 TCP 而拦截 STUN/未建链 UDP，Tailscale（仅支持 UDP/WireGuard 直连）将锁死 DERP 中继；EasyTier 可在具备公网 IPv4 + UPnP 的被控端补齐 `tcp://` 监听、`mapped_listeners` 与路由器 UPnP TCP 映射，经信令公告后直接建立 `p2p tcp`（详见 `references/easytier-runbook.md` 第 4 节）。
    - **完成判据**：明确当前路由跳数、传输协议、两端 NAT 类型（如 `PortRestricted` vs `Symmetric`）。
 
 3. **广播风暴与内核转发检查**
@@ -41,8 +42,8 @@ description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay �
    - **完成判据**：STUN/DERP 与信令域名解析返回真实公网 IP，且客户端 STUN 与中继控制信令出口口径一致、无残留旧连接。
 
 5. **串流端口、中继带宽与实流验收**
-   - 从控制端验证 Sunshine 端口（TCP/HTTPS 与控制端口）、`/serverinfo` HTTP 200 与**大包 DF 探测**（如 `ping -D -s 1200`）；若小包 ping `0%` 丢包但实流出现百毫秒至秒级抖动或 `Ping Timeout`，必须同时采样**中继云主机网卡实时 RX/TX** 与 Sunshine 日志确认**实际建连的目标 IP**，核对 `bitrate × (1 + FEC%) + 音频` 未超过中继上限（详见 `references/streaming-network-check.md` 第 5 节）。
-   - **完成判据**：`peer`/大包 DF `ping` 稳定 `0.0%` 丢包、中继吞吐保留余量且未顶满上限、Sunshine 日志命中预期隧道 IP。
+   - 从控制端验证 Sunshine 端口（TCP/HTTPS 与控制端口）、`/serverinfo` HTTP 200 与**大包 DF 探测**（如 `ping -D -s 1200`）；若小包 ping `0%` 丢包但实流出现百毫秒至秒级抖动或 `Ping Timeout`，必须同时采样**中继云主机网卡实时 RX/TX**、**本机到同局域网对端的「物理 LAN ping vs 虚拟网 ping」对照**（隔离单线程 `easytier-gui` 事件循环阻塞与 `Recv-Q` 积压）以及 Sunshine 日志确认**实际建连的目标 IP**，核对 `bitrate × (1 + FEC%) + 音频` 未超过中继上限（详见 `references/streaming-network-check.md` 第 5 节）。
+   - **完成判据**：`peer`/大包 DF `ping` 稳定 `0.0%` 丢包、同局域网虚拟网 ping 与物理 LAN ping 同量级（未见单线程阻塞）、中继吞吐保留余量（或 `p2p_only` 下中继增量仅剩信令心跳）、Sunshine 日志命中预期隧道 IP。
 
 ## 按需深入参考
 
@@ -50,7 +51,7 @@ description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay �
 
 | 场景 | 文档 | 涵盖内容 |
 | :--- | :--- | :--- |
-| EasyTier 广播风暴、ACL 不生效、`utun` 假死与 Windows 配置坑 | [references/easytier-runbook.md](references/easytier-runbook.md) | macOS 黑洞路由、EasyTier 2.6.4 `[acl.acl_v1]`（`protocol = 5`）、macOS 高突发假死特征、Windows `bind_device = false` 与 `cmd.exe` 传输避坑、脱敏配置模板 |
-| Tailscale 固定 IP、自建 DERP、选型对比与手机单 VPN 共存 | [references/tailscale-and-mobile.md](references/tailscale-and-mobile.md) | EasyTier vs Tailscale 选型口径、固定 IPv4 设置、DERP 检查、Android Mihomo/iOS Stash 原生 `type: tailscale` 单 VPN 方案 |
+| EasyTier 广播风暴、ACL 不生效、`utun` 假死、TCP P2P 穿透与 Windows 配置坑 | [references/easytier-runbook.md](references/easytier-runbook.md) | macOS 黑洞路由、EasyTier 2.6.4 `[acl.acl_v1]`（`protocol = 5`）、单线程阻塞与 `multi_thread` 调优、禁 UDP 办公网下 UPnP TCP + `mapped_listeners` + `p2p_only` 方案、Windows `bind_device = false` 与 `cmd.exe` 传输避坑 |
+| Tailscale 固定 IP、自建 DERP、选型对比与手机单 VPN 共存 | [references/tailscale-and-mobile.md](references/tailscale-and-mobile.md) | EasyTier（含 TCP P2P）vs Tailscale（仅 UDP/WG）选型与打洞差异、固定 IPv4 设置、DERP 检查与拥塞特征、Android Mihomo/iOS Stash 原生 `type: tailscale` 单 VPN 方案 |
 | Sunshine/Moonlight 串流端口、WebRTC 云串流排查与验收 | [references/streaming-network-check.md](references/streaming-network-check.md) | 端口矩阵、服务端监听核对、客户端 `/serverinfo` 验收、双通道实流对照规程，及 WebRTC 云串流 5 层代理隔离与 Windows 防火墙要点 |
 | 一键只读采集多通道链路状态 | [scripts/mesh_probe.py](scripts/mesh_probe.py) | 自动并测 LAN / EasyTier / Tailscale RTT、`peer` 与 Sunshine 端口可达性 |
