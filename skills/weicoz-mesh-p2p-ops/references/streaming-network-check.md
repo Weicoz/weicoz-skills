@@ -90,3 +90,7 @@ ping -c 10 -i 0.2 <STREAM_TARGET_IP>
 4. **Tailscale TCP DERP 与 EasyTier UDP Relay 优先级**：
    - 若 `tailscale netcheck` 显示 `UDP: false` 且 `IPv4: (no addr found)`，说明 Tailscale 被迫退回纯 TCP DERP（易出现队头阻塞与高抖动）；此时优先确认代理 TUN 是否劫持 `UDP/3478` 与 `endpoint-independent-nat` 是否生效，或暂切至已实测 `0.0%` 大包丢包的 EasyTier UDP 中继通道。
    - 若两类隧道共用同一台中继云主机，必须确保同一时刻只压一条流且总码率低于该中继上限。
+5. **警惕残留虚拟网卡的 mDNS 自动覆盖**：
+   - 若主被控端同时装有旧组网工具（如 ZeroTier 历史私网），被控端 mDNS（`<HOST>.local.`）可能会将慢路径虚拟 IP 自动写入 Moonlight `hosts.<n>.localaddress`，导致重连后绕回高延迟隧道；应通过 `route -n get <localaddress>` 与 `ping` 核查真实出接口（必要时停用旧虚拟网或固定走手动地址）。
+6. **中继云主机 UDP 缓冲区检查**：
+   - 中继节点长期运行出现 `UdpRcvbufErrors` 激增或突发 UDP 丢包时，检查 `net.core.rmem_default` / `rmem_max` / `wmem_default` / `wmem_max`（Linux 默认常仅 `212992` B ≈ `208 KB`）；建议持久化调大至 `rmem_default=2097152`、`rmem_max=8388608`、`netdev_max_backlog=4096`（`/etc/sysctl.d/99-relay-udp.conf`），低峰重启中继服务后新 socket 全面生效。
