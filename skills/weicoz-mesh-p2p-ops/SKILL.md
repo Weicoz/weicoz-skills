@@ -1,6 +1,6 @@
 ---
 name: weicoz-mesh-p2p-ops
-version: 1.0.2
+version: 1.1.0
 description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay 中继或打洞失败）、macOS 广播风暴与 utun 假死诊断、代理 TUN/Fake-IP 冲突与 WebRTC 云串流排障、Moonlight/Sunshine 串流网络链路验收，以及 Tailscale 固定 IP 与移动端单 VPN 共存配置。涉及虚拟局域网传输层排障或串流链路核验时使用；代理订阅维护转 weicoz-claude-citadel-routing，显卡与画质帧时间调校转 weicoz-gaming-optimization。
 ---
 
@@ -26,7 +26,7 @@ description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay �
 
 2. **虚拟网路由与 NAT/STUN 状态**
    - 检查本端 `node`、`peer`、`route` 与 STUN 结果，确认当前链路是 `p2p`（`udp`/`wg`/`tcp`）还是 `relay` 中继。
-   - 对 Tailscale 检查 `tailscale status` 与 `tailscale ping`，核对为 `direct` 还是经 DERP 中继，再以 `tailscale netcheck` 核实 NAT 映射与 DERP 延迟。
+   - 对 Tailscale 检查 `tailscale status` 与 `tailscale ping`，核对为 `direct` 还是经 DERP 中继，再以 `tailscale netcheck` 核实 NAT 映射与 DERP 延迟；若出现 `UDP: false` 且 `IPv4: (no addr found)`，须用物理网卡绑定发包直测 `UDP/3478` STUN，区分「代理 TUN 劫持」还是「办公网/防火墙屏蔽出站 UDP 3478」。
    - **完成判据**：明确当前路由跳数、传输协议、两端 NAT 类型（如 `PortRestricted` vs `Symmetric`）。
 
 3. **广播风暴与内核转发检查**
@@ -36,13 +36,13 @@ description: P2P 组网排障（EasyTier/Tailscale 延迟高、丢包、relay �
 
 4. **代理 TUN 与 Fake-IP 冲突核查**
    - 若 STUN 返回代理出口公网 IP、自建 DERP 延迟丢失或无法打洞：检查目标 STUN/DERP 域名 `dig +short <domain> A` 是否返回 `198.18.0.0/15`（Fake-IP）。
-   - 检查代理核心运行态 `tun.endpoint-independent-nat` 是否为 `true`，以及 `route-exclude-address` 是否只排除了对端主机公网 IP 而未排除 STUN 服务器 IP（若分走不同出口会引发 STUN 端口与打洞端口不一致导致互连失败）。
+   - 检查代理核心运行态 `tun.endpoint-independent-nat` 是否为 `true`（桌面壳 `config.json` 中的 `patchClashConfig.tun` 覆写会压过订阅 YAML），以及 `route-exclude-address` 是否同时排除控制面中继 IP 与 STUN 服务器 IP；注意部分客户端热更新 `PATCH /configs` 不重建 macOS 内核路由表（须切 `tun.enable` `false -> true`），Windows 开启 `bypassPrivateRoute=true` 会以 `route-address` 覆盖 `route-exclude-address`（须补物理口低 metric 主机路由）。
    - 若为 WebRTC 云串流/远程桌面（同局域网亦连不上）：逐一核对信令域直连+`fake-ip-filter`+国内 `nameserver-policy`、`*.local`/`+.lan` 防 mDNS 劫持、硬编码 STUN 的 `DIRECT` 与 `route-exclude-address`、主/后台进程 `PROCESS-NAME` 直连，并在重载后 `DELETE /connections/<id>` 断开存量被劫持长连接（详见 `references/streaming-network-check.md` 第 4 节）。
    - **完成判据**：STUN/DERP 与信令域名解析返回真实公网 IP，且客户端 STUN 与中继控制信令出口口径一致、无残留旧连接。
 
-5. **串流端口与实流对比验收**
-   - 从控制端验证 Sunshine 端口（TCP/HTTPS 与控制端口）及 `/serverinfo` HTTP 200，再按需在 Moonlight 客户端打开统计浮层验证直连表现与两端进程 CPU。
-   - **完成判据**：`peer`/`ping` 稳定 `0.0%` 丢包且无周期性长尾卡顿、Sunshine HTTP/UDP 端口监听及可达性确认。
+5. **串流端口、中继带宽与实流验收**
+   - 从控制端验证 Sunshine 端口（TCP/HTTPS 与控制端口）、`/serverinfo` HTTP 200 与**大包 DF 探测**（如 `ping -D -s 1200`）；若小包 ping `0%` 丢包但实流出现百毫秒至秒级抖动或 `Ping Timeout`，必须同时采样**中继云主机网卡实时 RX/TX** 与 Sunshine 日志确认**实际建连的目标 IP**，核对 `bitrate × (1 + FEC%) + 音频` 未超过中继上限（详见 `references/streaming-network-check.md` 第 5 节）。
+   - **完成判据**：`peer`/大包 DF `ping` 稳定 `0.0%` 丢包、中继吞吐保留余量且未顶满上限、Sunshine 日志命中预期隧道 IP。
 
 ## 按需深入参考
 

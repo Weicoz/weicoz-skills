@@ -73,3 +73,20 @@ ping -c 10 -i 0.2 <STREAM_TARGET_IP>
 - **Windows 防火墙全协议放行（`Profile=Any`）**：安装器常只放行前端 GUI 的 `UDP-In`；须核查并补齐前端 GUI 的 `TCP-In`（ICE-TCP）以及后台桌面被控守护进程的 `TCP-In` 与 `UDP-In`，避免局域网/直连入站被拦截。
 - **SSH 交互拉起 GUI**：非交互 SSH 会话无法直接显示桌面窗口，须通过 `Register-ScheduledTask` 设置 `-WorkingDirectory` 与 `-LogonType Interactive`（账号使用 `$env:COMPUTERNAME\$env:USERNAME`）在当前登录桌面（Session 1）启动客户端。
 - **禁止跨主机复制系统级加密凭据**：使用 `flutter_secure_storage`（macOS Data Protection Keychain / Windows 本机 DPAPI）且绑定独立设备 ID 的客户端登录态不可跨系统迁移；安装完成后交由用户在目标机桌面直接登录。
+
+## 5. 中继饱和、多地址选路与码率/MTU 对齐清单
+
+当「主机编码/解码仅数毫秒、小包 ICMP `ping` 正常，但串流浮层出现 `Network 500–1000+ ms`、`Bandwidth < 1 Mbps` 或 `Ping Timeout`」时，按以下顺序核查：
+
+1. **先查中继实时吞吐是否打满（区分假正常）**：
+   - 在中继云主机上采样 2 秒网卡 `rx_bytes` / `tx_bytes` 速率，并与单流 TCP 测速对比。
+   - 核对总线上码率估算：`客户端 bitrate × (1 + Sunshine fec_percentage / 100) + 音频 (约 0.5 Mbps)`。例如 `20 Mbps + 20% FEC + 音频 ≈ 24.5 Mbps`，一旦超过 `20 Mbps` 云中继上限，无论 TCP DERP 还是 UDP relay 都会发生严重 bufferbloat。
+   - **处理**：经中继串流时，将客户端 `bitrate` 控制在中继实测上限的 **60%–75%**（例如 `20 Mbps` 上限取 `12–14 Mbps`）；恢复物理局域网或确认 P2P 直连后再调回高码率。
+2. **核查实际建连的隧道 IP（多地址槽位误选）**：
+   - Moonlight 客户端同时配置 `hosts.<n>.localaddress` 与 `manualaddress`（如一条为 EasyTier、一条为 Tailscale）时，`Auto` 选路会优先命中 `localaddress`，且界面重试可能仍落回旧隧道。
+   - 以被控端 Sunshine 日志（如 `Unable to find MAC address for <IP>` 与 `Ping Timeout`）为准，确认实际建连的是哪条隧道 IP；改写 macOS plist 前必须先优雅退出 Moonlight（避免 `cfprefsd` 或退出时回写覆盖）。
+3. **显式对齐 `packetsize` 与隧道 MTU**：
+   - 对 MTU `1280–1340` 的虚拟隧道，勿留 `packetsize = 0`（自动值易贴边引发分片放大丢包）；显式设为略低于隧道实效 MTU 的值（如 `1200` 字节），并以 `ping -D -c 20 -i 0.05 -s 1200 <STREAM_TARGET_IP>` 验证突发大包 `0.0%` 丢包与低方差。
+4. **Tailscale TCP DERP 与 EasyTier UDP Relay 优先级**：
+   - 若 `tailscale netcheck` 显示 `UDP: false` 且 `IPv4: (no addr found)`，说明 Tailscale 被迫退回纯 TCP DERP（易出现队头阻塞与高抖动）；此时优先确认代理 TUN 是否劫持 `UDP/3478` 与 `endpoint-independent-nat` 是否生效，或暂切至已实测 `0.0%` 大包丢包的 EasyTier UDP 中继通道。
+   - 若两类隧道共用同一台中继云主机，必须确保同一时刻只压一条流且总码率低于该中继上限。

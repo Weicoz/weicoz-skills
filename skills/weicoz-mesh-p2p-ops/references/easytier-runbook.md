@@ -34,6 +34,7 @@
 | **Windows TOML 与远程脚本编码坑** | 记事本或 PowerShell `Set-Content -Encoding UTF8` 带 BOM 会导致 TOML 解析失败；`cmd.exe` 单行命令超 `8191` 字符会截断报错 | 写入文件使用 `[System.Text.UTF8Encoding]::new($false)`；远端短指令走 UTF-16LE Base64 的 `powershell -NoProfile -EncodedCommand`，完整 TOML 优先走 `scp` 传输并附 `--check-config` 校验 |
 | **Windows GUI 静默升级遗漏 CLI 与服务** | 官方 `x64-setup.exe /S` 更新 `easytier-gui.exe`，不一定附带最新 `easytier-cli.exe` 与 `--daemon` 系统服务 | 升级后从同版本压缩包补齐 `easytier-cli.exe` 并核对 `--version`；用 `sc.exe` 注册服务加载 `config.d`，并移除 `HKCU\...\Run` 中旧自启项防止端口与虚拟 IP 冲突 |
 | **配置了 `route-exclude-address` 反而无法直连** | 只排除了目标对端公网 IP 而没有同步让 STUN 域名/端口直连，导致 STUN 探测走物理口、打洞包却走代理口或相反，两侧公网映射端口完全不一致 | 代理排除策略中确保控制面中继、STUN 域名解析与 P2P 进程遵循同一路径口径，避免把单个对端公网 IP 孤立塞入 TUN 排除列表 |
+| **Bettbox / Mihomo `route-exclude-address` 或 EIM 不生效/重启丢失** | macOS 仅 `PATCH /configs` 更新排除列表不重建内核路由表；桌面壳 `config.json` 中 `patchClashConfig.tun.endpoint-independent-nat: false` 会覆盖订阅 YAML 的 `true`；Windows 开启 `bypassPrivateRoute=true` 会用 `route-address` 覆盖 `route-exclude-address` | macOS 通过 API 切换 `tun.enable` `false -> true` 触发重建并同步持久化进 `config.json`；Windows 物理网卡补低 metric 持久化主机路由绕过中继 IP |
 
 ## 3. 脱敏配置模板
 
