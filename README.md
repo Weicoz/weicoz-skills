@@ -202,7 +202,6 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-harness-config-sync`](skills/weicoz-harness-config-sync/) | 2.0.5 | 同步 Codex / DSH / agy / Kimi Code 与可选 Shell 配置，支持预览、冲突保护、设备覆盖与回滚 |
 | [`weicoz-skill-tiers`](skills/weicoz-skill-tiers/) | 1.9.0 | skill 分层与日常同步巡检：L1 常驻、L2 短描述桩、L3 领域 Hub 收纳且可手动 /name 调用；集成 `skill-sync-audit.sh` 每次必查主仓/跨设备未提交改动、备份仓同步与上游外部 skill 更新 |
 | [`weicoz-pstack-sync`](skills/weicoz-pstack-sync/) | 1.0.0 | 无克隆增量同步上游 pstack-claude 技能集与代理参考文档：基于 GitHub Git Trees API 按目录 SHA 增改删、自动冲突保护并衔接 weicoz-skill-tiers 分层与护栏 |
-| [`weicoz-dsh-repos-update-check`](skills/weicoz-dsh-repos-update-check/) | 1.0.0 | 只读检查 DSH 本体与已装插件仓库的更新和实装差异 |
 | [`weicoz-frp-port-dispatch`](skills/weicoz-frp-port-dispatch/) | 1.0.0 | 配置、迁移与排查 FRP 端口转发与开机自启 |
 | [`weicoz-claude-citadel-routing`](skills/weicoz-claude-citadel-routing/) | 1.1.1 | 排查 Bettbox 域名打不开、Fake-IP、WebRTC 串流与错误出口，维护 Claude Citadel 单主源分流规则并验证实网结果 |
 | [`weicoz-claude-signup-ops`](skills/weicoz-claude-signup-ops/) | 1.0.0 | Claude 网页注册：BitBrowser 指纹窗口、出口与分流核验、cf_clearance 复用、Proton/邮箱与 hCaptcha 人工接管 |
