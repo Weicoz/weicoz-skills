@@ -1,6 +1,6 @@
 ---
 name: weicoz-video-shotcraft-patch
-version: 1.6.1
+version: 1.7.0
 description: 做解说片、讲解视频或产品宣传片的总入口：用户只点本 skill 即可，本 skill 会自行加载 video-shotcraft（镜头与画面流程）和 weicoz-zero-tts（配音、字级对齐）。补 video-shotcraft 缺的环节：旁白当时钟的解说片顺序、字幕与安全区、色系连续、配音语速校准（主力 weicoz-zero-tts，兜底 edge-tts）、中文数字配音稿与多音字检查、选声线与识别回读、词级时间、素材选材（素材库与 AI 生成）与来源登记、声画同步与确定性检查、只重渲改动镜头、独立审查循环、过程卫生。 Compensation add-on for video-shotcraft full films: captions and safe zone, palette continuity, voice-speed calibration, sync and determinism checks, partial re-render, fresh-reviewer loop.
 ---
 
@@ -64,9 +64,9 @@ python3 scripts/align-words.py <工程> --find segNN 词   # 查词在镜头内�
 
 ## 4. 修复轮次：只渲改动镜头
 ```bash
-python3 scripts/render-shots.py <工程> --base <旧整片.mp4> --out <新整片.mp4> --ids s7,s8 --props '<与旧片相同的 props>'
+python3 scripts/render-shots.py <工程> --base <旧整片.mp4> --out <新整片.mp4> --ids s7,s8 --props '<与旧片相同的 props>' [--entry build]
 ```
-镜头总帧数没变时才能用；变了就全片重渲。先验后渲的顺序见 [references/process-hygiene.md](references/process-hygiene.md)。完成判据：输出帧数等于 `timing.ts` 合计。
+镜头总帧数没变时才能用；变了就全片重渲。已预打包 `build/` 时传 `--entry build` 直接复用不重复打包；传源码入口（默认 `src/index.ts`）且重渲多段不相邻区间时，脚本自动先单次预打包到临时目录（或 `--bundle-dir` 指定目录）供各段复用，结束后清理临时目录。先验后渲的顺序见 [references/process-hygiene.md](references/process-hygiene.md)。完成判据：输出帧数等于 `timing.ts` 合计。
 **注意：它是无声拼片**（分片用 `--muted` 渲、concat 只接视频流）。旁白在 composition 里的片子，用它拼出来的成片没有音轨；要么拼完自己 mux 回音频，要么直接全片重渲。
 
 ## 5. 交付前：独立审查循环

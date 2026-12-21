@@ -30,7 +30,7 @@
 - `python3 scripts/check-shots.py <工程>` 无错误（类型检查真正跑过；字号 ≥32；确定性；色板外颜色逐条说明）。
 - `python3 scripts/check-sync.py <工程>` 无红色。
 - 用了真实素材时，`python3 scripts/check-media.py <工程>` 无错误。
-- 用完整合成（带字幕条）渲染静帧：入场、主动作高点、数字落定、末帧，逐张看过，字幕条没有盖住内容。
+- 用完整合成（带字幕条）批量抽静帧：入场、主动作高点、数字落定、末帧，逐张看过，字幕条没有盖住内容。优先调用上游 `video-shotcraft` 的 `assets/scripts/render-stills-fast.mjs` 做单浏览器批量静帧验收（源码改动后预打包一次 `build/` 供静帧与渲染复用，`.orig*` 等备份移出 `public/`），**严禁并发拉起多条 `npx remotion still`**。
 - 回复摘要：每个镜头的文件、关键帧号、偏离卡参数的地方、未完成项。
 
 ## 涉及第三方接口时
