@@ -1,6 +1,6 @@
 ---
 name: weicoz-video-shotcraft-patch
-version: 1.8.0
+version: 1.8.1
 description: 做解说片、讲解视频或产品宣传片的总入口：用户只点本 skill 即可，本 skill 会自行加载 video-shotcraft（镜头与画面流程）、weicoz-zero-tts（配音、字级对齐）及可选的 sound（Freesound 音效候选检索，衔接上游 sfx-source.py 验权测峰）。补 video-shotcraft 缺的环节：旁白当时钟的解说片顺序、字幕与安全区、色系连续、配音语速校准（主力 weicoz-zero-tts，兜底 edge-tts）、中文数字配音稿与多音字检查、选声线与识别回读、词级时间、素材选材（素材库与 AI 生成）与来源登记、声画同步与确定性检查、只重渲改动镜头、独立审查循环、过程卫生。 Compensation add-on for video-shotcraft full films: captions and safe zone, palette continuity, voice-speed calibration, SFX search bridge, sync and determinism checks, partial re-render, fresh-reviewer loop.
 ---
 
@@ -36,7 +36,7 @@ python3 scripts/check-polyphones.py <工程>  # 多音字与易读错的词；�
 python3 scripts/align-words.py <工程> [--segs seg01,seg03] [--accept]  # 字级时间 + 识别回读（远端；有差异退出码 1）
 python3 scripts/voice-consistency.py <工程> --voice <音色> [--fix]  # 逐句音高/音色漂移（weicoz-zero-tts；在远端计算，本机不装 numpy）
 ```
-配音稿与字幕稿分开：`vo/script-display/` 写阿拉伯数字，是文案唯一来源；`vo/script/` 由 `zh-numerals.py` 生成，读音有歧义的词在 `vo/pronounce.json` 里映射。字幕由 `make-captions.py` 按句序号取字幕稿。校准前必须跑这两个脚本并看输出。
+配音稿与字幕稿分开：`vo/script-display/` 写阿拉伯数字，是文案唯一来源；`vo/script/` 由 `zh-numerals.py` 生成，读音有歧义的词在 `vo/pronounce.json` 里映射。字幕由 `make-captions.py` 按句序号取字幕稿。校准前必须跑这两个脚本并看输出；**严禁给 `check-polyphones.py` 加 `|| true` 吞掉退出码 `1`**，重点盯防「去重/查重/重发/重置/重新」等 `chóng` 读音词（优先改稿为无歧义口语，保留术语则写 `vo/pronounce.json` 并试听+识别回读确认；纯看帧+SRT 的盲审抓不到多音字误读）。
 选声线、合成后的识别回读、词级时间也在 voice.md：声线可以由代理按客观指标初筛，用户听过再定；合成后把旁白识别回文字与配音稿逐字比对；句内节拍引用 `vo/cues-words/` 的词级时间。
 完成判据：`check-polyphones.py` 高风险为 0、需核对项已看过；`voice-consistency.py` 没有偏离句（weicoz-zero-tts）；识别回读只剩识别误差；实测字/分钟在容差内（edge ±2，weicoz-zero-tts ±5）；`vo/cues/segNN.json` 与 `src/vo-manifest.ts` 已生成；`align-words.py` 已生成 `vo/cues-words/segNN.json`，回读差异逐条听过（无差异或已 `--accept`）；`src/timing.ts` 按实测重排；`design-spec.md` 里的时长只写「见 timing.ts」。
 

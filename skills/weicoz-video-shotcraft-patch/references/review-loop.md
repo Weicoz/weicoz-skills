@@ -65,5 +65,6 @@ python3 scripts/check-audio.py <工程> --final <成片.mp4> --out <证据目录
 ## 经验
 
 - 审查员只按 `audio-report.md` 判音频，不凭画面推测听感。
+- **纯看关键帧与 `.srt` 的盲审抓不到 TTS 多音字读错**（例如「去重」误读为 `qù zhòng`）。有旁白片子必须在合成前确保 `check-polyphones.py` 高风险为 0（严禁 `|| true` 吞掉退出码），并对已处理的词用 `align-words.py` 识别回读 + `check-audio.py --listen` 或人工抽听确认。
 - 审查员只对照 spec 时，会放过 spec 本身带来的断层，所以 P1 要求它独立于 spec 判断。
 - 数字口径沿用原稿时，让审查员检查「画面小字与算式是否一致」，严重度按「画面小字与算式是否一致」判。
