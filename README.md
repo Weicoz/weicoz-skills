@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **97 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **98 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -176,6 +176,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-ask`](skills/weicoz-ask/) | 1.0.0 | 全部自研 skill 的总导航：脚本现读 README 分组与各 SKILL.md，按关键词找该用哪个 weicoz skill；开发流程下一步交给 weicoz-ask-dev |
 | [`weicoz-ask-dev`](skills/weicoz-ask-dev/) | 1.3.2 | 这套开发 skill 的导航：脚本读仓库状态判断当前节点（未建仓、验证未接入、实现中、待合并、待实现、空闲），再说明该用哪个 skill；覆盖 Matt 主流程与 weicoz/pstack 外挂、Web 与小游戏分支、委派 |
 | [`weicoz-verify`](skills/weicoz-verify/) | 1.10.0 | 通用验证约定：唯一结论行、秒级/快检/全检三档、修复上限、评分配置防改、证据留存、合并与上传门禁、四级验证状态、防自评、全检双路验证核查（同家子代理 + 跨家模型，Orca 默认、ACP/CLI 兜底，单 Harness 自动降级）与分层 UX 审查；按项目类型选适配器（Cocos、Web、自建） |
+| [`weicoz-project-verify-kit`](skills/weicoz-project-verify-kit/) | 1.0.0 | 为任意代码仓库一次性搭建两套可提交的项目级本地验证 Skill：Track A 隔离 UI/应用验证（独立实例与进程组回收、4 节功能地图、自证）与 Track B 并发/崩溃恢复源码级有界穷举形式化校验（真实处理器 + 真实 SQLite/SAVEPOINT + 切点崩溃注入 + 变异自证 + `Sync commit` 漂移追踪）；内置纯 Node 标准库脚手架 CLI（`inspect` / `validate` / `check-drift`） |
 | [`weicoz-artifact-review`](skills/weicoz-artifact-review/) | 1.0.1 | 面向设计方案、PRD、架构文档、调研报告与阶段交付成果的双路/多端跨模型盲审：自动识别当前模型与家族，默认「同家独立子代理 + 跨家模型（Orca 优先、ACP/CLI 兜底、单 Harness 自动降级）」，可选 `panel` 多端红队互评与确定性结果聚合（`synthesize`） |
 | [`weicoz-govern`](skills/weicoz-govern/) | 1.2.1 | 长期项目定期体检：AGENTS.md 体积、零断言端到端流程与缺功能地图、文档死链与疑似过期、孤儿测试与假测试、worktree 清理候选；规则严进常删，删除前必须列清单确认（retro 的补充） |
 | [`weicoz-implement-verified`](skills/weicoz-implement-verified/) | 1.4.0 | 照 Matt implement / implement-spec 原文执行，前置测试频率纪律，收尾必跑全检，审查用 weicoz-code-review，收尾跑项目验证命令交证据 |
