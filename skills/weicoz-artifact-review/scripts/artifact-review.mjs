@@ -201,7 +201,7 @@ export function inferFamilyFromModel(model, fallbackFamily = 'unknown') {
   const m = String(model || '').trim().toLowerCase()
   if (!m) return fallbackFamily
   if (/claude|sonnet|opus|haiku|anthropic/.test(m)) return 'anthropic'
-  if (/gemini|neon|carbon|argon|hydrogen|google/.test(m)) return 'google'
+  if (/gemini|neon|helium|carbon|argon|hydrogen|google/.test(m)) return 'google'
   if (/deepseek|\bdsh\b/.test(m)) return 'deepseek'
   if (/kimi|moonshot|\bk2\b|\bk3/.test(m)) return 'moonshot'
   if (/gpt|o1|o3|o4|codex|openai|\bsol\b/.test(m)) return 'openai'

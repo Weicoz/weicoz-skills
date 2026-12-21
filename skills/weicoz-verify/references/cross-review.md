@@ -48,18 +48,18 @@
 
 开源默认优先级（全量可配置）：
 
-`agy`（Gemini Neon） > `codex` > `claude` > `kimi` > `dsh`（DeepSeek-V4.1 Flash）
+`agy`（Gemini Helium 日常 / Neon 深度） > `codex` > `claude` > `kimi` > `dsh`（DeepSeek-V4.1 Flash）
 
 | Provider ID | 默认家族 (`family`) | Orca `--agent` | 默认 CLI | 默认模型 |
 | --- | --- | --- | --- | --- |
-| `agy` | `google` | `antigravity` | `agy` | `gemini-4-neon-high`（避免默认落到 Claude 撞家） |
+| `agy` | `google` | `antigravity` | `agy` | 日常 `gemini-helium-high` / `--deep` `gemini-4-neon-high`（避免默认落到 Claude 撞家） |
 | `codex` | `openai` | `codex` | `codex` | 留空（沿用本机配置） |
 | `claude` | `anthropic` | `claude` | `claude` | 留空（沿用本机配置） |
 | `kimi` | `moonshot` | `kimi` | `kimi` | 留空（沿用本机配置） |
 | `dsh` | `deepseek` | `dsh` | `dsh` | 留空（沿用本机配置） |
 
 **模型家族去重**：
-- 脚本先识别当前检验者（`--current-provider` / `--current-model` > `WEICOZ_VERIFY_CURRENT_*` > 宿主环境变量自动探测），再按模型名推导真实家族（如 `claude-*` → `anthropic`、`gemini-*/neon` → `google`、`deepseek-*` → `deepseek`、`kimi/k3*` → `moonshot`、`gpt-*/codex` → `openai`）。
+- 脚本先识别当前检验者（`--current-provider` / `--current-model` > `WEICOZ_VERIFY_CURRENT_*` > 宿主环境变量自动探测），再按模型名推导真实家族（如 `claude-*` → `anthropic`、`gemini-*/neon/helium` → `google`、`deepseek-*` → `deepseek`、`kimi/k3*` → `moonshot`、`gpt-*/codex` → `openai`）。
 - 若某个 CLI 底层指向另一家模型（例如 `codex` 底层跑 `deepseek-v4.1-flash`），可设 `WEICOZ_VERIFY_CODEX_MODEL` 或 `WEICOZ_VERIFY_CODEX_FAMILY=deepseek`，避免与 `dsh` 撞家。
 
 ---
@@ -78,7 +78,8 @@
 | `WEICOZ_VERIFY_CROSS_PROVIDER` | 显式锁定单个跨家提供方（优先级高于 priority/exclude） |
 | `WEICOZ_VERIFY_CROSS_TIMEOUT` | ACP/CLI 超时秒数，默认 `180` |
 | `WEICOZ_VERIFY_CURRENT_PROVIDER` / `_MODEL` / `_FAMILY` | 显式声明当前检验宿主/模型/家族 |
-| `WEICOZ_VERIFY_<P>_MODEL` | 覆盖某提供方（`<P>` 为 `AGY`/`CODEX`/`CLAUDE`/`KIMI`/`DSH`）的模型名 |
+| `WEICOZ_VERIFY_<P>_MODEL` | 覆盖某提供方（`<P>` 为 `AGY`/`CODEX`/`CLAUDE`/`KIMI`/`DSH`）的日常模型名 |
+| `WEICOZ_VERIFY_<P>_DEEP_MODEL` | 覆盖某提供方在 `--deep`（深度/重要/高风险）档位的模型名（AGY 默认 `gemini-4-neon-high`） |
 | `WEICOZ_VERIFY_<P>_FAMILY` | 覆盖某提供方的模型家族（防底层代理同源撞家） |
 | `WEICOZ_VERIFY_<P>_ORCA_AGENT` | 覆盖某提供方在 Orca 中的 `--agent` ID |
 | `WEICOZ_VERIFY_<P>_CLI_BIN` | 覆盖某提供方的可执行文件名或路径 |

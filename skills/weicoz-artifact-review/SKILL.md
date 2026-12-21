@@ -1,6 +1,6 @@
 ---
 name: weicoz-artifact-review
-version: 1.0.0
+version: 1.0.1
 description: 面向设计方案、PRD、架构文档、调研报告与阶段交付成果的双路/多端盲审协议：先识别当前模型与家族，默认以「同家独立子代理 + 跨家模型（Orca 优先、ACP/CLI 兜底、单 Harness 自动降级）」并行盲态挑刺，可选 panel 多端红队互评，并确定性聚合共识缺陷、独见风险与分歧待决项。用于“审一下这个方案/文档/PRD/调研报告/交付成果”“跨模型盲审/红队评审方案”。不用于 Git 代码 diff 审查（用 weicoz-code-review）或构建/测试验证门禁（用 weicoz-verify）。
 ---
 

@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # 跨家审查：ocr delegate 选文件与规则（不调用 LLM），agy（Gemini）只读材料出发现。
-# 用法：agy-cross-review.sh <仓库> [--from A [--to B] | --commit SHA] [--background-file 路径]
+# 用法：agy-cross-review.sh <仓库> [--from A [--to B] | --commit SHA] [--background-file 路径] [--deep]
 # 输出：stdout 为 agy 的 JSON 结果（含 structured_output.findings）；失败时非 0 退出并在 stderr 给原因。
 set -euo pipefail
 repo=${1:?缺少仓库路径}; shift
-from="" to="" commit="" bg=""
+from="" to="" commit="" bg="" deep=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --from) from=$2; shift 2 ;;
     --to) to=$2; shift 2 ;;
     --commit) commit=$2; shift 2 ;;
     --background-file) bg=$2; shift 2 ;;
+    --deep) deep=1; shift ;;
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
 done
 for c in ocr agy git; do command -v "$c" >/dev/null || { echo "缺少命令：$c" >&2; exit 3; }; done
-model=${WEICOZ_CR_AGY_MODEL:-gemini-4-neon-xhigh}
+if [ "$deep" -eq 1 ]; then
+  model=${WEICOZ_CR_AGY_DEEP_MODEL:-gemini-4-neon-high}
+else
+  model=${WEICOZ_CR_AGY_MODEL:-gemini-helium-high}
+fi
 timeout=${WEICOZ_CR_AGY_TIMEOUT:-600s}
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$repo"

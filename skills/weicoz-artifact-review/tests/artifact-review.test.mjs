@@ -9,6 +9,7 @@ import {
   DEFAULT_PRIORITY,
   buildReviewSpec,
   detectCurrentContext,
+  inferFamilyFromModel,
   parseArtifactVerdict,
   runAcpReview,
   selectReviewers,
@@ -89,6 +90,8 @@ test('detectCurrentContext 支持专用环境变量优先于 WEICOZ_VERIFY 兜�
   })
   assert.equal(ctx.provider, 'kimi')
   assert.equal(ctx.family, 'moonshot')
+  assert.equal(inferFamilyFromModel('helium-high'), 'google')
+  assert.equal(inferFamilyFromModel('gemini-helium-high'), 'google')
 })
 
 test('盲审 spec 打包成果内容与发起模型，parseArtifactVerdict 防止口头 pass 漏阻塞项', () => {

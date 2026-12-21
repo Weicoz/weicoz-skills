@@ -1,6 +1,6 @@
 ---
 name: weicoz-verify
-version: 1.9.0
+version: 1.10.0
 description: 通用验证约定：把“代码写完”变成“有证据地证明能用”。规定项目验证命令的唯一结论行、秒级、快检、全检三档、修复上限、四级验证状态、证据格式、防自评、全检双路验证核查（同家子代理 + 跨家模型，默认 Orca 派单、ACP/CLI 兜底，单 Harness 自动降级）与分层 UX 审查（客观 UX 体检、量化体验指标留证与深度设计评审委派），并按项目类型选适配器（Cocos 游戏、Web、其他）。用于改完代码要验收、“验证一下”“跑验收”“证明它能用”、给项目建立验证约定，或被 weicoz-implement-verified、weicoz-game-flow 调用。
 ---
 

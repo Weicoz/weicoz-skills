@@ -44,8 +44,40 @@ test('当前检验上下文识别：显式参数 > 环境变量 > 宿主特征�
   assert.equal(fromEnv.source, 'auto-detect')
 
   assert.equal(inferFamilyFromModel('gemini-4-neon-xhigh'), 'google')
+  assert.equal(inferFamilyFromModel('helium-high'), 'google')
+  assert.equal(inferFamilyFromModel('gemini-helium-high'), 'google')
   assert.equal(inferFamilyFromModel('deepseek-v4.1-flash'), 'deepseek')
   assert.equal(inferFamilyFromModel('k3.1-pro'), 'moonshot')
+})
+
+test('AGY 跨家默认日常走 gemini-helium-high，--deep 自动升档 gemini-4-neon-high 且支持环境变量覆盖', () => {
+  const routine = selectCrossVerifier({
+    current: { provider: 'claude', model: 'claude-sonnet-5-5', family: 'anthropic', source: 'cli-arg' },
+    env: {},
+    probeOrca: orcaUp,
+    commandExists: allInstalled,
+  })
+  assert.equal(routine.selected.provider, 'agy')
+  assert.equal(routine.selected.model, 'gemini-helium-high')
+
+  const deep = selectCrossVerifier({
+    current: { provider: 'claude', model: 'claude-sonnet-5-5', family: 'anthropic', source: 'cli-arg' },
+    env: {},
+    overrides: { deep: true },
+    probeOrca: orcaUp,
+    commandExists: allInstalled,
+  })
+  assert.equal(deep.selected.provider, 'agy')
+  assert.equal(deep.selected.model, 'gemini-4-neon-high')
+
+  const overridden = selectCrossVerifier({
+    current: { provider: 'claude', model: 'claude-sonnet-5-5', family: 'anthropic', source: 'cli-arg' },
+    env: { WEICOZ_VERIFY_AGY_DEEP_MODEL: 'gemini-4-neon-xhigh' },
+    overrides: { deep: true },
+    probeOrca: orcaUp,
+    commandExists: allInstalled,
+  })
+  assert.equal(overridden.selected.model, 'gemini-4-neon-xhigh')
 })
 
 test('Orca 可用时默认走 Orca 通道，并跳过同家族与排除列表', () => {

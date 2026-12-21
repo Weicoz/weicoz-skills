@@ -18,11 +18,12 @@ export const DEFAULT_PRIORITY = ['agy', 'codex', 'claude', 'kimi', 'dsh']
 export const PROVIDER_SPECS = {
   agy: {
     id: 'agy',
-    label: 'AGY (Gemini Neon)',
+    label: 'AGY (Gemini)',
     defaultFamily: 'google',
     orcaAgent: 'antigravity',
     cliBin: 'agy',
-    defaultModel: 'gemini-4-neon-high',
+    defaultModel: 'gemini-helium-high',
+    defaultDeepModel: 'gemini-4-neon-high',
     nativeAcpArgs: ['acp'],
     supportsOrcaModel: true,
     buildCliInvocation: ({ bin, model, prompt, timeoutSec }) => ({
@@ -156,7 +157,7 @@ export function inferFamilyFromModel(model, fallbackFamily = 'unknown') {
   const m = String(model || '').trim().toLowerCase()
   if (!m) return fallbackFamily
   if (/claude|sonnet|opus|haiku|anthropic/.test(m)) return 'anthropic'
-  if (/gemini|neon|carbon|argon|hydrogen|google/.test(m)) return 'google'
+  if (/gemini|neon|helium|carbon|argon|hydrogen|google/.test(m)) return 'google'
   if (/deepseek|\bdsh\b/.test(m)) return 'deepseek'
   if (/kimi|moonshot|\bk2\b|\bk3/.test(m)) return 'moonshot'
   if (/gpt|o1|o3|o4|codex|openai|\bsol\b/.test(m)) return 'openai'
@@ -211,13 +212,18 @@ export function detectCurrentContext({ currentProvider, currentModel, currentFam
   }
 }
 
-export function resolveProviderConfig(providerId, env = process.env) {
+export function resolveProviderConfig(providerId, env = process.env, { deep = false } = {}) {
   const id = normalizeProviderId(providerId)
   const base = PROVIDER_SPECS[id]
   if (!base) return null
   const upper = id.toUpperCase()
+  const deepEnv = env[`WEICOZ_VERIFY_${upper}_DEEP_MODEL`]
   const modelEnv = env[`WEICOZ_VERIFY_${upper}_MODEL`]
-  const model = modelEnv !== undefined ? String(modelEnv).trim() : base.defaultModel
+  const model = deep
+    ? (deepEnv !== undefined && String(deepEnv).trim() !== ''
+      ? String(deepEnv).trim()
+      : (base.defaultDeepModel || (modelEnv !== undefined ? String(modelEnv).trim() : base.defaultModel)))
+    : (modelEnv !== undefined ? String(modelEnv).trim() : base.defaultModel)
   const explicitFamily = String(env[`WEICOZ_VERIFY_${upper}_FAMILY`] || '').trim().toLowerCase()
   const family = explicitFamily || inferFamilyFromModel(model, base.defaultFamily)
   const orcaAgent = String(env[`WEICOZ_VERIFY_${upper}_ORCA_AGENT`] || base.orcaAgent).trim()
@@ -344,7 +350,7 @@ export function selectCrossVerifier({
   const transportOrder = transportPref === 'auto' ? ['orca', 'acp', 'cli'] : [transportPref]
 
   for (const pid of priorityList) {
-    const cfg = resolveProviderConfig(pid, env)
+    const cfg = resolveProviderConfig(pid, env, { deep: Boolean(overrides.deep) })
     if (!cfg) {
       skipped.push({ provider: pid, reason: '未知提供方' })
       continue
@@ -736,6 +742,7 @@ function parseCliArgs(argv) {
     else if (a === '--timeout') opts.timeoutSec = Number(next())
     else if (a === '--require-cross') opts.requireCross = true
     else if (a === '--allow-fallback') opts.requireCross = false
+    else if (a === '--deep') opts.deep = true
     else if (a === '--human') opts.human = true
     else if (a === '--help' || a === '-h') opts.help = true
     else throw new Error(`未知参数：${a}`)
@@ -761,6 +768,7 @@ function printHelp() {
   --exclude <a,b>             排除提供方列表（如 codex）
   --transport <模式>          auto|orca|acp|cli（默认 auto：Orca > ACP > CLI）
   --require-cross             强制要求跨家模型（无可用异家族提供方时退出码 3）
+  --deep                      深度/重要/高风险核查（优先读取 WEICOZ_VERIFY_<P>_DEEP_MODEL，AGY 默认 gemini-4-neon-high）
   --verify-cmd <命令>         全检验证命令文本
   --conclusion <结论行>       验证命令结论行原文
   --verify-output-file <文件> 验证命令完整输出文件路径
@@ -790,6 +798,7 @@ async function main() {
       exclude: opts.exclude,
       transport: opts.transport,
       requireCross: opts.requireCross,
+      deep: opts.deep,
     },
   })
 
@@ -874,7 +883,7 @@ async function main() {
   if (sub === 'run') {
     const timeoutSec = Number(opts.timeoutSec || process.env.WEICOZ_VERIFY_CROSS_TIMEOUT || 180)
     const timeoutMs = (Number.isFinite(timeoutSec) && timeoutSec > 0 ? timeoutSec : 180) * 1000
-    const cfg = resolveProviderConfig(plan.selected.provider)
+    const cfg = resolveProviderConfig(plan.selected.provider, process.env, { deep: Boolean(opts.deep) })
     let usedTransport = plan.selected.transport
     let fallbackNote = ''
     try {
