@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **96 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **97 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -208,6 +208,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-3a-game-manifest`](skills/weicoz-3a-game-manifest/) | 1.0.0 | 从 3a.lol 提取 Steam 入库清单并归档，附画质帧率预测 |
 | [`weicoz-wsy-ops`](skills/weicoz-wsy-ops/) | 1.0.0 | 经 wsy CLI 排查与升级已部署的 WSY PHP 项目：读文件日志、只读查库，变更走计划并经宿主弹窗批准后执行、可回滚 |
 | [`weicoz-apple-id-signup`](skills/weicoz-apple-id-signup/) | 1.1.0 | 注册任意区域 Apple ID（App Store 外区）：选国家填表、验证人工接管、凭据落盘，并按区域生成账单地址与电话（TR/US/JP/HK/UK 等模板） |
+| [`weicoz-apple-purchase-unblock`](skills/weicoz-apple-purchase-unblock/) | 1.0.0 | 外区 Apple ID 购买风控申诉（Purchase Not Completed）：直达所属区英文通道、预填 Review Transaction 自助表单、Live Chat 拟人慢速短句核验与 5 项自检、72h 等待纪律与避坑 |
 | [`weicoz-local-ai-suite`](skills/weicoz-local-ai-suite/) | 1.1.0 | 调用内网本地多模态与决策网关（RapidOCR / D3-mini 默认 / D3-flash 独占 / OmniParser v2 / Qwen3-VL-4B / VLX-2B），支持 `session-recall` 重排与 `ego-browser` 本地闭环加速，断连或内存护栏触发时优雅降级；强制在回答中披露调用场景、耗时与模型明细 |
 
 #### 视频与视觉
