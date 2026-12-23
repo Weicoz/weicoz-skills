@@ -6,6 +6,7 @@ import {
   pickField,
   rowViolatesThresholds,
   buildEgoFetchScript,
+  detectDashboardLoginWall,
 } from './keywordmagic-filter-runner.mjs';
 
 test('metric parses K/M/B, currency, percent, and commas', () => {
@@ -44,10 +45,30 @@ test('rowViolatesThresholds supports inclusive closed interval and maxVolume', (
 });
 
 test('buildEgoFetchScript uses ego-browser v2.3.1 APIs only', () => {
-  const src = buildEgoFetchScript('semrush test', 'https://example.com/analytics/keywordmagic/?q=a', 20);
+  const src = buildEgoFetchScript('semrush test', 'https://example.com/analytics/keywordmagic/?q=a', 20, 45);
   assert.ok(src.includes('listTaskSpaces'));
   assert.ok(src.includes('createTaskSpace'));
   assert.ok(src.includes('page.goto'));
   assert.ok(src.includes('page.evaluate'));
+  assert.ok(src.includes('timeout: 45000'));
+  assert.ok(src.includes('hasPasswordInput'));
   assert.ok(!/useOrCreateTaskSpace|openOrReuseTab|completeTaskSpace|snapshotText/.test(src));
+});
+
+test('redact scrubs extra env secrets alongside __gmitm', () => {
+  const out = redact(
+    { msg: 'login failed for demo_user using demo_pass at https://proxy.example/x?__gmitm=tok99' },
+    ['demo_user', 'demo_pass', 'proxy.example']
+  );
+  assert.ok(!out.msg.includes('demo_user'));
+  assert.ok(!out.msg.includes('demo_pass'));
+  assert.ok(!out.msg.includes('proxy.example'));
+  assert.ok(!out.msg.includes('tok99'));
+});
+
+test('detectDashboardLoginWall identifies login and expired-session states', () => {
+  assert.equal(detectDashboardLoginWall({ hasPasswordInput: true, title: 'Tools Share' }), 'dashboard_login_required');
+  assert.equal(detectDashboardLoginWall({ href: 'https://dash.example/zh/?msg=登录过期或无效' }), 'dashboard_login_expired');
+  assert.equal(detectDashboardLoginWall({ title: 'Tools Share', href: 'https://dash.example/zh/' }), 'dashboard_login_required');
+  assert.equal(detectDashboardLoginWall({ title: 'Keyword Magic Tool — Semrush', href: 'https://proxy.example/analytics/keywordmagic/' }), null);
 });

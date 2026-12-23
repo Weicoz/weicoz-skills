@@ -1,6 +1,6 @@
 ---
 name: weicoz-semrush-ego-browser
-version: 2.0.0
+version: 2.1.0
 description: >
   Use when the user wants to operate a configured Semrush proxy through a real browser,
   especially Keyword Magic Tool, Keyword Overview, Keyword Strategy Builder, or filters
@@ -17,15 +17,22 @@ allowed-tools: Bash(ego-browser:*), Bash(node:*), Bash(mkdir:*), Bash(date:*), B
 
 - `WEICOZ_SEMRUSH_PROXY_HOST`：代理域名，不得在 skill 中硬编码。
 - `WEICOZ_SEMRUSH_FID`：可选项目/文件夹 id。
-- URL 中的登录参数（例如 `__gmitm`）只从用户已打开的结果页继承，输出日志与报告时自动脱敏为 `[redacted]`。
+- `WEICOZ_SEMRUSH_LOGIN_URL`（可选）：共享面板登录入口 URL，仅存本地 `~/.zsh_secrets`（`chmod 600`），不得硬编码或写入报告。
+- `WEICOZ_SEMRUSH_USER` / `WEICOZ_SEMRUSH_PASS`（可选）：临时/共享面板登录凭据，仅存本地 `~/.zsh_secrets`，严禁回显、入库或写入 `MEMORY.md`。
+- URL 中的登录参数（例如 `__gmitm`）只从用户已打开的结果页继承；输出日志与报告时必须自动脱敏 `__gmitm` 及上述环境变量值。
+
+## 共享面板条款与反自动化红线（必查）
+
+- 若共享面板公告明令**严禁第三方脚本、自动化工具（Bot）或数据抓取**，**必须立刻暂停批量抓取脚本**（如 `spanish-tool-roots-batch.mjs`），向用户点名封号风险并改为人工浏览器操作或经用户明确风险授权后的低频只读单次查看。
+- 登录后先核对订阅有效期、当日配额（如 API 配额百分比）、**当前节点倍率与地区数据库**（确认是否含目标市场如 `US`）及默认界面语言；切换节点或接受新条款/续费须用户确认。
 
 ## ego-browser v2.3.1 主路径
 
 调用前先按 `ego-browser` 技能规范通过 stdin（`ego-browser nodejs`）执行脚本（沙箱拒绝 heredoc 时改用 `ego-browser nodejs -e` 或管道 stdin）：
 
 1. 检查 `listTaskSpaces()`：若同名任务空间已存在且状态为 `ready`，用 `useTaskSpace(name)`；若为 `finished`，用 `claimTaskSpace(name)`；否则用 `createTaskSpace(name)` 并复用 `task.page("p1")`。
-2. 用 `await page.goto(targetUrl)` 打开 `https://${WEICOZ_SEMRUSH_PROXY_HOST}/analytics/keywordmagic/`，只修改 `q`、`db`、`fid`、`filter` 参数。
-3. 轮询 `await page.evaluate(...)` 等待 `.sm-kmt-table__table` 渲染完成，同时兼容 Semrush **英文与中文表头**（`Intent`/`意图`、`Volume`/`搜索量`、`KD %`/`KD`、`CPC (USD)`/`CPC`、`SF`、`Updated`/`已更新`）。
+2. 用 `await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 })` 打开 `https://${WEICOZ_SEMRUSH_PROXY_HOST}/analytics/keywordmagic/`，只修改 `q`、`db`、`fid`、`filter` 参数；共享 SPA 冷启动 bundle（~1MB）可能耗时 **`40–60s`**，超时但已 commit 时继续在当前页等待渲染，不盲目重开。
+3. 轮询 `await page.evaluate(...)`（默认最多 `--maxWaitSec 45`，可按代理速度调至 `60`）等待 `.sm-kmt-table__table` 渲染完成；若检测到登录过期提示（如 `登录过期` / `Tools Share` / `input[type="password"]`），立即返回 `dashboard_login_required` 交用户接管或按 `WEICOZ_SEMRUSH_LOGIN_URL` 人工/受控登录，**禁止盲等**。同时兼容 Semrush **英文与中文表头**（`Intent`/`意图`、`Volume`/`搜索量`、`KD %`/`KD`、`CPC (USD)`/`CPC`、`SF`、`Updated`/`已更新`）。
 4. 核对筛选控件标签与每一行数值，确保严格满足 `minVolume`、`maxVolume`、`maxKd`、`minCpc`（支持 `--inclusive` 闭区间用于新手词簇 `100–5000 / KD 0–14% / CPC ≥ 1`）。
 5. 仅在结果验证通过且保存后，在独立一步调用 `await task.finish({ keep: [] })` 关闭任务空间；**发生报错、验证码或需用户登录接管时，不得调用 `task.finish()`**。
 
@@ -64,6 +71,6 @@ node scripts/spanish-tool-roots-batch.mjs \
 
 ## 失败与安全边界
 
-- 403/429、验证码、登录过期：标记为「认证阻塞」，保留 TaskSpace 交用户接管，不调 `task.finish()`。
+- 403/429、验证码、登录失效（`dashboard_login_required`）或公告明令禁自动化：标记为「认证阻塞」或「条款风险阻塞」，保留 TaskSpace 交用户接管或决策，不调 `task.finish()`。
 - 无 Semrush 账号/代理时：不得伪造 SEO KD，改用 `weicoz-first-keyword-free-tools` 并显式标 `proxy`。
-- 严格只读：不执行加词、建列表、导出私密账户数据或任何写操作；不关闭用户既有 tab。
+- 严格只读：不执行加词、建列表、导出私密账户数据或任何写操作；不关闭用户既有 tab；严禁在输出/报告/提交中回显用户名、密码或代理域名。

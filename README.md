@@ -134,7 +134,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-first-keyword-free-tools`](skills/weicoz-first-keyword-free-tools/) | 1.0.1 | 用免费工具从一个种子词里选出值得先做的第一个关键词 |
 | [`weicoz-reddit-research-automation`](skills/weicoz-reddit-research-automation/) | 1.1.0 | 可定时、可重复的 Reddit 研究流水线，产出带证据的 Markdown 报告 |
 | [`weicoz-toolify-month-rank-filter`](skills/weicoz-toolify-month-rank-filter/) | 2.0.0 | 查 Toolify 月度 AI 工具榜，按访问量、增长、类型筛选（ego-browser v2） |
-| [`weicoz-semrush-ego-browser`](skills/weicoz-semrush-ego-browser/) | 2.0.0 | 用真实浏览器操作 Semrush，按 KD / Volume / CPC 阈值提取数据（ego-browser v2） |
+| [`weicoz-semrush-ego-browser`](skills/weicoz-semrush-ego-browser/) | 2.1.0 | 用真实浏览器操作 Semrush，按 KD / Volume / CPC 阈值提取数据（含慢加载与反自动化门禁，ego-browser v2） |
 
 #### 内容写作与公众号
 

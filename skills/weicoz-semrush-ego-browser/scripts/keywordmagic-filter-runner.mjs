@@ -15,19 +15,48 @@ export function hasFlag(argv, ...names) {
   return names.some((name) => argv.includes(`--${name}`));
 }
 
-export function redact(value) {
-  if (Array.isArray(value)) return value.map(redact);
+function defaultEnvSecrets() {
+  return [
+    process.env.WEICOZ_SEMRUSH_PASS,
+    process.env.WEICOZ_SEMRUSH_USER,
+    process.env.WEICOZ_SEMRUSH_LOGIN_URL,
+    process.env.WEICOZ_SEMRUSH_PROXY_HOST,
+  ].filter((item) => typeof item === 'string' && item.trim().length >= 2);
+}
+
+export function redact(value, extraSecrets = defaultEnvSecrets()) {
+  if (Array.isArray(value)) return value.map((item) => redact(item, extraSecrets));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redact(item)]));
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, redact(item, extraSecrets)])
+    );
   }
   if (typeof value !== 'string') return value;
+  let out = value;
+  for (const secret of extraSecrets) {
+    if (secret && secret.length >= 2) out = out.split(secret).join('[redacted]');
+  }
   try {
-    const url = new URL(value);
+    const url = new URL(out);
     if (url.searchParams.has('__gmitm')) url.searchParams.set('__gmitm', '[redacted]');
     return url.toString();
   } catch {
-    return value.replace(/([?&]__gmitm=)[^&\s"']+/g, '$1[redacted]');
+    return out.replace(/([?&]__gmitm=)[^&\s"']+/g, '$1[redacted]');
   }
+}
+
+export function detectDashboardLoginWall(state = {}) {
+  const title = String(state.title || '');
+  const href = String(state.href || '');
+  const body = String(state.bodySample || '');
+  if (state.hasPasswordInput) return 'dashboard_login_required';
+  if (/登录过期|请重新登录|invalid or expired|session expired/i.test(`${href} ${body}`)) {
+    return 'dashboard_login_expired';
+  }
+  if (/Tools Share/i.test(title) && !/Keyword Magic Tool/i.test(title)) {
+    return 'dashboard_login_required';
+  }
+  return null;
 }
 
 export function metric(value) {
@@ -81,7 +110,8 @@ export function rowViolatesThresholds(row, { minVolume = null, maxVolume = null,
   return false;
 }
 
-export function buildEgoFetchScript(taskName, targetUrl, limit) {
+export function buildEgoFetchScript(taskName, targetUrl, limit, maxWaitSec = 45) {
+  const maxAttempts = Math.max(5, Math.min(Number(maxWaitSec) || 45, 90));
   return `
 const spaces = await listTaskSpaces();
 const existing = spaces.find((s) => s.name === ${JSON.stringify(taskName)});
@@ -97,9 +127,14 @@ if (existing && existing.state === 'ready') {
   task = await createTaskSpace(${JSON.stringify(taskName)});
 }
 const page = task.page('p1');
-await page.goto(${JSON.stringify(targetUrl)}, { waitUntil: 'domcontentloaded' });
+try {
+  await page.goto(${JSON.stringify(targetUrl)}, { waitUntil: 'domcontentloaded', timeout: 45000 });
+} catch (navErr) {
+  // Continue on committed DOM when slow SPA bundle delays domcontentloaded
+  if (!/PageNavigationTimeoutError/i.test(String(navErr?.name || navErr?.message || ''))) throw navErr;
+}
 let state = null;
-for (let attempt = 0; attempt < 25; attempt++) {
+for (let attempt = 0; attempt < ${maxAttempts}; attempt++) {
   state = await page.evaluate((maxRows) => {
     const clean = (v) => String(v || '').replace(/\\s+/g, ' ').trim();
     const pick = (raw, keys) => {
@@ -146,12 +181,15 @@ for (let attempt = 0; attempt < 25; attempt++) {
       href: location.href,
       title: document.title,
       heading: clean(document.querySelector('h1')?.innerText),
+      bodySample: clean(document.body?.innerText || '').slice(0, 300),
+      hasPasswordInput: Boolean(document.querySelector('input[type="password"]')),
       filters: { volume: label('volume'), kd: label('kd'), cpc: label('cpc') },
       headers,
       rowCount: rows.length,
       rows,
     };
   }, ${limit});
+  if (state.hasPasswordInput || /登录过期|请重新登录/i.test(state.href + ' ' + state.bodySample)) break;
   if (state.title && state.title.includes('Keyword Magic Tool') && state.rowCount > 0) break;
   await page.waitForTimeout(1000);
 }
@@ -206,11 +244,12 @@ function main() {
   const inclusive = hasFlag(argv, 'inclusive');
   const keepOpen = hasFlag(argv, 'keep-open', 'keepOpen');
   const limit = Math.min(Math.max(Number(option(argv, 'limit') || 20), 1), 100);
+  const maxWaitSec = Math.min(Math.max(Number(option(argv, 'maxWaitSec') || 45), 5), 90);
   const taskName = option(argv, 'task') || 'semrush keyword research';
   const proxyHost = process.env.WEICOZ_SEMRUSH_PROXY_HOST;
 
   if (!query || !seedUrlValue || !maxKdRaw || !minCpcRaw) {
-    fail('Usage: --query --seed-url --maxKd --minCpc are required (optional: --minVolume --maxVolume --inclusive --keep-open)');
+    fail('Usage: --query --seed-url --maxKd --minCpc are required (optional: --minVolume --maxVolume --inclusive --keep-open --maxWaitSec)');
   }
   if (!proxyHost) fail('WEICOZ_SEMRUSH_PROXY_HOST is required');
 
@@ -232,9 +271,13 @@ function main() {
   const gmitm = seedUrl.searchParams.get('__gmitm');
   if (gmitm) target.searchParams.set('__gmitm', gmitm);
 
-  const payload = lastJson(runEgo(buildEgoFetchScript(taskName, target.toString(), limit)));
+  const payload = lastJson(runEgo(buildEgoFetchScript(taskName, target.toString(), limit, maxWaitSec)));
   if (payload.authBlocked) fail('Auth or user_control block', { auth_blocked: true, detail: payload.reason });
   const state = payload.state || {};
+  const loginWall = detectDashboardLoginWall(state);
+  if (loginWall) {
+    fail('Dashboard login wall detected (keep TaskSpace open for user or re-auth)', { auth_blocked: true, reason: loginWall, state: { href: state.href, title: state.title } });
+  }
 
   let current;
   try { current = new URL(state.href); } catch { fail('Semrush returned an invalid page URL', { state }); }
