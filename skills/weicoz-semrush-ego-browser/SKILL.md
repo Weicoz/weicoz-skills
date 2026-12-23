@@ -1,6 +1,6 @@
 ---
 name: weicoz-semrush-ego-browser
-version: 2.1.0
+version: 2.1.1
 description: >
   Use when the user wants to operate a configured Semrush proxy through a real browser,
   especially Keyword Magic Tool, Keyword Overview, Keyword Strategy Builder, or filters
@@ -23,7 +23,8 @@ allowed-tools: Bash(ego-browser:*), Bash(node:*), Bash(mkdir:*), Bash(date:*), B
 
 ## 共享面板条款与反自动化红线（必查）
 
-- 若共享面板公告明令**严禁第三方脚本、自动化工具（Bot）或数据抓取**，**必须立刻暂停批量抓取脚本**（如 `spanish-tool-roots-batch.mjs`），向用户点名封号风险并改为人工浏览器操作或经用户明确风险授权后的低频只读单次查看。
+- 若共享面板公告明令**严禁第三方脚本、自动化工具（Bot）或数据抓取**，**必须立刻暂停批量抓取脚本**（如 `spanish-tool-roots-batch.mjs`），向用户点名封号风险。
+- 仅在用户明确接受封号风险并授权「**低频拟人单查**」时，使用 `ego-browser` 走单标签、自然节奏只读查看：一次仅查用户点名的少量目标（默认单关键词/单页面）、动作间自然停顿（`≥ 8–15s`）、禁并发与循环批跑、**严禁绕过或破解验证码/风控/配额**；遇验证码、异常提示或限流立刻停机保留现场交用户接管。
 - 登录后先核对订阅有效期、当日配额（如 API 配额百分比）、**当前节点倍率与地区数据库**（确认是否含目标市场如 `US`）及默认界面语言；切换节点或接受新条款/续费须用户确认。
 
 ## ego-browser v2.3.1 主路径
