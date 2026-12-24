@@ -127,12 +127,12 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
-| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.4.0 | 产品从 0 到 1 选品、首单与放量总导航（V4.5，6 件套）：运行 `status.mjs` 判定阶段，内置全形态市场路由一页决策树（海外 Web/国内小程序/App/Electron）、V4.5 七大纪律与 10 类事故排障，可路由核心四件套及 `logic-map`/`funnel-probe` |
-| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.4.0 | 需求挖掘、跨平台痛点验证与选品门禁（V4.5）：含 PMF 第 0 问、「无网络效应+有迁移成本」护城河、API 可行性 3 问与 ELO 95% CI 低价替代、STEP/SOAP 量化标准、「蹭词/功能词/品牌站」与 301 安全窗、Google Trends 四阶验真与 5 组魔鬼代言人 Prompt |
-| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.4.0 | 0→1 首单破冰、P95 单位经济与上线门禁（V4.5）：含四件套 ≤1/3 工时红线、像素级模仿 6 层单、生产基建五件套与 PageSpeed/LCP/CLS 性能门禁、双对话隔离 TDD 与 exit 2/Hook 护栏、SPEC 过期审计、发布前 4 转化通道与 Waffo+Dodo 双 MoR 容灾 |
-| [`weicoz-0to1-grow`](skills/weicoz-0to1-grow/) | 1.3.0 | ≥10 笔陌生人实付后的放量增长门禁（V4.5）：含 A7s.ai 远程 MCP 闭环、2026 GEO 9 步清单（SSR 原始 HTML/5 AI Bot/44.2% 答案前置/78.2% 社交背书/SOS+Qwoted）、跨项目外链台账、PH 防扣票纠偏、14 天双档验收、Affiliate 三级分成与自增强飞轮 |
-| [`weicoz-0to1-logic-map`](skills/weicoz-0to1-logic-map/) | 1.1.0 | 0→1 系列 AI 编程防改坏逻辑地图（V1.1 / V4.5）：6 层 9 类编号节点、规则必读化 `INDEX.md`、改前 4 问影响面门禁、`sync:map` 单源防漂移规范、Skills ≤10 与 `CLAUDE.md` 动词链、`git stage` 还原点、`FORBIDDEN` 3 问、5 大 Code Smell 与 90–95% 单兵原则 |
-| [`weicoz-0to1-funnel-probe`](skills/weicoz-0to1-funnel-probe/) | 1.1.0 | 0→1 系列前 100 付费漏斗归因与精准探针（V1.1 / V4.5）：四环转化定瓶颈、200 欧美样本标尺、商业化 UV 坐标系与跳出率红灯线、$5/天精准探针护栏、测卡盗刷标红、上游 27 条 6 类正则脱敏、单条独立反馈自进化闭环与飞书快报 |
+| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.5.0 | 产品从 0 到 1 选品、首单与放量总导航（V4.5，6 件套）：运行 `status.mjs` 判定阶段，内置全形态市场路由一页决策树、新项目调研/竞品实操/UX 验收防遗失入口、V4.5 七大纪律与 10 类事故排障，可路由核心四件套及 `logic-map`/`funnel-probe` |
+| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.5.0 | 需求挖掘、跨平台痛点验证与选品门禁（V4.5）：含 PMF 第 0 问、「无网络效应+有迁移成本」护城河、API 可行性 3 问与 ELO 95% CI 低价替代、STEP/SOAP、五栏证据分记与区分 0/缺值、「蹭词/功能词/品牌站」与 301 安全窗、Google Trends 四阶验真及衔接 ship 实操样本 |
+| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.5.0 | 0→1 首单破冰、新项目需求调研/竞品实操/UX 验收统一门禁（含模板、样例与确定性 JSON lint `research_ux_lint.mjs`）、P95 单位经济、四件套 ≤1/3 工时、生产基建五件套与性能门禁、双对话 TDD/Hook 护栏、Waffo+Dodo 双 MoR 与同样本复测 |
+| [`weicoz-0to1-grow`](skills/weicoz-0to1-grow/) | 1.4.0 | ≥10 笔陌生人实付后的放量增长门禁（V4.5）：含 A7s.ai 远程 MCP 闭环、2026 GEO 9 步清单、跨项目外链台账、PH 防扣票纠偏、14 天双档验收、Affiliate 三级分成、自增强飞轮与复制底座独立调研/UX 隔离门禁 |
+| [`weicoz-0to1-logic-map`](skills/weicoz-0to1-logic-map/) | 1.2.0 | 0→1 系列 AI 编程防改坏逻辑地图（V1.2 / V4.5）：6 层 9 类编号节点、规则必读化 `INDEX.md`、改前 4 问影响面门禁、衔接新项目/重构 `E__→R__→T__` 映射、`sync:map` 单源防漂移、Skills ≤10、`git stage` 还原点、`FORBIDDEN` 3 问与 5 大 Code Smell |
+| [`weicoz-0to1-funnel-probe`](skills/weicoz-0to1-funnel-probe/) | 1.2.0 | 0→1 系列前 100 付费漏斗归因与精准探针（V1.2 / V4.5）：四环转化定瓶颈、200 欧美样本标尺、商业化 UV 坐标系与跳出率红灯线、$5/天精准探针护栏、测卡盗刷标红、27 条 6 类正则脱敏、单条独立反馈自进化与上线后 48h/7d/14d 复盘回填 |
 | [`weicoz-first-keyword-free-tools`](skills/weicoz-first-keyword-free-tools/) | 1.0.1 | 用免费工具从一个种子词里选出值得先做的第一个关键词 |
 | [`weicoz-reddit-research-automation`](skills/weicoz-reddit-research-automation/) | 1.1.0 | 可定时、可重复的 Reddit 研究流水线，产出带证据的 Markdown 报告 |
 | [`weicoz-toolify-month-rank-filter`](skills/weicoz-toolify-month-rank-filter/) | 2.0.0 | 查 Toolify 月度 AI 工具榜，按访问量、增长、类型筛选（ego-browser v2） |
@@ -176,7 +176,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-codex-context-window-override`](skills/weicoz-codex-context-window-override/) | 1.0.0 | 用 model_catalog_json 修改 Codex 上下文窗口，含备份与回滚 |
 | [`weicoz-code-review`](skills/weicoz-code-review/) | 1.8.0 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查；装有 open-code-review（`ocr`）时大档追加语言规则清单，`WEICOZ_CR_OCR=1` 时由 agy（Gemini）读 ocr delegate 选出的范围与规则做跨家审查，无需配置 ocr 模型（Claude Code 需先运行 `scripts/install-agents.sh`） |
 | [`weicoz-ask`](skills/weicoz-ask/) | 1.0.0 | 全部自研 skill 的总导航：脚本现读 README 分组与各 SKILL.md，按关键词找该用哪个 weicoz skill；开发流程下一步交给 weicoz-ask-dev |
-| [`weicoz-ask-dev`](skills/weicoz-ask-dev/) | 1.3.2 | 这套开发 skill 的导航：脚本读仓库状态判断当前节点（未建仓、验证未接入、实现中、待合并、待实现、空闲），再说明该用哪个 skill；覆盖 Matt 主流程与 weicoz/pstack 外挂、Web 与小游戏分支、委派 |
+| [`weicoz-ask-dev`](skills/weicoz-ask-dev/) | 1.3.3 | 这套开发 skill 的导航：脚本读仓库状态判断当前节点（未建仓、验证未接入、实现中、待合并、待实现、空闲），再说明该用哪个 skill；覆盖 Matt 主流程与 weicoz/pstack 外挂、Web 与小游戏分支、新产品/重构调研与 UX 门禁入口、委派 |
 | [`weicoz-verify`](skills/weicoz-verify/) | 1.10.0 | 通用验证约定：唯一结论行、秒级/快检/全检三档、修复上限、评分配置防改、证据留存、合并与上传门禁、四级验证状态、防自评、全检双路验证核查（同家子代理 + 跨家模型，Orca 默认、ACP/CLI 兜底，单 Harness 自动降级）与分层 UX 审查；按项目类型选适配器（Cocos、Web、自建） |
 | [`weicoz-project-verify-kit`](skills/weicoz-project-verify-kit/) | 1.0.0 | 为任意代码仓库一次性搭建两套可提交的项目级本地验证 Skill：Track A 隔离 UI/应用验证（独立实例与进程组回收、4 节功能地图、自证）与 Track B 并发/崩溃恢复源码级有界穷举形式化校验（真实处理器 + 真实 SQLite/SAVEPOINT + 切点崩溃注入 + 变异自证 + `Sync commit` 漂移追踪）；内置纯 Node 标准库脚手架 CLI（`inspect` / `validate` / `check-drift`） |
 | [`weicoz-artifact-review`](skills/weicoz-artifact-review/) | 1.0.1 | 面向设计方案、PRD、架构文档、调研报告与阶段交付成果的双路/多端跨模型盲审：自动识别当前模型与家族，默认「同家独立子代理 + 跨家模型（Orca 优先、ACP/CLI 兜底、单 Harness 自动降级）」，可选 `panel` 多端红队互评与确定性结果聚合（`synthesize`） |

@@ -1,6 +1,6 @@
 # weicoz-0to1-logic-map
 
-0→1 系列 AI 编程防改坏逻辑地图系统（V1.1 / 套件 V4.5）：用 6 层 9 类编号索引、改前 4 问影响面门禁、`sync:map` 单源防漂移规范、Skills `≤ 10` 纪律、`git stage` 还原点与 `FORBIDDEN` 3 问准入制，解决 Vibe Coding “修一个 Bug 炸三个旧功能”的回归顽疾。
+0→1 系列 AI 编程防改坏逻辑地图系统（V1.2 / 套件 V4.5）：用 6 层 9 类编号索引、改前 4 问影响面门禁、`sync:map` 单源防漂移规范、Skills `≤ 10` 纪律、`git stage` 还原点、`FORBIDDEN` 3 问准入制，并衔接 `weicoz-0to1-ship` 需求调研与 UX 验收（`E__→R__→T__` 映射至节点），解决 Vibe Coding “修一个 Bug 炸三个旧功能”的回归顽疾。
 
 ## 核心能力
 

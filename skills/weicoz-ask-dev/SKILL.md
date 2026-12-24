@@ -1,6 +1,6 @@
 ---
 name: weicoz-ask-dev
-version: 1.3.2
+version: 1.3.3
 description: 这套开发 skill 的导航：先读当前仓库状态判断所处节点，再说明这一步该用哪个 skill、为什么、下一步去哪。覆盖 Matt 主流程与 weicoz/pstack 外挂（实现、审查、验证、体检）、Web 与小游戏两条分支、委派与 worktree。用于用户问“现在该干什么”“下一步用哪个 skill”“这种情况用什么”“这套 skill 怎么用”，或接手一个不熟的项目时。
 ---
 
@@ -81,6 +81,7 @@ Matt 的主流程照用，只在实现、审查、验证三处换成 weicoz 的�
 | 只有人能做的步骤（凭据、控制台、迁移） | `wizard` | 生成脚本交给用户跑 |
 | 代码库越改越难改 | `improve-codebase-architecture`，设计用 `codebase-design` | 选中的改进当新想法走主线 |
 | 词不清、一个词多种意思 | `domain-modeling` | 写进 `GLOSSARY.md` 或 ADR |
+| 新产品立项、指定项目直接开工、复制旧底座或旧站重构 | `weicoz-0to1-ship`（Step 0 统一规范） | 开工前补齐需求调研、竞品动手实操、UX 取舍并跑 `research_ux_lint.mjs`，再进实现与验证（防跳过选品遗失调研） |
 
 ## 4. 按项目类型分支
 

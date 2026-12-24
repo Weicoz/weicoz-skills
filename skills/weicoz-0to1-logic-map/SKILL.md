@@ -1,11 +1,11 @@
 ---
 name: weicoz-0to1-logic-map
-version: 1.1.0
+version: 1.2.0
 description: >
-  0→1 系列 AI 编程防改坏逻辑地图系统（V1.1 / 套件 V4.5）：用 6 层 9 类编号节点（CAP/PAGE/UI/ACT/FLOW + API/STORE/RULE/TEST）沉淀 map.json 与必读 INDEX.md，新增 sync:map 单源防漂移规范、单项目 Skills ≤10 与 CLAUDE.md 动词链、git stage 还原点、FORBIDDEN 3 问准入制、5 大 Code Smell 与 90–95% 单兵原则交叉校验。用于“建逻辑地图”“防 AI 改坏旧功能”“改代码前查影响面”“多副本同步防漂移”。
+  0→1 系列 AI 编程防改坏逻辑地图系统（V1.2 / 套件 V4.5）：用 6 层 9 类编号节点（CAP/PAGE/UI/ACT/FLOW + API/STORE/RULE/TEST）沉淀 map.json 与必读 INDEX.md，衔接 weicoz-0to1-ship 新项目/旧站重构的需求调研与 UX 验收（E__→R__→T__ 映射节点），并含 sync:map 单源防漂移、Skills ≤10、git stage 还原点、FORBIDDEN 3 问与 5 大 Code Smell 交叉校验。用于“建逻辑地图”“防 AI 改坏旧功能”“旧站重构查影响面”。
 ---
 
-# AI 编程防改坏逻辑地图（weicoz-0to1-logic-map · V1.1）
+# AI 编程防改坏逻辑地图（weicoz-0to1-logic-map · V1.2）
 
 一句话：**先建编号逻辑地图、再挂必读上下文、改码前先跑影响面 4 问、改完同步更新索引——绝不让 AI 盲改打断已跑通的旧功能。**
 
@@ -38,7 +38,7 @@ description: >
 node <本skill目录>/scripts/logic_map.mjs init --dir <项目目录> --project <项目名>
 ```
 
-2. 按人话拆解当前项目核心链路，把真实页面、动作、接口、存储、硬约束（例如“严禁 `/success` 前端开权”“登录后不清空已传文件”）与验收测试填入 `docs/logic-map/map.json`。
+2. **前置对齐与人话建图**：若经由**指定项目直接开发、旧站重构或跨窗口交接**直接进入建图，先核验已完成或同步补齐 `weicoz-0to1-ship` Step 0 的需求调研、竞品实操、UX 关键路径与 `research_ux_lint.mjs --stage predev` 校验（详见 `../weicoz-0to1-ship/references/research-ux-acceptance.md`）；随后把真实页面、动作、接口、存储、硬约束（如“严禁 `/success` 前端开权”“登录后不清空已传文件”）以及需求 `R__` / 验收 `T__` 对应填入 `docs/logic-map/map.json`（便于开发后用相同脱敏样本复测）。
 3. 校验完整性并渲染总索引：
 
 ```bash

@@ -10,7 +10,7 @@
 
 ## 文件结构
 
-- `SKILL.md`：N4 准入、外部委派矩阵与 4 步放量流程。
+- `SKILL.md`：N4 准入、外部委派矩阵、4 步放量流程与复制底座独立调研/UX 验收衔接红线。
 - `scripts/growth_gate.mjs`：零依赖 N4 准入校验与 4 项增长风险门禁脚本（支持 `--strict-exit` 与 `--human`）。
 - `scripts/growth_gate.test.mjs`：单元测试与 CLI 冒烟测试。
 - `references/seo-geo-multilang.md`：2026 GEO 9 步清单（SSR/SSG 原始 HTML、5 大 AI Bot、首段 40–120 字答案前置、Reddit/YouTube 78.2% 背书、SOS/Qwoted、每周一 10 Prompt 手测）、`A7s.ai` 远程 MCP 数据→代码闭环、跨项目外链资产台账、PH 纠偏（已废 Notify Page、≤100 票/h）、反机翻单语种试点、GSC 死刑线与 AITDK 5 项硬指标。

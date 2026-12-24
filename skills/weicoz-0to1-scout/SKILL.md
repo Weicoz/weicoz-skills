@@ -1,8 +1,8 @@
 ---
 name: weicoz-0to1-scout
-version: 1.4.0
+version: 1.5.0
 description: >
-  0→1 产品选品、关键词词簇筛选与红队一票否决门禁（V4.5）：过 People Market Fit 第 0 问、「无网络效应+有迁移成本」护城河、API 可行性 3 问与 ELO 95% CI 低价替代、STEP/SOAP 量化标准、「蹭词/功能词/品牌站」三分法与 301 安全窗、Google Trends 四阶验真、5 组魔鬼代言人 Prompt 与 8 条红线脚本，将候选压缩为唯一推进项。用于“找需求/选品”“评估创业点子”“筛词表”“红队泼冷水”。
+  0→1 产品选品、关键词词簇筛选与红队一票否决门禁（V4.5）：过 People Market Fit 第 0 问、「无网络效应+有迁移成本」护城河、API 可行性 3 问与 ELO 95% CI 低价替代、STEP/SOAP、五栏证据分记与区分 0/缺值、「蹭词/功能词/品牌站」与 301 安全窗、Google Trends 四阶验真、5 组魔鬼代言人 Prompt 与 8 条红线脚本，锁唯一项并衔接 ship 竞品实操与 UX 验收。用于“找需求/选品”“评估点子”“筛词表”“红队泼冷水”。
 ---
 
 # 选品与红队门禁（weicoz-0to1-scout · V4.5）
@@ -50,6 +50,7 @@ node <本skill目录>/scripts/filter_keywords_csv.mjs \
 - Google Keyword Planner 导出表默认不含标准 `KD` 列（且常含区间字符串如 `100 - 1K`），须先走 `weicoz-first-keyword-free-tools` 做免费预筛并补查真实 `KD` 后再入表。
 - 仅筛选 `seo` 类候选时使用此脚本；**非 SEO 类（`social_direct` / `managed_agent`）不得拿搜索量指标误杀**。
 - 新手 SEO 最关键判据是 **“首页存在老旧简陋站点 + 同任务词簇”**，单个小词养不活产品；站型明确区分 **「蹭词站 / 功能词站 / 品牌站」**（商业品牌词仅 3–4 个月 `301` 安全窗），新词必过 **Google Trends 四阶验真**（全球 → 柱状色深 → `7d→30d→90d→1y` → `GPTs=5000` 标尺，细则见 `references/sources-playbooks.md`）。
+- **证据分栏与查询口径**：需求来源留原始链接、日期与查询市场，**搜索数据 / 买家评价 / 外包雇用 / 竞品标价 / 自家陌生人实付**必须分开记录；搜索数据**区分 `0` 与缺值（`null`）且严禁加总同义词**，代理查询先验域名与数据库不泄露参数；日常线索雷达仅收线索不强制逐条实测，正式立项后再备直接竞品/免费替代/付费标杆与脱敏三样本。
 
 ### Step 2：5 组魔鬼代言人泼冷水与红线预审
 
@@ -79,4 +80,4 @@ node <本skill目录>/scripts/score_opportunity.mjs \
 
 1. 输出 `0to1/opportunity-pool.md`：包含候选对比表、被否决项原因、唯一 `ACTIVE` 项的四格填空与反方红队结论。
 2. 更新 `0to1/state.yaml`（写入 `project_slug`、`stage`、`active_id`（建议加引号）、`acquisition_mode`、`locked_at`，并确保 `launched_at: null`、`graduated_at: null` 及订单/转化/退款字段重置干净）；若设置了 `WEICOZ_0TO1_REGISTRY`，将当前项目目录追加至该索引文件以便跨目录防重开。
-3. 提示用户：选品门已关闭，下一步执行 `weicoz-0to1-ship`（或通过 `/weicoz-0to1-help` 核对节点）。
+3. 提示用户：选品门已关闭，下一步执行 `weicoz-0to1-ship`（Step 0 接续完成竞品动手实操、证据对照表、UX 规格与 `research_ux_lint.mjs --stage predev` 校验，详见 `../weicoz-0to1-ship/references/research-ux-acceptance.md`；或通过 `/weicoz-0to1-help` 核对节点）。

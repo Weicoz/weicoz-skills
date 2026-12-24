@@ -1,8 +1,8 @@
 ---
 name: weicoz-0to1-help
-version: 1.4.0
+version: 1.5.0
 description: >
-  0→1 产品选品、首单验证与放量增长系列套件（V4.5，6 件套）的只读总导航：先通过脚本探测当前目录 0to1/state.yaml 节点，结合全形态市场路由一页决策树（海外 Web/国内小程序/App/Electron）、V4.5 全局七大纪律与 10 类线上/工程事故排障，给出唯一主推荐 Skill（核心四件套或 logic-map / funnel-probe）与 1 条可直接复制发送的提示词。用于“0到1现在该干什么”“选品/首单/增长卡住了”“该用哪个 0to1 skill”“选出海 Web 还是小程序/App/Electron”；只指路不擅自开工。
+  0→1 产品选品、首单验证与放量增长系列套件（V4.5，6 件套）的只读总导航：探测 0to1/state.yaml 节点，结合全形态市场路由一页决策树、新项目需求调研/竞品实操/UX 验收统一入口（防指定项目/复制底座/旧站重构跳过选品遗失调研）、V4.5 七大纪律与 10 类排障，给出唯一主推荐 Skill 与现成 Prompt。用于“0到1现在该干什么”“卡住了怎么办”“跳过选品直接开工/重构/复制底座怎么接调研与 UX”；只指路不擅自开工。
 ---
 
 # 0→1 套件总导航（weicoz-0to1-help · V4.5）
@@ -71,13 +71,15 @@ node <本skill目录>/scripts/status.mjs --dir <项目目录>
 4. 产品已上线，但没访客 / 没付费 / 退订高，想诊断止损
 5. 已稳定拿到 `≥ 10` 笔陌生人付费（或线上遇跌流/模型覆盖/拒付/被刷爆），想放量或 72h 止血
 
+- **指定项目跳过选品直入开发 / 复制旧底座新建 / 旧站重构 / 跨窗口交接**：即便尚无 `0to1/state.yaml` 或已跳过 `weicoz-0to1-scout`，也**不得遗失需求调研、竞品动手实操与 UX 验收**——直接路由至 `weicoz-0to1-ship` Step 0 按统一规范（`references/research-ux-acceptance.md`）补齐记录并跑 `research_ux_lint.mjs --stage predev`（小工具可单文件合写；日常雷达仅收线索、不强制每条线索都实测、不自动立项）。
+
 ## 2. `weicoz-0to1-*` 六件套分工与外部委派
 
 | 职责 | 归属 Skill | 核心产出 |
 | :--- | :--- | :--- |
 | 总导航、状态探测、市场路由、V4.5 七大纪律与 10 类排障（本文件） | `weicoz-0to1-help` | 节点判断 + 1 条现成 Prompt |
 | 选品、PMF 第 0 问、自传播 30 分表、5 组泼冷水与舍九取一 | `weicoz-0to1-scout` | `0to1/opportunity-pool.md` + 更新 `0to1/state.yaml` |
-| 首单形态、P95 经济、双 MoR、防刷红线、130+ 上线审计与 14/30 天止损 | `weicoz-0to1-ship` | `0to1/ship-card.md` + 更新 `0to1/state.yaml` |
+| 首单形态、调研/竞品实操/UX 统一门禁、P95 经济、双 MoR、上线审计与 14/30 天止损 | `weicoz-0to1-ship` | `0to1/ship-card.md` + 调研/UX 验收记录与 `research_ux_lint.mjs` + 更新 `0to1/state.yaml` |
 | ≥10 实付后的 `A7s.ai` 闭环、SEO/GEO、GSC 死刑线、慢工留存与矩阵扩张 | `weicoz-0to1-grow` | `0to1/growth-plan.md`（只读校验 `0to1/state.yaml`） |
 | **同系列专项·AI 编程防改坏逻辑地图**（6 层 9 类编号索引 + 改前 4 问门禁） | `weicoz-0to1-logic-map` | `docs/logic-map/map.json` + `INDEX.md` + 影响面校验报告 |
 | **同系列专项·前 100 付费漏斗诊断与 `$5/天` 广告探针**（含测卡预警与飞书日报） | `weicoz-0to1-funnel-probe` | 漏斗归因诊断报告 + 广告护栏核查 + 飞书日报载荷 |

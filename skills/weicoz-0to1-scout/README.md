@@ -11,7 +11,7 @@
 
 ## 文件结构
 
-- `SKILL.md`：工作流、采集委派矩阵与硬门禁规则。
+- `SKILL.md`：工作流、采集委派矩阵、五栏证据分记口径（衔接 `weicoz-0to1-ship` Step 0 竞品实操与 UX 门禁）与硬门禁规则。
 - `scripts/filter_keywords_csv.mjs`：零依赖 CSV/TSV 关键词多表头识别与新手闭区间过滤脚本（支持中英文表头、逗号/制表符/分号与 UTF-16LE，自动过滤 `near me`，按 KDRoi 排序输出 JSON）。
 - `scripts/score_opportunity.mjs`：确定性第 0 问校验 + 8 红线阻断、跨平台证据门禁、30 天锁定检查、同分决胜与透明加权排序脚本（支持 0-ACTIVE 返回重采与 `--strict-exit`）。
 - `scripts/scout.test.mjs`：两套脚本的 `node --test` 单元测试（含 V4.3 向后兼容与 `V0` 闸门、全 8 条红线、三模式正反例、锁定态与 CLI 冒烟）。

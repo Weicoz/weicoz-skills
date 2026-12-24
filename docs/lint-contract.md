@@ -96,3 +96,16 @@ python3 scripts/skill-budget-lint.py skills --tracked-only --mode strict --compa
   2. 涉及 `skills/` 暂存改动时增量运行 `skill-budget-lint.py --tracked-only --mode warn`，输出精简预算提示且不拦截提交（若出现硬错误如缺失 frontmatter/name 不匹配仍会按退出码 `1` 拦截）；
   3. 涉及 `scripts/agents-md-lint.py`、`scripts/skill-budget-lint.py`、`scripts/test_lints.py` 或 `.githooks/pre-commit` 时自动运行 `python3 -m unittest scripts/test_lints.py`。
 - **单元测试**：`python3 -m unittest scripts/test_lints.py`。
+
+### 4.4 `skills/weicoz-0to1-ship/scripts/research_ux_lint.mjs`
+
+面向 0→1 新产品（自主立项、指定项目直接开工、复制旧底座、旧站重构与跨窗口交接）的需求调研、竞品实操与 UX 验收确定性 JSON Lint，完全遵守本契约双轨退出码（`0/1/2`）与统一 JSON 字段（含 `structural_only: true` 与声明“不替代真实验收”）。
+
+```bash
+node skills/weicoz-0to1-ship/scripts/research_ux_lint.mjs --file <规格记录.md> --stage predev --mode strict
+node skills/weicoz-0to1-ship/scripts/research_ux_lint.mjs --dir <项目目录> --stage launch --mode strict --compact
+```
+
+关键能力：拦截缺失立项要素与证据、网页说明伪充实操、表面成功（按钮/200/截图）冒充产物核验、`E__→R__→T__` 与本地文件断链、未验证冒充通过、缺三态分离汇报（文档齐备/产品实现/生产验证）、关键上线门禁失败宣称可上线、敏感信息入证据（`detail: "redacted"`）与跨项目授权污染；同时合法放行带原因与补验动作的 `未验证` 及带合理理由的 `跳过/不适用`。
+
+- **单元测试**：`node --test skills/weicoz-0to1-ship/scripts/research_ux_lint.test.mjs`（随 `.githooks/pre-commit` 在 `skills/weicoz-0to1-*/` 变更时自动执行全量 0→1 回归）。

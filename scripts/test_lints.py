@@ -265,7 +265,14 @@ class SkillBudgetLintTests(unittest.TestCase):
         self.assertEqual(dangling[0]["line"], 11)
 
     def test_tracked_only_filters_untracked_dirs(self) -> None:
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        import os
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+        }
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, env=clean_env)
         skills_dir = self.root / "skills"
         tracked = skills_dir / "weicoz-tracked"
         tracked.mkdir(parents=True)
@@ -273,7 +280,7 @@ class SkillBudgetLintTests(unittest.TestCase):
         untracked = skills_dir / "weicoz-wip"
         untracked.mkdir(parents=True)
         (untracked / "SKILL.md").write_text("# Broken WIP without frontmatter\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(self.root), "add", "skills/weicoz-tracked/SKILL.md"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "skills/weicoz-tracked/SKILL.md"], check=True, env=clean_env)
 
         res = skill_lint.lint_skills(skills_dir, mode="strict", tracked_only=True)
         self.assertTrue(res["ok"])
