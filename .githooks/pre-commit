@@ -40,6 +40,42 @@ if [[ -n "$(git diff --cached --name-only -- skills/weicoz-feishu-receipt-base/ 
   fi
 fi
 
+# 变更涉及 skills/ 时，增量运行预算告警检查（默认 warn，输出精简提示，不阻断日常提交）。
+staged_skills="$(git diff --cached --name-only -- skills/)"
+if [[ -n "$staged_skills" && -f scripts/skill-budget-lint.py ]]; then
+  budget_json="$(python3 scripts/skill-budget-lint.py skills --tracked-only --mode warn --max-desc-chars 400 --max-body-bytes 16384 --compact 2>/dev/null || true)"
+  if [[ -n "$budget_json" ]]; then
+    BUDGET_JSON="$budget_json" STAGED_SKILLS="$staged_skills" python3 - <<'PY' >&2
+import json, os
+try:
+    data = json.loads(os.environ["BUDGET_JSON"])
+except Exception:
+    raise SystemExit(0)
+touched = {
+    p.split("/", 2)[1]
+    for p in os.environ.get("STAGED_SKILLS", "").splitlines()
+    if p.startswith("skills/") and p.count("/") >= 2
+}
+m = data.get("metrics", {})
+errs = [e for e in data.get("errors", []) if e.get("target") in touched]
+warns = [w for w in data.get("warnings", []) if w.get("target") in touched]
+if errs or warns:
+    print(f"提示(skill-budget-lint warn)：本次改动 Skill 命中 {len(errs)} 错误 / {len(warns)} 警告（全仓 {m.get('warnings', 0)} 警告，不阻断提交）：")
+    for item in (errs + warns)[:10]:
+        loc = f":L{item['line']}" if item.get("line") else ""
+        print(f"  - [{item['rule']}] {item['target']}{loc}: {item['detail']}")
+PY
+  fi
+fi
+
+# Lint 脚手架或钩子自身变更时，运行单元测试回归。
+if [[ -n "$(git diff --cached --name-only -- scripts/agents-md-lint.py scripts/skill-budget-lint.py scripts/test_lints.py .githooks/pre-commit)" ]]; then
+  if ! python3 -m unittest scripts/test_lints.py; then
+    printf '\n提交被拦截：Lint 单元测试未通过。\n' >&2
+    exit 1
+  fi
+fi
+
 if [[ -x scripts/sync-skills.sh ]] && ! scripts/sync-skills.sh --quiet >/dev/null 2>&1; then
   printf '\n提示：harness 软链有漂移，运行 ./scripts/sync-skills.sh --apply 修复（不阻止本次提交）。\n' >&2
 fi
