@@ -1,6 +1,6 @@
 # weicoz-0to1-logic-map
 
-0→1 系列 AI 编程防改坏逻辑地图系统（V1.0，隶属 `weicoz-0to1-*` 套件）：用 6 层 9 类编号索引与改前 4 问影响面门禁，解决 Vibe Coding “修一个 Bug 炸三个旧功能”的回归顽疾。
+0→1 系列 AI 编程防改坏逻辑地图系统（V1.1 / 套件 V4.5）：用 6 层 9 类编号索引、改前 4 问影响面门禁、`sync:map` 单源防漂移规范、Skills `≤ 10` 纪律、`git stage` 还原点与 `FORBIDDEN` 3 问准入制，解决 Vibe Coding “修一个 Bug 炸三个旧功能”的回归顽疾。
 
 ## 核心能力
 
@@ -10,8 +10,8 @@
 
 ## 文件结构
 
-- `SKILL.md`：三段强制闭环工作流、6 层 9 类规范与改前 4 问门禁。
-- `references/node-schema-and-workflow.md`：`map.json` 字段契约、常见建模范式（如付款/登录/核心转化链路）与维护反模式。
+- `SKILL.md`：三段强制闭环工作流、6 层 9 类规范、改前 4 问门禁与 V4.5 治理纪律（`sync:map`、Skills `≤ 10`、`git stage`、`FORBIDDEN` 3 问、5 大 Code Smell 与 90–95% 单兵原则）。
+- `references/node-schema-and-workflow.md`：`map.json` 字段契约、常见建模范式、维护反模式及防漂移/规则治理/架构预警护栏。
 - `scripts/logic_map.mjs`：零依赖 Node ESM 脚本（`init` / `validate` / `impact` / `render`）。
 - `scripts/logic_map.test.mjs`：单元测试与 CLI 端到端测试。
 

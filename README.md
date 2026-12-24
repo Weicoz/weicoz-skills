@@ -127,12 +127,12 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
-| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.3.0 | 产品从 0 到 1 选品、首单与放量总导航（V4.4，6 件套）：运行 `status.mjs` 判定阶段，内置 V4.4 七大纪律与 10 类线上/工程事故排障，可路由核心四件套及同系列 `logic-map`/`funnel-probe` |
-| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.3.0 | 需求挖掘、跨平台痛点验证与选品门禁（V4.4）：含 People Market Fit 第 0 问、自传播 30 分表、2025 后新域名闸门、Google 裸搜 2 指标、A/B 分类、「脏碎近」毛利红线与 5 组魔鬼代言人 Prompt |
-| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.3.0 | 0→1 首单破冰、P95 单位经济与上线门禁（V4.4）：含 Waffo+Dodo 双 MoR 容灾与防前端开权/防测卡/防机刷 5 红线、A7s.ai、$20 极简栈与价格刺客预警、130+ 生产审计与 4 道人性阻力 |
-| [`weicoz-0to1-grow`](skills/weicoz-0to1-grow/) | 1.2.0 | ≥10 笔陌生人实付后的放量增长门禁（V4.4）：含 A7s.ai 远程 MCP 数据→代码闭环、GSC 前 5 伪词死刑线、AITDK 5 项硬指标、扩页防 K 限速、慢工提留存、B 类信任容器与自增强飞轮判据 |
-| [`weicoz-0to1-logic-map`](skills/weicoz-0to1-logic-map/) | 1.0.0 | 0→1 系列 AI 编程防改坏逻辑地图（V1.0）：6 层 9 类编号节点（CAP/PAGE/UI/ACT/FLOW + API/STORE/RULE/TEST）、规则必读化 `INDEX.md` 与改前 4 问影响面门禁脚本 |
-| [`weicoz-0to1-funnel-probe`](skills/weicoz-0to1-funnel-probe/) | 1.0.0 | 0→1 系列前 100 付费漏斗归因与精准探针（V1.0）：四环转化定瓶颈、200 欧美样本标尺、$5/天精准 Search 探针护栏、低价测卡盗刷自动标红与可选飞书 Webhook 每日快报 |
+| [`weicoz-0to1-help`](skills/weicoz-0to1-help/) | 1.4.0 | 产品从 0 到 1 选品、首单与放量总导航（V4.5，6 件套）：运行 `status.mjs` 判定阶段，内置全形态市场路由一页决策树（海外 Web/国内小程序/App/Electron）、V4.5 七大纪律与 10 类事故排障，可路由核心四件套及 `logic-map`/`funnel-probe` |
+| [`weicoz-0to1-scout`](skills/weicoz-0to1-scout/) | 1.4.0 | 需求挖掘、跨平台痛点验证与选品门禁（V4.5）：含 PMF 第 0 问、「无网络效应+有迁移成本」护城河、API 可行性 3 问与 ELO 95% CI 低价替代、STEP/SOAP 量化标准、「蹭词/功能词/品牌站」与 301 安全窗、Google Trends 四阶验真与 5 组魔鬼代言人 Prompt |
+| [`weicoz-0to1-ship`](skills/weicoz-0to1-ship/) | 1.4.0 | 0→1 首单破冰、P95 单位经济与上线门禁（V4.5）：含四件套 ≤1/3 工时红线、像素级模仿 6 层单、生产基建五件套与 PageSpeed/LCP/CLS 性能门禁、双对话隔离 TDD 与 exit 2/Hook 护栏、SPEC 过期审计、发布前 4 转化通道与 Waffo+Dodo 双 MoR 容灾 |
+| [`weicoz-0to1-grow`](skills/weicoz-0to1-grow/) | 1.3.0 | ≥10 笔陌生人实付后的放量增长门禁（V4.5）：含 A7s.ai 远程 MCP 闭环、2026 GEO 9 步清单（SSR 原始 HTML/5 AI Bot/44.2% 答案前置/78.2% 社交背书/SOS+Qwoted）、跨项目外链台账、PH 防扣票纠偏、14 天双档验收、Affiliate 三级分成与自增强飞轮 |
+| [`weicoz-0to1-logic-map`](skills/weicoz-0to1-logic-map/) | 1.1.0 | 0→1 系列 AI 编程防改坏逻辑地图（V1.1 / V4.5）：6 层 9 类编号节点、规则必读化 `INDEX.md`、改前 4 问影响面门禁、`sync:map` 单源防漂移规范、Skills ≤10 与 `CLAUDE.md` 动词链、`git stage` 还原点、`FORBIDDEN` 3 问、5 大 Code Smell 与 90–95% 单兵原则 |
+| [`weicoz-0to1-funnel-probe`](skills/weicoz-0to1-funnel-probe/) | 1.1.0 | 0→1 系列前 100 付费漏斗归因与精准探针（V1.1 / V4.5）：四环转化定瓶颈、200 欧美样本标尺、商业化 UV 坐标系与跳出率红灯线、$5/天精准探针护栏、测卡盗刷标红、上游 27 条 6 类正则脱敏、单条独立反馈自进化闭环与飞书快报 |
 | [`weicoz-first-keyword-free-tools`](skills/weicoz-first-keyword-free-tools/) | 1.0.1 | 用免费工具从一个种子词里选出值得先做的第一个关键词 |
 | [`weicoz-reddit-research-automation`](skills/weicoz-reddit-research-automation/) | 1.1.0 | 可定时、可重复的 Reddit 研究流水线，产出带证据的 Markdown 报告 |
 | [`weicoz-toolify-month-rank-filter`](skills/weicoz-toolify-month-rank-filter/) | 2.0.0 | 查 Toolify 月度 AI 工具榜，按访问量、增长、类型筛选（ego-browser v2） |

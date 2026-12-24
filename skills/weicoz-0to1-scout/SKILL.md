@@ -1,11 +1,11 @@
 ---
 name: weicoz-0to1-scout
-version: 1.3.0
+version: 1.4.0
 description: >
-  0→1 产品选品、关键词词簇筛选与红队一票否决门禁（V4.4）：先过 People Market Fit 第 0 问（为什么是我）与 A/B 类显式定性，结合 Proven/Better/New、What's almost possible、接化发×结构洞×Primitive、/office-hours 6 问、自传播一句话 30 分表、2025 后新域名榜单闸门、Google 裸搜 2 指标、5 组魔鬼代言人泼冷水 Prompt、8 条硬红线和透明加权脚本，把至多 10 个候选压缩为 1 个唯一推进项（或全否决重采）。用于“帮我找需求/做选品”“评估这个创业点子值不值得做”“筛 Semrush/Ahrefs 词表”“给候选方向泼冷水排序”。
+  0→1 产品选品、关键词词簇筛选与红队一票否决门禁（V4.5）：过 People Market Fit 第 0 问、「无网络效应+有迁移成本」护城河、API 可行性 3 问与 ELO 95% CI 低价替代、STEP/SOAP 量化标准、「蹭词/功能词/品牌站」三分法与 301 安全窗、Google Trends 四阶验真、5 组魔鬼代言人 Prompt 与 8 条红线脚本，将候选压缩为唯一推进项。用于“找需求/选品”“评估创业点子”“筛词表”“红队泼冷水”。
 ---
 
-# 选品与红队门禁（weicoz-0to1-scout · V4.4）
+# 选品与红队门禁（weicoz-0to1-scout · V4.5）
 
 一句话：**先答“为什么是我（People Market Fit）”，再证伪打分、舍九取一；全部不过则输出 `0` 个推进项并回到采集，绝不从烂选项里矮子拔将军。**
 
@@ -33,7 +33,7 @@ description: >
 ### Step 0：防重开检查与第 0 立项闸门（People Market Fit）
 
 1. **防重开检查**：若项目已存在 `0to1/state.yaml`，先核对其是否处于未满 30 天的锁定态（或已上线未完成 Day 30 归档 `N5_ARCHIVED`）。未满 30 天且未止损归档时，禁止开启新一轮选品，直接提醒用户回到 `weicoz-0to1-ship`。
-2. **第 0 问 `People Market Fit` 与选品前置框架**：AI 拉平产品供给、大盘应用增速躺平（22%，老客净扩 +6%）的现实下，开工前必须先过「**为什么是我能持续触达并赢得不可抄走的长期信任？**」。完整选品框架（`Proven / Better / New`、`What's almost possible`、`接化发×结构洞×Primitive`、`/office-hours` 开工前 6 问、自传播一句话 30 分表、2025 后新域名榜单闸门、高时薪人群担责避险、`A 类爆品信息差 vs B 类品牌复利`、视频 AIGC 负毛利警示与「脏、碎、近」50%–70% 毛利重算）见 [references/selection-frameworks-v43.md](references/selection-frameworks-v43.md)。
+2. **第 0 问 `People Market Fit` 与选品前置框架**：AI 拉平产品供给、大盘应用增速躺平（22%，老客净扩 +6%）的现实下，开工前必须先过「**为什么是我能持续触达并赢得不可抄走的长期信任？**」并优先锁定 **「无网络效应 + 有迁移成本」** 护城河。完整选品框架（`Proven / Better / New`、`What's almost possible`、`接化发×结构洞×Primitive`、`/office-hours` 开工前 6 问、自传播一句话 30 分表、**API 可行性 3 问 + 四要素先验货 + AA/Arena ELO 95% CI 低价替代**、**暗影复刻 `STEP` 与服务产品化 `SOAP` 量化标准**、2025 后新域名榜单闸门、高时薪人群担责避险、`A 类爆品信息差 vs B 类品牌复利`与「脏、碎、近」50%–70% 毛利重算）见 [references/selection-frameworks-v43.md](references/selection-frameworks-v43.md)。
 
 ### Step 1：收集候选（上限 10 个）与 CSV/TSV 粗筛
 
@@ -49,7 +49,7 @@ node <本skill目录>/scripts/filter_keywords_csv.mjs \
 
 - Google Keyword Planner 导出表默认不含标准 `KD` 列（且常含区间字符串如 `100 - 1K`），须先走 `weicoz-first-keyword-free-tools` 做免费预筛并补查真实 `KD` 后再入表。
 - 仅筛选 `seo` 类候选时使用此脚本；**非 SEO 类（`social_direct` / `managed_agent`）不得拿搜索量指标误杀**。
-- 新手 SEO 最关键判据是 **“首页存在老旧简陋站点 + 同任务词簇”**，单个小词养不活产品。
+- 新手 SEO 最关键判据是 **“首页存在老旧简陋站点 + 同任务词簇”**，单个小词养不活产品；站型明确区分 **「蹭词站 / 功能词站 / 品牌站」**（商业品牌词仅 3–4 个月 `301` 安全窗），新词必过 **Google Trends 四阶验真**（全球 → 柱状色深 → `7d→30d→90d→1y` → `GPTs=5000` 标尺，细则见 `references/sources-playbooks.md`）。
 
 ### Step 2：5 组魔鬼代言人泼冷水与红线预审
 

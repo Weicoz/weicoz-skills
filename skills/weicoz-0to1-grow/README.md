@@ -1,6 +1,6 @@
 # weicoz-0to1-grow
 
-0→1 套件第 4 阶段（`N4_GROWTH_SCALE` · V4.4）：在产品跨过 `≥ 10` 笔陌生人实付、`≥ 1%` 访客转化率与 `≤ 10%` 退款率之后，负责 `A7s.ai` 数据→代码增长闭环、SEO/GEO 放量编排、GSC 排名死刑线与 AITDK 体检、反机翻多语种试点、慢工留存、B 类品牌复利与矩阵复制准入裁决。
+0→1 套件第 4 阶段（`N4_GROWTH_SCALE` · V4.5）：在产品跨过 `≥ 10` 笔陌生人实付、`≥ 1%` 访客转化率与 `≤ 10%` 退款率之后，负责 `A7s.ai` 数据→代码增长闭环、2026 GEO 9 步清单、跨项目外链资产台账、PH 实操纠偏、14 天双档验收、Affiliate 三级分成、反机翻多语种试点、慢工留存、B 类品牌复利与矩阵复制准入裁决。
 
 ## 设计原则
 
@@ -13,8 +13,8 @@
 - `SKILL.md`：N4 准入、外部委派矩阵与 4 步放量流程。
 - `scripts/growth_gate.mjs`：零依赖 N4 准入校验与 4 项增长风险门禁脚本（支持 `--strict-exit` 与 `--human`）。
 - `scripts/growth_gate.test.mjs`：单元测试与 CLI 冒烟测试。
-- `references/seo-geo-multilang.md`：GEO 引用清单、自然+直访双引擎、`A7s.ai` 远程 MCP 数据→代码闭环、反机翻单语种试点、72h 跌流应急表及 V4.4 GSC 死刑线/AITDK 5 项硬指标/扩页防 K 限速/四大引擎与低价外链实操。
-- `references/retention-ltv.md`：触发源矩阵、Cancel Flow/Dunning、10→100 单 5 步顺序、慢工提留存、B 类品牌复利容器与自增强飞轮判据。
+- `references/seo-geo-multilang.md`：2026 GEO 9 步清单（SSR/SSG 原始 HTML、5 大 AI Bot、首段 40–120 字答案前置、Reddit/YouTube 78.2% 背书、SOS/Qwoted、每周一 10 Prompt 手测）、`A7s.ai` 远程 MCP 数据→代码闭环、跨项目外链资产台账、PH 纠偏（已废 Notify Page、≤100 票/h）、反机翻单语种试点、GSC 死刑线与 AITDK 5 项硬指标。
+- `references/retention-ltv.md`：触发源矩阵、Cancel Flow/Dunning、10→100 单 5 步顺序、慢工提留存、B 类品牌复利容器、自增强飞轮判据、14 天双档验收与 Affiliate 三级分成框架。
 
 ## 运行测试
 

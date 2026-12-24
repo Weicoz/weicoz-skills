@@ -1,11 +1,11 @@
 ---
 name: weicoz-0to1-logic-map
-version: 1.0.0
+version: 1.1.0
 description: >
-  0→1 系列 AI 编程防改坏逻辑地图系统（V1.0，隶属 weicoz-0to1-* 套件）：用 6 层 9 类编号节点（CAP/PAGE/UI/ACT/FLOW + API/STORE/RULE/TEST）把项目核心链路沉淀为确定性 map.json 与必读 INDEX.md，挂载到 AGENTS.md/CLAUDE.md（将 AI 规则遵循率从 ~63% 拉升至 ~100%），在每次改码前强制执行影响面 4 问门禁并在改后同步更新，杜绝“修一个 Bug 炸三个旧功能”。用于“建逻辑地图”“防 AI 改坏旧功能”“改代码前查影响面”“整理项目核心链路索引”。
+  0→1 系列 AI 编程防改坏逻辑地图系统（V1.1 / 套件 V4.5）：用 6 层 9 类编号节点（CAP/PAGE/UI/ACT/FLOW + API/STORE/RULE/TEST）沉淀 map.json 与必读 INDEX.md，新增 sync:map 单源防漂移规范、单项目 Skills ≤10 与 CLAUDE.md 动词链、git stage 还原点、FORBIDDEN 3 问准入制、5 大 Code Smell 与 90–95% 单兵原则交叉校验。用于“建逻辑地图”“防 AI 改坏旧功能”“改代码前查影响面”“多副本同步防漂移”。
 ---
 
-# AI 编程防改坏逻辑地图（weicoz-0to1-logic-map）
+# AI 编程防改坏逻辑地图（weicoz-0to1-logic-map · V1.1）
 
 一句话：**先建编号逻辑地图、再挂必读上下文、改码前先跑影响面 4 问、改完同步更新索引——绝不让 AI 盲改打断已跑通的旧功能。**
 
@@ -68,13 +68,17 @@ node <本skill目录>/scripts/logic_map.mjs impact --dir <项目目录> --node F
 3. **哪些 `RULE` 不可破坏**：逐条确认命中 `RULE-*` 不被绕过或回退；
 4. **哪些 `TEST` 必须验证**：改完后实跑命中的 `TEST-*` 并附可复核结果。
 
-### Phase 3：改后同步与漂移自检
+### Phase 3：改后同步、单源防漂移与架构护栏
 
 1. 新增/删改核心链路或约束时，在同一次提交内更新 `docs/logic-map/map.json`；
-2. 重新执行 `render` 与 `validate --strict-exit`，确认零悬空引用、零未覆盖高危节点后方可合并或发版。
+2. 重新执行 `render` 与 `validate --strict-exit`，确认零悬空引用、零未覆盖高危节点后方可合并或发版；
+3. **`sync:map` 单源防漂移（供云函数 / 外部 Agent 消费）**：项目内若存在云函数或外部 Agent 需要读取逻辑地图副本，必须始终以 `docs/logic-map/map.json` 为唯一真源，通过统一 `sync:map` 脚本先跑 `validate --strict-exit` 再单向同步副本（源文件缺失立即 Fail Fast，严禁手改副本）。
 
-## 纪律红线
+## 纪律红线与 V4.5 治理扩展（细则见 `references/node-schema-and-workflow.md`）
 
 - **严禁把代码实现细节抄进 `map.json`**：节点 `summary` 只写 1 句业务/契约语义，具体实现留在源码里；
 - **严禁只建图不挂必读入口**：未在 `AGENTS.md` / `CLAUDE.md` 写硬指针的文档会被模型忽略；
-- **每个核心执行节点（`CAP`/`ACT`/`FLOW`/`API`）必须至少关联 1 条 `RULE` 或 `TEST`**，确保没有“无约束裸奔链路”。
+- **每个核心执行节点（`CAP`/`ACT`/`FLOW`/`API`）必须至少关联 1 条 `RULE` 或 `TEST`**，确保没有“无约束裸奔链路”；
+- **单项目 Skills `≤ 10` + 禁嵌套改 `CLAUDE.md` 动词链**：超量易上下文串台；多步串行流程统一写在 `CLAUDE.md` / `AGENTS.md` 的动词链中，严禁 Skill 内部互相嵌套防死循环与漏触发；
+- **`git stage` 还原点 + `FORBIDDEN` 3 问准入制**：每次让 AI 改新功能前先把当前可用代码 `git stage` 暂存，改坏一键回撤；仅当规则同时满足“AI 默认会走错 + 导致静默失败/高损 + Review 已纠正 `≥ 2` 次”时才使用全大写 `FORBIDDEN`；
+- **5 大 Code Smell 与 90%–95% 单兵原则交叉校验**：命中 `≥ 2` 条坏味道（`>800` 行文件 / `>150` 行函数 / 动 `5+` 文件 / `>5` 参数 / 循环依赖）时先补 `TEST` 再拆分重构；**90%–95% 编程任务单 Agent + 轻量只读 Subagent 足够**，上多 Agent 写码前必过 3 问（可按接口拆 / `File Ownership` 不撞文件 / 担得起 `~7x` token 成本）。

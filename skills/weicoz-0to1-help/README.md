@@ -1,19 +1,20 @@
 # weicoz-0to1-help
 
-0→1 产品选品、首单破冰与放量增长系列套件（V4.4，6 件套）的只读总导航 Skill。
+0→1 产品选品、首单破冰与放量增长系列套件（V4.5，6 件套）的只读总导航 Skill。
 
 ## 适用场景
 
 - 不确定当前项目处于 0→1 哪一阶段，想知道下一步该用哪一个 Skill；
+- 需要在海外付费 Web、国内微信小程序/小游戏、手机 App 与 Electron 桌面端之间做市场与产品形态路由；
 - 遇到流量、转化、留存、支付风控（如单一 MoR 拒付）、免费额度被刷、模型覆盖或过度 Harness 逃避卖货等卡壳问题，需要快速止血方向；
-- 需要对齐 V4.4 全局总控纪律（People Market Fit、双 MoR 容灾、A7s.ai 闭环、Founder Mode、权限而非职位、反过度 Harness、gain mindset），或路由至同系列专项 `weicoz-0to1-logic-map` / `weicoz-0to1-funnel-probe` 并获得一条可直接发送的精准提示词。
+- 需要对齐 V4.5 全局总控纪律，或路由至同系列专项 `weicoz-0to1-logic-map` / `weicoz-0to1-funnel-probe` 并获得一条可直接发送的精准提示词。
 
 ## 核心组件
 
-- `SKILL.md`：只读问路规则、V4.4 全局七大纪律、6 件套分工映射与跨端回退指引。
+- `SKILL.md`：只读问路规则、V4.5 全局七大纪律、全形态市场路由一页决策树、6 件套分工映射与跨端回退指引。
 - `scripts/status.mjs`：零外部依赖的状态探测脚本，读取 `0to1/state.yaml`（可选 `WEICOZ_0TO1_REGISTRY` 全局索引）并输出标准化节点。
 - `references/state-schema.md`：套件共享的 `0to1/state.yaml` 字段契约。
-- `references/troubleshooting.md`：10 类高频卡壳排障表、6 组易混边界详解与 V4.4 全局总控七大纪律速查。
+- `references/troubleshooting.md`：10 类高频卡壳排障表、6 组易混边界详解、V4.5 全局总控七大纪律速查与全形态市场路由决策树详解。
 
 ## 快速自检
 

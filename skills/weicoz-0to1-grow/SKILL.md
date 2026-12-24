@@ -1,11 +1,11 @@
 ---
 name: weicoz-0to1-grow
-version: 1.2.0
+version: 1.3.0
 description: >
-  0→1 跨过 ≥10 笔陌生人实付后的放量增长、A7s.ai 数据→代码闭环、SEO/GEO 扩张、GSC 排名死刑线与 AITDK 体检、B 类品牌复利、留存与矩阵复制门禁（V4.4）：先运行 growth_gate.mjs 核验 N4 准入与风险红灯，再按 20%–30% 精力上限用 A7s.ai 远程 MCP 抓低垂果实与坏链、构建自然搜+直访双引擎、慢工打磨关键路径提留存、沉淀信任容器并按自增强飞轮判据扩张。用于“产品已经拿到10单以上怎么放量”“如何用数据找 SEO/GEO 机会”“次月流失高怎么优化”“什么时候开第二个产品”。未达 10 笔陌生人实付时自动拦截回 weicoz-0to1-ship。
+  0→1 跨过 ≥10 笔陌生人实付后的放量增长、A7s.ai 数据→代码闭环、2026 GEO 9 步清单与品牌复利门禁（V4.5）：先跑 growth_gate.mjs 核验 N4 准入与红灯，按 20%–30% 精力执行 SSR/SSG 原始 HTML+5 大 AI Bot+答案前置 GEO、跨项目外链资产台账、PH 防扣票规程、14 天双档验收与 Affiliate 三级分成，慢工提留存并按自增强飞轮扩张。用于“拿到10单以上怎么放量”“做 GEO/SEO 增长”“次月流失高怎么优化”“何时开第二个产品”。未达 10 实付自动拦截回 ship。
 ---
 
-# 放量增长、数据闭环与品牌复利门禁（weicoz-0to1-grow · V4.4）
+# 放量增长、数据闭环与品牌复利门禁（weicoz-0to1-grow · V4.5）
 
 一句话：**未达 10 笔陌生人实付严禁放量；达标后先止漏并控单点风险，再靠 `A7s.ai` 数据→代码闭环、慢工提留存、信任容器与自增强飞轮做长期复利。**
 
@@ -54,8 +54,8 @@ node <本skill目录>/scripts/growth_gate.mjs \
 详细清单见 [references/seo-geo-multilang.md](references/seo-geo-multilang.md)，目标是压低付费投放（广告 `< 1%`）、构建 **自然搜索 + 直接访问 `> 85%`** 双引擎：
 
 1. **`A7s.ai` 远程 MCP 数据→代码闭环**：通过 `https://a7s.ai/mcp`（41 工具）或 `Ask AI` 19 模块一键导出喂给编码 Agent，每周自动巡检并直改 4 类信号——**低垂果实词**（排名第 4–20 冲前 3）、**关键词内耗**（同词多页合并）、**AI 摘要截胡**（转交互/一手对比承接）、**404/5xx 与谷歌点击对照**（修坏链止掉流）。
-2. **商业意图页与 GEO 结构化**：优先做 `竞品 Alternative` 对比页（`competitors`）与同任务词簇（`content-gap-analysis` / `site-architecture`）；用 `geo-content-optimizer` 补首屏 40–120 字直答、一手对比数据、Schema、**Bing/IndexNow** 与 `/llms.txt`。
-3. **外链背书与防单点跌流**：用 `directory-submissions` / `backlink-analyzer` / `technical-seo-checker` 补外链与健康度；单一渠道/主词占比 `> 70%` 时，在核心结果页强制加邮件订阅与社区入口沉淀自有池。
+2. **2026 GEO 9 步清单与商业意图页**：优先做 `竞品 Alternative` 对比页与窄领域原创数据页；严格执行 **SSR/SSG 原始 HTML（禁 CSR 空壳）+ `robots.txt` 放行 5 大 AI 搜索 Bot + 首段 40–120 字答案前置（吃 `44.2%` 引用）+ Reddit (`46.4%`) / YouTube (`31.8%`) = `78.2%` 社交背书 + Source of Sources / Qwoted 替代 HARO + 每周一手工 10 Prompt 抽检**（Reddit 严守 2026 CQS 规则，**严禁刷猫狗图攒 karma**）。
+3. **跨项目外链资产台账与 Multi-Platform Launch 叠加**：上线首日即发外链（月流 `≥ 1000`、即时收录标黄建台账、日发 `5` 条）并叠发 `5–10` 站；Product Hunt 严守 **2025-09 已废除 Notify Page、防扣票控 `≤ 100 票/h`、Maker Comment 决定高转化**；单一渠道/主词占比 `> 70%` 时强制沉淀邮件列表与社区自有池。
 
 ### Step 2：反机翻多语种扩张试点
 
@@ -64,7 +64,7 @@ node <本skill目录>/scripts/growth_gate.mjs \
 
 ### Step 3：慢工提留存、B 类品牌复利与 LTV 扩张
 
-详细框架（含 10→100 单 5 步严格顺序与信任容器清单）见 [references/retention-ltv.md](references/retention-ltv.md)：
+详细框架（含 10→100 单 5 步严格顺序、信任容器清单、**14 天双档验收**与 **Affiliate 三级分成框架**）见 [references/retention-ltv.md](references/retention-ltv.md)：
 
 1. **触发源与 Cancel Flow 止漏**：区分周期订阅 vs 一次性/点数包；委派 `churn-prevention` 上线「首推暂停 1 个月 + 开放退订原因框」与 `0/3/7` 天 Dunning；改价前必重跑 `../weicoz-0to1-ship/scripts/unit_economics.mjs` 复核 P95 毛利。
 2. **慢工打磨关键路径与底层一致性**：进入 N4 后切向「更慢地更好」，慢改关键路径拉升人均访问页数与直访留存；针对核心退订痛点（如生图多轮改图崩坏/文字错乱/抠图割裂）升级底层一致性能力直接修补退订漏斗。

@@ -1,6 +1,6 @@
 # weicoz-0to1-funnel-probe
 
-0→1 系列前 100 付费用户漏斗归因、`$5/天` 精准 Google Ads 录屏探针、测卡盗刷预警与飞书快报 Skill（V1.0，隶属 `weicoz-0to1-*` 套件）。
+0→1 系列前 100 付费用户漏斗归因、`$5/天` 精准 Google Ads 录屏探针、测卡盗刷预警、商业化 UV 坐标系与飞书快报 Skill（V1.1 / 套件 V4.5）。
 
 ## 核心能力
 
@@ -12,7 +12,7 @@
 ## 文件结构
 
 - `SKILL.md`：漏斗诊断、单变量改版与日报主流程。
-- `references/ads-probe-and-triage.md`：输入 JSON Schema、`$5/天` Google Ads 探针 SOP、Clarity+Crisp 48h 排障法、三行定价/二次点击挽留券与测卡处理规范。
+- `references/ads-probe-and-triage.md`：输入 JSON Schema、`$5/天` Google Ads 探针 SOP、Clarity+Crisp 48h 排障法、测卡处理规范、商业化 UV 坐标系与跳出率红灯线、上游 27 条 6 类正则脱敏规则摘要及单条独立反馈文件自进化闭环。
 - `scripts/funnel_probe.mjs`：零依赖 Node ESM 脚本（`diagnose` / `digest`）。
 - `scripts/funnel_probe.test.mjs`：单元测试与 CLI 端到端测试。
 
