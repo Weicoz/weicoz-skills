@@ -384,3 +384,15 @@ test('aggregates multi-file split across docs/ and 0to1/ in --dir mode cleanly',
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('CLI executes cleanly when invoked through a symlinked skill directory', () => {
+  const dir = makeTempProject();
+  try {
+    const symlinkScript = path.join(dir, 'linked_lint.mjs');
+    fs.symlinkSync(SCRIPT_PATH, symlinkScript);
+    const helpOut = execFileSync(process.execPath, [symlinkScript, '--help'], { encoding: 'utf8' });
+    assert.match(helpOut, /用法: node research_ux_lint\.mjs/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
