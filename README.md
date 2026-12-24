@@ -40,6 +40,8 @@ ln -s "$PWD/skills/$SKILL" ~/.gemini/config/skills/$SKILL  # Antigravity
 ./scripts/sync-skills.sh --apply   # 修复：重指漂移的软链、补上缺失挂载
 ./scripts/sync-skills.sh --apply --skill weicoz-feishu-task-tracker   # 只处理一个
 ./scripts/skill-sync-audit.sh      # 一站式只读巡检：主仓未提交/三远端/跨设备/备份仓/上游外部 skill 更新与分层状态
+python3 scripts/agents-md-lint.py  # 校验全局 AGENTS.md 预算、密钥与各 harness 软链/导入
+python3 scripts/skill-budget-lint.py skills --mode warn  # 审计 SKILL.md 描述/正文预算与断链（契约见 docs/lint-contract.md）
 ```
 
 脚本只管理 `weicoz-*` 条目，不碰其他 Skill。harness 目录可用 `WEICOZ_SKILL_HARNESS_DIRS`（冒号分隔）覆盖。
@@ -70,7 +72,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-mesh-p2p-ops`](skills/weicoz-mesh-p2p-ops/) | 1.2.0 | P2P 组网排障（EasyTier TCP/UDP 穿透与 `p2p_only` / Tailscale DERP 差异）、单线程阻塞与四向对照验收、广播风暴与 WebRTC 云串流 TUN 冲突诊断及移动端单 VPN 共存方案 |
 | [`weicoz-azur-promilia-homestead`](skills/weicoz-azur-promilia-homestead/) | 2.0.0 | 《蓝色星原：旅谣》家园劳作管理与奇波牧场重配 SOP、公测 1.0.0.30 实机校准红线与 `ap-ops-engine`（`apctl homestead`）统一入口：全部 100× 视觉解析、坐标表、高速实机驱动、精确匈牙利配队求解器与 UI 模板库已迁至独立工程仓 `ap-ops-engine`，本 Skill 保留 5 步重配 SOP、9 工种真值、公测 1.0.0.30 校准红线与纯标准库薄转发桩 `scripts/homestead.py` |
 | [`weicoz-azur-promilia-daily`](skills/weicoz-azur-promilia-daily/) | 2.0.0 | 《蓝色星原：旅谣》ok-ap MCP 日常与有界家园任务 SOP、安全红线与 `ap-ops-engine`（`apctl daily`）统一入口：全部自动化脚本、星赐选关/脱敏规则与 `ok-ap` MCP 驱动已迁至独立工程仓 `ap-ops-engine`（9 个 `apctl daily` 子命令覆盖提权互动启动、死 PID 过滤与实探探活、前台置前、`ensure_main(150s)`、星赐巡检、有界家园任务、脱敏周常审计与一键急停），本 Skill 保留作业 SOP、关卡参考与纯标准库薄转发桩 `scripts/okap_daily.py` |
-| [`weicoz-epic-seven`](skills/weicoz-epic-seven/) | 2.3.0 | 《第七史诗》国际服操作 SOP、安全红线与 `e7-ops-engine`（`e7ctl`）统一入口：全部自动化脚本、规则真源（`gear_rules.json` v2.2）、配装策略模板与图标资产已迁至独立工程仓 `e7-ops-engine`（35 个 `e7ctl` 子命令覆盖离线评估、15 项机械配装审核、实机换装/强化/重铸/清包/远征/降临/次元探查/托管/日清/重登自愈与故障单管理），本 Skill 保留 10 份作业、日常、探查与一体化养成 SOP（Origin 8.8 日常/周常/双周/月常闭环与多区服重置/互斥/安全提速规范、次元探查 1–5 阶跨账号高速自动化与 6–10 阶手控机制速查、新抽评估扩编、逐级技能防浪费、378+ 神器/知识罐四级红线、双项卸装费/`RAW code` 重铸路由/通用成长素材总账、交付防回归红队自检）、21 项不可违背红线与纯标准库薄转发桩 `scripts/e7_cli.py` |
+| [`weicoz-epic-seven`](skills/weicoz-epic-seven/) | 2.3.1 | 《第七史诗》国际服操作 SOP、安全红线与 `e7-ops-engine`（`e7ctl`）统一入口：全部自动化脚本、规则真源（`gear_rules.json` v2.2）、配装策略模板与图标资产已迁至独立工程仓 `e7-ops-engine`（35 个 `e7ctl` 子命令覆盖离线评估、15 项机械配装审核、实机换装/强化/重铸/清包/远征/降临/次元探查/托管/日清/重登自愈与故障单管理），本 Skill 保留 11 份作业、日常、探查、命令路由与一体化养成 SOP、21 项不可违背红线与纯标准库薄转发桩 `scripts/e7_cli.py` |
 | [`weicoz-silver-palace`](skills/weicoz-silver-palace/) | 1.0.0 | 《白银之城》只读盘点、1.0.1 离线算账 SOP、6 条安全红线与 `sp-ops-engine`（`spctl`）统一薄转发入口：与 `ok-sp-plus` 零改上游源码解耦协同，由独立私有工程仓 `sp-ops-engine` 提供 `paths`、`doctor`、`inspect`（离线回放/0 输入单帧/受控只读巡检）、`plan`、`bench`、`sync-status` 与 `redeem` 7 大子命令，本 Skill 仅保留精炼 SOP、安全门禁与纯 Python 标准库薄转发桩 `scripts/sp_cli.py` |
 
 #### 游戏攻略与资料
@@ -108,11 +110,11 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
-| [`weicoz-pm-requirements-from-docs`](skills/weicoz-pm-requirements-from-docs/) | 1.0.0 | 把客户需求材料整理成 PM 可读的需求文档：业务模型、流程、身份、奖励、报价 |
+| [`weicoz-pm-requirements-from-docs`](skills/weicoz-pm-requirements-from-docs/) | 1.3.2 | 把客户需求材料整理成 PM 可读的需求文档：业务模型、流程、身份、奖励、报价 |
 | [`weicoz-custom-feature-checklist`](skills/weicoz-custom-feature-checklist/) | 1.0.0 | 把沟通记录整理成可交付功能清单初稿，只留定制部分并区分待确认项 |
 | [`weicoz-gameplay-rules`](skills/weicoz-gameplay-rules/) | 1.0.0 | 把已定案的客户玩法写成条款式规则说明，可直接发给客户逐条核对签字 |
 | [`weicoz-client-model-explainer`](skills/weicoz-client-model-explainer/) | 1.0.0 | 用费曼技巧与 ASCII 图向零背景读者完整解释客户模式，保留功能、奖励、限制及冲突 |
-| [`weicoz-demand-mindmap-organizer`](skills/weicoz-demand-mindmap-organizer/) | 1.0.0 | 把沟通记录整理成客户可读需求导图，直接产出可打开的 .xmind 文件 |
+| [`weicoz-demand-mindmap-organizer`](skills/weicoz-demand-mindmap-organizer/) | 1.6.2 | 把沟通记录整理成客户可读需求导图，直接产出可打开的 .xmind 文件 |
 | [`weicoz-requirement-spec-writer`](skills/weicoz-requirement-spec-writer/) | 1.0.0 | 追问澄清需求边界，生成并持续维护 SPEC.md / PRD |
 | [`weicoz-project-quote-estimator`](skills/weicoz-project-quote-estimator/) | 1.0.0 | 生成可签约核对的逐项报价与第三方成本文档（含服务器、上架费） |
 | [`weicoz-custom-contract-docx`](skills/weicoz-custom-contract-docx/) | 1.0.0 | 按 .docx 模板生成定制开发合同并完成渲染验收 |
@@ -162,14 +164,14 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
-| [`weicoz-session-hub`](skills/weicoz-session-hub/) | 2.0.0 | 总控会话协调多个代理会话：默认优先 Orca，不可用时回退 Herdr pane 或 Claude Code 会话消息，派任务、收汇报、验收 |
+| [`weicoz-session-hub`](skills/weicoz-session-hub/) | 2.0.1 | 总控会话协调多个代理会话：默认优先 Orca，不可用时回退 Herdr pane 或 Claude Code 会话消息，派任务、收汇报、验收 |
 | [`weicoz-session-recall`](skills/weicoz-session-recall/) | 1.0.1 | 跨 harness 检索历史会话，回答“我以前做过什么”（支持经 `weicoz-local-ai-suite` 阶段 3 本地重排并优雅回退） |
 | [`weicoz-claude-account-ops`](skills/weicoz-claude-account-ops/) | 1.0.0 | Claude Code 多账号切换运维：固定顺序、三项前置检查、槽位凭据修复 |
 | [`weicoz-agent-implement`](skills/weicoz-agent-implement/) | 2.0.0 | 把单张票据委派给编码代理实现（默认经 Orca 派单，备选本机 Codex CLI），派单方监控与验收 |
 | [`weicoz-agent-implement-spec`](skills/weicoz-agent-implement-spec/) | 2.0.0 | 按依赖图编排整份规格，每票经 Orca 派单（默认）并统一合并验收 |
 | [`weicoz-multi-worktree-dev-v3`](skills/weicoz-multi-worktree-dev-v3/) | 1.0.0 | 多 worktree 隔离开发与精确集成，按风险分级验证（当前版本） |
 | [`weicoz-worktrunk`](skills/weicoz-worktrunk/) | 1.1.1 | 优先用 worktrunk（wt）替代 git worktree，写时复制复用构建缓存；发现旧用法主动建议迁移并给出切换流程 |
-| [`weicoz-log-driven-ai-development`](skills/weicoz-log-driven-ai-development/) | 1.0.0 | 用日志把关键流程与结果变得可查，便于 AI 排查与验证 |
+| [`weicoz-log-driven-ai-development`](skills/weicoz-log-driven-ai-development/) | 1.0.1 | 用日志把关键流程与结果变得可查，便于 AI 排查与验证 |
 | [`weicoz-ai-dev-os`](skills/weicoz-ai-dev-os/) | 1.0.0 | 安装或同步项目级 AI 开发治理、宪法、SDD 与架构护栏 |
 | [`weicoz-codex-context-window-override`](skills/weicoz-codex-context-window-override/) | 1.0.0 | 用 model_catalog_json 修改 Codex 上下文窗口，含备份与回滚 |
 | [`weicoz-code-review`](skills/weicoz-code-review/) | 1.8.0 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查；装有 open-code-review（`ocr`）时大档追加语言规则清单，`WEICOZ_CR_OCR=1` 时由 agy（Gemini）读 ocr delegate 选出的范围与规则做跨家审查，无需配置 ocr 模型（Claude Code 需先运行 `scripts/install-agents.sh`） |

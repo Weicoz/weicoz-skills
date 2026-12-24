@@ -1,4 +1,4 @@
-# weicoz-epic-seven：《第七史诗》操作 SOP 与 `e7-ops-engine` 入口（v2.3.0）
+# weicoz-epic-seven：《第七史诗》操作 SOP 与 `e7-ops-engine` 入口（v2.3.1）
 
 面向人类玩家与维护者的使用手册（Agent 精炼入口见 [`SKILL.md`](./SKILL.md)）。
 
@@ -7,7 +7,7 @@
 本 Skill 聚焦三件事：
 1. **作业流程与决策 SOP**：Origin 8.8 日/周/双周/月常闭环与多区服重置排程、次元探查（星之旅程·归途）跨账号 1–5 阶速推与 6–10 阶手控机制速查、6 步装备整理流水线、ES/GS 换算口径、`AccountProfile` 阶段基线，以及全账号一体化扩编、逐级技能强化、378+ 神器与知识罐、金币与成长素材总账规范。
 2. **不可违背的安全红线**：萃取/出售前置明细授权、金丝雀校验、单源派生 HTML 审核与防回归红队自检、天空石永久硬禁、次元探查 `MAX_AUTO_STAGE=5` 硬锁与零耗边界、MuMu/3D 游戏互斥、提速不降标核验与 Fail-Closed 熔断规则。
-3. **向后兼容转发桩**：`scripts/` 下仅保留 126 行纯 Python 标准库薄转发桩 `scripts/e7_cli.py`（零第三方依赖），将旧调用（含 `dim-explore` 等全量命令）透传至 `e7ctl`；历史 57 个重型 `.py` 脚本、`golden_cases.json` 及已迁入 `e7-ops-engine/assets/` 的规则 JSON 与图标资产已彻底删除，`references/` 维护 10 份规则、养成、日常、探查与操作 SOP 文档。
+3. **向后兼容转发桩**：`scripts/` 下仅保留 126 行纯 Python 标准库薄转发桩 `scripts/e7_cli.py`（零第三方依赖），将旧调用（含 `dim-explore` 等全量命令）透传至 `e7ctl`；历史 57 个重型 `.py` 脚本、`golden_cases.json` 及已迁入 `e7-ops-engine/assets/` 的规则 JSON 与图标资产已彻底删除，`references/` 维护 11 份规则、命令路由、养成、日常、探查与操作 SOP 文档。
 
 ---
 
