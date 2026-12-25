@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **98 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **99 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -69,7 +69,8 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
 | [`weicoz-gaming-optimization`](skills/weicoz-gaming-optimization/) | 1.0.0 | NVIDIA驱动、DLSS模型与逐游戏建议；可恢复A/B及串流验收；公开来源与本地现场附件分离 |
-| [`weicoz-mesh-p2p-ops`](skills/weicoz-mesh-p2p-ops/) | 1.2.0 | P2P 组网排障（EasyTier TCP/UDP 穿透与 `p2p_only` / Tailscale DERP 差异）、单线程阻塞与四向对照验收、广播风暴与 WebRTC 云串流 TUN 冲突诊断及移动端单 VPN 共存方案 |
+| [`weicoz-mesh-p2p-ops`](skills/weicoz-mesh-p2p-ops/) | 1.2.1 | P2P 组网排障（EasyTier TCP/UDP 穿透与 `p2p_only` / Tailscale DERP 差异）、单线程阻塞与四向对照验收、广播风暴与 WebRTC 云串流 TUN 冲突诊断及移动端单 VPN 共存方案 |
+| [`weicoz-remote-game-streaming`](skills/weicoz-remote-game-streaming/) | 1.0.0 | 远程游戏串流（Moonlight/Sunshine）全链路排障与调优：5 分钟只读分层取证树、Process Lasso SmartTrim 硬缺页修复（UTF-16LE BOM）、6GB 显存与 60fps 红线、NVENC 挂死 5 步恢复 SOP、Sunshine 显示与捕获雷区、动态公网 IP + 代理 TUN（mihomo/Clash/Bettbox）+ EasyTier 叠加网 5 大反直觉坑与永久防回退规则 |
 | [`weicoz-azur-promilia-homestead`](skills/weicoz-azur-promilia-homestead/) | 2.0.0 | 《蓝色星原：旅谣》家园劳作管理与奇波牧场重配 SOP、公测 1.0.0.30 实机校准红线与 `ap-ops-engine`（`apctl homestead`）统一入口：全部 100× 视觉解析、坐标表、高速实机驱动、精确匈牙利配队求解器与 UI 模板库已迁至独立工程仓 `ap-ops-engine`，本 Skill 保留 5 步重配 SOP、9 工种真值、公测 1.0.0.30 校准红线与纯标准库薄转发桩 `scripts/homestead.py` |
 | [`weicoz-azur-promilia-daily`](skills/weicoz-azur-promilia-daily/) | 2.0.0 | 《蓝色星原：旅谣》ok-ap MCP 日常与有界家园任务 SOP、安全红线与 `ap-ops-engine`（`apctl daily`）统一入口：全部自动化脚本、星赐选关/脱敏规则与 `ok-ap` MCP 驱动已迁至独立工程仓 `ap-ops-engine`（9 个 `apctl daily` 子命令覆盖提权互动启动、死 PID 过滤与实探探活、前台置前、`ensure_main(150s)`、星赐巡检、有界家园任务、脱敏周常审计与一键急停），本 Skill 保留作业 SOP、关卡参考与纯标准库薄转发桩 `scripts/okap_daily.py` |
 | [`weicoz-epic-seven`](skills/weicoz-epic-seven/) | 2.3.1 | 《第七史诗》国际服操作 SOP、安全红线与 `e7-ops-engine`（`e7ctl`）统一入口：全部自动化脚本、规则真源（`gear_rules.json` v2.2）、配装策略模板与图标资产已迁至独立工程仓 `e7-ops-engine`（35 个 `e7ctl` 子命令覆盖离线评估、15 项机械配装审核、实机换装/强化/重铸/清包/远征/降临/次元探查/托管/日清/重登自愈与故障单管理），本 Skill 保留 11 份作业、日常、探查、命令路由与一体化养成 SOP、21 项不可违背红线与纯标准库薄转发桩 `scripts/e7_cli.py` |
