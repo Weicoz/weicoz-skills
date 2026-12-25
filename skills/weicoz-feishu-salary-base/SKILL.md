@@ -1,7 +1,7 @@
 ---
 name: weicoz-feishu-salary-base
-version: 1.0.0
-description: 用 `lark-cli base` 读取和更新飞书多维表工资记录，支持按历史月份生成工资草稿，也支持接收个人所得税 `.xls` 文件，按税款所属月和姓名提取社保、个税并更新已有工资记录；还能把最终工资按固定模板逐条发送到飞书。用户提到“飞书工资表”“多维表工资”“上个月工资”“批量写工资”“税款计算工资薪金所得.xls”“把社保和个税填到工资表”“把工资结果发给我自己”“逐条发送薪资”时必须使用。
+version: 1.1.0
+description: 用 `lark-cli base` 读取和更新飞书多维表工资记录，支持按历史月份生成工资草稿，也支持接收个人所得税 `.xls` 文件，按税款所属月和姓名提取社保、个税并更新已有工资记录；还能对通知 JSON 执行发前 Lint、按固定模板逐条发送到飞书并只读巡查回复。用户提到“飞书工资表”“多维表工资”“上个月工资”“批量写工资”“税款计算工资薪金所得.xls”“把社保和个税填到工资表”“把工资结果发给我自己”“逐条发送薪资”“巡查工资确认回复”时必须使用。
 ---
 
 # weicoz-feishu-salary-base
@@ -441,14 +441,22 @@ lark-cli base +record-list --as user --base-token <BASE_TOKEN> --table-id <TABLE
 
 模板只认 `{title}` `{name}` `{amount}` `{span}` `{detail}` 五个占位符。
 
-### 2. 先预演，再发自己
+### 2. 发前 Lint、预演与发自己
+
+完整发薪通知链路：`salary_notice_lint.py` → `send_notices.py --dry-run` → `--staging` / 发送 → `--verify` → `payroll_reply_check.py`。
 
 ```bash
+# 发前确定性 Lint（退出码 0=通过 / 1=拦截 / 2=报错，统一 JSON）
+python3 scripts/salary_notice_lint.py notice.json --source-amounts source.json
+# 可选：自定义团队禁词（支持 --forbid-regex / --forbid-file JSON|YAML / 私有 config.yaml notify.forbid_patterns）
+python3 scripts/salary_notice_lint.py notice.json --forbid-regex 'custom_word::示例禁词'
+# 非确认类通知可用 --no-require-confirm 关闭回复确认 CTA 校验
+
 python3 scripts/send_notices.py notice.json --dry-run
 python3 scripts/send_notices.py notice.json --staging <姓名>
 ```
 
-`--dry-run` 打印全部正文；`--staging` 只发一个人验样式，确认后再发整批。
+`salary_notice_lint.py` 拦截银行卡号（13–19 位数字，报错脱敏）、`Key宝` 等敏感词、未替换占位符、嵌套中英文括号、多余空格/制表符/尾空行、金额精度、源金额差异、标准明细算术勾稽（`基本实发 + 绩效 + 补贴 == 应发`，`应发 - 社保 - 个税 == 实发`）、跨收件人姓名泄漏与缺回复确认提示。`--dry-run` 打印全部正文；`--staging` 只发一个人验样式，确认后再发整批。
 
 ### 3. 发送前的断言
 
@@ -469,15 +477,17 @@ python3 scripts/send_notices.py notice.json
 
 逐人单发、`--as user`、带幂等键。批次写到 `~/.local/state/weicoz-salary/notices/<时间>-<月份>.json`（600），含 message_id 与正文。
 
-### 5. 回读与撤回
+### 5. 回读、回复巡查与撤回
 
 ```bash
 python3 scripts/send_notices.py --verify <批次.json>
+python3 scripts/payroll_reply_check.py --batch <批次.json>     # 只读巡查回复（0=有回复 / 1=暂无回复 / 2=报错）
+python3 scripts/payroll_reply_check.py --month <YYYYMM>        # 按月取最新批次巡查
 python3 scripts/send_notices.py --recall <批次.json>          # 只列清单
 python3 scripts/send_notices.py --recall <批次.json> --yes    # 真正撤回
 ```
 
-回读用一次批量 mget，核对「未撤回且正文一致」；撤回必须带 `--yes`。
+回读用一次批量 mget，核对「未撤回且正文一致」；`payroll_reply_check.py` 只读拉取批次内飞书私聊回复并归类为 `confirmed` / `questioned` / `pending`；撤回必须带 `--yes`。
 
 ### 手动发送（脚本不可用时）
 

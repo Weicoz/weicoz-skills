@@ -68,3 +68,8 @@ payroll:
 
 notify:
   receiver: self            # self = 取 `lark-cli auth status` 里的 userOpenId
+  # forbid_patterns:        # 可选：供 scripts/salary_notice_lint.py 读取的团队自定义禁词正则
+  #   - "internal_term::示例禁词1|示例禁词2"
+  #   - rule: "custom_channel"
+  #     pattern: "示例通道词"
+  #     ignore_case: true

@@ -101,7 +101,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | --- | --- | --- |
 | [`weicoz-feishu-task-tracker`](skills/weicoz-feishu-task-tracker/) | 2.1.0 | 读飞书任务清单、盘点逾期临期、写评论并 @ 负责人、改状态与进度、同步关注人；含只读盘点与评论写入两个脚本 |
 | [`weicoz-feishu-receipt-base`](skills/weicoz-feishu-receipt-base/) | 1.1.1 | 银行与微信证据收款入账、金额和字段校验、渠道返点对账与开发绩效核算 |
-| [`weicoz-feishu-salary-base`](skills/weicoz-feishu-salary-base/) | 1.0.0 | 飞书工资多维表读写、按月生成草稿、导入个税表回填社保与个税 |
+| [`weicoz-feishu-salary-base`](skills/weicoz-feishu-salary-base/) | 1.1.0 | 飞书工资多维表读写、按月生成草稿、导入个税表回填社保与个税、通知发前 Lint 与回复巡查 |
 | [`weicoz-mail-guard`](skills/weicoz-mail-guard/) | 1.4.4 | 多邮箱只读拉取、单次调用 brief 简报、默认直跑可选子代理、验证码与登录链接提取、时间与来源邮箱强制标注 |
 | [`weicoz-monthly-reconciliation-xlsx`](skills/weicoz-monthly-reconciliation-xlsx/) | 1.0.0 | 按固定 Excel 模板生成月度对账单，不改列、先预览后生成 |
 | [`weicoz-harness-notify`](skills/weicoz-harness-notify/) | 1.0.0 | 为 Codex / Claude Code / DSH / AGY 安装并验证完成通知（Bark、TG、飞书、ntfy） |
@@ -201,7 +201,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-magpie-sync`](skills/weicoz-magpie-sync/) | 1.0.0 | 同步本地与远端 Magpie 配置，使用同一 WebDAV 账号的独立目录备份，密钥只存本机密钥库 |
 | [`weicoz-mac-procmon`](skills/weicoz-mac-procmon/) | 1.0.0 | 查本机 CPU / 内存 / 磁盘异常，做进程归因与告警排查 |
 | [`weicoz-pinky-phone`](skills/weicoz-pinky-phone/) | 1.2.1 | 用 Pinky 操作真机（Android / iPhone `--ios`）：MCP 客户端、预检、自动恢复选路、审批与接管、读屏兜底、转账边界（零硬编码） |
-| [`weicoz-abc-enterprise-transfer`](skills/weicoz-abc-enterprise-transfer/) | 1.0.0 | 农行企业掌银单笔转账填单到最终确认页；不代点最终确定，不代输密码、验证码和 Key宝 |
+| [`weicoz-abc-enterprise-transfer`](skills/weicoz-abc-enterprise-transfer/) | 1.1.0 | 农行企业掌银单笔转账安全填单到最终确认页（4位尾号、动态安全键盘、9项核验交接）；不代点最终确定 |
 | [`weicoz-mac-rescue`](skills/weicoz-mac-rescue/) | 1.0.0 | 卡顿与磁盘满的现场急救：swap 吃盘、僵尸启动项、进程泄漏、系统进程误判 |
 | [`weicoz-harness-config-sync`](skills/weicoz-harness-config-sync/) | 2.0.5 | 同步 Codex / DSH / agy / Kimi Code 与可选 Shell 配置，支持预览、冲突保护、设备覆盖与回滚 |
 | [`weicoz-skill-tiers`](skills/weicoz-skill-tiers/) | 1.9.0 | skill 分层与日常同步巡检：L1 常驻、L2 短描述桩、L3 领域 Hub 收纳且可手动 /name 调用；集成 `skill-sync-audit.sh` 每次必查主仓/跨设备未提交改动、备份仓同步与上游外部 skill 更新 |
