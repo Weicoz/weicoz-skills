@@ -95,3 +95,27 @@
      artifact_enhance_gold = ceil(rem_exp * 9.6)
      ```
    - 核算结果自动汇总至全账号金币总账（与无免费 Buff 装备卸装费、神器卸装费、重铸与养成手续费合并对账，详见 [`cost-materials-ledger-sop.md`](./cost-materials-ledger-sop.md)）。
+
+---
+
+## 四、一手神器机制真源与自动化校验入口
+
+配装与神器协同校验已固化至 `e7-ops-engine` 规则引擎（`rules/artifact_mechanics.py`），不再依赖人工心算或口头复核：
+
+1. **官方阶梯成长公式（每 `+3` 级跳 1 阶）**：
+   - 覆盖 Skill Lv1–11 精确阶梯成长：`base + (max - base) * ((clamp(level, 0, 30) // 3) / 10)`，确保 `+15`/`+18`/`+24`/`+30` 各档折算与游戏内实装一致。
+2. **45+ 主流神器（内置 69 件）静态 / 条件 / 全队三层属性折算**：
+   - 显式区分 `static`（无条件常驻）、`conditional`（可靠条件触发）与 `team`（全队光环，同样作用于佩戴者）三层数值加成；
+   - 与装备面板联动折算有效实战暴击率、爆伤、命中与抗性，避免将「面板 85% + 常驻 +15% 暴率神器」误判为断暴，或漏拦截叠加后 `>= 112%` 暴率溢出。
+3. **确定性机械拦截红线（P0 / P1）**：
+   - **0% 触发死神器（P0）**：拦截 0 主动非攻击技能角色佩戴非攻触发神器（`ZERO_NON_ATTACK_TRIGGER`），以及无追加攻击技能角色佩戴追击叠层神器（`NO_EXTRA_ATTACK_TRIGGER`）；
+   - **全队减伤同池重叠（P0）**：拦截自带全队减伤/暴伤减免被动的角色佩戴同池取高覆盖失效的减伤神器（`SAME_POOL_DMG_REDUCTION_OVERLAP`，应改配分伤或护盾）；
+   - **其余机制硬拦截**：职业错配（P0）、零暴/无法暴击角色穿暴击类神器（P0）、低攻零暴纯辅助穿血玉髓（P1）、神器等级超突破上限（P1）、静态暴率神器叠加溢出（P1）。
+4. **自动化校验命令入口**：
+   ```powershell
+   # 1) 配装 15 项机审联动一手神器机制与有效暴率折算
+   e7ctl regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --artifacts-plan "<artifacts_plan.json>" --out-html "<review.html>" --strict-exit
+
+   # 2) 全目录交付物 L1–L6 Lint（L3 自动核验神器机制违规、S0 吃卡不溢出、主副卡零交集与 PvE16 锁）
+   e7ctl regear-lint --dir "<plan_dir>" --raw "<raw.json>" --base "<base.json>" --plan "<plan.json>" --strict-exit
+   ```
