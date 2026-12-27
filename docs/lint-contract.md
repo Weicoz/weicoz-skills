@@ -54,10 +54,10 @@
 | --- | --- | --- |
 | `ok` | `bool` | `lint`：`len(errors) == 0`；`precheck`：探测正常完成且无运行错误 |
 | `gate` | `string` | 门禁唯一标识，与脚本主名一致（如 `agents-md-lint`、`skill-budget-lint`） |
-| `mode` | `"warn" \| "strict"` | 执行档位；`warn` 下软预算项仅进 `warnings`，`strict` 下软预算项升级为 `errors` |
+| `mode` | `"warn" \| "strict" \| "error"` | 执行档位（按脚本契约）；`warn` 下提示项仅进 `warnings`，`strict` / `error` 下升级为 `errors` 阻断 |
 | `metrics` | `object` | 量化指标对象（扫描数、字节数、行数、命中数、错误/警告计数等） |
-| `errors` | `array<object>` | 阻断项列表，每项固定含 `rule`、`target`、`line`、`detail` 四键 |
-| `warnings` | `array<object>` | 提示项列表，每项固定含 `rule`、`target`、`line`、`detail` 四键 |
+| `errors` | `array<object>` | 阻断项列表，每项必含 `rule`、`target`、`line`、`detail` 四键，可按脚本契约附带可选扩展字段 `excerpt` |
+| `warnings` | `array<object>` | 提示项列表，每项必含 `rule`、`target`、`line`、`detail` 四键，可按脚本契约附带可选扩展字段 `excerpt` |
 
 > 开源卫生要求：脚本默认路径必须经 `Path.home()`、环境变量或 CLI 参数解析，不得硬编码真实用户名、私有 IP、端口或明文凭据；密钥命中的 `detail` 一律脱敏为 `"redacted"`。
 

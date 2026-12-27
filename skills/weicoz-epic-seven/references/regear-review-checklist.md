@@ -26,7 +26,7 @@ e7ctl post-gate --verify-receipt "<gate_receipt.json>" --repo-dir "<repo_dir>" -
 
 ---
 
-## 二、只读 Rule-ID 速查表（实现真源在 `e7ctl post-gate --list-rules`）
+## 二、只读 Rule-ID 速查表（实现真源在 `e7ctl post-gate --list-rules --tier full`）
 
 <!-- rule-index: readonly -->
 | Rule ID | 触发阶段 | 级别 | 门禁命令 |
