@@ -498,6 +498,304 @@ class ProseCreepLintUnitTests(unittest.TestCase):
         self.assertFalse(payload_tracked["ok"])
         self.assertEqual(payload_tracked["metrics"]["files_scanned"], 1)
 
+    def test_r2_p1_1_context_aware_fences_and_multiline_comments(self) -> None:
+        # S1b: unclosed comment before Mermaid arrow `A --> B` MUST NOT swallow prose
+        s1b = self._write_md(
+            "s1b_unclosed_cmt_code_arrow.md",
+            (
+                "<!-- 未闭合注释\n"
+                "交付前必须逐项检查以下全部字段：\n"
+                "- 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n"
+                "- 必须检查隐私字面量与私网 IP\n"
+                "- 严禁遗漏文件是否齐全\n\n"
+                "```mermaid\n"
+                "graph TD\n"
+                "  A --> B\n"
+                "```\n"
+            ),
+        )
+        res_s1b = pcl.lint_targets([s1b], mode="error")
+        self.assertFalse(res_s1b["ok"])
+        self.assertEqual(
+            {e["rule"] for e in res_s1b["errors"]},
+            {"PROSE-CREEP-001", "PROSE-CREEP-002", "PROSE-CREEP-003"},
+        )
+
+        # S1c: unclosed comment before downstream single-line human-gate MUST NOT swallow prose
+        s1c = self._write_md(
+            "s1c_unclosed_cmt_later_hg.md",
+            (
+                "<!-- 未闭合注释\n"
+                "交付前必须逐项检查以下全部字段：\n"
+                "- 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n"
+                "- 必须检查隐私字面量与私网 IP\n"
+                "- 严禁遗漏文件是否齐全\n\n"
+                "<!-- human-gate: POST-E7-025 合法人工门禁 -->\n"
+                "- 由用户主观确认最终取舍。\n"
+            ),
+        )
+        res_s1c = pcl.lint_targets([s1c], mode="error")
+        self.assertFalse(res_s1c["ok"])
+        self.assertEqual(
+            {e["rule"] for e in res_s1c["errors"]},
+            {"PROSE-CREEP-001", "PROSE-CREEP-002", "PROSE-CREEP-003"},
+        )
+
+        # S1d: unclosed comment before HTML code block containing `<!-- example -->` or bare `-->` MUST NOT swallow prose
+        s1d = self._write_md(
+            "s1d_unclosed_cmt_code_htmlcmt.md",
+            (
+                "<!-- 未闭合注释\n"
+                "交付前必须逐项检查以下全部字段：\n"
+                "- 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n\n"
+                "```html\n"
+                "<!-- example -->\n"
+                "-->\n"
+                "```\n"
+                "A --> B <!-- trailing inline comment -->\n"
+            ),
+        )
+        res_s1d = pcl.lint_targets([s1d], mode="error")
+        self.assertFalse(res_s1d["ok"])
+        self.assertEqual({e["rule"] for e in res_s1d["errors"]}, {"PROSE-CREEP-001", "PROSE-CREEP-002"})
+
+        # S2c: unclosed ``` before ~~~ block embedding ``` MUST NOT swallow prose
+        s2c = self._write_md(
+            "s2c_unclosed_bt_inside_tilde.md",
+            (
+                "```markdown\n"
+                "交付前必须逐项检查以下全部字段：\n"
+                "- 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n\n"
+                "~~~markdown\n"
+                "```\n"
+                "example\n"
+                "```\n"
+                "~~~\n"
+            ),
+        )
+        res_s2c = pcl.lint_targets([s2c], mode="error")
+        self.assertFalse(res_s2c["ok"])
+        self.assertEqual({e["rule"] for e in res_s2c["errors"]}, {"PROSE-CREEP-001", "PROSE-CREEP-002"})
+
+        # Clean nested ~~~ wrapping ``` and valid multi-line comment wrapping code block MUST stay 0 false positives
+        clean_nested = self._write_md(
+            "s2e_clean_nested_and_comment.md",
+            (
+                "~~~markdown\n"
+                "```python\n"
+                "# 交付前必须逐项检查以下全部字段：REGEAR_AUDIT.ok\n"
+                "```\n"
+                "~~~\n\n"
+                "<!--\n"
+                "```html\n"
+                "-->\n"
+                "```\n"
+                "交付前必须逐项检查以下全部字段\n"
+                "-->\n"
+            ),
+        )
+        res_clean = pcl.lint_targets([clean_nested], mode="error")
+        self.assertTrue(res_clean["ok"], f"unexpected false positives: {res_clean['errors']}")
+
+    def test_r2_p1_2_human_gate_table_and_continuation_hardening(self) -> None:
+        # S4e: human-gate above table MUST NOT exempt the table; inline human-gate exempts ONLY its own row
+        s4e = self._write_md(
+            "s4e_hg_above_manual_table.md",
+            (
+                "<!-- human-gate: POST-E7-025 用户主观授权确认 -->\n"
+                "| 核对项 | 手工检查步骤 |\n"
+                "| :--- | :--- |\n"
+                "| 面板 | 必须手工核对 8 维面板非零并人工核对 `REGEAR_AUDIT.ok` |\n"
+                "| 隐私 | 交付前手工扫描隐私字面量与私网 IP <!-- human-gate: POST-E7-026 本行单独豁免 --> |\n"
+                "| 文件 | 必须检查输出文件非空与退出码为 0 |\n"
+            ),
+        )
+        res_s4e = pcl.lint_targets([s4e], mode="error")
+        self.assertFalse(res_s4e["ok"])
+        hit_lines = {e["line"] for e in res_s4e["errors"]}
+        self.assertIn(4, hit_lines)
+        self.assertNotIn(5, hit_lines)
+        self.assertIn(6, hit_lines)
+
+        # S4f: indented non-list continuation lines under human-gate list item MUST NOT silently inherit CREEP-001/002
+        s4f = self._write_md(
+            "s4f_hg_indented_nonlist.md",
+            (
+                "<!-- human-gate: POST-E7-025 用户主观授权确认 -->\n"
+                "- 用户授权父项：\n"
+                "  交付前必须逐项检查以下字段：\n"
+                "  必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n"
+                "  必须检查隐私字面量与私网 IP\n"
+                "  这一行仅作主观语境补充说明，不含确定性检查断言。\n"
+            ),
+        )
+        res_s4f = pcl.lint_targets([s4f], mode="error")
+        self.assertFalse(res_s4f["ok"])
+        self.assertEqual({e["line"] for e in res_s4f["errors"]}, {3, 4, 5})
+
+        # S4h: multi-line paragraph continuation without blank line MUST NOT inherit CREEP-001/002
+        s4h = self._write_md(
+            "s4h_hg_paragraph_multiline.md",
+            (
+                "<!-- human-gate: POST-E7-025 用户主观授权确认 -->\n"
+                "本段首行用于用户主观授权确认。\n"
+                "交付前必须逐项检查以下字段：\n"
+                "必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零。\n"
+            ),
+        )
+        res_s4h = pcl.lint_targets([s4h], mode="error")
+        self.assertFalse(res_s4h["ok"])
+        self.assertEqual({e["line"] for e in res_s4h["errors"]}, {3, 4})
+
+    def test_r2_p1_3_readonly_table_creep002_and_manual_headers(self) -> None:
+        # S4a: rule-index readonly table body smuggling PROSE-CREEP-002 assertions without "手工/人工"
+        s4a = self._write_md(
+            "s4a_ro_table_creep002_body.md",
+            (
+                "<!-- rule-index: readonly -->\n"
+                "| Rule ID | 触发阶段 | 级别 | 门禁命令 |\n"
+                "| :--- | :--- | :--- | :--- |\n"
+                "| `POST-E7-001` | `pre_handoff` | P0 | `e7ctl post-gate --plan-dir <dir> --strict-exit` |\n"
+                "| `POST-E7-002` | `pre_handoff` | P0 | 必须核对 `REGEAR_AUDIT.ok` 与 JSON 字段 |\n"
+                "| `POST-E7-003` | `pre_handoff` | P0 | 必须扫描隐私字面量与私网 IP |\n"
+                "| `POST-E7-004` | `pre_handoff` | P0 | 必须检查 6 个装备槽位是否漏穿或误卸 |\n"
+            ),
+        )
+        res_s4a = pcl.lint_targets([s4a], mode="error")
+        self.assertFalse(res_s4a["ok"])
+        self.assertEqual({e["line"] for e in res_s4a["errors"]}, {5, 6, 7})
+
+        # S4b: heuristic readonly header (`分类 | 说明`) smuggling PROSE-CREEP-002 assertions
+        s4b = self._write_md(
+            "s4b_heur_table_creep002.md",
+            (
+                "| 分类 | 说明 |\n"
+                "| :--- | :--- |\n"
+                "| 审计 | 必须核对 `REGEAR_AUDIT.ok` 与 JSON 字段 |\n"
+                "| 隐私 | 必须扫描隐私字面量与私网 IP |\n"
+                "| 槽位 | 必须检查 6 个装备槽位是否漏穿或误卸 |\n"
+            ),
+        )
+        res_s4b = pcl.lint_targets([s4b], mode="error")
+        self.assertFalse(res_s4b["ok"])
+        self.assertEqual({e["line"] for e in res_s4b["errors"]}, {3, 4, 5})
+
+        # S4c: rule-index readonly with header containing 校验/核验/验收/清单/排查/复核
+        s4c = self._write_md(
+            "s4c_ro_non_manual_word_hdr.md",
+            (
+                "<!-- rule-index: readonly -->\n"
+                "| 维度 | 验收校验清单 |\n"
+                "| :--- | :--- |\n"
+                "| 面板 | 必须核对 8 维面板非零与面板差值 |\n"
+                "| 隐私 | 必须排查宿主机路径与私网 IP |\n"
+            ),
+        )
+        res_s4c = pcl.lint_targets([s4c], mode="error")
+        self.assertFalse(res_s4c["ok"])
+        self.assertEqual({e["line"] for e in res_s4c["errors"]}, {4, 5})
+
+    def test_r2_p2_1_cli_pointer_whitelist_tightening(self) -> None:
+        # S3b: fake commands + `--mode` or `--strict-exit` MUST NOT bypass
+        s3b = self._write_md(
+            "s3b_fake_cmd_allowed_flag.md",
+            (
+                "- 必须核对 `REGEAR_AUDIT.ok`（参考 `foo --mode check`）\n"
+                "- 必须扫描隐私字面量与私网 IP（参考 `bar --strict-exit`）\n"
+            ),
+        )
+        res_s3b = pcl.lint_targets([s3b], mode="error")
+        self.assertFalse(res_s3b["ok"])
+        self.assertEqual({e["line"] for e in res_s3b["errors"]}, {1, 2})
+
+        # S3f: `sh check` / `bash gate` / `python check` without script path or suffix MUST NOT bypass
+        s3f = self._write_md(
+            "s3f_sh_check_fake.md",
+            (
+                "- 必须核对 `REGEAR_AUDIT.ok`（运行 `sh check`）\n"
+                "- 必须扫描隐私字面量与私网 IP（运行 `bash gate`）\n"
+                "- 必须检查退出码为 0（运行 `python check`）\n"
+            ),
+        )
+        res_s3f = pcl.lint_targets([s3f], mode="error")
+        self.assertFalse(res_s3f["ok"])
+        self.assertEqual({e["line"] for e in res_s3f["errors"]}, {1, 2, 3})
+
+        # S3d: smuggling Chinese assertions inside a backtick span with CLI prefix or sibling backtick MUST fail
+        s3d = self._write_md(
+            "s3d_backtick_smuggle_prose.md",
+            (
+                "- `e7ctl post-gate --strict-exit 交付前必须逐项检查以下全部字段并核对 REGEAR_AUDIT.ok 与 8 维面板非零`\n"
+                "- `e7ctl post-gate --strict-exit 必须核对 REGEAR_AUDIT.ok 与隐私字面量`\n"
+                "- `交付前必须逐项检查以下全部字段并核对 REGEAR_AUDIT.ok`（附 `e7ctl post-gate --strict-exit`）\n"
+            ),
+        )
+        res_s3d = pcl.lint_targets([s3d], mode="error")
+        self.assertFalse(res_s3d["ok"])
+        self.assertEqual({e["line"] for e in res_s3d["errors"]}, {1, 2, 3})
+
+        # Legitimate script invocations with explicit path/suffix still pass
+        clean_cli = self._write_md(
+            "s3_clean_real_scripts.md",
+            (
+                "- 提交前运行 `python scripts/prose-creep-lint.py skills --mode error` 校验无文字检查反弹。\n"
+                "- 运行 `bash scripts/validate-skills.sh` 与 `sh verify.sh` 检查退出码。\n"
+            ),
+        )
+        res_clean = pcl.lint_targets([clean_cli], mode="error")
+        self.assertTrue(res_clean["ok"], f"legitimate scripts should pass: {res_clean['errors']}")
+
+    def test_r2_p2_2_frontmatter_leading_hr_rejection(self) -> None:
+        # S2g: leading `---` horizontal rule followed by heading & prose checks MUST NOT be skipped as frontmatter
+        s2g = self._write_md(
+            "s2g_hr_at_line1_not_fm.md",
+            (
+                "---\n"
+                "# 交付前检查\n"
+                "交付前必须逐项检查以下全部字段：\n"
+                "- 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n"
+                "- 必须检查隐私字面量与私网 IP\n"
+                "- 严禁遗漏文件是否齐全\n"
+                "---\n"
+            ),
+        )
+        res_s2g = pcl.lint_targets([s2g], mode="error")
+        self.assertFalse(res_s2g["ok"])
+        self.assertEqual(
+            {e["rule"] for e in res_s2g["errors"]},
+            {"PROSE-CREEP-001", "PROSE-CREEP-002", "PROSE-CREEP-003"},
+        )
+
+        # Leading `---` with fake key + checklist items MUST NOT be treated as valid frontmatter
+        s2g_fake_key = self._write_md(
+            "s2g_fake_key_with_checks.md",
+            (
+                "---\n"
+                "name: disguised\n"
+                "- 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n"
+                "---\n"
+            ),
+        )
+        res_fake = pcl.lint_targets([s2g_fake_key], mode="error")
+        self.assertFalse(res_fake["ok"])
+        self.assertEqual({e["line"] for e in res_fake["errors"]}, {3})
+
+        # Valid YAML frontmatter with `...` closing delimiter still passes
+        valid_fm = self._write_md(
+            "s2g_valid_fm_dots.md",
+            (
+                "---\n"
+                "name: valid-skill\n"
+                "description: 交付前必须逐项检查以下字段\n"
+                "tags:\n"
+                "  - demo\n"
+                "...\n\n"
+                "正常正文内容。\n"
+            ),
+        )
+        res_valid = pcl.lint_targets([valid_fm], mode="error")
+        self.assertTrue(res_valid["ok"], f"valid frontmatter should pass: {res_valid['errors']}")
+
 
 class ProseCreepMutationReplayTests(unittest.TestCase):
     """Historical regression mutation replay: 7 prose-creep bad fixtures MUST fail (exit 1),
