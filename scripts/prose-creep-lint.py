@@ -46,6 +46,8 @@ MEANINGFUL_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
 INLINE_CODE_SPAN_RE = re.compile(r"`[^`]*`")
+YAML_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:")
+YAML_HEADING_RE = re.compile(r"^#+\s")
 
 TABLE_SEP_RE = re.compile(r"^\|[\s:\-|]+\|$")
 LIST_ITEM_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+]|\d+[.)])\s+(?P<body>.+)$")
@@ -56,7 +58,7 @@ CHANGELOG_ENTRY_RE = re.compile(r"^(?:[-*+]\s+)?\*\*v\d+\.\d+(?:\.\d+)?\b")
 NAV_REF_CELL_RE = re.compile(
     r"(?:\[`?(?:references|scripts|skills)/[^\]]+\]\(|`(?:references|scripts)/[A-Za-z0-9._/-]+`|\(\./[A-Za-z0-9._/-]+\.md\))"
 )
-MANUAL_TABLE_HEADER_RE = re.compile(r"(?:手工|人工|核对|检查|自检|步骤)")
+MANUAL_TABLE_HEADER_RE = re.compile(r"(?:手工|人工|核对|检查|自检|步骤|校验|核验|验收|清单|排查|复核)")
 READONLY_TABLE_HEADER_RE = re.compile(
     r"(?:"
     r"(?:rule[\s_-]*id|规则\s*id|规则编号).*(?:门禁命令|触发阶段|级别|命令|gate|command)"
@@ -76,16 +78,18 @@ CLI_GATE_CMD_RE = re.compile(
     r"|\b(?:post-gate|regear-lint|verify-live-apply|regear-report|ledger-audit|dim-explore|sync-aes|batch-enhance|clean-bag|clean-vault|smart-clean)\s+--[a-z0-9-]+"
     r"|\b(?:skill-budget-lint\.py|prose-creep-lint\.py|agents-md-lint\.py|validate-skills\.sh|research_ux_lint\.mjs|pbz_lint_guide\.py)\s+[^\s`]+"
     r"|\bscripts/(?:e7_cli\.py|prose-creep-lint\.py|skill-budget-lint\.py|agents-md-lint\.py|validate-skills\.sh)\s+[^\s`]+"
-    r"|\b(?:python3?|bash|sh)\s+[^\s`]*(?:scripts/|lint|verify|audit|gate|check)[^\s`]*"
-    r"|\bnode\s+(?:--check|--test|[^\s`]*(?:lint|verify|audit|gate|check)[^\s`]*)"
-    r"|\b[a-z][a-z0-9_.-]+\s+(?:[a-z0-9_-]+\s+)?--(?:strict-exit|emit-receipt|verify-receipt|list-rules|mode|tracked-only|plan-dir|repo-dir)\b"
+    r"|\b(?:python3?|bash|sh)\s+(?:[^\s`]*/[^\s`]*(?:lint|verify|audit|gate|check)[^\s`]*|[^\s`]*scripts/[^\s`]+|[^\s`]*(?:lint|verify|audit|gate|check)[^\s`]*\.(?:py|sh|mjs|ps1)\b)"
+    r"|\bnode\s+(?:--check|--test|[^\s`]*/[^\s`]*(?:lint|verify|audit|gate|check)[^\s`]*|[^\s`]*(?:lint|verify|audit|gate|check)[^\s`]*\.(?:mjs|cjs|js)\b)"
+    r"|(?:(?:\b[a-z][a-z0-9_-]*ctl|(?:^|(?<=[\s`]))[^\s`]*/[a-z0-9_.-]+|\b[a-z0-9_.-]+\.(?:py|sh|mjs|cjs|js|ps1))\s+(?:[a-z0-9_-]+\s+)?--(?:strict-exit|emit-receipt|verify-receipt|list-rules|tracked-only|plan-dir|repo-dir)\b)"
     r")[^`]*`"
     r"|\b(?:e7ctl|apctl|spctl|gf2ctl)\s+[a-z][a-z0-9_-]+\s+--[a-z0-9-]+"
     r"|\b(?:regear-lint|verify-live-apply|regear-report|ledger-audit|post-gate)\s+--[a-z0-9-]+"
     r")",
     re.IGNORECASE,
 )
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 MAX_CLI_POINTER_PROSE_CHARS = 120
+MAX_CLI_BACKTICK_CJK_CHARS = 12
 
 # Explicit manual-checklist phrasing that disqualifies CLI-pointer exemption
 EXPLICIT_MANUAL_PHRASE_RE = re.compile(
@@ -288,7 +292,29 @@ def _matches_creep_002(text: str) -> bool:
 
 
 def _is_short_cli_pointer(line_without_comments: str) -> bool:
-    if not CLI_GATE_CMD_RE.search(line_without_comments):
+    matches = list(CLI_GATE_CMD_RE.finditer(line_without_comments))
+    if not matches:
+        return False
+    # Reject any inline backtick span smuggling manual phrases, CREEP-001, or long Chinese prose
+    for span in INLINE_CODE_SPAN_RE.findall(line_without_comments):
+        if (
+            EXPLICIT_MANUAL_PHRASE_RE.search(span)
+            or _matches_creep_001(span)
+            or len(CJK_CHAR_RE.findall(span)) > MAX_CLI_BACKTICK_CJK_CHARS
+        ):
+            return False
+    has_clean_cli_match = False
+    for m in matches:
+        seg = m.group(0)
+        if (
+            not EXPLICIT_MANUAL_PHRASE_RE.search(seg)
+            and not _matches_creep_001(seg)
+            and not _matches_creep_002(seg)
+            and len(CJK_CHAR_RE.findall(seg)) <= MAX_CLI_BACKTICK_CJK_CHARS
+        ):
+            has_clean_cli_match = True
+            break
+    if not has_clean_cli_match:
         return False
     prose_without_backticks = INLINE_CODE_SPAN_RE.sub("", line_without_comments).strip()
     non_cli_text = CLI_GATE_CMD_RE.sub("", line_without_comments).strip()
@@ -310,6 +336,148 @@ def _is_table_row(stripped: str) -> bool:
 
 def _strip_comments(line: str) -> str:
     return HTML_COMMENT_INLINE_RE.sub("", line).strip()
+
+
+def _detect_frontmatter_end(lines: list[str]) -> int:
+    """Return 0-based closing line index if lines start with valid YAML frontmatter, else -1.
+
+    Requires at least one top-level YAML key (`key:`) between line 0 (`---`) and the first
+    closing delimiter (`---` or `...`), and rejects Markdown headings, prose paragraphs,
+    or checklist items so a leading horizontal rule (`---`) can never swallow body prose.
+    """
+    n_lines = len(lines)
+    if n_lines < 3 or lines[0].strip() != "---":
+        return -1
+    close_idx = -1
+    for j in range(1, n_lines):
+        if lines[j].strip() in ("---", "..."):
+            close_idx = j
+            break
+    if close_idx <= 1:
+        return -1
+
+    has_yaml_key = False
+    for raw in lines[1:close_idx]:
+        s = raw.strip()
+        if not s:
+            continue
+        if YAML_HEADING_RE.match(s):
+            return -1
+        list_m = LIST_ITEM_RE.match(raw)
+        if list_m:
+            body = list_m.group("body").strip()
+            if BLOCK_CHECK_ITEM_RE.search(body) or _matches_creep_001(body) or _matches_creep_002(body):
+                return -1
+            continue
+        if YAML_KEY_RE.match(raw):
+            has_yaml_key = True
+            continue
+        if raw[0] in (" ", "\t"):
+            continue
+        # Top-level non-key, non-list prose line inside `--- ... ---` is not valid YAML frontmatter
+        return -1
+
+    return close_idx if has_yaml_key else -1
+
+
+def _parse_fence_line(raw_line: str) -> tuple[str, int, bool] | None:
+    """Parse a line as a CommonMark fence delimiter candidate.
+
+    Returns (char, length, is_close_candidate) or None.
+    CommonMark: info string of a backtick fence cannot contain backticks (inline code span).
+    """
+    m = FENCE_OPEN_RE.match(raw_line)
+    if not m:
+        return None
+    seq = m.group(1)
+    ch = seq[0]
+    info_str = m.group(2)
+    if ch == "`" and "`" in info_str:
+        return None
+    return (ch, len(seq), info_str.strip() == "")
+
+
+def _compute_fenced_lines(lines: list[str], start_idx: int) -> list[bool]:
+    """Identify lines inside genuinely paired fenced code blocks (Fail-Closed on unclosed/crossing fences).
+
+    Enforces CommonMark delimiter-char & length rules, abandons unclosed opening fences
+    when a subsequent same-char open-only fence appears, and discards strictly crossing
+    ` vs ~ intervals so an inner example fence inside ~~~ never closes an outer unclosed ```.
+    """
+    n_lines = len(lines)
+    in_fence_line = [False] * n_lines
+    if start_idx >= n_lines:
+        return in_fence_line
+
+    parsed = [_parse_fence_line(line) for line in lines]
+    max_close_after: dict[str, list[int]] = {"`": [0] * n_lines, "~": [0] * n_lines}
+    max_bt = 0
+    max_td = 0
+    for j in range(n_lines - 1, -1, -1):
+        max_close_after["`"][j] = max_bt
+        max_close_after["~"][j] = max_td
+        pj = parsed[j]
+        if pj is not None and pj[2]:
+            if pj[0] == "`" and pj[1] > max_bt:
+                max_bt = pj[1]
+            elif pj[0] == "~" and pj[1] > max_td:
+                max_td = pj[1]
+
+    def _collect_for_char(target_ch: str) -> list[tuple[int, int]]:
+        intervals: list[tuple[int, int]] = []
+        i = start_idx
+        while i < n_lines:
+            pi = parsed[i]
+            if pi is None or pi[0] != target_ch:
+                i += 1
+                continue
+            seq_len = pi[1]
+            if max_close_after[target_ch][i] < seq_len:
+                i += 1
+                continue
+            j = i + 1
+            closed_at: int | None = None
+            while j < n_lines:
+                pj = parsed[j]
+                if pj is not None and pj[0] == target_ch and pj[1] >= seq_len:
+                    if pj[2]:
+                        closed_at = j
+                    break
+                j += 1
+            if closed_at is not None:
+                intervals.append((i, closed_at))
+                i = closed_at + 1
+            else:
+                i += 1
+        return intervals
+
+    bt_intervals = _collect_for_char("`")
+    td_intervals = _collect_for_char("~")
+
+    def _crosses(a: tuple[int, int], b: tuple[int, int]) -> bool:
+        return (a[0] < b[0] < a[1] < b[1]) or (b[0] < a[0] < b[1] < a[1])
+
+    valid_bt = [a for a in bt_intervals if not any(_crosses(a, b) for b in td_intervals)]
+    valid_td = [b for b in td_intervals if not any(_crosses(a, b) for a in bt_intervals)]
+
+    for start, end in valid_bt + valid_td:
+        for k in range(start, end + 1):
+            in_fence_line[k] = True
+    return in_fence_line
+
+
+def _is_multiline_comment_close(stripped: str) -> bool:
+    """Return True only for a genuine multi-line HTML comment closing line outside code fences.
+
+    Rejects single-line self-closed comments/directives (`<!-- ... -->`) and non-comment
+    arrows such as Mermaid `A --> B` (even when followed by an inline comment).
+    """
+    if "-->" not in stripped:
+        return False
+    without_inline = HTML_COMMENT_INLINE_RE.sub("", stripped).strip()
+    if not without_inline or "<!--" in without_inline:
+        return False
+    return without_inline.endswith("-->")
 
 
 def _git_clean_env() -> dict[str, str]:
@@ -456,33 +624,19 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
             )
         )
 
-    # Precompute O(N) closing-boundary lookaheads to prevent unclosed-syntax Fail-Open
+    # Precompute context-aware frontmatter, paired fenced code blocks, and comment closing bounds
     n_lines = len(lines)
-    has_frontmatter_close = n_lines > 1 and any(lines[j].strip() == "---" for j in range(1, n_lines))
-    last_comment_close_idx = -1
-    max_close_after: dict[str, list[int]] = {
-        "`": [0] * n_lines,
-        "~": [0] * n_lines,
-    }
-    max_backtick = 0
-    max_tilde = 0
-    for j in range(n_lines - 1, -1, -1):
-        max_close_after["`"][j] = max_backtick
-        max_close_after["~"][j] = max_tilde
-        if last_comment_close_idx == -1 and "-->" in lines[j]:
-            last_comment_close_idx = j
-        close_m = FENCE_CLOSE_RE.match(lines[j])
-        if close_m:
-            seq = close_m.group(1)
-            if seq[0] == "`" and len(seq) > max_backtick:
-                max_backtick = len(seq)
-            elif seq[0] == "~" and len(seq) > max_tilde:
-                max_tilde = len(seq)
+    frontmatter_end_idx = _detect_frontmatter_end(lines)
+    scan_start_idx = frontmatter_end_idx + 1 if frontmatter_end_idx >= 0 else 0
+    in_fence_line = _compute_fenced_lines(lines, scan_start_idx)
 
-    in_frontmatter = False
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
+    last_comment_close_idx = -1
+    for j in range(n_lines - 1, scan_start_idx - 1, -1):
+        if not in_fence_line[j] and _is_multiline_comment_close(lines[j].strip()):
+            last_comment_close_idx = j
+            break
+
+    was_in_fence = False
     in_html_comment = False
 
     # Rule-index table state
@@ -515,45 +669,27 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
         idx = line_i + 1
         stripped = raw_line.strip()
 
-        # 1. YAML frontmatter (only enter when a closing --- exists)
-        if idx == 1 and stripped == "---" and has_frontmatter_close:
-            in_frontmatter = True
-            continue
-        if in_frontmatter:
-            if stripped == "---":
-                in_frontmatter = False
+        # 1. YAML frontmatter (strictly validated key-value header; never swallows leading HR)
+        if line_i <= frontmatter_end_idx:
             continue
 
-        # 2. Fenced code blocks (CommonMark-compliant: track char+len, reject inline backtick spans, refuse unclosed Fail-Open)
+        # 2. Fenced code blocks (precomputed paired intervals; unclosed/crossing fences never swallow prose)
         if not in_html_comment:
-            if in_fence:
-                close_m = FENCE_CLOSE_RE.match(raw_line)
-                if close_m and close_m.group(1)[0] == fence_char and len(close_m.group(1)) >= fence_len:
-                    in_fence = False
-                    fence_char = ""
-                    fence_len = 0
-                continue
-            open_m = FENCE_OPEN_RE.match(raw_line)
-            if open_m:
-                seq = open_m.group(1)
-                ch = seq[0]
-                seq_len = len(seq)
-                info_str = open_m.group(2)
-                # CommonMark: info string of a backtick fence cannot contain backticks (it's an inline code span)
-                is_inline_span = ch == "`" and "`" in info_str
-                if not is_inline_span and max_close_after[ch][line_i] >= seq_len:
-                    in_fence = True
-                    fence_char = ch
-                    fence_len = seq_len
+            if in_fence_line[line_i]:
+                if not was_in_fence:
+                    was_in_fence = True
                     _flush_block()
+                    in_table = False
+                    in_readonly_table = False
                     pending_rule_index = False
                     pending_human_gate = False
                     active_human_gate_mode = None
-                    continue
+                continue
+            was_in_fence = False
 
-        # 3. Multi-line HTML comment handling (preserve single-line directives, refuse unclosed Fail-Open)
+        # 3. Multi-line HTML comment handling (ignore code-fenced or single-line directives/arrows)
         if in_html_comment:
-            if "-->" in stripped:
+            if not in_fence_line[line_i] and _is_multiline_comment_close(stripped):
                 in_html_comment = False
             continue
         if stripped.startswith("<!--") and "-->" not in stripped:
@@ -620,14 +756,19 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
             continue
 
         # 7. Markdown table handling (hardened read-only rule-index & nav-table exclusion)
-        if _is_table_row(clean_text):
+        is_table_line = _is_table_row(clean_text)
+        if is_table_line:
             _flush_block()
             if TABLE_SEP_RE.match(clean_text):
                 in_table = True
+                pending_human_gate = False
+                active_human_gate_mode = None
                 continue
             if not in_table:
-                # Table header row: reject tables whose header advertises manual checks/steps
+                # Table header row: immediately reset human-gate state & reject manual-check headers
                 in_table = True
+                pending_human_gate = False
+                active_human_gate_mode = None
                 header_is_manual = bool(MANUAL_TABLE_HEADER_RE.search(clean_text))
                 if pending_rule_index:
                     in_readonly_table = not header_is_manual
@@ -640,13 +781,19 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
                 else:
                     in_readonly_table = False
                 continue
-            row_has_manual_check = bool(EXPLICIT_MANUAL_PHRASE_RE.search(clean_text) or _matches_creep_001(clean_text))
+            is_nav_row = bool(NAV_REF_CELL_RE.search(clean_text))
+            row_has_explicit_manual = bool(
+                EXPLICIT_MANUAL_PHRASE_RE.search(clean_text) or _matches_creep_001(clean_text)
+            )
+            # Navigation row pointing to references/ or sibling docs (still block explicit manual checks)
+            if is_nav_row and not row_has_explicit_manual:
+                continue
+            row_has_manual_check = row_has_explicit_manual or (
+                _matches_creep_002(clean_text) and not _is_short_cli_pointer(clean_text)
+            )
             if in_readonly_table and not row_has_manual_check:
                 continue
-            # Navigation row pointing to references/ or sibling docs (still block explicit manual checks)
-            if NAV_REF_CELL_RE.search(clean_text) and not row_has_manual_check:
-                continue
-            # Non-index table row or manual-check row inside table: fall through to content detectors!
+            # Non-index table row or manual/CREEP-002 check row inside table: fall through to content detectors!
         else:
             if in_table:
                 in_table = False
@@ -655,18 +802,24 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
             if pending_rule_index:
                 pending_rule_index = False
 
-        # 8. Resolve scoped human-gate exemption (strictly 1 list item or 1 paragraph; nested child checks NOT silently exempted)
+        # 8. Resolve scoped human-gate exemption (strictly 1 list item or 1 paragraph;
+        #    table rows require inline human-gate and never activate multi-row paragraph mode;
+        #    indented/paragraph continuations NEVER silently inherit CREEP-001/002 assertions)
         list_m = LIST_ITEM_RE.match(raw_line)
         line_exempt = False
         if has_hg and valid_hg:
             # Inline valid human-gate tag exempts this item/line only
             line_exempt = True
-            if list_m:
+            if list_m and not is_table_line:
                 active_human_gate_mode = "list_item"
                 active_human_gate_indent = len(list_m.group("indent").expandtabs(2))
             else:
                 active_human_gate_mode = None
             pending_human_gate = False
+        elif is_table_line:
+            # Table rows never inherit preceding pending_human_gate or paragraph continuation
+            pending_human_gate = False
+            active_human_gate_mode = None
         elif pending_human_gate:
             line_exempt = True
             pending_human_gate = False
@@ -688,13 +841,15 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
             else:
                 cur_indent = len((raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]).expandtabs(2))
                 if cur_indent > active_human_gate_indent:
-                    line_exempt = True
+                    # Indented non-list continuation: refuse silent inheritance of CREEP-001/002 assertions
+                    if not (_matches_creep_001(clean_text) or _matches_creep_002(clean_text)):
+                        line_exempt = True
                 else:
                     active_human_gate_mode = None
         elif active_human_gate_mode == "paragraph":
             if list_m:
                 active_human_gate_mode = None
-            else:
+            elif not (_matches_creep_001(clean_text) or _matches_creep_002(clean_text)):
                 line_exempt = True
 
         if line_exempt:
