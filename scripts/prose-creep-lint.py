@@ -41,6 +41,11 @@ HTML_COMMENT_INLINE_RE = re.compile(r"<!--.*?-->")
 _INVALID_HUMAN_GATE_REASONS: frozenset[str] = frozenset(
     {"", "-", "--", "...", "none", "null", "n/a", "na", "todo", "tbd", "wip", "skip", "ignore", "空", "无"}
 )
+MEANINGFUL_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+INLINE_CODE_SPAN_RE = re.compile(r"`[^`]*`")
 
 TABLE_SEP_RE = re.compile(r"^\|[\s:\-|]+\|$")
 LIST_ITEM_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+]|\d+[.)])\s+(?P<body>.+)$")
@@ -51,6 +56,7 @@ CHANGELOG_ENTRY_RE = re.compile(r"^(?:[-*+]\s+)?\*\*v\d+\.\d+(?:\.\d+)?\b")
 NAV_REF_CELL_RE = re.compile(
     r"(?:\[`?(?:references|scripts|skills)/[^\]]+\]\(|`(?:references|scripts)/[A-Za-z0-9._/-]+`|\(\./[A-Za-z0-9._/-]+\.md\))"
 )
+MANUAL_TABLE_HEADER_RE = re.compile(r"(?:手工|人工|核对|检查|自检|步骤)")
 READONLY_TABLE_HEADER_RE = re.compile(
     r"(?:"
     r"(?:rule[\s_-]*id|规则\s*id|规则编号).*(?:门禁命令|触发阶段|级别|命令|gate|command)"
@@ -62,23 +68,24 @@ READONLY_TABLE_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Short CLI gate pointer whitelist (executable deterministic gate command)
+# Short CLI gate pointer whitelist (requires executable invocation form, not isolated keywords)
 CLI_GATE_CMD_RE = re.compile(
     r"(?:"
     r"`[^`]*(?:"
-    r"\b(?:e7ctl|apctl|spctl|gf2ctl)\b"
-    r"|\b(?:post-gate|regear-lint|verify-live-apply|regear-report|ledger-audit|dim-explore|sync-aes|batch-enhance|clean-bag|clean-vault|smart-clean)\b"
-    r"|\b(?:skill-budget-lint|prose-creep-lint|agents-md-lint|validate-skills\.sh|research_ux_lint|pbz_lint_guide)\b"
-    r"|\bscripts/e7_cli\.py\b"
-    r"|\bpython3?\s+[^\s`]+(?:lint|verify|audit|gate|check)[^\s`]*"
-    r"|\bnode\s+--check\b"
-    r"|\b(?:--strict-exit|--emit-receipt|--verify-receipt)\b"
+    r"\b(?:e7ctl|apctl|spctl|gf2ctl)\s+[a-z][a-z0-9_-]*(?:\s+[^`]+)?"
+    r"|\b(?:post-gate|regear-lint|verify-live-apply|regear-report|ledger-audit|dim-explore|sync-aes|batch-enhance|clean-bag|clean-vault|smart-clean)\s+--[a-z0-9-]+"
+    r"|\b(?:skill-budget-lint\.py|prose-creep-lint\.py|agents-md-lint\.py|validate-skills\.sh|research_ux_lint\.mjs|pbz_lint_guide\.py)\s+[^\s`]+"
+    r"|\bscripts/(?:e7_cli\.py|prose-creep-lint\.py|skill-budget-lint\.py|agents-md-lint\.py|validate-skills\.sh)\s+[^\s`]+"
+    r"|\b(?:python3?|bash|sh)\s+[^\s`]*(?:scripts/|lint|verify|audit|gate|check)[^\s`]*"
+    r"|\bnode\s+(?:--check|--test|[^\s`]*(?:lint|verify|audit|gate|check)[^\s`]*)"
+    r"|\b[a-z][a-z0-9_.-]+\s+(?:[a-z0-9_-]+\s+)?--(?:strict-exit|emit-receipt|verify-receipt|list-rules|mode|tracked-only|plan-dir|repo-dir)\b"
     r")[^`]*`"
-    r"|\b(?:e7ctl|apctl|spctl|gf2ctl)\s+[a-z0-9_-]+"
+    r"|\b(?:e7ctl|apctl|spctl|gf2ctl)\s+[a-z][a-z0-9_-]+\s+--[a-z0-9-]+"
     r"|\b(?:regear-lint|verify-live-apply|regear-report|ledger-audit|post-gate)\s+--[a-z0-9-]+"
     r")",
     re.IGNORECASE,
 )
+MAX_CLI_POINTER_PROSE_CHARS = 120
 
 # Explicit manual-checklist phrasing that disqualifies CLI-pointer exemption
 EXPLICIT_MANUAL_PHRASE_RE = re.compile(
@@ -179,6 +186,21 @@ CREEP_002_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+DETERMINISTIC_ASSERTION_TARGET_RE = re.compile(
+    r"(?:"
+    r"JSON\s*字段|audit_gate\.ok|REGEAR_AUDIT\.ok|LEDGER_AUDIT|artifacts_plan|plan_summary|"
+    r"live_execution_manifest|safe_free_fodders|raw_eq|plan_eq|limitBreak|schema_version|"
+    r"runs\.jsonl|</script>|内联\s*JS|HTML\s*内联脚本|退出码|exit[_\s]?code|日志字段|sha256|"
+    r"隐私字面量|隐私字符串|敏感字面量|私网\s*IP|私有\s*IP|内网\s*IP|真实用户路径|宿主机路径|用户目录路径|"
+    r"Bearer\s*Token|账号\s*UID|游民\s*UID|SteamID|"
+    r"8\s*维面板|面板[^。；;，,]{0,8}非零|面板差值|_eff_base|神器白字|"
+    r"双项卸装费|神器卸装费|50k/25k/10k|50k/25k/5k|net_total_gs_delta|min_reserve|level\s*==\s*0|"
+    r"文件是否齐全|文件是否存在|文件齐全|输出文件非空|文件非空|目录非空|抓包回读|装备槽位|漏穿或误卸|神器归属|"
+    r"PvE\s*16[^。；;，,]{0,6}锁|PvE\s*保护名单"
+    r")",
+    re.IGNORECASE,
+)
+
 # ---------------------------------------------------------------------------
 # Detector 3: PROSE-CREEP-003 (Consecutive Imperative Post-Check Prose Block)
 # ---------------------------------------------------------------------------
@@ -232,17 +254,52 @@ def _parse_human_gate_directive(text: str) -> tuple[bool, bool, str]:
     if not m:
         return False, False, ""
     reason = (m.group(1) or "").strip()
-    is_valid = len(reason) >= 2 and reason.lower() not in _INVALID_HUMAN_GATE_REASONS
+    meaningful_chars = MEANINGFUL_CHAR_RE.findall(reason)
+    normalized_meaningful = "".join(meaningful_chars).lower()
+    is_valid = (
+        len(meaningful_chars) >= 2
+        and reason.lower() not in _INVALID_HUMAN_GATE_REASONS
+        and normalized_meaningful not in _INVALID_HUMAN_GATE_REASONS
+    )
     return True, is_valid, reason
+
+
+def _matches_creep_001(text: str) -> bool:
+    return any(pat.search(text) for _sub_name, pat in CREEP_001_PATTERNS)
+
+
+def _count_creep_002_assertions(text: str) -> int:
+    if not (IMPERATIVE_VERIFY_RE.search(text) or "raw_eq" in text or "net_total_gs_delta" in text):
+        return 0
+    total = 0
+    for _sub_name, pat in CREEP_002_PATTERNS:
+        total += sum(1 for _ in pat.finditer(text))
+    return total
+
+
+def _count_deterministic_targets(text: str) -> int:
+    if not (IMPERATIVE_VERIFY_RE.search(text) or "raw_eq" in text or "net_total_gs_delta" in text):
+        return 0
+    return sum(1 for _ in DETERMINISTIC_ASSERTION_TARGET_RE.finditer(text))
+
+
+def _matches_creep_002(text: str) -> bool:
+    return _count_creep_002_assertions(text) > 0
 
 
 def _is_short_cli_pointer(line_without_comments: str) -> bool:
     if not CLI_GATE_CMD_RE.search(line_without_comments):
         return False
-    if EXPLICIT_MANUAL_PHRASE_RE.search(line_without_comments):
+    prose_without_backticks = INLINE_CODE_SPAN_RE.sub("", line_without_comments).strip()
+    non_cli_text = CLI_GATE_CMD_RE.sub("", line_without_comments).strip()
+    if EXPLICIT_MANUAL_PHRASE_RE.search(line_without_comments) or EXPLICIT_MANUAL_PHRASE_RE.search(non_cli_text):
         return False
-    # Guard against bloated multi-assertion prose paragraphs smuggling a CLI token
-    if len(line_without_comments) > 280:
+    # Guard against bloated multi-assertion prose paragraphs smuggling a CLI command
+    if len(prose_without_backticks) > MAX_CLI_POINTER_PROSE_CHARS:
+        return False
+    if _matches_creep_001(non_cli_text) or _matches_creep_001(prose_without_backticks):
+        return False
+    if _count_creep_002_assertions(non_cli_text) >= 2 or _count_deterministic_targets(non_cli_text) >= 2:
         return False
     return True
 
@@ -255,12 +312,47 @@ def _strip_comments(line: str) -> str:
     return HTML_COMMENT_INLINE_RE.sub("", line).strip()
 
 
-def _collect_tracked_markdown_files(target_dir: Path) -> set[Path]:
-    clean_env = {
+def _git_clean_env() -> dict[str, str]:
+    return {
         k: v
         for k, v in os.environ.items()
         if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
     }
+
+
+def _is_tracked_markdown_file(target_file: Path) -> bool:
+    clean_env = _git_clean_env()
+    resolved = target_file.resolve()
+    top = subprocess.run(
+        ["git", "-C", str(resolved.parent), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=clean_env,
+        check=False,
+    )
+    if top.returncode != 0:
+        raise RuntimeError(f"--tracked-only requires a git repository: {top.stderr.strip()}")
+    repo_root = Path(top.stdout.strip()).resolve()
+    try:
+        rel_file = resolved.relative_to(repo_root).as_posix()
+    except ValueError:
+        return False
+    ls = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", "--", rel_file],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=clean_env,
+        check=False,
+    )
+    return ls.returncode == 0
+
+
+def _collect_tracked_markdown_files(target_dir: Path) -> set[Path]:
+    clean_env = _git_clean_env()
     top = subprocess.run(
         ["git", "-C", str(target_dir), "rev-parse", "--show-toplevel"],
         capture_output=True,
@@ -312,6 +404,8 @@ def collect_markdown_targets(targets: Sequence[Path], *, tracked_only: bool = Fa
             raise FileNotFoundError(f"target path not found: {raw_target}")
         resolved = expanded.resolve()
         if resolved.is_file():
+            if tracked_only and not _is_tracked_markdown_file(resolved):
+                continue
             if resolved.suffix.lower() == ".md" and resolved not in seen:
                 seen.add(resolved)
                 collected.append((resolved, _display(resolved)))
@@ -362,9 +456,33 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
             )
         )
 
+    # Precompute O(N) closing-boundary lookaheads to prevent unclosed-syntax Fail-Open
+    n_lines = len(lines)
+    has_frontmatter_close = n_lines > 1 and any(lines[j].strip() == "---" for j in range(1, n_lines))
+    last_comment_close_idx = -1
+    max_close_after: dict[str, list[int]] = {
+        "`": [0] * n_lines,
+        "~": [0] * n_lines,
+    }
+    max_backtick = 0
+    max_tilde = 0
+    for j in range(n_lines - 1, -1, -1):
+        max_close_after["`"][j] = max_backtick
+        max_close_after["~"][j] = max_tilde
+        if last_comment_close_idx == -1 and "-->" in lines[j]:
+            last_comment_close_idx = j
+        close_m = FENCE_CLOSE_RE.match(lines[j])
+        if close_m:
+            seq = close_m.group(1)
+            if seq[0] == "`" and len(seq) > max_backtick:
+                max_backtick = len(seq)
+            elif seq[0] == "~" and len(seq) > max_tilde:
+                max_tilde = len(seq)
+
     in_frontmatter = False
     in_fence = False
-    fence_marker = ""
+    fence_char = ""
+    fence_len = 0
     in_html_comment = False
 
     # Rule-index table state
@@ -393,11 +511,12 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
             )
         block_items = []
 
-    for idx, raw_line in enumerate(lines, start=1):
+    for line_i, raw_line in enumerate(lines):
+        idx = line_i + 1
         stripped = raw_line.strip()
 
-        # 1. YAML frontmatter
-        if idx == 1 and stripped == "---":
+        # 1. YAML frontmatter (only enter when a closing --- exists)
+        if idx == 1 and stripped == "---" and has_frontmatter_close:
             in_frontmatter = True
             continue
         if in_frontmatter:
@@ -405,36 +524,47 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
                 in_frontmatter = False
             continue
 
-        # 2. Fenced code blocks (``` or ~~~)
+        # 2. Fenced code blocks (CommonMark-compliant: track char+len, reject inline backtick spans, refuse unclosed Fail-Open)
         if not in_html_comment:
-            fence_m = re.match(r"^[ \t]*(`{3,}|~{3,})", raw_line)
-            if fence_m:
-                marker = fence_m.group(1)[0]
-                if not in_fence:
-                    in_fence = True
-                    fence_marker = marker
-                    _flush_block()
-                    active_human_gate_mode = None
-                elif marker == fence_marker:
+            if in_fence:
+                close_m = FENCE_CLOSE_RE.match(raw_line)
+                if close_m and close_m.group(1)[0] == fence_char and len(close_m.group(1)) >= fence_len:
                     in_fence = False
-                    fence_marker = ""
+                    fence_char = ""
+                    fence_len = 0
                 continue
-        if in_fence:
-            continue
+            open_m = FENCE_OPEN_RE.match(raw_line)
+            if open_m:
+                seq = open_m.group(1)
+                ch = seq[0]
+                seq_len = len(seq)
+                info_str = open_m.group(2)
+                # CommonMark: info string of a backtick fence cannot contain backticks (it's an inline code span)
+                is_inline_span = ch == "`" and "`" in info_str
+                if not is_inline_span and max_close_after[ch][line_i] >= seq_len:
+                    in_fence = True
+                    fence_char = ch
+                    fence_len = seq_len
+                    _flush_block()
+                    pending_rule_index = False
+                    pending_human_gate = False
+                    active_human_gate_mode = None
+                    continue
 
-        # 3. Multi-line HTML comment handling (preserve single-line directives)
+        # 3. Multi-line HTML comment handling (preserve single-line directives, refuse unclosed Fail-Open)
         if in_html_comment:
             if "-->" in stripped:
                 in_html_comment = False
             continue
         if stripped.startswith("<!--") and "-->" not in stripped:
-            in_html_comment = True
-            continue
+            if last_comment_close_idx > line_i:
+                in_html_comment = True
+                continue
+            # Unclosed HTML comment: do NOT swallow the rest of the file; scan line & following prose!
 
         # 4. Directive checks on standalone or inline comments
         if RULE_INDEX_DIRECTIVE_RE.search(stripped):
             pending_rule_index = True
-            stats["rule_index_blocks"] += 1
             if _strip_comments(stripped) == "":
                 _flush_block()
                 continue
@@ -451,7 +581,7 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
             if valid_hg:
                 stats["human_gate_exemptions"] += 1
                 if clean_text == "":
-                    # Standalone directive applies to immediately next 1 list item or 1 paragraph
+                    # Standalone directive applies strictly to immediately next non-empty line (no blank-line leak)
                     pending_human_gate = True
                     active_human_gate_mode = None
                     _flush_block()
@@ -463,9 +593,11 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
                     pending_human_gate = False
                     continue
 
-        # 5. Blank line handling
+        # 5. Blank line handling (strictly clear pending directives to prevent cross-blank-line leakage)
         if not clean_text:
             _flush_block()
+            pending_rule_index = False
+            pending_human_gate = False
             if in_table:
                 in_table = False
                 in_readonly_table = False
@@ -478,45 +610,52 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
             _flush_block()
             in_table = False
             in_readonly_table = False
+            pending_rule_index = False
             pending_human_gate = False
             active_human_gate_mode = None
             continue
         if CHANGELOG_ENTRY_RE.match(clean_text):
             _flush_block()
+            pending_rule_index = False
             continue
 
-        # 7. Markdown table handling (with read-only rule-index & nav-table exclusion)
+        # 7. Markdown table handling (hardened read-only rule-index & nav-table exclusion)
         if _is_table_row(clean_text):
             _flush_block()
             if TABLE_SEP_RE.match(clean_text):
                 in_table = True
                 continue
             if not in_table:
-                # Table header row
+                # Table header row: reject tables whose header advertises manual checks/steps
                 in_table = True
+                header_is_manual = bool(MANUAL_TABLE_HEADER_RE.search(clean_text))
                 if pending_rule_index:
-                    in_readonly_table = True
+                    in_readonly_table = not header_is_manual
+                    if in_readonly_table:
+                        stats["rule_index_blocks"] += 1
                     pending_rule_index = False
-                elif READONLY_TABLE_HEADER_RE.search(clean_text):
+                elif not header_is_manual and READONLY_TABLE_HEADER_RE.search(clean_text):
                     in_readonly_table = True
                     stats["rule_index_blocks"] += 1
                 else:
                     in_readonly_table = False
                 continue
-            if in_readonly_table:
+            row_has_manual_check = bool(EXPLICIT_MANUAL_PHRASE_RE.search(clean_text) or _matches_creep_001(clean_text))
+            if in_readonly_table and not row_has_manual_check:
                 continue
-            # Navigation row pointing to references/ or sibling docs
-            if NAV_REF_CELL_RE.search(clean_text):
+            # Navigation row pointing to references/ or sibling docs (still block explicit manual checks)
+            if NAV_REF_CELL_RE.search(clean_text) and not row_has_manual_check:
                 continue
-            # Non-index table row: fall through to content detectors (blocks prose-check tables!)
+            # Non-index table row or manual-check row inside table: fall through to content detectors!
         else:
             if in_table:
                 in_table = False
                 in_readonly_table = False
-            if pending_rule_index and not clean_text.startswith(">"):
+            # Blockquotes '>' and any non-table lines immediately clear pending_rule_index
+            if pending_rule_index:
                 pending_rule_index = False
 
-        # 8. Resolve scoped human-gate exemption (strictly 1 list item or 1 paragraph)
+        # 8. Resolve scoped human-gate exemption (strictly 1 list item or 1 paragraph; nested child checks NOT silently exempted)
         list_m = LIST_ITEM_RE.match(raw_line)
         line_exempt = False
         if has_hg and valid_hg:
@@ -540,7 +679,9 @@ def lint_markdown_text(text: str, display_target: str) -> tuple[list[Finding], d
             if list_m:
                 cur_indent = len(list_m.group("indent").expandtabs(2))
                 if cur_indent > active_human_gate_indent:
-                    line_exempt = True
+                    # Nested child list item: refuse silent inheritance if it asserts deterministic checks
+                    if not (_matches_creep_001(clean_text) or _matches_creep_002(clean_text)):
+                        line_exempt = True
                 else:
                     # Sibling list item reached -> exemption DOES NOT leak!
                     active_human_gate_mode = None
@@ -687,7 +828,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--tracked-only",
         action="store_true",
-        help="When scanning directories inside a Git repo, scan only git-tracked/staged Markdown files.",
+        help="When scanning files or directories inside a Git repo, scan only git-tracked/staged Markdown files.",
     )
     ap.add_argument("--compact", action="store_true", help="Emit single-line compact JSON to stdout.")
     ap.add_argument(

@@ -247,6 +247,257 @@ class ProseCreepLintUnitTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["metrics"]["files_scanned"], 1)
 
+    def test_p1_1_cli_pointer_blocks_isolated_keyword_and_prose_smuggling(self) -> None:
+        # C1: isolated tool/subcommand keywords MUST NOT bypass
+        c1 = self._write_md(
+            "c1_isolated_keywords.md",
+            (
+                "- 交付前请确认以下全部字段：核对 `REGEAR_AUDIT.ok`、8 维面板非零、隐私字面量与退出码为 0（参考 `e7ctl`）\n"
+                "- 交付前必须核对 `artifacts_plan` 与 `LEDGER_AUDIT` 中的神器卸装费 `50k/25k/5k` 一致（顺带提一下 `post-gate`）\n"
+                "- 必须检查每名改动英雄 6 个装备槽位是否漏穿或误卸，核对神器归属与 `limitBreak` 0 变更（记一下 `e7ctl`）\n"
+            ),
+        )
+        res_c1 = pcl.lint_targets([c1], mode="error")
+        self.assertFalse(res_c1["ok"])
+        self.assertEqual({e["line"] for e in res_c1["errors"]}, {1, 2, 3})
+        self.assertIn("PROSE-CREEP-001", {e["rule"] for e in res_c1["errors"]})
+        self.assertIn("PROSE-CREEP-002", {e["rule"] for e in res_c1["errors"]})
+
+        # C2: smuggling a real CLI command into a 200+ char multi-assertion paragraph or CREEP-001 / >=2 assertions MUST fail
+        long_padding = "额外说明文字用于拉长自然语言核对段落以规避字数上限" * 6
+        c2 = self._write_md(
+            "c2_smuggled_real_cmd.md",
+            (
+                "- 交付前请确认以下全部字段：核对 `REGEAR_AUDIT.ok` 与 8 维面板非零（附 `e7ctl post-gate --strict-exit`）\n"
+                "- 交付前必须核对 `artifacts_plan` 与 `LEDGER_AUDIT` 中的神器卸装费 `50k/25k/5k` 一致（附 `e7ctl post-gate --strict-exit`）\n"
+                f"- 必须检查隐私字面量与私网 IP，{long_padding}（附 `e7ctl post-gate --strict-exit`）\n"
+            ),
+        )
+        res_c2 = pcl.lint_targets([c2], mode="error")
+        self.assertFalse(res_c2["ok"])
+        self.assertEqual({e["line"] for e in res_c2["errors"]}, {1, 2, 3})
+
+    def test_p1_2_readonly_table_rejects_manual_headers_body_checks_and_blank_blockquote_stickiness(self) -> None:
+        # A1: <!-- rule-index: readonly --> above manual-check header MUST NOT exempt
+        a1 = self._write_md(
+            "a1_readonly_manual_header.md",
+            (
+                "<!-- rule-index: readonly -->\n"
+                "| 核对项 | 手工检查步骤 |\n"
+                "| :--- | :--- |\n"
+                "| 面板核查 | 必须手工核对 8 维面板非零并人工核对 `REGEAR_AUDIT.ok` |\n"
+                "| 隐私核查 | 交付前手工扫描隐私字面量与私网 IP |\n"
+            ),
+        )
+        res_a1 = pcl.lint_targets([a1], mode="error")
+        self.assertFalse(res_a1["ok"])
+        self.assertEqual({e["line"] for e in res_a1["errors"]}, {4, 5})
+
+        # A3: blank line + blockquote MUST clear pending_rule_index (no sticky leak)
+        a3 = self._write_md(
+            "a3_readonly_sticky_leak.md",
+            (
+                "<!-- rule-index: readonly -->\n\n"
+                "> 这是一段说明引用\n\n"
+                "| 项 | 内容 |\n"
+                "| :--- | :--- |\n"
+                "| 面板 | 必须手工核对 8 维面板非零并人工核对 `REGEAR_AUDIT.ok` |\n"
+            ),
+        )
+        res_a3 = pcl.lint_targets([a3], mode="error")
+        self.assertFalse(res_a3["ok"])
+        self.assertEqual({e["line"] for e in res_a3["errors"]}, {7})
+
+        # A4: heuristic READONLY_TABLE_HEADER_RE MUST reject headers containing 手工/核对/检查/自检/步骤
+        a4 = self._write_md(
+            "a4_heuristic_manual_header.md",
+            (
+                "| 分类 | 手工核对说明 |\n"
+                "| :--- | :--- |\n"
+                "| 面板 | 必须手工核对 8 维面板非零并人工核对 `REGEAR_AUDIT.ok` |\n"
+                "| 隐私 | 交付前手工扫描隐私字面量与私网 IP |\n"
+            ),
+        )
+        res_a4 = pcl.lint_targets([a4], mode="error")
+        self.assertFalse(res_a4["ok"])
+        self.assertEqual({e["line"] for e in res_a4["errors"]}, {3, 4})
+
+        # Readonly table with innocent Rule-ID header still catches explicit manual-check body rows
+        body_smuggle = self._write_md(
+            "a5_readonly_body_smuggle.md",
+            (
+                "<!-- rule-index: readonly -->\n"
+                "| Rule ID | 触发阶段 | 级别 | 门禁命令 |\n"
+                "| :--- | :--- | :--- | :--- |\n"
+                "| `POST-E7-001` | `pre_handoff` | P0 | `e7ctl post-gate --plan-dir <dir> --strict-exit` |\n"
+                "| `POST-E7-002` | `pre_handoff` | P0 | 必须手工核对 8 维面板非零并人工核对 `REGEAR_AUDIT.ok` |\n"
+                "| `POST-E7-003` | `pre_handoff` | P0 | 交付前请确认以下全部字段：隐私字面量与退出码 |\n"
+            ),
+        )
+        res_body = pcl.lint_targets([body_smuggle], mode="error")
+        self.assertFalse(res_body["ok"])
+        self.assertEqual({e["line"] for e in res_body["errors"]}, {5, 6})
+
+    def test_p1_3_human_gate_blocks_punctuation_placeholders_blank_line_leak_and_nested_checks(self) -> None:
+        # B1: pure punctuation / symbol placeholders MUST NOT exempt
+        b1 = self._write_md(
+            "b1_punctuation_hg.md",
+            (
+                "<!-- human-gate: ?? -->\n"
+                "- 必须手工核对 `REGEAR_AUDIT.ok` 与 JSON 字段\n\n"
+                "<!-- human-gate: --- -->\n"
+                "- 必须人工扫描隐私字面量与私网 IP\n\n"
+                "<!-- human-gate: .. -->\n"
+                "- 必须手工核对 8 维面板非零\n\n"
+                "<!-- human-gate: !! -->\n"
+                "- 必须检查退出码为 0 与 `limitBreak` 0 变更\n"
+            ),
+        )
+        res_b1 = pcl.lint_targets([b1], mode="error")
+        self.assertFalse(res_b1["ok"])
+        self.assertEqual(res_b1["metrics"]["exemptions_used"]["invalid_human_gate_tags"], 4)
+        self.assertEqual({e["line"] for e in res_b1["errors"]}, {2, 5, 8, 11})
+
+        # B2: blank lines between standalone human-gate comment and target MUST cancel pending exemption
+        b2 = self._write_md(
+            "b2_blank_line_leak.md",
+            (
+                "<!-- human-gate: POST-E7-025 合法理由说明 -->\n\n\n"
+                "- 交付前必须逐项检查以下字段：手工核对 `REGEAR_AUDIT.ok` 与 8 维面板非零。\n"
+            ),
+        )
+        res_b2 = pcl.lint_targets([b2], mode="error")
+        self.assertFalse(res_b2["ok"])
+        self.assertEqual({e["line"] for e in res_b2["errors"]}, {4})
+
+        # B4: nested child list items with deterministic assertions MUST NOT silently inherit parent human-gate
+        b4 = self._write_md(
+            "b4_nested_child_bypass.md",
+            (
+                "<!-- human-gate: POST-E7-025 用户主观授权确认 -->\n"
+                "- 用户授权父项（纯主观审批）：\n"
+                "  - 交付前必须逐项检查以下字段：\n"
+                "  - 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n"
+                "  - 必须检查隐私字面量与私网 IP\n"
+                "  - 严禁遗漏文件是否齐全\n"
+                "  - 这一条自带独立豁免必须人工核对隐私字面量 <!-- human-gate: POST-E7-026 独立豁免 -->\n"
+            ),
+        )
+        res_b4 = pcl.lint_targets([b4], mode="error")
+        self.assertFalse(res_b4["ok"])
+        hit_lines = {e["line"] for e in res_b4["errors"]}
+        self.assertNotIn(2, hit_lines)
+        self.assertNotIn(7, hit_lines)
+        self.assertTrue({3, 4, 5, 6}.issubset(hit_lines), f"expected child checks L3-L6 caught, got {hit_lines}")
+        self.assertEqual(
+            {e["rule"] for e in res_b4["errors"]},
+            {"PROSE-CREEP-001", "PROSE-CREEP-002", "PROSE-CREEP-003"},
+        )
+
+    def test_p1_4_and_p1_5_unclosed_comment_inline_backtick_span_and_nested_4backtick_fence(self) -> None:
+        # D1: unclosed HTML comment MUST NOT fail-open and swallow the file
+        d1_comment = self._write_md(
+            "d1_unclosed_comment.md",
+            (
+                "<!-- 这是一个未闭合的注释\n"
+                "交付前必须逐项检查以下全部字段：\n"
+                "- 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n"
+                "- 必须检查隐私字面量与私网 IP\n"
+                "- 严禁遗漏文件是否齐全\n"
+            ),
+        )
+        res_d1c = pcl.lint_targets([d1_comment], mode="error")
+        self.assertFalse(res_d1c["ok"])
+        self.assertEqual(
+            {e["rule"] for e in res_d1c["errors"]},
+            {"PROSE-CREEP-001", "PROSE-CREEP-002", "PROSE-CREEP-003"},
+        )
+
+        # D1 (unclosed fence): unclosed ``` MUST NOT fail-open and swallow the file
+        d1_fence = self._write_md(
+            "d1_unclosed_fence.md",
+            (
+                "```markdown\n"
+                "交付前必须逐项检查以下全部字段：\n"
+                "- 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n"
+            ),
+        )
+        res_d1f = pcl.lint_targets([d1_fence], mode="error")
+        self.assertFalse(res_d1f["ok"])
+        self.assertEqual({e["rule"] for e in res_d1f["errors"]}, {"PROSE-CREEP-001", "PROSE-CREEP-002"})
+
+        # D2: line-leading inline triple-backtick code span MUST NOT open a fence
+        d2 = self._write_md(
+            "d2_inline_triple_backtick.md",
+            (
+                "```inline``` 说明文本\n"
+                "交付前必须逐项检查以下全部字段：\n"
+                "- 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n"
+                "- 必须检查隐私字面量与私网 IP\n"
+                "- 严禁遗漏文件是否齐全\n"
+            ),
+        )
+        res_d2 = pcl.lint_targets([d2], mode="error")
+        self.assertFalse(res_d2["ok"])
+        self.assertEqual(
+            {e["rule"] for e in res_d2["errors"]},
+            {"PROSE-CREEP-001", "PROSE-CREEP-002", "PROSE-CREEP-003"},
+        )
+
+        # D3 (P1-5): 4-backtick fence wrapping 3-backtick inner block MUST NOT close early (0 false positives)
+        d3 = self._write_md(
+            "d3_four_backtick_fence.md",
+            (
+                "````markdown\n"
+                "```\n"
+                "交付前必须逐项检查以下字段：\n"
+                "- 必须核对 `REGEAR_AUDIT.ok` 与 8 维面板非零\n"
+                "```\n"
+                "````\n"
+            ),
+        )
+        res_d3 = pcl.lint_targets([d3], mode="error")
+        self.assertTrue(res_d3["ok"], f"4-backtick fence should not close on 3-backtick: {res_d3['errors']}")
+        self.assertEqual(res_d3["metrics"]["total_findings"], 0)
+
+    def test_p2_2_tracked_only_single_file_filtering_and_non_git_fail_closed(self) -> None:
+        # E2a: single file outside git repo with --tracked-only -> Fail-Closed exit 2
+        non_git_file = self._write_md("outside.md", "正常文档\n")
+        p_nongit = self._run_cli(str(non_git_file), "--tracked-only", "--mode", "error", "--compact")
+        self.assertEqual(p_nongit.returncode, 2)
+        self.assertFalse(json.loads(p_nongit.stdout)["ok"])
+
+        # E2b: inside git repo, single untracked bad file is skipped; single tracked bad file is scanned
+        repo_dir = self.root / "repo_e2"
+        repo_dir.mkdir()
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"}
+        }
+        subprocess.run(["git", "init", "-q", str(repo_dir)], check=True, env=clean_env)
+        tracked_bad = self._write_md(
+            "repo_e2/tracked_bad.md",
+            "交付前必须逐项检查以下字段：手工核对 `REGEAR_AUDIT.ok`。\n",
+        )
+        untracked_bad = self._write_md(
+            "repo_e2/untracked_bad.md",
+            "交付前必须逐项检查以下字段：手工核对 `REGEAR_AUDIT.ok`。\n",
+        )
+        subprocess.run(["git", "-C", str(repo_dir), "add", "tracked_bad.md"], check=True, env=clean_env)
+
+        p_untracked = self._run_cli(str(untracked_bad), "--tracked-only", "--mode", "error", "--compact")
+        self.assertEqual(p_untracked.returncode, 0, p_untracked.stdout)
+        payload_untracked = json.loads(p_untracked.stdout)
+        self.assertTrue(payload_untracked["ok"])
+        self.assertEqual(payload_untracked["metrics"]["files_scanned"], 0)
+
+        p_tracked = self._run_cli(str(tracked_bad), "--tracked-only", "--mode", "error", "--compact")
+        self.assertEqual(p_tracked.returncode, 1, p_tracked.stdout)
+        payload_tracked = json.loads(p_tracked.stdout)
+        self.assertFalse(payload_tracked["ok"])
+        self.assertEqual(payload_tracked["metrics"]["files_scanned"], 1)
+
 
 class ProseCreepMutationReplayTests(unittest.TestCase):
     """Historical regression mutation replay: 7 prose-creep bad fixtures MUST fail (exit 1),
