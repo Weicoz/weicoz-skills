@@ -54,10 +54,10 @@
 | --- | --- | --- |
 | `ok` | `bool` | `lint`：`len(errors) == 0`；`precheck`：探测正常完成且无运行错误 |
 | `gate` | `string` | 门禁唯一标识，与脚本主名一致（如 `agents-md-lint`、`skill-budget-lint`） |
-| `mode` | `"warn" \| "strict"` | 执行档位；`warn` 下软预算项仅进 `warnings`，`strict` 下软预算项升级为 `errors` |
+| `mode` | `"warn" \| "strict" \| "error"` | 执行档位（按脚本契约）；`warn` 下提示项仅进 `warnings`，`strict` / `error` 下升级为 `errors` 阻断 |
 | `metrics` | `object` | 量化指标对象（扫描数、字节数、行数、命中数、错误/警告计数等） |
-| `errors` | `array<object>` | 阻断项列表，每项固定含 `rule`、`target`、`line`、`detail` 四键 |
-| `warnings` | `array<object>` | 提示项列表，每项固定含 `rule`、`target`、`line`、`detail` 四键 |
+| `errors` | `array<object>` | 阻断项列表，每项必含 `rule`、`target`、`line`、`detail` 四键，可按脚本契约附带可选扩展字段 `excerpt` |
+| `warnings` | `array<object>` | 提示项列表，每项必含 `rule`、`target`、`line`、`detail` 四键，可按脚本契约附带可选扩展字段 `excerpt` |
 
 > 开源卫生要求：脚本默认路径必须经 `Path.home()`、环境变量或 CLI 参数解析，不得硬编码真实用户名、私有 IP、端口或明文凭据；密钥命中的 `detail` 一律脱敏为 `"redacted"`。
 
@@ -109,3 +109,20 @@ node skills/weicoz-0to1-ship/scripts/research_ux_lint.mjs --dir <项目目录> -
 关键能力：拦截缺失立项要素与证据、网页说明伪充实操、表面成功（按钮/200/截图）冒充产物核验、`E__→R__→T__` 与本地文件断链、未验证冒充通过、缺三态分离汇报（文档齐备/产品实现/生产验证）、关键上线门禁失败宣称可上线、敏感信息入证据（`detail: "redacted"`）与跨项目授权污染；同时合法放行带原因与补验动作的 `未验证` 及带合理理由的 `跳过/不适用`。
 
 - **单元测试**：`node --test skills/weicoz-0to1-ship/scripts/research_ux_lint.test.mjs`（随 `.githooks/pre-commit` 在 `skills/weicoz-0to1-*/` 变更时自动执行全量 0→1 回归）。
+
+### 4.5 `scripts/prose-creep-lint.py`
+
+防文字防线回流元 Lint（Prose-Creep Meta-Lint），扫描 Skill 与 `references/*.md` 中本应下沉为代码门禁的手工核对清单与确定性断言：
+
+```bash
+python3 scripts/prose-creep-lint.py skills/weicoz-epic-seven --mode error --compact
+python3 scripts/prose-creep-lint.py skills --mode warn --compact
+python3 scripts/prose-creep-lint.py skills --tracked-only --mode warn --json-out report.json
+```
+
+规则集合：
+- `PROSE-CREEP-001`：手工逐项核对清单（含「执行后必须逐项检查 / 人工核对以下 / 确认以下全部字段」等非 CLI 指针清单元数据）。
+- `PROSE-CREEP-002`：自然语言写死可代码校验的数值/格式/统计/存在性/隐私/回读断言（未指向对应可执行 CLI 门禁）。
+- `PROSE-CREEP-003`：连续 `>=3` 条无 CLI 门禁绑定与 `<!-- human-gate: ... -->` 豁免的固定后置文字检查块。
+- **降噪与精准作用域**：跳过 frontmatter/代码块/多行注释，排除路由导航表与 `<!-- rule-index: readonly -->` 只读 Rule-ID 速查表（不放行普通文字核对表），白名单放行短 CLI 门禁指针，`<!-- human-gate: <rule_id_or_reason> -->` 仅豁免紧邻 1 条列表项或 1 段且拒绝空/占位理由。
+- **单元测试与变异回放**：`python3 -m unittest scripts/test_prose_creep_lint.py -v`。

@@ -1,158 +1,73 @@
-# 《第七史诗》配装与养成方案交付 SOP、对抗式审查 7 大红线与防回归红队自检清单
+# 《第七史诗》配装与养成方案交付门禁与人工审查 SOP
 
-本清单是 `weicoz-epic-seven`（v1.4.0+，v2.1.0 升级覆盖全账号一体化养成与交付防回归）的**永久强制门禁**，适用于所有全员配装、新抽扩编、378+ 神器同步配置、逐级技能强化、分波次换装、PvP/PvE 调装、养成素材总账与 Step 6 变换石精修任务。
-
----
-
-## 一、换装前强制透明确认铁律（不可违背）
-
-1. **严禁未经逐角色核对确认先动手**：
-   - 在用户逐角色核对并明确批准方案前，**严禁在游戏内拆装、穿装或消耗任何属性变换石**；
-   - 仅给出简略文字总结或只报总分变化不构成有效确认。
-2. **每次配装与养成方案必须交付完整前置确认卡与交互式 HTML 审核报告**：
-   - 使用 `e7_cli.py regear-report` 生成单文件自包含交互式 HTML 审核报告（同时兼容 Orca 内联 HTML 预览与普通浏览器离线打开），报告与前置确认卡必须完整呈现：
-     1. 每名角色的**配装思路**、**属性取舍**与**逐项核对提示**（含新抽扩编角色的专武匹配结论与英雄等待室核对提醒）；
-     2. 改前 vs 改后 **8 维全数据对比**（攻击 / 生命 / 防御 / 速度 / 暴击率 / 暴击伤害 / 效果命中 / 效果抗性）及关键衍生指标（EHP / GS）与差值；
-     3. **6 部位逐件明细对照表**（套装、等级/强化、主属性、四副词条、GS/ES、来源标注「原装留用 / 背包闲置 / 保管箱 / 来自原持有者」以及改前原装对照）；
-     4. **378+ 神器同步配置与四级强化 / 知识罐方案**（Tier S0 免费同名吃卡校验明细、已强化副卡人工复核表、Tier S1 知识罐默认先不动由用户亲自安排——仅授权评估时附「默认不动 / 保守档 / 进阶档」只读参考与剩余机动罐数、Tier B 避坑核验，详见 [`artifact-powder-sop.md`](./artifact-powder-sop.md)）；
-     5. **最优性价比逐级技能强化方案**（每角色 `S1/S2/S3` 目标档、一手 `enhance[]` 截停依据、避开纯浪费尾档省下的魔罗戈拉与传说催化剂核算，详见 [`hero-roster-skill-sop.md`](./hero-roster-skill-sop.md)）；
-     6. **金币与通用成长素材总账**（无免费 Buff 装备+神器双项卸装费、9.6 金币/EXP 神器强化费、6 类 `RAW code` 重铸精髓、无属性通用企鹅、同体抵扣精灵之花、6 觉符文 10:1 合成与直耗合并计总，详见 [`cost-materials-ledger-sop.md`](./cost-materials-ledger-sop.md)）；
-     7. **Step 6 变换石精修清单**（经定位契合过滤后的推荐项 + 被拦截错配项 + 库存预留底线提醒）；
-     8. 交互式逐角色批复按钮（`✓ 批准换装` / `🔒 留原装` / `✎ 需微调`）与审批回执一键复制导出。
-3. **配装思路归档留存**：
-   - 确认后的配装思路、波次划分、原装锁定名单与变换石精修决策必须同步归档至项目状态/方案文档，避免后续重复踩坑或遗忘旧决策。
+本规范适用于全员配装、新抽扩编、378+ 神器同步配置、逐级技能强化、分波次换装、养成素材总账与 Step 6 变换石精修任务。全部可机检规则已下沉为 `e7-ops-engine` 确定性代码门禁（`e7ctl regear-report` / `regear-lint` / `verify-live-apply` / `post-gate`），本文仅保留 **1 行可执行 CLI 门禁入口 + 只读 Rule-ID 速查表 + C 类人工主观判断红线**。
 
 ---
 
-## 二、独立只读子代理对抗式审查门禁（7 大维度）
-
-每次配装方案生成后、交付用户确认前，必须经历两层把关（实机落盘后再过第六节六维回读门禁）：
-- **第一层（确定性机审 + L1–L6 交付 Lint）**：
-  1. 运行 `e7ctl regear-report --artifacts-plan <artifacts_plan.json> --strict-exit` 执行 15 项确定性机械硬门禁预审（含 Check #15 实用角色禁无套装散件与定位自洽守卫，并启用一手神器机制有效暴率折算与违规拦截）；
-  2. 运行 `e7ctl regear-lint --dir <plan_dir> --strict-exit` 执行 L1–L6 六维确定性交付物 Lint（路径缺失/空目录 Fail-Closed，严禁跳过）；
-- **第二层（独立对抗式人/代理复审）**：派发**独立只读子代理**（优先使用 **Antigravity 只读子代理**或 **Claude Code**，**不使用 Codex**）对配装方案、角色思路与 HTML/JSON 产物执行对抗式审查，逐一核验以下 **7 大维度**：
-
-### 维度 1：英雄技能机制与隐藏阈值
-- 核对每名上场英雄的核心技能被动与隐藏数值门槛，防止按通用输出模板错配：
-  - **智武（Zio）**：开局 S2 自带 `+50%` 暴击率，`50%+` 面板暴击即满暴；堆至 `62%+` 即属有效暴击溢出；
-  - **必暴 / 不可暴击英雄**：如午后浸泡芙兰（S2 必暴）、午夜盛宴莉莉亚斯（S3 必暴）、夏绿蒂、孤挺花维尔萝娜、和英、赛娜、琵沪等，免堆暴击率，严禁按普通 C 位强制凑满暴；
-  - **深渊优芬妮（Abyssal Yufine）**：必须核验 `2,000+` 防御红线（触发 S2 创伤与满收益门槛）；
-  - **午夜盛宴莉莉亚斯（Midnight Gala Lilias）**：核验压低自身血线以最大化高血差穿防伤害，禁止无脑塞高血副词条；
-  - **高抗 / 免疫防控需求**：解控手、反手奶妈与防开局控制的核心须检查效果抗性达标线或免疫套配置；
-  - **开局先手命中 / 抗性对局线**：一速开局控制/驱散手核对速度与效果命中配比，避免空有速度却命不中。
-
-### 维度 2：属性浪费与过溢出
-- **暴击率严重溢出（`>= 112%`）**：拦截暴击率严重溢出（含智武叠加 `+50%` 后 `>= 112%`），释放浪费词条给爆伤/攻击/速度/生存；
-- **非必暴输出断暴隐患（`85–98%`）**：拦截非必暴输出处于 `85% <= CR < 99%` 的尴尬断暴区间，实战关键一击不暴即翻车；
-- **辅助 / 坦克误吃输出主属性**：拦截纯肉、奶妈、纯辅助误穿攻击%、暴击率%、暴击伤害% 主属性项链/戒指。
-
-### 维度 3：稀缺高分闲置极品利用率
-- 核查刚强化出或刚重铸完的 `Lv88 / Lv90` 破百 ES（或 `GS >= 74`）极品装备是否被白白闲置在背包/保管箱；
-- 同步排查 T0 / T1 核心主力是否仍穿着低等级（有效等级 `Lv < 78`，注：Origin `esh1_*` 赠装按实际主属等效 `Lv78`）或明显低分装备，避免「极品吃灰、主力凑合」。
-
-### 维度 4：PvE 零拆装保护与 3★/4★ 已穿装保护
-- **PvE 核心队 0 改动**：核验讨伐一拳队、稳定挂机队、远征队与裂痕核心保护名单 6 部位 0 拆装、0 乱速（详见 [`pve-safety.md`](./pve-safety.md)）；
-- **3★/4★ 已穿装保护**：若 Fribbels 导入或优化启用了 `fivestar` 过滤，必须与完整未过滤原始导出包（`--raw`）交叉核对，严禁把 3★/4★ 现役角色（如冒险家拉斯、守护天使蒙茉朗西、武蔚、指挥官萝里娜等）已穿戴装备当成无主闲置装误抢。
-
-### 维度 5：分波次换装隔离
-- 分波次（Wave 1 / Wave 2 / Wave 3 / Wave 4 等）执行换装时，必须保证波次间物理隔离：
-  - 先行波次（如 Wave 1）角色绝不得借用后续波次（Wave 2–3）尚未换装角色的在身装备；
-  - 独立 PvE / 扩展波次（如 Wave 4 PvE 工具人布里克）不得偷偷借用尚未退役或仍可能锁定原装的其他波次（如 Wave 2）旧装，避免单波执行后出现半成品或错乱。
-
-### 维度 6：性价比与原装锁定（含旧 `+15` 零占格衣架）
-- **识别伪升级、果断锁原装**：若某角色更换 `5–6` 件装备仅换来微弱提升或部分关键指标倒退，判定为低性价比伪升级，应建议锁定原装省下巨额换装金币；
-- **旧 `+15` 零占格衣架下放**：主力升级换下的二档 `+15` 成品，优先按「主力 → PvE 工具人 / 远征 / 迷宫 → 2 线替补 / 仓管」梯次下放穿戴，占 0 背包格且持续贡献世界首领与活动战力，绝不轻易拆卖。
-
-### 维度 7：Step 6 变换石定位契合与预留底线
-- 变换石操作严格后置至终版配装全部确认并落地之后的 **Step 6**；
-- 严禁盲信通用装备评估引擎的裸单件推荐，必须叠加**穿戴角色定位契合过滤器**：
-  - 拦截对纯肉 / 奶妈 / 纯辅助误推洗入爆伤%、暴击率%、攻击% 的错配建议；
-  - 拦截对高抗手（如 `RES >= 120%` 或解控位）误推洗掉效果抗性% 的建议；
-  - 拦截对必暴/不可暴击角色误推洗入暴击率%、对高命中先手误推洗掉效果命中% 的建议；
-  - **强制三条硬红线**：`net_total_gs_delta >= 0`（绝不越洗越亏）、绝不洗掉或洗入速度（除非极特殊授权）、操作前**实屏核验游戏内变换石库存**并严守 `min_reserve` 底线（默认每类留 2 颗、速度留 3 颗，严禁清零）。
-
----
-
-## 三、问题分级与收敛放行标准
-
-| 级别 | 定义 | 放行规则 |
-| :--- | :--- | :--- |
-| **P0（硬阻断）** | 全局装备重复冲突、装备归属不一致、PvE 保护角色被拆改、误抢保护名单角色装备、保管箱装备被穿戴、祝福槽星座/属性/职业不符、**实用角色无 4 件套纯散件（Check #15，未列入 `pure_mule_heroes`）** | **必须立刻打回重算**，0 容忍 |
-| **P1（高风险必改）** | 跨波次借装破坏隔离、英雄技能关键阈值失守（如深渊优芬妮 `<2000` 防）、暴击 `>=112%` 严重溢出或非必暴 `85–98%` 断暴、T0/T1 穿 `Lv<78` 低级装、Step 6 变换石违反定位契合/负总 GS/洗速度/触底线、**Check #15 实用角色定位倒挂（HP 坦克/斗士/精灵师高攻低血或右三攻%主属、实用祝福未凑出 4+2）** | **必须重算收敛并经复审通过**，未收敛前不得交付实机执行 |
-| **P2（提示与优化建议）** | 背包存在 `GS >= 74` 高分闲置极品待评估、换 5–6 件低性价比伪升级建议锁原装、自动变换石候选已被策略拦截提示 | 展示于审核报告供用户决策参考，不阻断 `ok` |
-
-> **收敛铁律**：发现任何 P0 / P1 问题，必须重算调整方案并重新通过 `regear-report --artifacts-plan --strict-exit` + `regear-lint --dir <plan_dir> --strict-exit` 机审 + 独立只读子代理复审，确认 P0 = 0 且 P1 = 0 后，才可交付最终交互式 HTML 审核报告给用户确认执行。
-
----
-
-## 四、标准执行流程（命令行衔接）
+## 一、可执行 CLI 门禁入口（交付前 / 落盘后 / 回执验签）
 
 ```powershell
-# 1) 生成 15 项确定性预审 JSON + 交互式 HTML 审核报告（传入 --artifacts-plan 联动一手神器机制与有效暴率折算）
-e7ctl regear-report `
-  --base "<base_save.json>" `
-  --plan "<planned_save.json>" `
-  --raw "<raw_export.json>" `
-  --artifacts-plan "<artifacts_plan.json>" `
-  --rationales "<rationales.json>" `
-  --out-audit-json "<regear_audit.json>" `
-  --out-html "<regear_review.html>" `
-  --title "全员配装透明审核报告" `
-  --strict-exit
+# 1) 交付前 15 项机审 + 一手神器机制折算 + 交互式 HTML 报告（P0/P1 返回 exit 1）
+e7ctl regear-report --base "<base.json>" --plan "<plan.json>" --raw "<raw.json>" --artifacts-plan "<artifacts_plan.json>" --rationales "<rationales.json>" --out-audit-json "<regear_audit.json>" --out-html "<regear_review.html>" --strict-exit
 
-# 2) 运行 L1–L6 交付物全目录确定性 Lint（路径缺失/空目录 Fail-Closed，存在 P0/P1 退出码 1）
-e7ctl regear-lint `
-  --dir "<plan_dir>" `
-  --raw "<raw_export.json>" `
-  --base "<base_save.json>" `
-  --plan "<planned_save.json>" `
-  --out-json "<lint_report.json>" `
-  --strict-exit
+# 2) 交付前统一收尾门禁（编排 L1–L6 + 零隐私 + 产物 SHA-256 + 落盘不可篡改 gate_receipt.json 至运行态目录）
+e7ctl post-gate --tier fast --plan-dir "<plan_dir>" --repo-dir "<repo_dir>" --strict-exit
 
-# 3) 若步骤 1 或 2 存在 P0/P1：调整方案重算并复跑，直至 P0 = 0 且 P1 = 0
-# 4) 派独立只读子代理（Antigravity / Claude Code）对照第二节 7 维度做语义对抗审查，确认前置确认卡齐全后交付用户逐角色批复
-# 5) 实机执行换装/神器/重铸/养成并抓改后全量包，运行六维抓包回读核验（如按默认不动 S0 则加 --skip-phase3-s0）
-e7ctl verify-live-apply `
-  --manifest "<live_manifest.json>" `
-  --pre-raw "<pre_export.json>" `
-  --post-raw "<post_export.json>" `
-  --plan "<planned_save.json>" `
-  --skip-phase3-s0 `
-  --out-json "<verify_report.json>" `
-  --strict-exit
+# 3) 实机落盘抓改后全量包后，执行六维回读门禁（默认不动 S0 时加 --skip-phase3-s0）
+e7ctl post-gate --tier fast --manifest "<live_manifest.json>" --pre-raw "<pre_export.json>" --post-raw "<post_export.json>" --skip-phase3-s0 --strict-exit
+# 若输出非空 retry_only_arg，回传补穿：e7ctl equip --base "<post_export.json>" --plan "<plan.json>" --only "<retry_only_arg>" --dry-run
 
-# 6) 若 verify-live-apply 导出非空 retry_only_heroes，按输出 retry_only_arg 精确补穿并复核：
-# e7ctl equip --base "<post_export.json>" --plan "<planned_save.json>" --only "<retry_only_arg>" --dry-run
+# 4) 交接/收尾前独立验签回执（精确退出码：0 通过 / 11 缺失 / 12 产物篡改 / 13 HEAD 过期 / 14 门禁非绿 / 15 回执篡改）
+e7ctl post-gate --verify-receipt "<gate_receipt.json>" --repo-dir "<repo_dir>" --json-out
 ```
 
----
-
-## 五、交付前确定性自检门禁（统一收口至 `e7ctl regear-lint` L1–L6）
-
-历史文字版交付防回归自检已全部沉淀为 `e7-ops-engine` 确定性代码门禁，交付任何配装/神器/技能/养成产物前，统一执行 **`e7ctl regear-lint --dir <plan_dir> --strict-exit`**（兼容 `scripts/e7_cli.py regear-lint`；参数与退出码细则见 [`e7ctl-commands-and-env.md`](./e7ctl-commands-and-env.md)），不再重复手工逐项核对：
-
-| 门禁层 | 代码门禁核验内容（`e7ctl regear-lint` 自动执行） | 失败判定 |
-| :--- | :--- | :--- |
-| **L1 单源派生与跨文件一致** | 核验 `plan_summary` / `REGEAR_AUDIT` / `LEDGER_AUDIT` / `artifacts_plan` / `manifest` / 策略 MD / HTML 跨文件数字唯一派生（Step 6、双项卸装费、背包释放、保管箱、重铸精髓），拦截旧版本残留与洗白 `audit_gate.ok` | **P0/P1 阻断**（`--strict-exit` 退出码 `1`） |
-| **L2 8 维面板与神器白字** | 核验 8 维非零面板与有效暴率断暴风险，拦截 `_eff_base` 单边神器白字污染未换神器角色 | **P0/P1 阻断** |
-| **L3 神器机制与 S0 互锁** | 核验 `ledger` Schema、`safe_free_fodders ∩ assigned = ∅`、S0 吃卡不溢出与副卡校验、副卡表 0 主卡、一手神器机制 0 违规（0% 触发/同池减伤/职业错配）、PvE16 神器 0 拆动 | **P0/P1 阻断** |
-| **L4 负向回退与禁用冲突** | 核验关键主属性暴跌回退、零暴禁爆伤/暴击套、纯非攻禁穿透套、RAW 同名多体已穿保护与 `vault_preview` 全局 0 冲突 | **P0/P1 阻断** |
-| **L5 成长与同族抵花账本** | 核验 4★/5★ 升星精灵之花、同族抵花不吃唯一/6★ 本体、4★ vs 5★ 6 觉符文与催化剂定额及跨文件字段一致 | **P0/P1 阻断** |
-| **L6 交付卫生与清单拓扑序** | 自动抽取 HTML 内联 `<script>` 执行 `node --check`（0 语法错）、核验主表渲染神器与纯换神器角色、全目录（含 `archive/`）零隐私扫描、Phase 1/2 实机清单交接链拓扑序 | **P0/P1 阻断** |
-
-> **Fail-Closed 铁律**：指定路径不存在、缺参或 `--out-json` 指向 `autosave.json` 退出码 `2`；空目录或 15 项输入全部未解析命中 `NO_DELIVERABLES_RESOLVED` 强制退出码 `1`（绝不空跑 PASS）。此外，前置确认卡的内容齐备性（8 维对比 + 6 部位明细 + 神器与知识罐默认不动基线 + 逐级技能节省 + 金币与素材总账 + 英雄等待室提醒）仍须在交付前确认完整呈现。
+- 阻断策略：`blocking_severities = ("P0", "P1")`——存在任意 P0/P1 时 `--strict-exit` 返回退出码 `1` 并必须重算收敛至 P0 = 0 且 P1 = 0；仅存在 P2 提示时返回 `0` 并在 `warnings` 展示。
+- Fail-Closed 铁律：缺失参数/路径、`--out-json` 指向 `autosave.json` 或回执写入 Git 工作树默认返回 `2`；空交付目录命中 `NO_DELIVERABLES_RESOLVED` 强制拦截（详见 [`e7ctl-commands-and-env.md`](./e7ctl-commands-and-env.md)）。
 
 ---
 
-## 六、实机落盘后六维抓包回读核验（统一收口至 `e7ctl verify-live-apply`）
+## 二、只读 Rule-ID 速查表（实现真源在 `e7ctl post-gate --list-rules --tier full`）
 
-实机完成换装、神器调整、重铸或英雄养成后，**严禁仅凭脚本返回成功就宣布完工**；必须先抓改后全量包并统一执行 **`e7ctl verify-live-apply --manifest <live_manifest.json> --pre-raw <pre_export.json> --post-raw <post_export.json> [--skip-phase3-s0] --strict-exit`**：
+<!-- rule-index: readonly -->
+| Rule ID | 触发阶段 | 级别 | 门禁命令 |
+| :--- | :--- | :---: | :--- |
+| `POST-E7-001` | `pre_handoff` | P0 | `e7ctl post-gate --plan-dir <plan_dir> --strict-exit` |
+| `POST-E7-002` | `pre_handoff` | P0 | `e7ctl post-gate --plan-dir <plan_dir> --strict-exit` |
+| `POST-E7-003` | `pre_handoff` | P0 | `e7ctl post-gate --plan-dir <plan_dir> --strict-exit` |
+| `POST-E7-004` | `pre_handoff` | P1 | `e7ctl post-gate --plan-dir <plan_dir> --strict-exit` |
+| `POST-E7-005` | `pre_handoff` | P1 | `e7ctl post-gate --plan-dir <plan_dir> --strict-exit` |
+| `POST-E7-006` | `post_live_apply` | P0 | `e7ctl post-gate --manifest <m> --pre-raw <pre> --post-raw <post> --strict-exit` |
+| `POST-E7-008` | `pre_handoff` | P0 | `e7ctl post-gate --plan-dir <plan_dir> --strict-exit` |
+| `POST-E7-PRIV-001` | `pre_handoff` | P0 | `e7ctl post-gate --plan-dir <plan_dir> --artifact <f> --strict-exit` |
+| `POST-E7-GIT-CASE-001` | `pre_commit` | P0 | `e7ctl post-gate --repo-dir <repo_dir> --strict-exit` |
+| `POST-E7-ARTIFACT-HASH-001` | `pre_handoff` | P0 | `e7ctl post-gate --artifact <f> --strict-exit` |
+| `POST-E7-REPO-DIRTY-001` | `pre_handoff` | P2 | `e7ctl post-gate --tier full --repo-dir <repo_dir>` |
 
-| 核验维度 | `e7ctl verify-live-apply` 自动核验内容 | 失败处理 |
-| :--- | :--- | :--- |
-| **Phase 1 装备槽位** | 逐角色逐槽比对 `matched / total` 与留用槽完好性，精确定位漏穿/错穿装备并输出 `retry_only_heroes` / `retry_only_arg` | 按 `retry_only_arg` 传入 `e7ctl equip --only` 补穿并复核 |
-| **Phase 2 神器换装** | 精确 ID 匹配 + 改前无主闲置同规格 `+0/LB0` 副本容差 + 原持有者释放与第三方未误拆核验 | 逐件修正神器归属后重抓复验 |
-| **Phase 3 S0 突破** | 核验预期 S0 突破结果；启用 `--skip-phase3-s0` 时反向强断言神器总数与全部 `limitBreak` 0 变更、0 缺失、0 知识罐消耗 | 存在意外突破或缺失立即止损核查 |
-| **Phase 4 Lv90 重铸** | 核验清单内目标装备均已升级至 Lv90 且属性/归属完好 | 对漏重铸项单独补执行 |
-| **Phase 5 成长与主体保护** | 核验目标英雄星级/觉醒/刻印/技能落盘，并强断言受保护同族 6★ 主体与唯一图鉴本体完好未被误吃 | 异常立即阻断并查实屏与导出差异 |
-| **PvE16 锁 100% 一致** | 强断言 PvE 保护名单全员 6 槽装备与在身神器集合前后 100% 无变动 | 存在任何误拆立刻按 `pre_raw` 恢复 |
+---
+
+## 三、C 类人工主观判断与不可逾越授权红线
+
+代码门禁全绿后，以下无法纯代码替代的主观价值裁决与授权边界仍须人工把关：
+
+### 1. 换装前强制透明确认与逐角色批复
+
+<!-- human-gate: POST-E7-025 换装前必须获用户逐角色明确批复 -->
+- **严禁未经逐角色批复先动手**：未获用户明确批准前，严禁在实机拆装、穿装、砸罐、点技能或消耗变换石；仅给总分摘要不构成有效确认。
+<!-- human-gate: POST-E7-025 前置确认卡与交互式HTML人工审查内容 -->
+- **前置确认卡与交互式 HTML 审核报告必备内容**（由 `e7ctl regear-report` 生成）：
+  1. 每名角色的配装思路、属性取舍与英雄等待室提醒；
+  2. 改前/改后 8 维与 EHP/GS 对比及 6 部位逐件来源明细（原装留用 / 背包闲置 / 保管箱 / 原持有者）；
+  3. 378+ 神器与四级强化方案（Tier S1 知识罐默认 0 消耗由用户亲自安排，已强化 `>=+1` 副卡单独表供人工裁决，见 [`artifact-powder-sop.md`](./artifact-powder-sop.md)）；
+  4. 逐级 `enhance[]` 技能截停依据与魔罗戈拉/传说催化剂净省核算（见 [`hero-roster-skill-sop.md`](./hero-roster-skill-sop.md)）；
+  5. 金币与通用成长素材总账（见 [`cost-materials-ledger-sop.md`](./cost-materials-ledger-sop.md)）与 Step 6 变换石推荐/拦截摘要；
+  6. 逐角色批复按钮（`✓ 批准换装` / `🔒 留原装` / `✎ 需微调`）与审批回执导出。
+- 确认后的配装思路、波次划分与原装锁定名单须归档至项目方案文档，供后续迭代复用。
+
+### 2. 独立只读子代理语义对抗复审（聚焦代码难以覆盖的实战语境）
+
+<!-- human-gate: POST-E7-026 独立只读子代理语义与实战机制复审 -->
+- 代码门禁（`regear-report` + `post-gate`）全绿后，派发独立只读子代理（优先 Antigravity 只读子代理或 Claude Code，不使用 Codex）聚焦以下 **语义与实战取舍维度**复审（确定性数值/ID/冲突/隐私/语法交由代码门禁负责，不重复手工验算）：
+  1. **英雄机制与对局阈值语境**：核实特殊被动与版本改版后的隐藏门槛（如智武 S2 自带 `+50%` 暴率、必暴/不可暴击角色免堆暴率、深渊优芬妮 `2,000+` 防线、午夜盛宴莉莉亚斯压血穿防、先手速命与反手高抗配比）。
+  2. **高分闲置极品与主力梯队取舍**：评估刚产出高分 `Lv88/90` 极品是否值得给 T0/T1 换代，以及低性价比伪升级（换 `5–6` 件提升微弱）是否建议锁定原装省金币。
+  3. **波次隔离与旧 `+15` 梯次下放**：确认分波次（Wave 1..N）推进顺序不跨波透支未退役装备，换下二档 `+15` 按 [`pve-safety.md`](./pve-safety.md) 优先梯次下放作零占格衣架。
+  4. **Step 6 变换石定位与实屏库存确认**：变换石仅在终版落地后由 `e7ctl mod` / `e7ctl apply-mod` 执行；动手前需实屏确认游戏内变换石库存，严守不洗掉速度（除非特批）与 `min_reserve` 预留底线。
