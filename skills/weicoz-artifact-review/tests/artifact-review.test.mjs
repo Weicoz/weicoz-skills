@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -203,6 +203,20 @@ test('CLI synthesize 端到端聚合两份结果并落盘 Markdown 报告', () =
     const reportText = readFileSync(md, 'utf8')
     assert.match(reportText, /接口口径冲突/)
     assert.match(reportText, /subagent、claude/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('CLI 通过符号链接入口调用 doctor 仍能正常执行', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'weicoz-ar-link-'))
+  try {
+    const linkPath = join(dir, 'artifact-review-link.mjs')
+    symlinkSync(cliPath, linkPath)
+    const r = spawnSync(process.execPath, [linkPath, 'doctor', '--current-provider', 'agy', '--current-model', 'gemini-4-neon-medium'], { encoding: 'utf8' })
+    assert.equal(r.status, 0)
+    const payload = JSON.parse(r.stdout)
+    assert.equal(payload.current.provider, 'agy')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

@@ -166,23 +166,23 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
-| [`weicoz-session-hub`](skills/weicoz-session-hub/) | 2.0.2 | 总控会话协调多个代理会话：默认优先 Orca（可选只读路由预检与多项目防 Kimi 并发），不可用时回退 Herdr pane 或 Claude Code 会话消息，派任务、收汇报、验收 |
+| [`weicoz-session-hub`](skills/weicoz-session-hub/) | 2.0.3 | 总控会话协调多个代理会话：默认优先 Orca（可选只读路由预检、跨机 Kimi 1 并发护栏与失败升级阶梯），不可用时回退 Herdr pane 或 Claude Code 会话消息，派任务、收汇报、验收 |
 | [`weicoz-session-recall`](skills/weicoz-session-recall/) | 1.0.1 | 跨 harness 检索历史会话，回答“我以前做过什么”（支持经 `weicoz-local-ai-suite` 阶段 3 本地重排并优雅回退） |
 | [`weicoz-claude-account-ops`](skills/weicoz-claude-account-ops/) | 1.0.0 | Claude Code 多账号切换运维：固定顺序、三项前置检查、槽位凭据修复 |
-| [`weicoz-agent-implement`](skills/weicoz-agent-implement/) | 2.0.1 | 把单张票据委派给编码代理实现（默认经 Orca 派单，备选本机 Codex CLI；可选接入只读路由确认卡预检），派单方监控与验收 |
-| [`weicoz-agent-implement-spec`](skills/weicoz-agent-implement-spec/) | 2.0.1 | 按依赖图编排整份规格，每票经 Orca 派单（默认；可选接入只读路由确认卡预检）并统一合并验收 |
+| [`weicoz-agent-implement`](skills/weicoz-agent-implement/) | 2.0.2 | 把单张票据委派给编码代理实现（默认经 Orca 派单，备选本机 Codex CLI；可选接入只读分层路由确认卡与失败升级阶梯），派单方监控与验收 |
+| [`weicoz-agent-implement-spec`](skills/weicoz-agent-implement-spec/) | 2.0.2 | 按依赖图编排整份规格，每票经 Orca 派单（默认；可选接入只读分层路由确认卡与失败升级阶梯）并统一合并验收 |
 | [`weicoz-multi-worktree-dev-v3`](skills/weicoz-multi-worktree-dev-v3/) | 1.0.0 | 多 worktree 隔离开发与精确集成，按风险分级验证（当前版本） |
 | [`weicoz-worktrunk`](skills/weicoz-worktrunk/) | 1.1.1 | 优先用 worktrunk（wt）替代 git worktree，写时复制复用构建缓存；发现旧用法主动建议迁移并给出切换流程 |
 | [`weicoz-log-driven-ai-development`](skills/weicoz-log-driven-ai-development/) | 1.0.1 | 用日志把关键流程与结果变得可查，便于 AI 排查与验证 |
 | [`weicoz-ai-dev-os`](skills/weicoz-ai-dev-os/) | 1.0.0 | 安装或同步项目级 AI 开发治理、宪法、SDD 与架构护栏 |
 | [`weicoz-codex-context-window-override`](skills/weicoz-codex-context-window-override/) | 1.0.0 | 用 model_catalog_json 修改 Codex 上下文窗口，含备份与回滚 |
-| [`weicoz-model-fingerprint`](skills/weicoz-model-fingerprint/) | 1.0.1 | 基于 Dubias（`lmfpd`，免全局安装 `npx` 按需运行）检测 LLM 模型指纹与是否疑似换模型/降智：自动发现并批量扫测 Codex 模型全部推理等级、兼容 responses/chatcompletion 多协议 API、Tokenizer 探针与离线汇总 |
-| [`weicoz-code-review`](skills/weicoz-code-review/) | 1.8.1 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查；装有 open-code-review（`ocr`）时大档追加语言规则清单，`WEICOZ_CR_OCR=1` 时由 agy（Gemini）读 ocr delegate 选出的范围与规则做跨家审查，无需配置 ocr 模型（Claude Code 需先运行 `scripts/install-agents.sh`） |
+| [`weicoz-model-fingerprint`](skills/weicoz-model-fingerprint/) | 1.0.2 | 基于 Dubias（`lmfpd`，免全局安装 `npx` 按需运行）检测 LLM 模型指纹与是否疑似换模型/降智：多轮保守聚合与共识门禁、自动发现并批量扫测 Codex 模型全部推理等级、兼容 responses/chatcompletion 多协议 API、Tokenizer 探针与离线汇总 |
+| [`weicoz-code-review`](skills/weicoz-code-review/) | 1.8.2 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查；装有 open-code-review（`ocr`）时大档追加语言规则清单，`WEICOZ_CR_OCR=1` 时由 agy（Gemini Neon）读 ocr delegate 选出的范围与规则做跨家审查，无需配置 ocr 模型（Claude Code 需先运行 `scripts/install-agents.sh`） |
 | [`weicoz-ask`](skills/weicoz-ask/) | 1.1.0 | 个人 weicoz skills 总览与 Help 入口：按目标、输入、约束和交付物找主 Skill，并生成一行可直接复制的专业提示词；开发流程下一步交给 weicoz-ask-dev |
 | [`weicoz-ask-dev`](skills/weicoz-ask-dev/) | 1.3.3 | 这套开发 skill 的导航：脚本读仓库状态判断当前节点（未建仓、验证未接入、实现中、待合并、待实现、空闲），再说明该用哪个 skill；覆盖 Matt 主流程与 weicoz/pstack 外挂、Web 与小游戏分支、新产品/重构调研与 UX 门禁入口、委派 |
-| [`weicoz-verify`](skills/weicoz-verify/) | 1.10.1 | 通用验证约定：唯一结论行、秒级/快检/全检三档、修复上限、评分配置防改、证据留存、合并与上传门禁、四级验证状态、防自评、全检双路验证核查（同家子代理 + 跨家模型，Orca 默认、ACP/CLI 兜底，单 Harness 自动降级）与分层 UX 审查；按项目类型选适配器（Cocos、Web、自建） |
+| [`weicoz-verify`](skills/weicoz-verify/) | 1.10.2 | 通用验证约定：唯一结论行、秒级/快检/全检三档、修复上限、评分配置防改、证据留存、合并与上传门禁、四级验证状态、防自评、全检双路验证核查（同家子代理 + 跨家模型，AGY 审查默认 Neon medium，Orca 默认、ACP/CLI 兜底，单 Harness 自动降级）与分层 UX 审查；按项目类型选适配器（Cocos、Web、自建） |
 | [`weicoz-project-verify-kit`](skills/weicoz-project-verify-kit/) | 1.0.0 | 为任意代码仓库一次性搭建两套可提交的项目级本地验证 Skill：Track A 隔离 UI/应用验证（独立实例与进程组回收、4 节功能地图、自证）与 Track B 并发/崩溃恢复源码级有界穷举形式化校验（真实处理器 + 真实 SQLite/SAVEPOINT + 切点崩溃注入 + 变异自证 + `Sync commit` 漂移追踪）；内置纯 Node 标准库脚手架 CLI（`inspect` / `validate` / `check-drift`） |
-| [`weicoz-artifact-review`](skills/weicoz-artifact-review/) | 1.0.2 | 面向设计方案、PRD、架构文档、调研报告与阶段交付成果的双路/多端跨模型盲审：自动识别当前模型与家族，默认「同家独立子代理 + 跨家模型（Orca 优先、ACP/CLI 兜底、单 Harness 自动降级）」，可选 `panel` 多端红队互评与确定性结果聚合（`synthesize`） |
+| [`weicoz-artifact-review`](skills/weicoz-artifact-review/) | 1.0.3 | 面向设计方案、PRD、架构文档、调研报告与阶段交付成果的双路/多端跨模型盲审：自动识别当前模型与家族，默认「同家独立子代理 + 跨家模型（AGY 默认 Neon medium，Orca 优先、ACP/CLI 兜底、单 Harness 自动降级）」，可选 `panel` 多端红队互评与确定性结果聚合（`synthesize`） |
 | [`weicoz-govern`](skills/weicoz-govern/) | 1.2.1 | 长期项目定期体检：AGENTS.md 体积、零断言端到端流程与缺功能地图、文档死链与疑似过期、孤儿测试与假测试、worktree 清理候选；规则严进常删，删除前必须列清单确认（retro 的补充） |
 | [`weicoz-implement-verified`](skills/weicoz-implement-verified/) | 1.4.0 | 照 Matt implement / implement-spec 原文执行，前置测试频率纪律，收尾必跑全检，审查用 weicoz-code-review，收尾跑项目验证命令交证据 |
 | [`weicoz-app-review-preflight`](skills/weicoz-app-review-preflight/) | 1.3.1 | App Store（iOS）与应用宝（安卓，重点适配 uni-app）多仓联合 AI 上架预审：自动探测并按需拉取安装缺失工具、6 轨全量扫描（配置/条件编译双端对立冲突/图标 Alpha/隐私正文与权限交叉核验/IPA/APK/ASC/隐私/纯视觉 UI，真机优先委派 `weicoz-pinky-phone`）、Skeptic 反证、多轨聚合与强制原因证据输出 |

@@ -50,7 +50,7 @@ test('当前检验上下文识别：显式参数 > 环境变量 > 宿主特征�
   assert.equal(inferFamilyFromModel('k3.1-pro'), 'moonshot')
 })
 
-test('AGY 跨家默认日常走 gemini-helium-medium，--deep 自动升档 gemini-4-neon-medium 且支持环境变量覆盖', () => {
+test('AGY 跨家审查默认走 gemini-4-neon-medium，--deep 自动升档 gemini-4-neon-high 且支持环境变量覆盖', () => {
   const routine = selectCrossVerifier({
     current: { provider: 'claude', model: 'claude-sonnet-5-5', family: 'anthropic', source: 'cli-arg' },
     env: {},
@@ -58,7 +58,7 @@ test('AGY 跨家默认日常走 gemini-helium-medium，--deep 自动升档 gemin
     commandExists: allInstalled,
   })
   assert.equal(routine.selected.provider, 'agy')
-  assert.equal(routine.selected.model, 'gemini-helium-medium')
+  assert.equal(routine.selected.model, 'gemini-4-neon-medium')
 
   const deep = selectCrossVerifier({
     current: { provider: 'claude', model: 'claude-sonnet-5-5', family: 'anthropic', source: 'cli-arg' },
@@ -68,7 +68,7 @@ test('AGY 跨家默认日常走 gemini-helium-medium，--deep 自动升档 gemin
     commandExists: allInstalled,
   })
   assert.equal(deep.selected.provider, 'agy')
-  assert.equal(deep.selected.model, 'gemini-4-neon-medium')
+  assert.equal(deep.selected.model, 'gemini-4-neon-high')
 
   const overridden = selectCrossVerifier({
     current: { provider: 'claude', model: 'claude-sonnet-5-5', family: 'anthropic', source: 'cli-arg' },

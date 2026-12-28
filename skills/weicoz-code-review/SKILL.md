@@ -1,6 +1,6 @@
 ---
 name: weicoz-code-review
-version: 1.8.1
+version: 1.8.2
 description: 省 token 的本地代码审查：审查某个比较点、提交区间或未提交改动，按规范与需求两条线找问题，再批量打置信分过滤误报。Claude Code 中整体 fork 给 Sonnet 执行，主对话只收最终报告；大改动或高风险改动才加派审查，打分用 Haiku；本机装有 open-code-review（`ocr`）时，大档追加其语言规则清单，开启后再由 agy（Gemini）做一轮跨家审查。用于“审查/review 我的改动”“审一下这个分支/这几个提交”“weicoz-code-review”。不用于发布 GitHub PR 评论、安全专项审计（用 /security-review）、高风险最终把关（用 @gatekeeper）。
 argument-hint: "[比较点|A..B] [--repo <路径>] [--incremental] [--deep] [--cheap] [--full] [--spec <路径>]"
 context: fork
@@ -69,7 +69,7 @@ background: false
 - 命令：`bash <本 Skill 目录>/scripts/agy-cross-review.sh <仓库> <范围参数> [--background-file <需求文件>] [--deep] > "$(git rev-parse --git-dir)/weicoz-code-review/agy.json"`（先 `mkdir -p` 该目录）。
   - `A..B`：`--from A --to B`；单个提交：`--commit <sha>`。
   - 到工作区的范围：起点之后有提交时用 `--from <起点>`（只审到 HEAD，报告注明“跨家审查未覆盖未提交改动”）；只有未提交改动时不加范围参数。
-  - 两档模型：日常大档默认用 `WEICOZ_CR_AGY_MODEL`（默认 `gemini-helium-medium`）；传 `--deep` 或触及高风险目录时加 `--deep`，自动切换 `WEICOZ_CR_AGY_DEEP_MODEL`（默认 `gemini-4-neon-medium`）。超时可用 `WEICOZ_CR_AGY_TIMEOUT`（默认 `600s`）覆盖。
+  - 两档模型：审查层默认用 `WEICOZ_CR_AGY_MODEL`（默认 `gemini-4-neon-medium`，避免用 Helium 做独立审查）；传 `--deep` 或触及高风险目录时加 `--deep`，自动切换 `WEICOZ_CR_AGY_DEEP_MODEL`（默认 `gemini-4-neon-high`）。超时可用 `WEICOZ_CR_AGY_TIMEOUT`（默认 `600s`）覆盖。
 - 与 Sonnet 审查者并行启动（后台执行），等两边都返回再合并。
 - 读 `agy.json` 的 `structured_output.findings`，与其他线去重；保留的每条在问题陈述前标 `[agy]`，一并进入第 3 步打分，不因来源加分。
 - 退出码非 0、超时或 `status` 不是 `SUCCESS`：报告“档位”行后追加 `跨家审查未完成：<报错首行>`，其余流程照常。

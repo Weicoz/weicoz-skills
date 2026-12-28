@@ -115,17 +115,18 @@ export function resolveRunner(env = process.env) {
   if (env.DUBIAS_CLI_BIN) {
     return { kind: 'custom', cmd: env.DUBIAS_CLI_BIN, prefixArgs: [] };
   }
+  const pkg = String(env.DUBIAS_PACKAGE || 'lmfpd@latest').trim() || 'lmfpd@latest';
   const preferred = String(env.DUBIAS_RUNNER || 'auto').trim().toLowerCase();
   const nodeVer = parseSemverMajor(process.versions?.node || '');
   const nodeOk = Boolean(nodeVer && nodeVer.major >= 22);
 
   if (preferred === 'bunx') {
-    return { kind: 'bunx', cmd: 'bunx', prefixArgs: ['--bun', 'lmfpd@latest'] };
+    return { kind: 'bunx', cmd: 'bunx', prefixArgs: ['--bun', pkg] };
   }
   if (preferred === 'npx' || nodeOk) {
-    return { kind: 'npx', cmd: 'npx', prefixArgs: ['-y', 'lmfpd@latest'] };
+    return { kind: 'npx', cmd: 'npx', prefixArgs: ['-y', pkg] };
   }
-  return { kind: 'bunx', cmd: 'bunx', prefixArgs: ['--bun', 'lmfpd@latest'] };
+  return { kind: 'bunx', cmd: 'bunx', prefixArgs: ['--bun', pkg] };
 }
 
 export function extractFirstNumbers(text, limit = 3) {
@@ -139,18 +140,30 @@ export function summarizeDetectionReport(report, overrides = {}) {
     return {
       model: overrides.model || 'unknown',
       effort: overrides.effort || '-',
+      reportModel: null,
+      reportEffort: null,
+      reportTimestamp: null,
       status: 'ERROR',
       flags: ['ERROR'],
       top1Model: null,
+      top1ModelId: null,
+      top1DisplayName: null,
       top1Probability: null,
+      top1MeanProbability: null,
       top2Model: null,
       top2Probability: null,
+      top2Margin: null,
       requestedModelRank: null,
       requestedModelProbability: null,
       validSamples: 0,
+      completeSamples: 0,
+      truncatedSamples: 0,
+      minRoundValidSamples: 0,
       totalSamples: 0,
       completedRounds: 0,
       requestedRounds: 0,
+      top1Votes: 0,
+      roundConsensusRatio: null,
       retriesCount: 0,
       sampleHeads: [],
       error: overrides.error || 'Empty or invalid Dubias report.',
@@ -159,24 +172,44 @@ export function summarizeDetectionReport(report, overrides = {}) {
   }
 
   const req = report.request || {};
-  const model = overrides.model || req.model || 'unknown';
-  const effort = overrides.effort || req.effort || 'default';
+  const reportModel = req.model || null;
+  const reportEffort = req.effort || null;
+  const reportTimestamp =
+    report.finished_at || report.completed_at || report.created_at || report.timestamp || null;
+  const model = overrides.model || reportModel || 'unknown';
+  const effort = overrides.effort || reportEffort || 'default';
   const rounds = Array.isArray(report.rounds) ? report.rounds : [];
 
   let validSamples = 0;
+  let completeSamples = 0;
+  let truncatedSamples = 0;
   let totalSamples = 0;
   let retriesCount = 0;
   const sampleHeads = [];
   const sampleErrors = [];
+  const scoredRoundValidCounts = [];
 
   for (const round of rounds) {
     const samples = Array.isArray(round?.samples) ? round.samples : [];
+    const roundCalibrated = round?.analysis?.probability_status === 'reference_calibrated';
+    const hasRoundAnalysis = Boolean(round?.analysis && Array.isArray(round.analysis.results) && round.analysis.results.length > 0);
+    let roundValid = 0;
     for (const s of samples) {
       totalSamples += 1;
-      if (s?.state === 'complete' || s?.state === 'truncated') {
+      if (s?.state === 'complete') {
+        completeSamples += 1;
         validSamples += 1;
+        roundValid += 1;
         const head = extractFirstNumbers(s.text, 3);
         if (head) sampleHeads.push(head);
+      } else if (s?.state === 'truncated') {
+        truncatedSamples += 1;
+        if (roundCalibrated || (!hasRoundAnalysis && report.analysis?.probability_status === 'reference_calibrated')) {
+          validSamples += 1;
+          roundValid += 1;
+          const head = extractFirstNumbers(s.text, 3);
+          if (head) sampleHeads.push(head);
+        }
       } else if (s?.error) {
         sampleErrors.push(s.error);
       }
@@ -184,97 +217,206 @@ export function summarizeDetectionReport(report, overrides = {}) {
         retriesCount += s.previousAttempts.length;
       }
     }
+    if (hasRoundAnalysis) {
+      scoredRoundValidCounts.push(roundValid);
+    }
   }
 
-  // Pick analysis: single-round top-level analysis or aggregate across scored rounds.
-  const scoredRounds = rounds.filter((r) => r?.analysis && Array.isArray(r.analysis.results) && r.analysis.results.length > 0);
-  let analysis = report.analysis || (scoredRounds.length > 0 ? scoredRounds[scoredRounds.length - 1].analysis : null);
+  const scoredRounds = rounds.filter(
+    (r) => r?.analysis && Array.isArray(r.analysis.results) && r.analysis.results.length > 0,
+  );
+  const analysis = report.analysis || (scoredRounds.length > 0 ? scoredRounds[scoredRounds.length - 1].analysis : null);
+  const minRoundValidSamples =
+    scoredRoundValidCounts.length > 0 ? Math.min(...scoredRoundValidCounts) : validSamples;
 
   let top1Model = null;
+  let top1ModelId = null;
+  let top1DisplayName = null;
   let top1Probability = null;
+  let top1MeanProbability = null;
   let top2Model = null;
   let top2Probability = null;
+  let top2Margin = null;
   let requestedModelRank = null;
   let requestedModelProbability = null;
-  let roundSummaries = [];
+  let top1Votes = 0;
+  let roundConsensusRatio = null;
+  const roundSummaries = [];
 
   const targetNorm = normalizeModelSlug(model);
 
   if (scoredRounds.length > 1) {
-    // Aggregate across multiple rounds: vote by top-1 & mean probability
     const agg = new Map();
-    for (const r of scoredRounds) {
+    const nRounds = scoredRounds.length;
+    for (let rIdx = 0; rIdx < nRounds; rIdx += 1) {
+      const r = scoredRounds[rIdx];
       const res = r.analysis.results || [];
+      const rTop = res[0];
+      const rTopId = rTop?.model || rTop?.display_name || r.analysis.prediction || null;
+      const rTopName = rTop?.display_name || rTop?.model || r.analysis.prediction_name || null;
+      const rTopNorm = normalizeModelSlug(rTopId || rTopName);
+      const rTopProb =
+        typeof rTop?.probability === 'number'
+          ? rTop.probability
+          : typeof r.analysis.probability === 'number'
+            ? r.analysis.probability
+            : null;
       roundSummaries.push({
-        index: r.index,
-        top1: res[0]?.display_name || res[0]?.model || r.analysis.prediction_name || null,
-        probability: typeof res[0]?.probability === 'number' ? res[0].probability : r.analysis.probability ?? null,
+        index: r.index ?? rIdx + 1,
+        top1: rTopName,
+        top1Id: rTopId,
+        probability: rTopProb,
+        decision: r.analysis.decision || null,
+        probabilityStatus: r.analysis.probability_status || null,
       });
+
+      const seenInRound = new Set();
       for (const item of res) {
-        const key = item.model || item.display_name;
-        const prev = agg.get(key) || { model: item.model, displayName: item.display_name || item.model, probSum: 0, scoreSum: 0, count: 0 };
-        prev.probSum += typeof item.probability === 'number' ? item.probability : 0;
-        prev.scoreSum += typeof item.score === 'number' ? item.score : 0;
-        prev.count += 1;
+        const key = normalizeModelSlug(item.model || item.display_name);
+        if (!key) continue;
+        seenInRound.add(key);
+        const prev = agg.get(key) || {
+          model: item.model || item.display_name,
+          displayName: item.display_name || item.model,
+          probSum: 0,
+          scoreSum: 0,
+          votes: 0,
+          probsByRound: new Array(nRounds).fill(0),
+        };
+        const prob = typeof item.probability === 'number' && Number.isFinite(item.probability) ? item.probability : 0;
+        prev.probSum += prob;
+        prev.scoreSum += typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : 0;
+        prev.probsByRound[rIdx] = prob;
+        if (key === rTopNorm) prev.votes += 1;
         agg.set(key, prev);
       }
     }
-    const ranked = [...agg.values()].sort((a, b) => (b.probSum / b.count) - (a.probSum / a.count) || (b.scoreSum / b.count) - (a.scoreSum / a.count));
+
+    const ranked = [...agg.values()]
+      .map((item) => ({
+        ...item,
+        meanProb: item.probSum / nRounds,
+        minProb: Math.min(...item.probsByRound),
+        meanScore: item.scoreSum / nRounds,
+      }))
+      .sort((a, b) => b.votes - a.votes || b.meanProb - a.meanProb || b.meanScore - a.meanScore);
+
     if (ranked[0]) {
+      top1ModelId = ranked[0].model;
+      top1DisplayName = ranked[0].displayName;
       top1Model = ranked[0].displayName;
-      top1Probability = ranked[0].probSum / ranked[0].count;
+      top1MeanProbability = ranked[0].meanProb;
+      top1Probability = ranked[0].minProb;
+      top1Votes = ranked[0].votes;
+      roundConsensusRatio = top1Votes / nRounds;
     }
     if (ranked[1]) {
       top2Model = ranked[1].displayName;
-      top2Probability = ranked[1].probSum / ranked[1].count;
+      top2Probability = ranked[1].meanProb;
+      top2Margin = top1Probability != null && top2Probability != null ? top1Probability - top2Probability : null;
     }
-    const reqIdx = ranked.findIndex((item) => normalizeModelSlug(item.model) === targetNorm || normalizeModelSlug(item.displayName) === targetNorm);
+    const reqIdx = ranked.findIndex(
+      (item) => normalizeModelSlug(item.model) === targetNorm || normalizeModelSlug(item.displayName) === targetNorm,
+    );
     if (reqIdx >= 0) {
       requestedModelRank = reqIdx + 1;
-      requestedModelProbability = ranked[reqIdx].probSum / ranked[reqIdx].count;
+      requestedModelProbability = ranked[reqIdx].minProb;
     }
   } else if (analysis) {
     const res = Array.isArray(analysis.results) ? analysis.results : [];
     if (res[0]) {
-      top1Model = res[0].display_name || res[0].model || analysis.prediction_name || null;
-      top1Probability = typeof res[0].probability === 'number' ? res[0].probability : (typeof analysis.probability === 'number' ? analysis.probability : null);
-    } else if (analysis.prediction_name) {
-      top1Model = analysis.prediction_name;
+      top1ModelId = res[0].model || analysis.prediction || res[0].display_name || null;
+      top1DisplayName = res[0].display_name || res[0].model || analysis.prediction_name || null;
+      top1Model = top1DisplayName;
+      top1Probability =
+        typeof res[0].probability === 'number'
+          ? res[0].probability
+          : typeof analysis.probability === 'number'
+            ? analysis.probability
+            : null;
+      top1MeanProbability = top1Probability;
+      top1Votes = 1;
+      roundConsensusRatio = 1;
+    } else if (analysis.prediction_name || analysis.prediction) {
+      top1ModelId = analysis.prediction || analysis.prediction_name || null;
+      top1DisplayName = analysis.prediction_name || analysis.prediction || null;
+      top1Model = top1DisplayName;
       top1Probability = typeof analysis.probability === 'number' ? analysis.probability : null;
+      top1MeanProbability = top1Probability;
+      top1Votes = 1;
+      roundConsensusRatio = 1;
     }
     if (res[1]) {
       top2Model = res[1].display_name || res[1].model || null;
       top2Probability = typeof res[1].probability === 'number' ? res[1].probability : null;
+      top2Margin = top1Probability != null && top2Probability != null ? top1Probability - top2Probability : null;
     }
-    const reqIdx = res.findIndex((item) => normalizeModelSlug(item.model) === targetNorm || normalizeModelSlug(item.display_name) === targetNorm);
+    const reqIdx = res.findIndex(
+      (item) => normalizeModelSlug(item.model) === targetNorm || normalizeModelSlug(item.display_name) === targetNorm,
+    );
     if (reqIdx >= 0) {
       requestedModelRank = reqIdx + 1;
       requestedModelProbability = typeof res[reqIdx].probability === 'number' ? res[reqIdx].probability : null;
     }
     if (scoredRounds.length === 1) {
       roundSummaries.push({
-        index: scoredRounds[0].index,
-        top1: top1Model,
+        index: scoredRounds[0].index ?? 1,
+        top1: top1DisplayName,
+        top1Id: top1ModelId,
         probability: top1Probability,
+        decision: scoredRounds[0].analysis?.decision || null,
+        probabilityStatus: scoredRounds[0].analysis?.probability_status || null,
       });
     }
   }
 
   const flags = [];
-  const decision = analysis?.decision || null;
-  const probStatus = analysis?.probability_status || null;
+  const allAnalyses = [
+    ...(report.analysis ? [report.analysis] : []),
+    ...scoredRounds.map((r) => r.analysis).filter(Boolean),
+  ];
+  const anyNotModel = allAnalyses.some((a) => a?.decision === 'not_model');
+  const anyPartial = allAnalyses.some((a) => a?.decision === 'partial' || a?.probability_status === 'unavailable');
+  const decision = anyNotModel ? 'not_model' : anyPartial ? 'partial' : (analysis?.decision || null);
+  const probStatus = anyPartial ? 'unavailable' : (analysis?.probability_status || null);
   const roundErrors = rounds.map((r) => r?.error).filter(Boolean);
+  const completedRounds = report.completed_rounds ?? scoredRounds.length;
+  const requestedRounds = report.requested_rounds ?? rounds.length;
+
+  const overrideModelMismatch = Boolean(
+    overrides.model && reportModel && normalizeModelSlug(overrides.model) !== normalizeModelSlug(reportModel),
+  );
+  const overrideEffortMismatch = Boolean(
+    overrides.effort &&
+      reportEffort &&
+      String(overrides.effort).toLowerCase() !== 'default' &&
+      String(reportEffort).toLowerCase() !== 'default' &&
+      String(overrides.effort).toLowerCase() !== String(reportEffort).toLowerCase(),
+  );
 
   if (overrides.error || (scoredRounds.length === 0 && !analysis?.results?.length)) {
     flags.push('ERROR');
   } else {
-    if (decision === 'not_model') {
+    if (overrideModelMismatch || overrideEffortMismatch) {
+      flags.push('REQUEST_MISMATCH');
+    }
+    if (anyNotModel) {
       flags.push('NOT_MODEL');
-    } else if (decision === 'partial' || probStatus === 'unavailable') {
+    }
+    if (
+      anyPartial ||
+      (requestedRounds > 0 && completedRounds < requestedRounds) ||
+      (scoredRoundValidCounts.length > 0 && minRoundValidSamples < 3)
+    ) {
       flags.push('PARTIAL');
     }
-    if (top1Model && targetNorm && normalizeModelSlug(top1Model) !== targetNorm) {
+    const idNorm = normalizeModelSlug(top1ModelId);
+    const dispNorm = normalizeModelSlug(top1DisplayName);
+    if ((idNorm || dispNorm) && targetNorm && idNorm !== targetNorm && dispNorm !== targetNorm) {
       flags.push('MISMATCH');
+    }
+    if (scoredRounds.length > 1 && top1Votes < Math.ceil((scoredRounds.length * 2) / 3)) {
+      flags.push('ROUND_DISAGREEMENT');
     }
     if (typeof top1Probability === 'number' && top1Probability < LOW_CONFIDENCE_THRESHOLD) {
       flags.push('LOW_CONFIDENCE');
@@ -287,20 +429,32 @@ export function summarizeDetectionReport(report, overrides = {}) {
   return {
     model,
     effort,
+    reportModel,
+    reportEffort,
+    reportTimestamp,
     status,
     flags,
     decision,
     probabilityStatus: probStatus,
     top1Model,
+    top1ModelId,
+    top1DisplayName,
     top1Probability,
+    top1MeanProbability,
     top2Model,
     top2Probability,
+    top2Margin,
     requestedModelRank,
     requestedModelProbability,
     validSamples,
+    completeSamples,
+    truncatedSamples,
+    minRoundValidSamples,
     totalSamples,
-    completedRounds: report.completed_rounds ?? scoredRounds.length,
-    requestedRounds: report.requested_rounds ?? rounds.length,
+    completedRounds,
+    requestedRounds,
+    top1Votes,
+    roundConsensusRatio,
     retriesCount,
     roundSummaries,
     sampleHeads: sampleHeads.slice(0, 6),
@@ -370,12 +524,37 @@ function buildLmfpdArgs(opts) {
   return args;
 }
 
-function runCommandAsync(cmd, args, { env = process.env } = {}) {
+function runCommandAsync(cmd, args, { env = process.env, timeoutMs = 600_000 } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
     const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
+    let timedOut = false;
+    let killTimer = null;
+    const timer =
+      Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            stderr = `${stderr}\nProcess timed out after ${Math.round(timeoutMs / 1000)}s`.trim();
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              /* ignore */
+            }
+            killTimer = setTimeout(() => {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                /* ignore */
+              }
+            }, 5000);
+          }, timeoutMs)
+        : null;
+    const clearTimers = () => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+    };
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
@@ -385,6 +564,7 @@ function runCommandAsync(cmd, args, { env = process.env } = {}) {
       stderr += chunk;
     });
     child.on('error', (err) => {
+      clearTimers();
       resolve({
         code: 1,
         stdout,
@@ -393,8 +573,9 @@ function runCommandAsync(cmd, args, { env = process.env } = {}) {
       });
     });
     child.on('close', (code) => {
+      clearTimers();
       resolve({
-        code: code ?? 1,
+        code: timedOut ? 124 : (code ?? 1),
         stdout,
         stderr,
         durationSeconds: (Date.now() - started) / 1000,
@@ -406,7 +587,10 @@ function runCommandAsync(cmd, args, { env = process.env } = {}) {
 async function executeDubiasOnce(opts, env = process.env) {
   const runner = resolveRunner(env);
   const args = [...runner.prefixArgs, ...buildLmfpdArgs(opts)];
-  let res = await runCommandAsync(runner.cmd, args, { env });
+  const perRoundSec = Number(opts.timeout) || defaultTimeoutForEffort(opts.effort);
+  const roundsCount = Math.max(1, Number(opts.repeat) || 1);
+  const wallTimeoutMs = Math.min(1_800_000, Math.max(300_000, perRoundSec * roundsCount * 2000));
+  let res = await runCommandAsync(runner.cmd, args, { env, timeoutMs: wallTimeoutMs });
 
   // Auto-fallback for Codex strict-config rejections
   if (
@@ -418,7 +602,7 @@ async function executeDubiasOnce(opts, env = process.env) {
     )
   ) {
     const retryArgs = [...runner.prefixArgs, ...buildLmfpdArgs({ ...opts, noCodexStrictConfig: true })];
-    res = await runCommandAsync(runner.cmd, retryArgs, { env });
+    res = await runCommandAsync(runner.cmd, retryArgs, { env, timeoutMs: wallTimeoutMs });
   }
 
   let report = null;

@@ -1,6 +1,6 @@
 ---
 name: weicoz-model-fingerprint
-version: 1.0.1
+version: 1.0.2
 description: 使用开源项目 Dubias（lmfpd，免全局安装 npx 按需运行）检测 LLM 真实模型指纹、排查是否疑似降智/偷换模型，并支持自动发现并批量扫测 Codex 本地模型全部推理等级、多协议 API（responses/chatcompletion）检测、Tokenizer 探针与离线结果汇总。用户说“测模型指纹/是不是变傻了/降智/换壳/用 Dubias 或 lmfpd 测一下/测试模型所有推理等级”时使用。
 ---
 
@@ -41,8 +41,9 @@ node "$SCRIPT" summarize --input ./dubias-gpt63
    - **批量推理等级测试**：用 `sweep --efforts auto`（或逗号指定 `--efforts low,medium,high,xhigh,max,ultra,persistent`）；默认串行（`--level-parallel 1`）并按档位分配阶梯超时（`low/medium` 150s → `xhigh` 240s → `max` 360s → `ultra/persistent` 420s），可加 `--level-parallel 2` 提速。
    - **HTTP API 模式**：通过环境变量 `DUBIAS_BASE_URL`、`DUBIAS_API_KEY`、`DUBIAS_MODEL`、`DUBIAS_PROTOCOL`（留空按 URL 自动识别 `responses` / `chatcompletion`）传入，禁止把真实密钥写入仓库或报告。
 3. **解读与复测**：
-   - Top-1 与请求模型不一致 → 标记 `MISMATCH`，同时回报目标模型在样本库中的排名与概率。
-   - Top-1 置信度 `< 75%` → 标记 `LOW_CONFIDENCE`，按 Dubias 作者建议更换题目多轮复测（`-n 3`）。
+   - Top-1 与请求模型不一致 → 标记 `MISMATCH`；报告内声明的模型/档位与调用参数冲突 → 标记 `REQUEST_MISMATCH`。
+   - 多轮检测（`-n >= 2`）按**每轮独立投票 + 跨轮最低置信度（保守下界）**聚合；少于 `2/3` 轮达成一致 → 标记 `ROUND_DISAGREEMENT`；任一轮有效样本 `< 3` 或未完成全部轮次 → 标记 `PARTIAL`（不通过跨轮累计凑样本）。
+   - Top-1 保守置信度 `< 75%` → 标记 `LOW_CONFIDENCE`，按 Dubias 作者建议更换题目多轮复测（`-n 3`）。
    - `ERROR` / `PARTIAL` / `NOT_MODEL` → 与「疑似换模型」严格区分，单独列明超时、工具调用拦截或样本不足原因。
 
 ## 环境变量
@@ -56,6 +57,7 @@ node "$SCRIPT" summarize --input ./dubias-gpt63
 | `DUBIAS_MODEL` | 目标模型名（回退 `MODEL`） |
 | `DUBIAS_PROTOCOL` | 协议覆盖：`responses` / `chatcompletion` / `message` / `gemini`（留空自动推断） |
 | `DUBIAS_RUNNER` | 运行器覆盖：`auto` / `npx` / `bunx` |
+| `DUBIAS_PACKAGE` | 可选锁定 `lmfpd` 版本号（如 `lmfpd@0.2.0`，留空默认 `lmfpd@latest`） |
 | `DUBIAS_CODEX_CLI` | 自定义 `codex` 可执行路径（回退 `CODEX_CLI`） |
 | `DUBIAS_OUTPUT_DIR` | `sweep` 默认报告输出目录（回退 `$WEICOZ_OUTPUT_ROOT/dubias-reports`） |
 

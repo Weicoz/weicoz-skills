@@ -122,3 +122,70 @@ test('validateApiConfig fails gracefully with instructions when env is missing',
   assert.match(res.message, /DUBIAS_BASE_URL/);
   assert.match(res.message, /--codex-cli/);
 });
+
+test('summarizeDetectionReport guards multi-round outlier, earlier NOT_MODEL, per-round PARTIAL, and REQUEST_MISMATCH', () => {
+  // Single-round outlier (0.99 once) must NOT beat 3-round stable winner (0.80 x 3)
+  const multi = {
+    schema: 'fpd-detection-v1',
+    created_at: '2026-12-28T01:00:00Z',
+    request: { transport: 'codex-cli', model: 'gpt-6.3-astra', effort: 'high' },
+    requested_rounds: 3,
+    completed_rounds: 3,
+    rounds: [
+      {
+        index: 1,
+        samples: [{ state: 'complete' }, { state: 'complete' }, { state: 'complete' }],
+        analysis: {
+          decision: 'not_model',
+          probability_status: 'reference_calibrated',
+          results: [
+            { model: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra (Preview)', probability: 0.80, score: 3.1 },
+            { model: 'gpt-outlier', display_name: 'gpt-outlier', probability: 0.99, score: 4.9 },
+          ],
+        },
+      },
+      {
+        index: 2,
+        samples: [{ state: 'complete' }, { state: 'complete' }, { state: 'complete' }],
+        analysis: {
+          probability_status: 'reference_calibrated',
+          results: [{ model: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra (Preview)', probability: 0.85, score: 3.2 }],
+        },
+      },
+      {
+        index: 3,
+        samples: [{ state: 'complete' }, { state: 'complete' }, { state: 'complete' }],
+        analysis: {
+          probability_status: 'reference_calibrated',
+          results: [{ model: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra (Preview)', probability: 0.78, score: 3.0 }],
+        },
+      },
+    ],
+  };
+  const s = summarizeDetectionReport(multi, { model: 'gpt-6.3-astra', effort: 'high' });
+  assert.equal(s.top1ModelId, 'gpt-6.3-astra');
+  assert.equal(s.top1Votes, 3);
+  assert.equal(s.top1Probability, 0.78); // conservative min across 3 rounds
+  assert.ok(s.flags.includes('NOT_MODEL')); // earlier round NOT_MODEL preserved!
+  assert.equal(s.flags.includes('MISMATCH'), false); // matched via top1ModelId despite display_name suffix
+
+  // 3 rounds with 1 valid sample each must flag PARTIAL (cannot sum to 3 to bypass per-round threshold)
+  const partial3 = {
+    schema: 'fpd-detection-v1',
+    request: { model: 'gpt-6.3-astra', effort: 'high' },
+    requested_rounds: 3,
+    completed_rounds: 3,
+    rounds: [1, 2, 3].map((index) => ({
+      index,
+      samples: [{ state: 'complete' }, { state: 'truncated' }, { state: 'error' }],
+      analysis: {
+        probability_status: 'unavailable',
+        results: [{ model: 'gpt-6.3-astra', display_name: 'gpt-6.3-astra', probability: 0.9, score: 3 }],
+      },
+    })),
+  };
+  const sp = summarizeDetectionReport(partial3, { model: 'gpt-6.3-astra', effort: 'medium' });
+  assert.equal(sp.minRoundValidSamples, 1);
+  assert.ok(sp.flags.includes('PARTIAL'));
+  assert.ok(sp.flags.includes('REQUEST_MISMATCH')); // effort high in report vs medium override
+});

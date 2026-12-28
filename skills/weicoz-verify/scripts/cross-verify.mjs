@@ -8,7 +8,7 @@
 //   node cross-verify.mjs run     [选项]
 
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,8 +22,8 @@ export const PROVIDER_SPECS = {
     defaultFamily: 'google',
     orcaAgent: 'antigravity',
     cliBin: 'agy',
-    defaultModel: 'gemini-helium-medium',
-    defaultDeepModel: 'gemini-4-neon-medium',
+    defaultModel: 'gemini-4-neon-medium',
+    defaultDeepModel: 'gemini-4-neon-high',
     nativeAcpArgs: ['acp'],
     supportsOrcaModel: true,
     buildCliInvocation: ({ bin, model, prompt, timeoutSec }) => ({
@@ -775,7 +775,7 @@ function printHelp() {
   --exclude <a,b>             排除提供方列表（如 codex）
   --transport <模式>          auto|orca|acp|cli（默认 auto：Orca > ACP > CLI）
   --require-cross             强制要求跨家模型（无可用异家族提供方时退出码 3）
-  --deep                      深度/重要/高风险核查（优先读取 WEICOZ_VERIFY_<P>_DEEP_MODEL，AGY 默认 gemini-4-neon-medium）
+  --deep                      深度/重要/高风险核查（优先读取 WEICOZ_VERIFY_<P>_DEEP_MODEL，AGY 默认 gemini-4-neon-high）
   --verify-cmd <命令>         全检验证命令文本
   --conclusion <结论行>       验证命令结论行原文
   --verify-output-file <文件> 验证命令完整输出文件路径
@@ -956,7 +956,14 @@ async function main() {
   throw new Error(`未知子命令：${sub}（允许 doctor|prepare|run）`)
 }
 
-const isEntry = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+const isEntry = (() => {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  }
+})()
 if (isEntry) {
   main().catch((err) => {
     console.error(`错误：${err?.message || err}`)

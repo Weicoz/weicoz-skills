@@ -14,7 +14,7 @@
 //   node artifact-review.mjs synthesize --inputs <a.json,b.json> [--out <report.md>]
 
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1177,7 +1177,14 @@ async function main() {
   throw new Error(`未知子命令：${sub}（允许 doctor|prepare|run|synthesize）`)
 }
 
-const isEntry = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+const isEntry = (() => {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  }
+})()
 if (isEntry) {
   main().catch((err) => {
     console.error(`错误：${err?.message || err}`)
