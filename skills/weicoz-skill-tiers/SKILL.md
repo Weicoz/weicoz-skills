@@ -1,6 +1,6 @@
 ---
 name: weicoz-skill-tiers
-version: 1.9.0
+version: 1.9.1
 description: skill 分层管理与日常同步巡检：L1 常驻、L2 短描述桩、L3 由领域 Hub 收纳并可手动 /name 调用；每次执行 skill 管理流程时统一核查个人仓未提交/跨设备更新、线上同步与上游外部 skill 更新。只改各 harness 发现目录的软链与生成文件，不改原 skill，Claude Code/Codex/DSH/Kimi/Grok/Antigravity 通用。用于“skill 太多占上下文”“调整或撤销分层”“新装 skill 后分层”“同步或检查 skill 更新”“忘了某个 skill 叫什么／找不到某个 skill”“skill 调用被拒绝”“统计 skill 使用次数与常用度”。
 ---
 

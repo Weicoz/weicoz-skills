@@ -132,7 +132,8 @@ class Ctx:
         for d in self.dirs:
             p = d / name
             if p.is_symlink() and not self.is_ours(p):
-                return os.readlink(p)
+                raw = os.readlink(p)
+                return raw if os.path.isabs(raw) else str((p.parent / raw).resolve())
         # 只有真实目录时，供 library/Hub 引用；真实目录本身不改动
         for d in self.dirs:
             p = d / name

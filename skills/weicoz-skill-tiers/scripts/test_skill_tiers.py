@@ -242,5 +242,27 @@ class SkillTiersTests(unittest.TestCase):
         self.assertTrue((self.root / "generated" / "alpha").is_dir())
 
 
+    def test_relative_symlink_resolved_to_absolute_in_library(self) -> None:
+        # 模拟发现目录 A 为真实目录、发现目录 B 为相对软链指向 A（如 Orca 内置 skill）
+        real_skill = self.disc1 / "rel-skill"
+        real_skill.mkdir(parents=True)
+        (real_skill / "SKILL.md").write_text("---\nname: rel-skill\ndescription: demo\n---\n", encoding="utf-8")
+        rel_target = os.path.relpath(real_skill, self.disc2)
+        (self.disc2 / "rel-skill").symlink_to(rel_target)
+
+        mp = self._write_manifest({
+            "discovery_dirs": [str(self.disc1), str(self.disc2)],
+            "l1": [],
+            "l2": {"rel-skill": "short desc"},
+            "hubs": {},
+        })
+        self.mod.cmd_apply(self.mod.Ctx(mp), dry=False)
+        lp = self.root / "library" / "rel-skill"
+        self.assertTrue(lp.is_symlink())
+        self.assertTrue(os.path.isabs(os.readlink(lp)))
+        self.assertEqual(lp.resolve(strict=True), real_skill.resolve(strict=True))
+        self.assertTrue((lp / "SKILL.md").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
