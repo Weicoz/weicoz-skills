@@ -32,7 +32,8 @@
   ```
 - **核心响应解析路径**：
   - 标点分类树：`map.landmarkCatalogGroups[*].landmarkCatalogs[*]`（提取各分类 `id`、名称与图标映射）；
-  - 图层、楼层、区域分组与底图坐标边界（`layers` / `floors` / `coordinateSystem`）：从 `map` 响应体提取并落盘缓存，供 Tier 3 离线坐标投影标定与章节映射使用。
+  - 图层、楼层、区域分组与底图坐标边界（`layers` / `floors` / `coordinateSystem`）：从 `map` 响应体提取并落盘缓存，供 Tier 3 离线坐标投影标定与章节映射使用；
+  - 底图瓦片与渲染参数（用于离线拼接地图定位截图）：`map.mapTileUrlsRoot`（含 `{z}/{x}_{y}` 占位符模板）、`map.mapTileZoomMin`、`map.mapTileZoomMax`、`map.mapTileSize`（为 0 时按 256）、`map.mapDefaultZoom`、`map.regionName` / `map.name`。前端为 Mapbox GL 栅格源时，点位 `(x, y)` 直接作为经度/纬度，按标准 Web Mercator 换算全局像素：`wx = (x+180)/360 * 2^z * tileSize`，`wy = (1 - asinh(tan(rad(y)))/pi)/2 * 2^z * tileSize`，瓦片号 `tx = floor(wx/tileSize), ty = floor(wy/tileSize)`。
 - **调用策略**：本地只读缓存；当游戏大版本更新或缓存过期时重新拉取并核对分类 ID 变更。
 
 ### 2.2 `getLandmarkList`（全量点位与远端已标基线）
@@ -79,6 +80,16 @@
   - 评论仅用于**走法纠偏、隐藏入口提示、阶段 4 易错过双源核验与 BUG 预警**；
   - 严禁把玩家评论单独作为阶段 3 标完成（`yiWanCheng`）的确定性依据；
   - 评论之间或评论与当前游戏版本冲突时，在输出中标注日期与“存在分歧”。
+
+### 2.4 `getLandmark`（点位详情与点位原图，攻略配图用）
+
+- **端点**：`POST https://mapapi.gamersky.com/landmark/getLandmark`
+- **请求体（JSON）**：`{"landmarkId": 987654}`
+- **核心响应解析路径**：
+  - 点位说明与坐标：`landmark.description`（HTML，可能含 `<img>` 实机图）、`landmark.x`、`landmark.y`；
+  - 点位内实图/原图：`landmark.landmarkMetas[*].imageUrl`（形如 `//img1b.gamersky.com/.../tiny_<uid>_<id>.jpg`）。规范化：补 `https:`，将路径中 `/tiny_` 替换为 `/origin_` 下载原图，原图 404 时回退原缩略图 URL；视频封面 `landmark.landmarkMetaVideoCoverImageUrl` 可作补充。
+  - 部分点位详情本身无配图（`landmarkMetas` 为空且 `description` 无 `<img>`），此时攻略中仍必须提供地图定位截图并明示「点位详情暂无配图」。
+- **限流与缓存**：`mapapi.gamersky.com` 高频串行请求偶发 `SSL EOF`，建议串行间隔 `>= 0.25s`、失败指数退避重试（最多 4–5 次）并做本地 JSON 与瓦片磁盘缓存；写接口仍需走第 3 节登录态浏览器通道。
 
 ---
 
