@@ -22,8 +22,8 @@ export const PROVIDER_SPECS = {
     defaultFamily: 'google',
     orcaAgent: 'antigravity',
     cliBin: 'agy',
-    defaultModel: 'gemini-helium-high',
-    defaultDeepModel: 'gemini-4-neon-high',
+    defaultModel: 'gemini-helium-medium',
+    defaultDeepModel: 'gemini-4-neon-medium',
     nativeAcpArgs: ['acp'],
     supportsOrcaModel: true,
     buildCliInvocation: ({ bin, model, prompt, timeoutSec }) => ({
@@ -529,7 +529,14 @@ export function buildOrcaStartArgs({
     '--json',
   ]
   if (target.model && target.supportsOrcaModel) {
-    args.push('--model', target.model)
+    const agySplit = target.orcaAgent === 'antigravity'
+      ? String(target.model).match(/^(.+)-(low|medium|high|xhigh)$/i)
+      : null
+    if (agySplit) {
+      args.push('--model', agySplit[1], '--effort', agySplit[2].toLowerCase())
+    } else {
+      args.push('--model', target.model)
+    }
   }
   const quote = (s) => (/^[a-zA-Z0-9._:/-]+$/.test(s) ? s : `'${String(s).replace(/'/g, "'\\''")}'`)
   return {
@@ -768,7 +775,7 @@ function printHelp() {
   --exclude <a,b>             排除提供方列表（如 codex）
   --transport <模式>          auto|orca|acp|cli（默认 auto：Orca > ACP > CLI）
   --require-cross             强制要求跨家模型（无可用异家族提供方时退出码 3）
-  --deep                      深度/重要/高风险核查（优先读取 WEICOZ_VERIFY_<P>_DEEP_MODEL，AGY 默认 gemini-4-neon-high）
+  --deep                      深度/重要/高风险核查（优先读取 WEICOZ_VERIFY_<P>_DEEP_MODEL，AGY 默认 gemini-4-neon-medium）
   --verify-cmd <命令>         全检验证命令文本
   --conclusion <结论行>       验证命令结论行原文
   --verify-output-file <文件> 验证命令完整输出文件路径

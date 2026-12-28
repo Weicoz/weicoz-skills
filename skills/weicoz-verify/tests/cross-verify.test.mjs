@@ -50,7 +50,7 @@ test('当前检验上下文识别：显式参数 > 环境变量 > 宿主特征�
   assert.equal(inferFamilyFromModel('k3.1-pro'), 'moonshot')
 })
 
-test('AGY 跨家默认日常走 gemini-helium-high，--deep 自动升档 gemini-4-neon-high 且支持环境变量覆盖', () => {
+test('AGY 跨家默认日常走 gemini-helium-medium，--deep 自动升档 gemini-4-neon-medium 且支持环境变量覆盖', () => {
   const routine = selectCrossVerifier({
     current: { provider: 'claude', model: 'claude-sonnet-5-5', family: 'anthropic', source: 'cli-arg' },
     env: {},
@@ -58,7 +58,7 @@ test('AGY 跨家默认日常走 gemini-helium-high，--deep 自动升档 gemini-
     commandExists: allInstalled,
   })
   assert.equal(routine.selected.provider, 'agy')
-  assert.equal(routine.selected.model, 'gemini-helium-high')
+  assert.equal(routine.selected.model, 'gemini-helium-medium')
 
   const deep = selectCrossVerifier({
     current: { provider: 'claude', model: 'claude-sonnet-5-5', family: 'anthropic', source: 'cli-arg' },
@@ -68,7 +68,7 @@ test('AGY 跨家默认日常走 gemini-helium-high，--deep 自动升档 gemini-
     commandExists: allInstalled,
   })
   assert.equal(deep.selected.provider, 'agy')
-  assert.equal(deep.selected.model, 'gemini-4-neon-high')
+  assert.equal(deep.selected.model, 'gemini-4-neon-medium')
 
   const overridden = selectCrossVerifier({
     current: { provider: 'claude', model: 'claude-sonnet-5-5', family: 'anthropic', source: 'cli-arg' },
@@ -171,13 +171,15 @@ test('Orca 派单参数拼装与证据包包含当前模型信息', () => {
 
   const orca = buildOrcaStartArgs({
     orcaBin: 'orca',
-    target: { orcaAgent: 'antigravity', model: 'gemini-4-neon-high', supportsOrcaModel: true },
+    target: { orcaAgent: 'antigravity', model: 'gemini-4-neon-medium', supportsOrcaModel: true },
     specPath: '/tmp/spec.md',
   })
   assert.ok(orca.args.includes('--spec-file'))
   assert.ok(orca.args.includes('--environment'))
   assert.ok(orca.args.includes('antigravity'))
-  assert.ok(orca.args.includes('gemini-4-neon-high'))
+  assert.ok(orca.args.includes('gemini-4-neon'))
+  assert.ok(orca.args.includes('--effort'))
+  assert.ok(orca.args.includes('medium'))
 })
 
 test('核查结论解析：口头标 pass 但含阻塞/高级缺陷时自动升格为 fail', () => {

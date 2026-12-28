@@ -63,7 +63,7 @@ export const PROVIDER_SPECS = {
     defaultFamily: 'google',
     orcaAgent: 'antigravity',
     cliBin: 'agy',
-    defaultModel: 'gemini-4-neon-high',
+    defaultModel: 'gemini-4-neon-medium',
     nativeAcpArgs: ['acp'],
     supportsOrcaModel: true,
     buildCliInvocation: ({ bin, model, prompt, timeoutSec }) => ({
@@ -624,7 +624,14 @@ export function buildOrcaStartArgs({
     '--json',
   ]
   if (target.model && target.supportsOrcaModel) {
-    args.push('--model', target.model)
+    const agySplit = target.orcaAgent === 'antigravity'
+      ? String(target.model).match(/^(.+)-(low|medium|high|xhigh)$/i)
+      : null
+    if (agySplit) {
+      args.push('--model', agySplit[1], '--effort', agySplit[2].toLowerCase())
+    } else {
+      args.push('--model', target.model)
+    }
   }
   const quote = (s) => (/^[a-zA-Z0-9._:/-]+$/.test(s) ? s : `'${String(s).replace(/'/g, "'\\''")}'`)
   return {

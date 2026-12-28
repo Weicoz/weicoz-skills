@@ -1,6 +1,6 @@
 ---
 name: weicoz-session-hub
-version: 2.0.1
+version: 2.0.2
 description: 总控会话协调多个独立编码代理会话（派任务、补指令、收汇报与验收，子会话用户仍可直接介入）。默认优先用 Orca（orchestration / orca-cli）编排受监管 worker（跨机 --on <server>）；仅 Orca 不可用或点名时回退 Herdr pane 或 Claude Code 会话消息（ListAgents / SendMessage）。用于“多会话工作台”“并行跑几个代理并汇总”“总控/主控会话”“跨会话发消息”。单次委派用子代理或单票派单；多 worktree 并行开发用 weicoz-multi-worktree-dev-v3。
 ---
 
@@ -41,6 +41,7 @@ description: 总控会话协调多个独立编码代理会话（派任务、补�
 先运行 `orca status --json` 确认 `runtime.reachable` 为 `true`，再运行 `orca skills get orchestration` 读取版本匹配指南（单向交接/终端控制读 `orca skills get orca-cli`；跨机加读 `--reference references/placement-and-remote.md`）。
 
 1. **派发工作线**：用 `orca orchestration worker-start --environment local`（跨机 `--on <server>`）启动，并行写同仓加 `--worktree new-child --name <工作线>` 或 `--worktree new-top-level --repo id:<repoId> --name <工作线>`；启动后**直接结束本轮**等待原生唤醒，严禁轮询或跑 watch 脚本。
+   - **可选路由预检（只读）**：用户未显式指定代理/模型/effort 且已设置 `MODEL_EVAL_BENCH_DIR`（存在 `"$MODEL_EVAL_BENCH_DIR/scripts/orca-route.mjs"`）时，派发前先运行 `node "$MODEL_EVAL_BENCH_DIR/scripts/orca-route.mjs" --domain <域> --level <1-3> --risk <L|M|H> --mode repo --card`（多条工作线或多项目并行时必须加 `--multi-project`，以自动规避 Kimi 单项目 1 并发并核对实时水位与 GPT ≥ 75% 指纹门禁）；未配置时回退默认选型，严禁绕过确认自动派单。
 2. **读进度与纠偏**：用 `orca orchestration worker-read --dispatch <dispatch_id>` 读输出，用 `orca orchestration send --to dispatch:<dispatch_id>` 续派或纠偏。
 3. **验收与收尾**：收到 `worker_done` 后回读 diff 与实跑判据；通过且不再续聊用 `orca orchestration worker-release --dispatch <dispatch_id>` 释放（留给用户继续对话加 `--keep-open` 或调 `worker-keep-open`）。
 

@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_PRIORITY,
+  buildOrcaStartArgs,
   buildReviewSpec,
   detectCurrentContext,
   inferFamilyFromModel,
@@ -26,8 +27,25 @@ const orcaDown = () => ({ available: false, bin: 'orca', reason: '未安装' })
 
 test('开源默认优先级为 agy > codex > claude > kimi > dsh，且自动继承 WEICOZ_VERIFY_CROSS_EXCLUDE', () => {
   assert.deepEqual(DEFAULT_PRIORITY, ['agy', 'codex', 'claude', 'kimi', 'dsh'])
+  const agyPlan = selectReviewers({
+    current: { provider: 'claude', model: 'claude-sonnet-5-5', family: 'anthropic', source: 'cli-arg' },
+    env: {},
+    probeOrca: orcaUp,
+    commandExists: allInstalled,
+  })
+  assert.equal(agyPlan.selected[0].provider, 'agy')
+  assert.equal(agyPlan.selected[0].model, 'gemini-4-neon-medium')
+  const orcaArgs = buildOrcaStartArgs({
+    orcaBin: 'orca',
+    target: agyPlan.selected[0],
+    specPath: '/tmp/ar.md',
+  })
+  assert.ok(orcaArgs.args.includes('gemini-4-neon'))
+  assert.ok(orcaArgs.args.includes('--effort'))
+  assert.ok(orcaArgs.args.includes('medium'))
+
   const plan = selectReviewers({
-    current: { provider: 'agy', model: 'gemini-4-neon-high', family: 'google', source: 'cli-arg' },
+    current: { provider: 'agy', model: 'gemini-4-neon-medium', family: 'google', source: 'cli-arg' },
     env: { WEICOZ_VERIFY_CROSS_EXCLUDE: 'codex' },
     probeOrca: orcaUp,
     commandExists: allInstalled,

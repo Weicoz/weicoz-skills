@@ -17,9 +17,9 @@ while [ $# -gt 0 ]; do
 done
 for c in ocr agy git; do command -v "$c" >/dev/null || { echo "缺少命令：$c" >&2; exit 3; }; done
 if [ "$deep" -eq 1 ]; then
-  model=${WEICOZ_CR_AGY_DEEP_MODEL:-gemini-4-neon-high}
+  model=${WEICOZ_CR_AGY_DEEP_MODEL:-gemini-4-neon-medium}
 else
-  model=${WEICOZ_CR_AGY_MODEL:-gemini-helium-high}
+  model=${WEICOZ_CR_AGY_MODEL:-gemini-helium-medium}
 fi
 timeout=${WEICOZ_CR_AGY_TIMEOUT:-600s}
 here=$(cd "$(dirname "$0")" && pwd)

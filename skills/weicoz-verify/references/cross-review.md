@@ -52,7 +52,7 @@
 
 | Provider ID | 默认家族 (`family`) | Orca `--agent` | 默认 CLI | 默认模型 |
 | --- | --- | --- | --- | --- |
-| `agy` | `google` | `antigravity` | `agy` | 日常 `gemini-helium-high` / `--deep` `gemini-4-neon-high`（避免默认落到 Claude 撞家） |
+| `agy` | `google` | `antigravity` | `agy` | 日常 `gemini-helium-medium` / `--deep` `gemini-4-neon-medium`（避免默认落到 Claude 撞家） |
 | `codex` | `openai` | `codex` | `codex` | 留空（沿用本机配置） |
 | `claude` | `anthropic` | `claude` | `claude` | 留空（沿用本机配置） |
 | `kimi` | `moonshot` | `kimi` | `kimi` | 留空（沿用本机配置） |
@@ -79,7 +79,7 @@
 | `WEICOZ_VERIFY_CROSS_TIMEOUT` | ACP/CLI 超时秒数，默认 `180` |
 | `WEICOZ_VERIFY_CURRENT_PROVIDER` / `_MODEL` / `_FAMILY` | 显式声明当前检验宿主/模型/家族 |
 | `WEICOZ_VERIFY_<P>_MODEL` | 覆盖某提供方（`<P>` 为 `AGY`/`CODEX`/`CLAUDE`/`KIMI`/`DSH`）的日常模型名 |
-| `WEICOZ_VERIFY_<P>_DEEP_MODEL` | 覆盖某提供方在 `--deep`（深度/重要/高风险）档位的模型名（AGY 默认 `gemini-4-neon-high`） |
+| `WEICOZ_VERIFY_<P>_DEEP_MODEL` | 覆盖某提供方在 `--deep`（深度/重要/高风险）档位的模型名（AGY 默认 `gemini-4-neon-medium`） |
 | `WEICOZ_VERIFY_<P>_FAMILY` | 覆盖某提供方的模型家族（防底层代理同源撞家） |
 | `WEICOZ_VERIFY_<P>_ORCA_AGENT` | 覆盖某提供方在 Orca 中的 `--agent` ID |
 | `WEICOZ_VERIFY_<P>_CLI_BIN` | 覆盖某提供方的可执行文件名或路径 |
