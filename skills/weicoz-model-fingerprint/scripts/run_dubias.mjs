@@ -1,0 +1,930 @@
+#!/usr/bin/env node
+/**
+ * weicoz-model-fingerprint — Zero-global-install wrapper around Dubias (lmfpd).
+ *
+ * Subcommands:
+ *   doctor     Check Node/Bun, Codex CLI, cached reasoning levels, and API env vars.
+ *   detect     Run a single model fingerprint check via npx/bunx lmfpd@latest.
+ *   sweep      Batch-test all (or selected) reasoning efforts for a model and summarize.
+ *   summarize  Aggregate saved Dubias JSON reports offline without calling any model.
+ */
+
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+
+export const DEFAULT_EFFORTS_FALLBACK = ['low', 'medium', 'high', 'xhigh'];
+export const LOW_CONFIDENCE_THRESHOLD = 0.75;
+
+const DEFAULT_TIMEOUT_BY_EFFORT = {
+  none: 150,
+  minimal: 150,
+  low: 150,
+  medium: 150,
+  high: 180,
+  xhigh: 240,
+  max: 360,
+  ultra: 420,
+  persistent: 420,
+};
+
+export function normalizeProtocol(raw, baseUrl = '') {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val) {
+    if (['responses', 'respond', 'resp', 'r'].includes(val)) return 'responses';
+    if (['chatcompletion', 'chatcompletions', 'chat', 'chat_completions', 'cc'].includes(val)) {
+      return 'chatcompletion';
+    }
+    if (['message', 'messages', 'anthropic', 'msg'].includes(val)) return 'message';
+    if (['gemini', 'google'].includes(val)) return 'gemini';
+    return val;
+  }
+  const url = String(baseUrl || '').toLowerCase();
+  if (url.includes('/chat/completions')) return 'chatcompletion';
+  if (url.includes('/messages')) return 'message';
+  if (url.includes('generativelanguage.googleapis.com') || url.includes(':generatecontent')) {
+    return 'gemini';
+  }
+  return 'responses';
+}
+
+export function normalizeModelSlug(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[^/]+\//, '')
+    .replace(/[^a-z0-9.]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+export function extractCodexReasoningLevels(cacheData, modelSlug) {
+  const models = Array.isArray(cacheData)
+    ? cacheData
+    : Array.isArray(cacheData?.models)
+      ? cacheData.models
+      : [];
+  const target = normalizeModelSlug(modelSlug);
+  const match = models.find((m) => {
+    if (!m || typeof m !== 'object') return false;
+    const candidates = [m.slug, m.id, m.display_name].filter(Boolean).map(normalizeModelSlug);
+    return candidates.includes(target);
+  });
+  if (!match) return null;
+  const levels = Array.isArray(match.supported_reasoning_levels)
+    ? match.supported_reasoning_levels
+        .map((item) => (typeof item === 'string' ? item : item?.effort))
+        .filter((v) => typeof v === 'string' && v.trim())
+    : [];
+  return {
+    slug: match.slug || match.id || modelSlug,
+    displayName: match.display_name || match.slug || modelSlug,
+    defaultEffort: match.default_reasoning_level || null,
+    efforts: levels,
+  };
+}
+
+export async function readCodexModelInfo(modelSlug, env = process.env) {
+  const codexHome = env.CODEX_HOME || env.WEICOZ_CODEX_ROOT || path.join(os.homedir(), '.codex');
+  const cachePath = path.join(codexHome, 'models_cache.json');
+  try {
+    const raw = await readFile(cachePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const info = extractCodexReasoningLevels(parsed, modelSlug);
+    return { cachePath, found: Boolean(info), info };
+  } catch (err) {
+    return { cachePath, found: false, info: null, error: err?.message || String(err) };
+  }
+}
+
+export function defaultTimeoutForEffort(effort) {
+  const key = String(effort || '').trim().toLowerCase();
+  return DEFAULT_TIMEOUT_BY_EFFORT[key] || 180;
+}
+
+export function parseSemverMajor(versionStr) {
+  const m = String(versionStr || '').match(/v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+  if (!m) return null;
+  return { major: Number(m[1]), minor: Number(m[2] || 0), patch: Number(m[3] || 0) };
+}
+
+export function resolveRunner(env = process.env) {
+  if (env.DUBIAS_CLI_BIN) {
+    return { kind: 'custom', cmd: env.DUBIAS_CLI_BIN, prefixArgs: [] };
+  }
+  const preferred = String(env.DUBIAS_RUNNER || 'auto').trim().toLowerCase();
+  const nodeVer = parseSemverMajor(process.versions?.node || '');
+  const nodeOk = Boolean(nodeVer && nodeVer.major >= 22);
+
+  if (preferred === 'bunx') {
+    return { kind: 'bunx', cmd: 'bunx', prefixArgs: ['--bun', 'lmfpd@latest'] };
+  }
+  if (preferred === 'npx' || nodeOk) {
+    return { kind: 'npx', cmd: 'npx', prefixArgs: ['-y', 'lmfpd@latest'] };
+  }
+  return { kind: 'bunx', cmd: 'bunx', prefixArgs: ['--bun', 'lmfpd@latest'] };
+}
+
+export function extractFirstNumbers(text, limit = 3) {
+  const matches = String(text || '').match(/\d+/g);
+  if (!matches || matches.length === 0) return '';
+  return matches.slice(0, limit).join(', ');
+}
+
+export function summarizeDetectionReport(report, overrides = {}) {
+  if (!report || typeof report !== 'object') {
+    return {
+      model: overrides.model || 'unknown',
+      effort: overrides.effort || '-',
+      status: 'ERROR',
+      flags: ['ERROR'],
+      top1Model: null,
+      top1Probability: null,
+      top2Model: null,
+      top2Probability: null,
+      requestedModelRank: null,
+      requestedModelProbability: null,
+      validSamples: 0,
+      totalSamples: 0,
+      completedRounds: 0,
+      requestedRounds: 0,
+      retriesCount: 0,
+      sampleHeads: [],
+      error: overrides.error || 'Empty or invalid Dubias report.',
+      sourceFile: overrides.sourceFile || null,
+    };
+  }
+
+  const req = report.request || {};
+  const model = overrides.model || req.model || 'unknown';
+  const effort = overrides.effort || req.effort || 'default';
+  const rounds = Array.isArray(report.rounds) ? report.rounds : [];
+
+  let validSamples = 0;
+  let totalSamples = 0;
+  let retriesCount = 0;
+  const sampleHeads = [];
+  const sampleErrors = [];
+
+  for (const round of rounds) {
+    const samples = Array.isArray(round?.samples) ? round.samples : [];
+    for (const s of samples) {
+      totalSamples += 1;
+      if (s?.state === 'complete' || s?.state === 'truncated') {
+        validSamples += 1;
+        const head = extractFirstNumbers(s.text, 3);
+        if (head) sampleHeads.push(head);
+      } else if (s?.error) {
+        sampleErrors.push(s.error);
+      }
+      if (Array.isArray(s?.previousAttempts)) {
+        retriesCount += s.previousAttempts.length;
+      }
+    }
+  }
+
+  // Pick analysis: single-round top-level analysis or aggregate across scored rounds.
+  const scoredRounds = rounds.filter((r) => r?.analysis && Array.isArray(r.analysis.results) && r.analysis.results.length > 0);
+  let analysis = report.analysis || (scoredRounds.length > 0 ? scoredRounds[scoredRounds.length - 1].analysis : null);
+
+  let top1Model = null;
+  let top1Probability = null;
+  let top2Model = null;
+  let top2Probability = null;
+  let requestedModelRank = null;
+  let requestedModelProbability = null;
+  let roundSummaries = [];
+
+  const targetNorm = normalizeModelSlug(model);
+
+  if (scoredRounds.length > 1) {
+    // Aggregate across multiple rounds: vote by top-1 & mean probability
+    const agg = new Map();
+    for (const r of scoredRounds) {
+      const res = r.analysis.results || [];
+      roundSummaries.push({
+        index: r.index,
+        top1: res[0]?.display_name || res[0]?.model || r.analysis.prediction_name || null,
+        probability: typeof res[0]?.probability === 'number' ? res[0].probability : r.analysis.probability ?? null,
+      });
+      for (const item of res) {
+        const key = item.model || item.display_name;
+        const prev = agg.get(key) || { model: item.model, displayName: item.display_name || item.model, probSum: 0, scoreSum: 0, count: 0 };
+        prev.probSum += typeof item.probability === 'number' ? item.probability : 0;
+        prev.scoreSum += typeof item.score === 'number' ? item.score : 0;
+        prev.count += 1;
+        agg.set(key, prev);
+      }
+    }
+    const ranked = [...agg.values()].sort((a, b) => (b.probSum / b.count) - (a.probSum / a.count) || (b.scoreSum / b.count) - (a.scoreSum / a.count));
+    if (ranked[0]) {
+      top1Model = ranked[0].displayName;
+      top1Probability = ranked[0].probSum / ranked[0].count;
+    }
+    if (ranked[1]) {
+      top2Model = ranked[1].displayName;
+      top2Probability = ranked[1].probSum / ranked[1].count;
+    }
+    const reqIdx = ranked.findIndex((item) => normalizeModelSlug(item.model) === targetNorm || normalizeModelSlug(item.displayName) === targetNorm);
+    if (reqIdx >= 0) {
+      requestedModelRank = reqIdx + 1;
+      requestedModelProbability = ranked[reqIdx].probSum / ranked[reqIdx].count;
+    }
+  } else if (analysis) {
+    const res = Array.isArray(analysis.results) ? analysis.results : [];
+    if (res[0]) {
+      top1Model = res[0].display_name || res[0].model || analysis.prediction_name || null;
+      top1Probability = typeof res[0].probability === 'number' ? res[0].probability : (typeof analysis.probability === 'number' ? analysis.probability : null);
+    } else if (analysis.prediction_name) {
+      top1Model = analysis.prediction_name;
+      top1Probability = typeof analysis.probability === 'number' ? analysis.probability : null;
+    }
+    if (res[1]) {
+      top2Model = res[1].display_name || res[1].model || null;
+      top2Probability = typeof res[1].probability === 'number' ? res[1].probability : null;
+    }
+    const reqIdx = res.findIndex((item) => normalizeModelSlug(item.model) === targetNorm || normalizeModelSlug(item.display_name) === targetNorm);
+    if (reqIdx >= 0) {
+      requestedModelRank = reqIdx + 1;
+      requestedModelProbability = typeof res[reqIdx].probability === 'number' ? res[reqIdx].probability : null;
+    }
+    if (scoredRounds.length === 1) {
+      roundSummaries.push({
+        index: scoredRounds[0].index,
+        top1: top1Model,
+        probability: top1Probability,
+      });
+    }
+  }
+
+  const flags = [];
+  const decision = analysis?.decision || null;
+  const probStatus = analysis?.probability_status || null;
+  const roundErrors = rounds.map((r) => r?.error).filter(Boolean);
+
+  if (overrides.error || (scoredRounds.length === 0 && !analysis?.results?.length)) {
+    flags.push('ERROR');
+  } else {
+    if (decision === 'not_model') {
+      flags.push('NOT_MODEL');
+    } else if (decision === 'partial' || probStatus === 'unavailable') {
+      flags.push('PARTIAL');
+    }
+    if (top1Model && targetNorm && normalizeModelSlug(top1Model) !== targetNorm) {
+      flags.push('MISMATCH');
+    }
+    if (typeof top1Probability === 'number' && top1Probability < LOW_CONFIDENCE_THRESHOLD) {
+      flags.push('LOW_CONFIDENCE');
+    }
+  }
+
+  const status = flags.length === 0 ? 'MATCH' : flags.join(',');
+  const errorText = overrides.error || roundErrors[0] || sampleErrors[0] || null;
+
+  return {
+    model,
+    effort,
+    status,
+    flags,
+    decision,
+    probabilityStatus: probStatus,
+    top1Model,
+    top1Probability,
+    top2Model,
+    top2Probability,
+    requestedModelRank,
+    requestedModelProbability,
+    validSamples,
+    totalSamples,
+    completedRounds: report.completed_rounds ?? scoredRounds.length,
+    requestedRounds: report.requested_rounds ?? rounds.length,
+    retriesCount,
+    roundSummaries,
+    sampleHeads: sampleHeads.slice(0, 6),
+    durationSeconds: overrides.durationSeconds ?? null,
+    bankModels: report.bank?.models ?? null,
+    error: errorText,
+    sourceFile: overrides.sourceFile || null,
+  };
+}
+
+function fmtPct(prob) {
+  if (typeof prob !== 'number' || Number.isNaN(prob)) return 'N/A';
+  return `${(prob * 100).toFixed(2)}%`;
+}
+
+export function formatMarkdownTable(rows) {
+  const header = [
+    '| 推理等级 | Top-1 预测 | 置信度 | Top-2 | 目标模型排名 | 有效样本 | 重试 | 耗时 | 状态/备注 |',
+    '| --- | --- | ---: | --- | --- | :---: | :---: | ---: | --- |',
+  ];
+  const lines = rows.map((r) => {
+    const top1 = r.top1Model || '-';
+    const conf = fmtPct(r.top1Probability);
+    const top2 = r.top2Model ? `${r.top2Model} (${fmtPct(r.top2Probability)})` : '-';
+    const reqRank = r.requestedModelRank
+      ? `#${r.requestedModelRank} (${fmtPct(r.requestedModelProbability)})`
+      : '-';
+    const samples = r.totalSamples > 0 ? `${r.validSamples}/${r.totalSamples}` : '-';
+    const retries = String(r.retriesCount ?? 0);
+    const dur = typeof r.durationSeconds === 'number' ? `${r.durationSeconds.toFixed(1)}s` : '-';
+    let note = r.status;
+    if (r.error) {
+      const compactErr = String(r.error).replace(/\|/g, '/').replace(/\s+/g, ' ').slice(0, 90);
+      note = `${r.status}: ${compactErr}`;
+    }
+    return `| \`${r.effort}\` | \`${top1}\` | ${conf} | ${top2} | ${reqRank} | ${samples} | ${retries} | ${dur} | ${note} |`;
+  });
+  return [...header, ...lines].join('\n');
+}
+
+function buildLmfpdArgs(opts) {
+  const args = [];
+  if (opts.codexCli) {
+    args.push('--codex-cli');
+    if (opts.codexCliPath) args.push('--codex-cli-path', opts.codexCliPath);
+    if (opts.noCodexStrictConfig) args.push('--no-codex-strict-config');
+  } else {
+    args.push('-b', opts.baseUrl, '-k', opts.apiKey, '-a', opts.api);
+    if (opts.serviceTier) args.push('-t', opts.serviceTier);
+    if (opts.noStream) args.push('--no-stream');
+    if (opts.image) args.push('--image');
+    if (opts.tokenizer) args.push('--tokenizer');
+  }
+
+  args.push('-m', opts.model);
+  if (opts.effort && opts.effort !== 'default') args.push('-e', opts.effort);
+  if (opts.repeat) args.push('-n', String(opts.repeat));
+  if (opts.parallel) args.push('-p', String(opts.parallel));
+  if (opts.count) args.push('--count', String(opts.count));
+  if (opts.retries !== undefined && opts.retries !== null) args.push('-r', String(opts.retries));
+  if (opts.timeout) args.push('--timeout', String(opts.timeout));
+  if (opts.strict) args.push('--strict');
+  if (opts.challenges) args.push('--challenges', opts.challenges);
+  if (opts.bank) args.push('--bank', opts.bank);
+  args.push('--json');
+  if (opts.output) args.push('--output', opts.output);
+  return args;
+}
+
+function runCommandAsync(cmd, args, { env = process.env } = {}) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', (err) => {
+      resolve({
+        code: 1,
+        stdout,
+        stderr: `${stderr}\n${err.message}`.trim(),
+        durationSeconds: (Date.now() - started) / 1000,
+      });
+    });
+    child.on('close', (code) => {
+      resolve({
+        code: code ?? 1,
+        stdout,
+        stderr,
+        durationSeconds: (Date.now() - started) / 1000,
+      });
+    });
+  });
+}
+
+async function executeDubiasOnce(opts, env = process.env) {
+  const runner = resolveRunner(env);
+  const args = [...runner.prefixArgs, ...buildLmfpdArgs(opts)];
+  let res = await runCommandAsync(runner.cmd, args, { env });
+
+  // Auto-fallback for Codex strict-config rejections
+  if (
+    res.code !== 0 &&
+    opts.codexCli &&
+    !opts.noCodexStrictConfig &&
+    /unknown codex config field|--no-codex-strict-config|unknown configuration field/i.test(
+      `${res.stdout}\n${res.stderr}`
+    )
+  ) {
+    const retryArgs = [...runner.prefixArgs, ...buildLmfpdArgs({ ...opts, noCodexStrictConfig: true })];
+    res = await runCommandAsync(runner.cmd, retryArgs, { env });
+  }
+
+  let report = null;
+  if (opts.output) {
+    try {
+      const text = await readFile(opts.output, 'utf8');
+      report = JSON.parse(text);
+    } catch {
+      // Fall back to stdout JSON if output file wasn't created
+    }
+  }
+  if (!report && res.stdout.trim()) {
+    try {
+      const startIdx = res.stdout.indexOf('{');
+      if (startIdx >= 0) {
+        report = JSON.parse(res.stdout.slice(startIdx));
+      }
+    } catch {
+      report = null;
+    }
+  }
+
+  const errorMsg =
+    res.code !== 0 && !report
+      ? (res.stderr.trim() || res.stdout.trim() || `lmfpd exited with code ${res.code}`)
+      : null;
+
+  return {
+    code: res.code,
+    durationSeconds: res.durationSeconds,
+    stderr: res.stderr,
+    report,
+    summary: summarizeDetectionReport(report, {
+      model: opts.model,
+      effort: opts.effort || 'default',
+      durationSeconds: res.durationSeconds,
+      error: errorMsg,
+      sourceFile: opts.output || null,
+    }),
+  };
+}
+
+export function validateApiConfig(opts, env = process.env) {
+  if (opts.codexCli) return { ok: true };
+  const baseUrl = opts.baseUrl || env.DUBIAS_BASE_URL || env.BASE_URL || env.OPENAI_BASE_URL || '';
+  const apiKey = opts.apiKey || env.DUBIAS_API_KEY || env.API_KEY || env.OPENAI_API_KEY || '';
+  const model = opts.model || env.DUBIAS_MODEL || env.MODEL || '';
+  const missing = [];
+  if (!baseUrl) missing.push('DUBIAS_BASE_URL（或 BASE_URL / --baseurl）');
+  if (!apiKey) missing.push('DUBIAS_API_KEY（或 API_KEY / --apikey）');
+  if (!model) missing.push('DUBIAS_MODEL（或 MODEL / --model）');
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      message: [
+        '错误：API 模式缺少必需配置：' + missing.join('、'),
+        '请通过环境变量或参数提供（切勿在仓库或命令历史中明文提交密钥）：',
+        '  export DUBIAS_BASE_URL="https://api.openai.com/v1"',
+        '  export DUBIAS_API_KEY="sk-..."',
+        '  export DUBIAS_MODEL="gpt-6.3-astra"',
+        '  export DUBIAS_PROTOCOL="responses"   # 可选：responses 或 chatcompletion',
+        '若要测试本机 Codex CLI（无需 API Key），请改用 --codex-cli 参数。',
+      ].join('\n'),
+    };
+  }
+  return {
+    ok: true,
+    baseUrl,
+    apiKey,
+    model,
+    api: normalizeProtocol(opts.api || env.DUBIAS_PROTOCOL || env.DUBIAS_API, baseUrl),
+  };
+}
+
+function parseCliArgs(argv) {
+  const args = [...argv];
+  const command = args[0] && !args[0].startsWith('-') ? args.shift() : 'help';
+  const opts = {
+    codexCli: false,
+    noCodexStrictConfig: false,
+    strict: false,
+    noStream: false,
+    image: false,
+    tokenizer: false,
+    json: false,
+    efforts: 'auto',
+    repeat: 1,
+    parallel: 3,
+    retries: 1,
+    levelParallel: 1,
+  };
+  const positional = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    const next = () => {
+      if (i + 1 >= args.length) throw new Error(`参数 ${a} 缺少值`);
+      i += 1;
+      return args[i];
+    };
+    switch (a) {
+      case '-h':
+      case '--help':
+        opts.help = true;
+        break;
+      case '--codex-cli':
+        opts.codexCli = true;
+        break;
+      case '--codex-cli-path':
+        opts.codexCli = true;
+        opts.codexCliPath = next();
+        break;
+      case '--no-codex-strict-config':
+        opts.noCodexStrictConfig = true;
+        break;
+      case '-b':
+      case '--baseurl':
+      case '--base-url':
+        opts.baseUrl = next();
+        break;
+      case '-k':
+      case '--apikey':
+      case '--api-key':
+        opts.apiKey = next();
+        break;
+      case '-a':
+      case '--api':
+      case '--protocol':
+        opts.api = next();
+        break;
+      case '-m':
+      case '--model':
+        opts.model = next();
+        break;
+      case '-e':
+      case '--effort':
+        opts.effort = next();
+        break;
+      case '--efforts':
+        opts.efforts = next();
+        break;
+      case '-n':
+      case '--repeat':
+        opts.repeat = Number(next());
+        break;
+      case '-p':
+      case '--parallel':
+        opts.parallel = Number(next());
+        break;
+      case '--count':
+        opts.count = Number(next());
+        break;
+      case '-r':
+      case '--retries':
+        opts.retries = Number(next());
+        break;
+      case '--timeout':
+        opts.timeout = Number(next());
+        break;
+      case '--level-parallel':
+        opts.levelParallel = Math.max(1, Number(next()));
+        break;
+      case '-t':
+      case '--service-tier':
+        opts.serviceTier = next();
+        break;
+      case '-s':
+      case '--strict':
+        opts.strict = true;
+        break;
+      case '-ns':
+      case '--no-stream':
+        opts.noStream = true;
+        break;
+      case '--image':
+        opts.image = true;
+        break;
+      case '--tokenizer':
+        opts.tokenizer = true;
+        break;
+      case '--challenges':
+        opts.challenges = next();
+        break;
+      case '--bank':
+        opts.bank = next();
+        break;
+      case '-o':
+      case '--output':
+        opts.output = next();
+        break;
+      case '--out-dir':
+        opts.outDir = next();
+        break;
+      case '-i':
+      case '--input':
+        opts.input = next();
+        break;
+      case '--json':
+        opts.json = true;
+        break;
+      default:
+        if (a.startsWith('-')) throw new Error(`未知参数: ${a}`);
+        positional.push(a);
+    }
+  }
+  return { command, opts, positional };
+}
+
+function printHelp() {
+  console.log(`weicoz-model-fingerprint (Dubias / lmfpd 免全局安装封装)
+
+用法:
+  node scripts/run_dubias.mjs doctor [--model gpt-6.3-astra] [--json]
+  node scripts/run_dubias.mjs detect --codex-cli -m gpt-6.3-astra -e high [-n 1] [--output report.json] [--json]
+  node scripts/run_dubias.mjs detect -b URL -k KEY -m MODEL [-a responses|chatcompletion] [-e high] [--tokenizer]
+  node scripts/run_dubias.mjs sweep --codex-cli -m gpt-6.3-astra [--efforts auto|low,medium,...] [--out-dir DIR] [--level-parallel 1] [--json]
+  node scripts/run_dubias.mjs summarize --input <file-or-dir> [--model gpt-6.3-astra] [--json]
+
+说明:
+  - 始终通过 npx -y lmfpd@latest（或 bunx --bun lmfpd@latest）按需运行，无需全局安装。
+  - --efforts auto（配合 --codex-cli）自动从本地 Codex models_cache.json 发现该模型全部 supported_reasoning_levels。
+  - API 模式支持 responses 与 chatcompletion（及 message/gemini），可通过 DUBIAS_PROTOCOL 或 URL 自动识别。
+`);
+}
+
+function probeCommand(cmd, args) {
+  const res = spawnSync(cmd, args, { encoding: 'utf8', timeout: 8000 });
+  if (res.error) return { ok: false, error: res.error.message };
+  return {
+    ok: res.status === 0,
+    output: (res.stdout || res.stderr || '').trim().split('\n')[0] || '',
+  };
+}
+
+async function cmdDoctor(opts) {
+  const model = opts.model || process.env.DUBIAS_MODEL || process.env.MODEL || 'gpt-6.3-astra';
+  const nodeVersion = process.versions.node;
+  const nodeParsed = parseSemverMajor(nodeVersion);
+  const bunProbe = probeCommand('bun', ['--version']);
+  const codexBin = opts.codexCliPath || process.env.DUBIAS_CODEX_CLI || process.env.CODEX_CLI || 'codex';
+  const codexProbe = probeCommand(codexBin, ['--version']);
+  const codexModel = await readCodexModelInfo(model);
+  const runner = resolveRunner();
+
+  const report = {
+    ok: Boolean((nodeParsed && nodeParsed.major >= 22) || bunProbe.ok),
+    runner: { kind: runner.kind, cmd: runner.cmd, prefixArgs: runner.prefixArgs },
+    node: { version: `v${nodeVersion}`, meetsRequirement: Boolean(nodeParsed && nodeParsed.major >= 22) },
+    bun: bunProbe.ok ? { version: bunProbe.output, available: true } : { available: false },
+    codexCli: { bin: codexBin, available: codexProbe.ok, version: codexProbe.output || null },
+    codexModelCache: {
+      path: codexModel.cachePath,
+      modelQueried: model,
+      found: codexModel.found,
+      defaultEffort: codexModel.info?.defaultEffort || null,
+      supportedReasoningLevels: codexModel.info?.efforts || [],
+    },
+    apiEnvConfigured: {
+      baseUrl: Boolean(process.env.DUBIAS_BASE_URL || process.env.BASE_URL || process.env.OPENAI_BASE_URL),
+      apiKey: Boolean(process.env.DUBIAS_API_KEY || process.env.API_KEY || process.env.OPENAI_API_KEY),
+      protocol: normalizeProtocol(
+        process.env.DUBIAS_PROTOCOL || process.env.DUBIAS_API,
+        process.env.DUBIAS_BASE_URL || process.env.BASE_URL || process.env.OPENAI_BASE_URL || ''
+      ),
+    },
+  };
+
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`Runner: ${report.runner.cmd} ${report.runner.prefixArgs.join(' ')}`.trim());
+    console.log(`Node.js: ${report.node.version} (${report.node.meetsRequirement ? 'OK >= 22' : '需要 >= 22'})`);
+    console.log(`Bun: ${report.bun.available ? report.bun.version : '未检测到'}`);
+    console.log(`Codex CLI: ${report.codexCli.available ? report.codexCli.version : '未检测到'}`);
+    console.log(
+      `模型 ${model} 缓存推理等级: ${
+        report.codexModelCache.supportedReasoningLevels.length > 0
+          ? report.codexModelCache.supportedReasoningLevels.join(', ')
+          : '未在 models_cache.json 中命中'
+      }`
+    );
+    console.log(
+      `API 环境变量: baseUrl=${report.apiEnvConfigured.baseUrl ? '已配置' : '未配置'}, apiKey=${report.apiEnvConfigured.apiKey ? '已配置' : '未配置'}, protocol=${report.apiEnvConfigured.protocol}`
+    );
+  }
+  process.exitCode = report.ok ? 0 : 1;
+}
+
+async function cmdDetect(opts) {
+  const apiCheck = validateApiConfig(opts);
+  if (!apiCheck.ok) {
+    console.error(apiCheck.message);
+    process.exitCode = 2;
+    return;
+  }
+  const runOpts = {
+    ...opts,
+    model: opts.codexCli ? opts.model || process.env.DUBIAS_MODEL || process.env.MODEL || 'gpt-6.3-astra' : apiCheck.model,
+    baseUrl: apiCheck.baseUrl,
+    apiKey: apiCheck.apiKey,
+    api: apiCheck.api,
+    codexCliPath: opts.codexCliPath || process.env.DUBIAS_CODEX_CLI || process.env.CODEX_CLI,
+    timeout: opts.timeout || defaultTimeoutForEffort(opts.effort),
+  };
+
+  if (runOpts.output) {
+    await mkdir(path.dirname(path.resolve(runOpts.output)), { recursive: true });
+  }
+
+  const result = await executeDubiasOnce(runOpts);
+  if (opts.json) {
+    console.log(JSON.stringify(result.summary, null, 2));
+  } else {
+    console.log(formatMarkdownTable([result.summary]));
+    if (result.summary.sampleHeads.length > 0) {
+      console.log(`\n样本开头数字: ${result.summary.sampleHeads.map((h, i) => `#${i + 1}[${h}]`).join(' · ')}`);
+    }
+    if (runOpts.output) {
+      console.log(`完整报告: ${path.resolve(runOpts.output)}`);
+    }
+  }
+  if (result.code !== 0 && result.summary.flags.includes('ERROR')) {
+    process.exitCode = 1;
+  }
+}
+
+async function cmdSweep(opts) {
+  const apiCheck = validateApiConfig(opts);
+  if (!apiCheck.ok) {
+    console.error(apiCheck.message);
+    process.exitCode = 2;
+    return;
+  }
+
+  const model = opts.codexCli
+    ? opts.model || process.env.DUBIAS_MODEL || process.env.MODEL || 'gpt-6.3-astra'
+    : apiCheck.model;
+
+  let efforts = [];
+  if (!opts.efforts || opts.efforts === 'auto') {
+    if (opts.codexCli) {
+      const cached = await readCodexModelInfo(model);
+      efforts = cached.info?.efforts?.length ? cached.info.efforts : [...DEFAULT_EFFORTS_FALLBACK];
+    } else {
+      efforts = [...DEFAULT_EFFORTS_FALLBACK];
+    }
+  } else {
+    efforts = opts.efforts
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const baseOut =
+    opts.outDir ||
+    process.env.DUBIAS_OUTPUT_DIR ||
+    (process.env.WEICOZ_OUTPUT_ROOT
+      ? path.join(process.env.WEICOZ_OUTPUT_ROOT, 'dubias-reports', `${normalizeModelSlug(model)}-${ts}`)
+      : path.resolve(`dubias-${normalizeModelSlug(model)}-${ts}`));
+  await mkdir(baseOut, { recursive: true });
+
+  console.error(`[dubias-sweep] model=${model} efforts=[${efforts.join(', ')}] levelParallel=${opts.levelParallel} outDir=${baseOut}`);
+
+  const results = new Array(efforts.length);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < efforts.length) {
+      const idx = cursor;
+      cursor += 1;
+      const effort = efforts[idx];
+      const outPath = path.join(baseOut, `${effort}.json`);
+      const timeoutSec = opts.timeout || defaultTimeoutForEffort(effort);
+      console.error(`[dubias-sweep] (${idx + 1}/${efforts.length}) start effort=${effort} timeout=${timeoutSec}s`);
+      const res = await executeDubiasOnce({
+        ...opts,
+        model,
+        effort,
+        baseUrl: apiCheck.baseUrl,
+        apiKey: apiCheck.apiKey,
+        api: apiCheck.api,
+        codexCliPath: opts.codexCliPath || process.env.DUBIAS_CODEX_CLI || process.env.CODEX_CLI,
+        timeout: timeoutSec,
+        output: outPath,
+      });
+      results[idx] = res.summary;
+      console.error(
+        `[dubias-sweep] (${idx + 1}/${efforts.length}) done effort=${effort} -> ${res.summary.top1Model || 'ERR'} (${fmtPct(res.summary.top1Probability)}) [${res.summary.status}] in ${res.durationSeconds.toFixed(1)}s`
+      );
+    }
+  };
+
+  const concurrency = Math.min(opts.levelParallel, efforts.length);
+  await Promise.all(Array.from({ length: concurrency }, worker));
+
+  const mdTable = formatMarkdownTable(results);
+  const payload = {
+    schema: 'weicoz-dubias-sweep-v1',
+    created_at: new Date().toISOString(),
+    model,
+    transport: opts.codexCli ? 'codex-cli' : 'api',
+    efforts,
+    outDir: baseOut,
+    results,
+  };
+
+  await writeFile(path.join(baseOut, 'summary.json'), `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  await writeFile(
+    path.join(baseOut, 'summary.md'),
+    `# Dubias 推理等级指纹测试汇总 (${model})\n\n${mdTable}\n`,
+    'utf8'
+  );
+
+  if (opts.json) {
+    console.log(JSON.stringify(payload, null, 2));
+  } else {
+    console.log(mdTable);
+    console.log(`\n汇总文件: ${path.join(baseOut, 'summary.json')}`);
+  }
+}
+
+async function cmdSummarize(opts, positional) {
+  const target = opts.input || positional[0];
+  if (!target) {
+    console.error('错误：summarize 需要 --input <文件或目录>');
+    process.exitCode = 2;
+    return;
+  }
+  const resolved = path.resolve(target);
+  const st = await stat(resolved);
+  const files = [];
+  if (st.isDirectory()) {
+    const entries = await readdir(resolved);
+    for (const name of entries.sort()) {
+      if (name.endsWith('.json') && name !== 'summary.json') {
+        files.push(path.join(resolved, name));
+      }
+    }
+  } else {
+    files.push(resolved);
+  }
+
+  const summaries = [];
+  for (const file of files) {
+    try {
+      const data = JSON.parse(await readFile(file, 'utf8'));
+      if (data.schema === 'fpd-detection-batch-v1' && Array.isArray(data.results)) {
+        for (const item of data.results) {
+          summaries.push(summarizeDetectionReport(item, { model: opts.model, sourceFile: file }));
+        }
+      } else if (data.schema === 'fpd-detection-v1' || data.rounds || data.analysis) {
+        const inferredEffort = path.basename(file, '.json');
+        summaries.push(
+          summarizeDetectionReport(data, {
+            model: opts.model,
+            effort: data.request?.effort || inferredEffort,
+            sourceFile: file,
+          })
+        );
+      }
+    } catch (err) {
+      summaries.push(
+        summarizeDetectionReport(null, {
+          model: opts.model || 'unknown',
+          effort: path.basename(file, '.json'),
+          error: err.message,
+          sourceFile: file,
+        })
+      );
+    }
+  }
+
+  if (opts.json) {
+    console.log(JSON.stringify({ count: summaries.length, results: summaries }, null, 2));
+  } else {
+    console.log(formatMarkdownTable(summaries));
+  }
+}
+
+async function main() {
+  try {
+    const { command, opts, positional } = parseCliArgs(process.argv.slice(2));
+    if (opts.help || command === 'help') {
+      printHelp();
+      return;
+    }
+    if (command === 'doctor') {
+      await cmdDoctor(opts);
+    } else if (command === 'detect') {
+      await cmdDetect(opts);
+    } else if (command === 'sweep') {
+      await cmdSweep(opts);
+    } else if (command === 'summarize') {
+      await cmdSummarize(opts, positional);
+    } else {
+      console.error(`未知子命令: ${command}`);
+      printHelp();
+      process.exitCode = 2;
+    }
+  } catch (err) {
+    console.error(`执行失败: ${err?.message || err}`);
+    process.exitCode = 1;
+  }
+}
+
+const isEntry = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isEntry) {
+  await main();
+}
