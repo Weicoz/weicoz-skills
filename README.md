@@ -216,7 +216,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-apple-id-signup`](skills/weicoz-apple-id-signup/) | 1.1.0 | 注册任意区域 Apple ID（App Store 外区）：选国家填表、验证人工接管、凭据落盘，并按区域生成账单地址与电话（TR/US/JP/HK/UK 等模板） |
 | [`weicoz-apple-purchase-unblock`](skills/weicoz-apple-purchase-unblock/) | 1.0.0 | 外区 Apple ID 购买风控申诉（Purchase Not Completed）：直达所属区英文通道、预填 Review Transaction 自助表单、Live Chat 拟人慢速短句核验与 5 项自检、72h 等待纪律与避坑 |
 | [`weicoz-local-ai-suite`](skills/weicoz-local-ai-suite/) | 1.1.0 | 调用内网本地多模态与决策网关（RapidOCR / D3-mini 默认 / D3-flash 独占 / OmniParser v2 / Qwen3-VL-4B / VLX-2B），支持 `session-recall` 重排与 `ego-browser` 本地闭环加速，断连或内存护栏触发时优雅降级；强制在回答中披露调用场景、耗时与模型明细 |
-| [`weicoz-getcard`](skills/weicoz-getcard/) | 2.1.0 | GetSeed（得到录音卡）BLE 直连 + 得到笔记云端原音频（`getnote` CLI）双入口只读采集、跨源自动去重、本地 SQLite 归档、离线转写（Silero VAD + SenseVoice/Whisper）、CAM++ 熟人声纹库、全文检索、`watch` 守护与每日 5 板块复盘（Gemini Helium/Neon 自动分级路由）脱敏薄壳入口：经 `WEARABLE_VOICE_LOGGER_DIR` 转发至 `tools/getseed/getcard`，全程默认 100% 只读 |
+| [`weicoz-getcard`](skills/weicoz-getcard/) | 2.2.0 | GetSeed（得到录音卡）BLE 直连 + 得到笔记云端原音频（`getnote` CLI）双入口只读采集、跨源自动去重、本地 SQLite 归档、超长录音 10 分钟流式切片离线转写（Silero VAD + SenseVoice/Whisper + 断点续跑）、CAM++ 熟人声纹库、全文检索、`watch` 守护与每日 5 板块 Map-Reduce 分场复盘（Gemini Helium/Neon 自动分级路由）脱敏薄壳入口：经 `WEARABLE_VOICE_LOGGER_DIR` 转发至 `tools/getseed/getcard`，全程默认 100% 只读 |
 
 #### 视频与视觉
 

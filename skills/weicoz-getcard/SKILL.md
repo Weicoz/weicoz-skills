@@ -1,7 +1,7 @@
 ---
 name: weicoz-getcard
-version: 2.1.0
-description: GetSeed（得到录音卡）BLE 直连 + 得到笔记云端原音频（getnote CLI）双入口只读采集、跨源自动去重、本地 SQLite 归档、全链路离线转写（Silero VAD + SenseVoice/Whisper）、本地 3D-Speaker CAM++ 熟人声纹库、全文检索、watch 守护与每日 5 板块复盘（Gemini Helium/Neon 自动分级路由）的脱敏薄壳入口。通过 WEARABLE_VOICE_LOGGER_DIR 定位 tools/getseed/getcard 执行，全程默认 100% 只读。
+version: 2.2.0
+description: GetSeed（得到录音卡）BLE 直连 + 得到笔记云端原音频（getnote CLI）双入口只读采集、跨源自动去重、本地 SQLite 归档、超长录音 10 分钟流式切片离线转写（Silero VAD + SenseVoice/Whisper + 断点续跑）、本地 3D-Speaker CAM++ 熟人声纹库、全文检索、watch 守护与每日 5 板块 Map-Reduce 分场复盘（Gemini Helium/Neon 自动分级路由）的脱敏薄壳入口。通过 WEARABLE_VOICE_LOGGER_DIR 定位 tools/getseed/getcard 执行，全程默认 100% 只读。
 ---
 
 # weicoz-getcard
@@ -46,14 +46,14 @@ GetSeed（得到录音卡）BLE 直连与得到笔记云端原音频（`getnote`
 | `scan` | 扫描附近 `Get-*` 卡片：`getcard scan [--timeout <sec>] [--addr <addr>] [--json]` |
 | `info` | 只读查询设备时间、MTU、剩余空间与待取文件数：`getcard info [--addr <addr>] [--json]` |
 | `list` | 只读列出卡片上待下载录音：`getcard list [--addr <addr>] [--json]` |
-| `sync` | 只读增量同步录音（支持 BLE / GetNote 云端 / 双入口）、归档并默认离线转写：`getcard sync [--source ble\|getnote\|all] [--out <dir>] [--addr <addr>] [--days 7] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--all] [--limit N] [--note-id <id>] [--dry-run] [--no-transcribe] [--engine auto\|sensevoice\|whisper] [--model <path>] [--lang auto\|zh\|yue\|en] [--ingest-url <url>] [--json]` |
-| `sync-getnote` | 只读经官方 `getnote` CLI 拉取得到笔记云端原始 `.ogg` 音频入统一归档库并默认离线转写：`getcard sync-getnote [--out <dir>] [--days 7 \| --since YYYY-MM-DD \| --all] [--until YYYY-MM-DD] [--limit N] [--note-id <id>] [--dry-run] [--no-transcribe] [--engine auto\|sensevoice\|whisper] [--model <path>] [--lang auto\|zh\|yue\|en] [--ingest-url <url>] [--json]` |
-| `transcribe` | 对已有本地音频文件/目录执行离线归档与转写（无需蓝牙）：`getcard transcribe <path> [--out <dir>] [--engine auto\|sensevoice\|whisper] [--model <path>] [--lang auto\|zh\|yue\|en] [--source manual] [--force] [--json]` |
+| `sync` | 只读增量同步录音（支持 BLE / GetNote 云端 / 双入口）、归档并默认离线转写（默认 `--chunk-sec 600` 流式切片 + 断点续跑）：`getcard sync [--source ble\|getnote\|all] [--out <dir>] [--addr <addr>] [--days 7] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--all] [--limit N] [--note-id <id>] [--dry-run] [--no-transcribe] [--engine auto\|sensevoice\|whisper] [--model <path>] [--lang auto\|zh\|yue\|en] [--chunk-sec <sec>] [--ingest-url <url>] [--json]` |
+| `sync-getnote` | 只读经官方 `getnote` CLI 拉取得到笔记云端原始 `.ogg` 音频入统一归档库并默认离线转写（默认 `--chunk-sec 600` 流式切片 + 断点续跑）：`getcard sync-getnote [--out <dir>] [--days 7 \| --since YYYY-MM-DD \| --all] [--until YYYY-MM-DD] [--limit N] [--note-id <id>] [--dry-run] [--no-transcribe] [--engine auto\|sensevoice\|whisper] [--model <path>] [--lang auto\|zh\|yue\|en] [--chunk-sec <sec>] [--ingest-url <url>] [--json]` |
+| `transcribe` | 对已有本地音频文件/目录执行离线归档与转写（无需蓝牙；默认 `--chunk-sec 600` 流式切片 + 断点续跑）：`getcard transcribe <path> [--out <dir>] [--engine auto\|sensevoice\|whisper] [--model <path>] [--lang auto\|zh\|yue\|en] [--chunk-sec <sec>] [--source manual] [--force] [--json]` |
 | `search` | 在本地 SQLite 归档库中检索转写内容：`getcard search <keyword> [--out <dir>] [--source <src>] [--limit 20] [--json]` |
 | `watch` | 后台只读轮询同步（支持 BLE / GetNote / 双入口，带单实例锁与异常退避）：`getcard watch [--source ble\|getnote\|all] [--days 7] [--interval 30] [--max-backoff 300] [--out <dir>] [--addr <addr>] [--no-transcribe] [--engine auto\|sensevoice\|whisper] [--model <path>] [--lang auto\|zh\|yue\|en] [--ingest-url <url>] [--json]` |
 | `download-model` | 显式下载并校验本地离线模型（Whisper / SenseVoice / Silero VAD / CAM++ 声纹）：`getcard download-model [--engine whisper\|sensevoice\|all] [--model <path>] [--vad] [--voiceprint] [--mirror] [--json]` |
 | `voiceprint` | 本地离线熟人声纹库管理（3D-Speaker CAM++）：`getcard voiceprint enroll <name> <audio_path> [--role owner\|family\|client\|colleague\|other] [--out <dir>] [--json]`；`getcard voiceprint list\|remove <name>\|identify <audio_path> [--threshold 0.62] [--out <dir>] [--json]` |
-| `daily-digest` | 生成每日时间轴流水线与 5 板块复盘任务包（支持 Helium/Neon 自动分级路由）：`getcard daily-digest [YYYY-MM-DD] [--out <dir>] [--tier auto\|helium\|neon] [--backend bundle\|api\|agy] [--force] [--json]` |
+| `daily-digest` | 生成每日时间轴流水线与 5 板块 Map-Reduce 分场复盘任务包（支持 Helium/Neon 自动分级路由；默认 Reduce 完成后自动清理临时紧凑语音切片，传 `--keep-clips` 保留）：`getcard daily-digest [YYYY-MM-DD] [--out <dir>] [--tier auto\|helium\|neon] [--backend bundle\|api\|agy] [--keep-clips] [--force] [--json]` |
 | `save-digest` | 将 Agent 生成的每日复盘 Markdown 正式落盘并写入本地索引：`getcard save-digest <YYYY-MM-DD> <md_file> [--tier neon\|helium] [--backend bundle] [--out <dir>] [--json]` |
 
 ### 常用示例
@@ -88,12 +88,13 @@ GETCARD="skills/weicoz-getcard/scripts/getcard.sh"
 
 ## 3. Agent 原生音频每日复盘工作流
 
-`sync` / `sync-getnote` / `transcribe` / `voiceprint` 全部在本地离线完成转写与声纹计算（Silero VAD 过滤静音/非语音防幻觉 → SenseVoice 覆盖普通话/粤语/情绪与声学事件 → CAM++ 标定熟人声纹角色 `owner/family/client/colleague` → 输出精确墙钟时间轴）。每日复盘按以下 4 步闭环执行：
+`sync` / `sync-getnote` / `transcribe` / `voiceprint` 全部在本地离线完成转写与声纹计算（Silero VAD 过滤静音/非语音防幻觉 → SenseVoice 覆盖普通话/粤语/情绪与声学事件 → CAM++ 标定熟人声纹角色 `owner/family/client/colleague` → 输出精确墙钟时间轴）。超长录音（8–24h）自动按 10 分钟流式窗口切片解码（`--chunk-sec 600`）防止 OOM 并支持断点续跑，跨零点录音按分段墙钟自动归属至对应自然日。每日复盘按以下 4 步闭环执行：
 
-1. **打包当日时间轴与音频清单（零外发）**：
+1. **打包当日时间轴与音频清单（零外发，Map-Reduce 分场压榨）**：
    ```bash
    "$GETCARD" daily-digest [YYYY-MM-DD] --backend bundle --json
    ```
+   - 自动按 VAD 有效会话压榨为紧凑语音切片（单批 `<14 MB`），通过 Map-Reduce 分场喂 Gemini 绕开单次 18 MB 音频体积限制；默认 Reduce 完成后自动清理临时切片，如需保留复查可加 `--keep-clips`。
 2. **查看自动分级路由建议**：
    - 常规清晰普通话片段默认路由 `gemini-helium-medium`（**禁用 `helium xhigh`**）；
    - 命中以下任一条件自动升档 `gemini-4-neon-medium`：东莞话/粤语子方言、客户沟通（`role=client`）、多人会议（`>=180s`）、情绪/哭声等声学事件，或**每日终版 5 板块汇总**。
