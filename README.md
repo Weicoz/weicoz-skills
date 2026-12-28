@@ -176,7 +176,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-log-driven-ai-development`](skills/weicoz-log-driven-ai-development/) | 1.0.1 | 用日志把关键流程与结果变得可查，便于 AI 排查与验证 |
 | [`weicoz-ai-dev-os`](skills/weicoz-ai-dev-os/) | 1.0.0 | 安装或同步项目级 AI 开发治理、宪法、SDD 与架构护栏 |
 | [`weicoz-codex-context-window-override`](skills/weicoz-codex-context-window-override/) | 1.0.0 | 用 model_catalog_json 修改 Codex 上下文窗口，含备份与回滚 |
-| [`weicoz-model-fingerprint`](skills/weicoz-model-fingerprint/) | 1.0.0 | 基于 Dubias（`lmfpd`，免全局安装 `npx` 按需运行）检测 LLM 模型指纹与是否疑似换模型/降智：自动发现并批量扫测 Codex 模型全部推理等级、兼容 responses/chatcompletion 多协议 API、Tokenizer 探针与离线汇总 |
+| [`weicoz-model-fingerprint`](skills/weicoz-model-fingerprint/) | 1.0.1 | 基于 Dubias（`lmfpd`，免全局安装 `npx` 按需运行）检测 LLM 模型指纹与是否疑似换模型/降智：自动发现并批量扫测 Codex 模型全部推理等级、兼容 responses/chatcompletion 多协议 API、Tokenizer 探针与离线汇总 |
 | [`weicoz-code-review`](skills/weicoz-code-review/) | 1.8.0 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查；装有 open-code-review（`ocr`）时大档追加语言规则清单，`WEICOZ_CR_OCR=1` 时由 agy（Gemini）读 ocr delegate 选出的范围与规则做跨家审查，无需配置 ocr 模型（Claude Code 需先运行 `scripts/install-agents.sh`） |
 | [`weicoz-ask`](skills/weicoz-ask/) | 1.1.0 | 个人 weicoz skills 总览与 Help 入口：按目标、输入、约束和交付物找主 Skill，并生成一行可直接复制的专业提示词；开发流程下一步交给 weicoz-ask-dev |
 | [`weicoz-ask-dev`](skills/weicoz-ask-dev/) | 1.3.3 | 这套开发 skill 的导航：脚本读仓库状态判断当前节点（未建仓、验证未接入、实现中、待合并、待实现、空闲），再说明该用哪个 skill；覆盖 Matt 主流程与 weicoz/pstack 外挂、Web 与小游戏分支、新产品/重构调研与 UX 门禁入口、委派 |

@@ -1,6 +1,6 @@
 ---
 name: weicoz-model-fingerprint
-version: 1.0.0
+version: 1.0.1
 description: 使用开源项目 Dubias（lmfpd，免全局安装 npx 按需运行）检测 LLM 真实模型指纹、排查是否疑似降智/偷换模型，并支持自动发现并批量扫测 Codex 本地模型全部推理等级、多协议 API（responses/chatcompletion）检测、Tokenizer 探针与离线结果汇总。用户说“测模型指纹/是不是变傻了/降智/换壳/用 Dubias 或 lmfpd 测一下/测试模型所有推理等级”时使用。
 ---
 
