@@ -1,6 +1,6 @@
 ---
 name: weicoz-agent-implement
-version: 2.0.0
+version: 2.0.1
 description: 把一张票据或明确限定的单个工作项委派给编码代理（默认经 Orca 的 orchestration / orca-cli 派单，备选本机 Codex CLI），按当前 implement 技能实现，由派单方监控和验收。用于“让代理实现这张票”“agent-implement”“codex-implement”等单票委派；整份规格及其依赖票据的编排使用 weicoz-agent-implement-spec。
 ---
 
@@ -37,6 +37,7 @@ description: 把一张票据或明确限定的单个工作项委派给编码代�
 
 1. **前置**：`orca status --json` 确认 `runtime.reachable` 为 `true`，运行 `orca skills get orchestration` 读取版本匹配指南（跨机器时加读 `--reference references/placement-and-remote.md`）。不满足且按 `orca-cli` 重试仍不可用时，改用下文备选方式，并在回报写明原因。
 2. **确认卡**：新任务首派前展示确认卡并等用户明确同意（代理/模型/effort、目标机 `--environment local` 或 `--on <server>`、仓库与基线分支、可写范围、提示词要点）。整规格委派由 `weicoz-agent-implement-spec` 一次确认全部票。
+   - **可选路由预检（只读）**：用户未显式锁定代理/模型/effort 且已设置 `MODEL_EVAL_BENCH_DIR`（存在 `"$MODEL_EVAL_BENCH_DIR/scripts/orca-route.mjs"`）时，先运行 `node "$MODEL_EVAL_BENCH_DIR/scripts/orca-route.mjs" --domain <域> --level <1-3> --risk <L|M|H> --mode repo [--multi-project] --card` 读取推荐参数、实时额度水位、Kimi 单项目 1 并发上限、GPT ≥75% 指纹门禁状态与异家族复核候选，再填入确认卡；未设置或脚本缺失时回退人工/默认选型，严禁绕过确认卡自动派单。
 3. **worktree 与提示词**：受监管 worker 由 `orca orchestration worker-start` 创建托管 worktree（如 `--worktree new-top-level --repo id:<repoId> --name <票名>` 或 `--worktree new-child --name <票名>`），不手工另建 worktree；提示词用 `render-prompt.py` 渲染 [ticket-prompt.md](templates/ticket-prompt.md) 后通过 `--spec-file` 传入（或先 `orca orchestration task-create` + `worker-start`）。
 4. **起会话并等唤醒**：调用 `orca orchestration worker-start --environment local`（跨机用 `--on <server>`）后**直接结束本轮**，由 Orca 原生唤醒机制送达 `worker_done`、`question` 或 `escalation`；不得轮询或运行 watch 脚本。
 5. **验收与返修**：收到 `worker_done` 后用 `orca orchestration worker-read --dispatch <dispatch_id>` 读输出，按本技能「检查与验收」在对应 worktree 实跑核验。返修或追加指令用 `orca orchestration send --to dispatch:<dispatch_id>` 发回同一 worker；结束后用 `orca orchestration worker-release` 释放（留给用户继续对话时加 `--keep-open`）。

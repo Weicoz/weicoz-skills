@@ -1,6 +1,6 @@
 ---
 name: weicoz-agent-implement-spec
-version: 2.0.0
+version: 2.0.1
 description: 将整份规格及其关联票据委派给编码代理实现，默认由本机发起会话担任编排器，按当前 implement-spec 技能编排依赖图、就绪票据、独立 worktree 和 integration 分支，每票派一个实现会话（默认经 Orca 的 orchestration 技能派单，备选本机 Codex CLI），整份规格只出一张确认卡，由发起方合并、审查与验收。用于“让代理实现整份 spec”“把规格的所有票做完”等整规格委派；单票实现使用 weicoz-agent-implement。
 ---
 
@@ -12,7 +12,7 @@ description: 将整份规格及其关联票据委派给编码代理实现，默�
 
 默认编排器是本机当前的发起会话（用户正在对话的宿主代理），不是另派一个编排代理。发起方自己维护任务 DAG 与 frontier、本机 integration worktree、票据状态和进度记录，是 integration 的唯一写入者；每张就绪票单独派一个实现会话（默认经 Orca 派单，按 `weicoz-agent-implement` 的「默认：经 Orca 派单」、提示词与验收要求）：
 
-- **Orca 执行（默认）**：整份规格只出一张确认卡，列出代理/模型/effort、目标机（`--environment local` 或 `--on <server>`）、票数、并行上限和各票可写范围。确认后，同一规格内各票首派免确认；换代理或模型、换执行主机、扩大范围、触及真机／生产／共享环境、同一票连续两轮验收不通过时，重新确认。每张就绪票按 `orchestration` 技能用 `orca orchestration worker-start` 创建托管 worktree 并派单（独立票可并行启动，上限默认 2，可按执行机负载收缩），然后结束本轮等待 Orca 唤醒 `worker_done`。任一票完成后：验收、合入 integration、释放 worker（`worker-release`）、刷新 frontier、派新就绪票。跨机使用 `--on <server>`（先读 `orca skills get orchestration --reference references/placement-and-remote.md`）。
+- **Orca 执行（默认）**：整份规格只出一张确认卡，列出代理/模型/effort、目标机（`--environment local` 或 `--on <server>`）、票数、并行上限和各票可写范围。用户未显式指定代理/模型/effort 且已设置 `MODEL_EVAL_BENCH_DIR`（存在 `"$MODEL_EVAL_BENCH_DIR/scripts/orca-route.mjs"`）时，出确认卡前先只读运行 `node "$MODEL_EVAL_BENCH_DIR/scripts/orca-route.mjs" --domain <域> --level <1-3> --risk <L|M|H> --mode repo --card`（并行 frontier 上限 `> 1` 时必须加 `--multi-project`，以自动规避 Kimi 单项目 1 并发并校验实时额度水位与 GPT ≥75% 门禁）；未配置时回退默认选型，严禁绕过确认卡自动派单。确认后，同一规格内各票首派免确认；换代理或模型、换执行主机、扩大范围、触及真机／生产／共享环境、同一票连续两轮验收不通过时，重新确认。每张就绪票按 `orchestration` 技能用 `orca orchestration worker-start` 创建托管 worktree 并派单（独立票可并行启动，上限默认 2，可按执行机负载收缩），然后结束本轮等待 Orca 唤醒 `worker_done`。任一票完成后：验收、合入 integration、释放 worker（`worker-release`）、刷新 frontier、派新就绪票。跨机使用 `--on <server>`（先读 `orca skills get orchestration --reference references/placement-and-remote.md`）。
 
 - 本机 Codex CLI（备选，用户点名或 Orca 不可用时）：每票一个独立 worktree／分支和一次 CLI 会话，按[单票启动与 Git 分工](../weicoz-agent-implement/SKILL.md#启动与运行环境)准备并启动；发起方在本票分支提交并独占 integration。
 - 用户沟通层归编排层：页面与交互设计、信息怎样呈现给用户、面向用户的文案措辞（提示、错误说明、通知、横幅等），由编排层（发起会话）决定并实现或定稿；实现会话只做背后的逻辑与不涉及展示的接线（接口封装、类型、数据 hooks 等），需要文案时可先建键与占位文字，并在回报中列出待定稿的文案。派单前按此拆分票据范围，在提示词中写明哪些归实现会话、哪些留给编排层。
