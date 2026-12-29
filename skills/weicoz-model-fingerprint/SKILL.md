@@ -1,6 +1,6 @@
 ---
 name: weicoz-model-fingerprint
-version: 1.0.2
+version: 1.1.0
 description: 使用开源项目 Dubias（lmfpd，免全局安装 npx 按需运行）检测 LLM 真实模型指纹、排查是否疑似降智/偷换模型，并支持自动发现并批量扫测 Codex 本地模型全部推理等级、多协议 API（responses/chatcompletion）检测、Tokenizer 探针与离线结果汇总。用户说“测模型指纹/是不是变傻了/降智/换壳/用 Dubias 或 lmfpd 测一下/测试模型所有推理等级”时使用。
 ---
 
@@ -41,6 +41,9 @@ node "$SCRIPT" summarize --input ./dubias-gpt63
    - **批量推理等级测试**：用 `sweep --efforts auto`（或逗号指定 `--efforts low,medium,high,xhigh,max,ultra,persistent`）；默认串行（`--level-parallel 1`）并按档位分配阶梯超时（`low/medium` 150s → `xhigh` 240s → `max` 360s → `ultra/persistent` 420s），可加 `--level-parallel 2` 提速。
    - **HTTP API 模式**：通过环境变量 `DUBIAS_BASE_URL`、`DUBIAS_API_KEY`、`DUBIAS_MODEL`、`DUBIAS_PROTOCOL`（留空按 URL 自动识别 `responses` / `chatcompletion`）传入，禁止把真实密钥写入仓库或报告。
 3. **解读与复测**：
+   - **必报前三名与置信度**：无论是单轮还是多轮，`detect`/`sweep`/`summarize` 最终汇报都**必须告诉用户第一名、第二名、第三名及各自校准 `probability` 百分比（保留两位小数）**。
+   - **轮间排名变化与同口径均值**：多轮按每轮原始 `analysis.results` 展示前三名并保留轮间排名变化；综合前三按模型 ID 在全轮可校准同口径下计算均值并明确标明，同时独立保留 Top-1 跨轮保守最低值与现有判定（禁止错配名次、把 `score` 当置信度或缺失补零）。
+   - **不可校准与不足三名**：当 `probability_status` 非 `reference_calibrated`、候选不足三名或某轮缺失时，必须明确标记「不可校准」/「不足三名」/「缺轮不补零」。
    - Top-1 与请求模型不一致 → 标记 `MISMATCH`；报告内声明的模型/档位与调用参数冲突 → 标记 `REQUEST_MISMATCH`。
    - 多轮检测（`-n >= 2`）按**每轮独立投票 + 跨轮最低置信度（保守下界）**聚合；少于 `2/3` 轮达成一致 → 标记 `ROUND_DISAGREEMENT`；任一轮有效样本 `< 3` 或未完成全部轮次 → 标记 `PARTIAL`（不通过跨轮累计凑样本）。
    - Top-1 保守置信度 `< 75%` → 标记 `LOW_CONFIDENCE`，按 Dubias 作者建议更换题目多轮复测（`-n 3`）。

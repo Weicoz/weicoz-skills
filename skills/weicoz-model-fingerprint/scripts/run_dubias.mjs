@@ -135,6 +135,38 @@ export function extractFirstNumbers(text, limit = 3) {
   return matches.slice(0, limit).join(', ');
 }
 
+function isFiniteNumber(v) {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isCalibratedStatus(status) {
+  return status === 'reference_calibrated';
+}
+
+function getCalibratedProbability(item, isRoundCalibrated) {
+  if (!isRoundCalibrated) return null;
+  return isFiniteNumber(item?.probability) ? item.probability : null;
+}
+
+function buildTop3Notes({ isMultiRound, scoredRoundCount, candidateCount, top3, anyUncalibrated }) {
+  const notes = [];
+  if (anyUncalibrated) {
+    notes.push('包含不可校准结果（probability_status 非 reference_calibrated），不将 score 当作置信度');
+  }
+  if (candidateCount === 0) {
+    notes.push('无有效候选结果');
+  } else if (candidateCount < 3) {
+    notes.push(`不足三名（仅 ${candidateCount} 名候选）`);
+  }
+  if (isMultiRound && scoredRoundCount > 1) {
+    const incomplete = top3.filter((entry) => entry.missingRounds > 0 || entry.calibratedRounds < entry.totalRounds);
+    if (incomplete.length > 0) {
+      notes.push('部分综合候选存在缺失轮次或未校准轮次（禁止缺失补零，均值仅在全轮可校准同口径下计算）');
+    }
+  }
+  return notes;
+}
+
 export function summarizeDetectionReport(report, overrides = {}) {
   if (!report || typeof report !== 'object') {
     return {
@@ -149,10 +181,21 @@ export function summarizeDetectionReport(report, overrides = {}) {
       top1ModelId: null,
       top1DisplayName: null,
       top1Probability: null,
+      top1MinProbability: null,
       top1MeanProbability: null,
       top2Model: null,
+      top2ModelId: null,
+      top2DisplayName: null,
       top2Probability: null,
       top2Margin: null,
+      top3Model: null,
+      top3ModelId: null,
+      top3DisplayName: null,
+      top3Probability: null,
+      top3: [],
+      top3Basis: 'unavailable',
+      top3Notes: ['报告为空或无效'],
+      rankChanges: [],
       requestedModelRank: null,
       requestedModelProbability: null,
       validSamples: 0,
@@ -165,6 +208,7 @@ export function summarizeDetectionReport(report, overrides = {}) {
       top1Votes: 0,
       roundConsensusRatio: null,
       retriesCount: 0,
+      roundSummaries: [],
       sampleHeads: [],
       error: overrides.error || 'Empty or invalid Dubias report.',
       sourceFile: overrides.sourceFile || null,
@@ -233,10 +277,21 @@ export function summarizeDetectionReport(report, overrides = {}) {
   let top1ModelId = null;
   let top1DisplayName = null;
   let top1Probability = null;
+  let top1MinProbability = null;
   let top1MeanProbability = null;
   let top2Model = null;
+  let top2ModelId = null;
+  let top2DisplayName = null;
   let top2Probability = null;
   let top2Margin = null;
+  let top3Model = null;
+  let top3ModelId = null;
+  let top3DisplayName = null;
+  let top3Probability = null;
+  let top3 = [];
+  let top3Basis = 'unavailable';
+  let top3Notes = [];
+  const rankChanges = [];
   let requestedModelRank = null;
   let requestedModelProbability = null;
   let top1Votes = 0;
@@ -247,73 +302,197 @@ export function summarizeDetectionReport(report, overrides = {}) {
 
   if (scoredRounds.length > 1) {
     const agg = new Map();
+    const roundRankMaps = [];
+    const roundLabels = [];
+    const top3Keys = new Set();
     const nRounds = scoredRounds.length;
+    let allRoundsCalibrated = true;
+
     for (let rIdx = 0; rIdx < nRounds; rIdx += 1) {
       const r = scoredRounds[rIdx];
+      const roundIndex = r.index ?? rIdx + 1;
+      roundLabels.push(roundIndex);
       const res = r.analysis.results || [];
+      const probStatus = r.analysis.probability_status || null;
+      const isRoundCalibrated = isCalibratedStatus(probStatus);
+      if (!isRoundCalibrated) allRoundsCalibrated = false;
+
       const rTop = res[0];
       const rTopId = rTop?.model || rTop?.display_name || r.analysis.prediction || null;
       const rTopName = rTop?.display_name || rTop?.model || r.analysis.prediction_name || null;
       const rTopNorm = normalizeModelSlug(rTopId || rTopName);
-      const rTopProb =
-        typeof rTop?.probability === 'number'
+      const rTopProb = isRoundCalibrated
+        ? isFiniteNumber(rTop?.probability)
           ? rTop.probability
-          : typeof r.analysis.probability === 'number'
+          : isFiniteNumber(r.analysis.probability)
             ? r.analysis.probability
-            : null;
+            : null
+        : null;
+
+      const roundTop3 = res.slice(0, 3).map((item, idx) => {
+        const itemId = item.model || item.display_name || null;
+        const itemName = item.display_name || item.model || null;
+        const itemProb = getCalibratedProbability(item, isRoundCalibrated);
+        const key = normalizeModelSlug(itemId || itemName);
+        if (key) top3Keys.add(key);
+        return {
+          rank: idx + 1,
+          model: itemId,
+          modelId: itemId,
+          displayName: itemName,
+          probability: itemProb,
+          calibrated: itemProb !== null,
+          probabilityStatus: probStatus,
+        };
+      });
+
       roundSummaries.push({
-        index: r.index ?? rIdx + 1,
+        index: roundIndex,
         top1: rTopName,
         top1Id: rTopId,
         probability: rTopProb,
+        calibrated: rTopProb !== null,
         decision: r.analysis.decision || null,
-        probabilityStatus: r.analysis.probability_status || null,
+        probabilityStatus: probStatus,
+        candidateCount: res.length,
+        top3Complete: res.length >= 3,
+        top3: roundTop3,
       });
 
-      const seenInRound = new Set();
-      for (const item of res) {
+      const rankMap = new Map();
+      for (let i = 0; i < res.length; i += 1) {
+        const item = res[i];
         const key = normalizeModelSlug(item.model || item.display_name);
         if (!key) continue;
-        seenInRound.add(key);
+        const itemProb = getCalibratedProbability(item, isRoundCalibrated);
+        rankMap.set(key, {
+          rank: i + 1,
+          probability: itemProb,
+          calibrated: itemProb !== null,
+        });
         const prev = agg.get(key) || {
+          key,
           model: item.model || item.display_name,
           displayName: item.display_name || item.model,
-          probSum: 0,
+          presentRounds: 0,
+          calibratedRounds: 0,
+          calibratedProbSum: 0,
+          calibratedProbs: [],
           scoreSum: 0,
+          scoreRounds: 0,
           votes: 0,
-          probsByRound: new Array(nRounds).fill(0),
         };
-        const prob = typeof item.probability === 'number' && Number.isFinite(item.probability) ? item.probability : 0;
-        prev.probSum += prob;
-        prev.scoreSum += typeof item.score === 'number' && Number.isFinite(item.score) ? item.score : 0;
-        prev.probsByRound[rIdx] = prob;
+        prev.presentRounds += 1;
+        if (itemProb !== null) {
+          prev.calibratedRounds += 1;
+          prev.calibratedProbSum += itemProb;
+          prev.calibratedProbs.push(itemProb);
+        }
+        if (isFiniteNumber(item.score)) {
+          prev.scoreSum += item.score;
+          prev.scoreRounds += 1;
+        }
         if (key === rTopNorm) prev.votes += 1;
         agg.set(key, prev);
       }
+      roundRankMaps.push(rankMap);
     }
 
     const ranked = [...agg.values()]
-      .map((item) => ({
-        ...item,
-        meanProb: item.probSum / nRounds,
-        minProb: Math.min(...item.probsByRound),
-        meanScore: item.scoreSum / nRounds,
-      }))
-      .sort((a, b) => b.votes - a.votes || b.meanProb - a.meanProb || b.meanScore - a.meanScore);
+      .map((item) => {
+        const allRoundsCalibPresent = item.calibratedRounds === nRounds;
+        const missingRounds = nRounds - item.presentRounds;
+        const meanProb = allRoundsCalibPresent ? item.calibratedProbSum / nRounds : null;
+        const minProb = allRoundsCalibPresent ? Math.min(...item.calibratedProbs) : null;
+        const maxProb = allRoundsCalibPresent ? Math.max(...item.calibratedProbs) : null;
+        const meanScore = item.scoreRounds > 0 ? item.scoreSum / item.scoreRounds : null;
+        return {
+          ...item,
+          totalRounds: nRounds,
+          missingRounds,
+          allRoundsCalibPresent,
+          meanProb,
+          minProb,
+          maxProb,
+          meanScore,
+        };
+      })
+      .sort(
+        (a, b) =>
+          b.votes - a.votes ||
+          Number(b.allRoundsCalibPresent) - Number(a.allRoundsCalibPresent) ||
+          (b.meanProb ?? -Infinity) - (a.meanProb ?? -Infinity) ||
+          b.presentRounds - a.presentRounds ||
+          (b.meanScore ?? -Infinity) - (a.meanScore ?? -Infinity),
+      );
+
+    top3Basis = 'multi_round_same_basis_mean';
+    top3 = ranked.slice(0, 3).map((item, idx) => {
+      const roundRanks = roundRankMaps.map((m) => (m.has(item.key) ? m.get(item.key).rank : null));
+      let probabilityBasis = 'uncalibrated';
+      if (item.allRoundsCalibPresent) {
+        probabilityBasis = 'all_rounds_mean_calibrated';
+      } else if (allRoundsCalibrated && item.calibratedRounds < nRounds) {
+        probabilityBasis = 'incomplete_rounds';
+      }
+      return {
+        rank: idx + 1,
+        model: item.model,
+        modelId: item.model,
+        displayName: item.displayName,
+        probability: item.meanProb,
+        probabilityBasis,
+        calibrated: item.allRoundsCalibPresent,
+        votes: item.votes,
+        presentRounds: item.presentRounds,
+        calibratedRounds: item.calibratedRounds,
+        totalRounds: nRounds,
+        missingRounds: item.missingRounds,
+        minProbability: item.minProb,
+        maxProbability: item.maxProb,
+        roundRanks,
+      };
+    });
+
+    for (const key of top3Keys) {
+      const info = agg.get(key);
+      if (!info) continue;
+      const ranks = roundRankMaps.map((m) => (m.has(key) ? m.get(key).rank : null));
+      const uniqueRanks = new Set(ranks.map((rk) => (rk === null ? 'absent' : rk)));
+      if (uniqueRanks.size > 1) {
+        const parts = ranks.map((rk, idx) => `R${roundLabels[idx]} ${rk === null ? '未入榜' : `#${rk}`}`);
+        rankChanges.push({
+          model: info.model,
+          displayName: info.displayName,
+          ranks,
+          summary: parts.join(' → '),
+        });
+      }
+    }
 
     if (ranked[0]) {
       top1ModelId = ranked[0].model;
       top1DisplayName = ranked[0].displayName;
       top1Model = ranked[0].displayName;
       top1MeanProbability = ranked[0].meanProb;
+      top1MinProbability = ranked[0].minProb;
       top1Probability = ranked[0].minProb;
       top1Votes = ranked[0].votes;
       roundConsensusRatio = top1Votes / nRounds;
     }
     if (ranked[1]) {
+      top2ModelId = ranked[1].model;
+      top2DisplayName = ranked[1].displayName;
       top2Model = ranked[1].displayName;
       top2Probability = ranked[1].meanProb;
-      top2Margin = top1Probability != null && top2Probability != null ? top1Probability - top2Probability : null;
+      top2Margin =
+        top1Probability != null && top2Probability != null ? top1Probability - top2Probability : null;
+    }
+    if (ranked[2]) {
+      top3ModelId = ranked[2].model;
+      top3DisplayName = ranked[2].displayName;
+      top3Model = ranked[2].displayName;
+      top3Probability = ranked[2].meanProb;
     }
     const reqIdx = ranked.findIndex(
       (item) => normalizeModelSlug(item.model) === targetNorm || normalizeModelSlug(item.displayName) === targetNorm,
@@ -322,18 +501,46 @@ export function summarizeDetectionReport(report, overrides = {}) {
       requestedModelRank = reqIdx + 1;
       requestedModelProbability = ranked[reqIdx].minProb;
     }
+    top3Notes = buildTop3Notes({
+      isMultiRound: true,
+      scoredRoundCount: nRounds,
+      candidateCount: ranked.length,
+      top3,
+      anyUncalibrated: !allRoundsCalibrated,
+    });
   } else if (analysis) {
     const res = Array.isArray(analysis.results) ? analysis.results : [];
+    const probStatus = analysis.probability_status || null;
+    const isCalibrated = isCalibratedStatus(probStatus);
+    top3Basis = 'single_round';
+
+    top3 = res.slice(0, 3).map((item, idx) => {
+      const itemId = item.model || item.display_name || null;
+      const itemName = item.display_name || item.model || null;
+      const itemProb = getCalibratedProbability(item, isCalibrated);
+      return {
+        rank: idx + 1,
+        model: itemId,
+        modelId: itemId,
+        displayName: itemName,
+        probability: itemProb,
+        probabilityBasis: itemProb !== null ? 'single_round_calibrated' : 'uncalibrated',
+        calibrated: itemProb !== null,
+      };
+    });
+
     if (res[0]) {
       top1ModelId = res[0].model || analysis.prediction || res[0].display_name || null;
       top1DisplayName = res[0].display_name || res[0].model || analysis.prediction_name || null;
       top1Model = top1DisplayName;
-      top1Probability =
-        typeof res[0].probability === 'number'
+      top1Probability = isCalibrated
+        ? isFiniteNumber(res[0].probability)
           ? res[0].probability
-          : typeof analysis.probability === 'number'
+          : isFiniteNumber(analysis.probability)
             ? analysis.probability
-            : null;
+            : null
+        : null;
+      top1MinProbability = top1Probability;
       top1MeanProbability = top1Probability;
       top1Votes = 1;
       roundConsensusRatio = 1;
@@ -341,22 +548,32 @@ export function summarizeDetectionReport(report, overrides = {}) {
       top1ModelId = analysis.prediction || analysis.prediction_name || null;
       top1DisplayName = analysis.prediction_name || analysis.prediction || null;
       top1Model = top1DisplayName;
-      top1Probability = typeof analysis.probability === 'number' ? analysis.probability : null;
+      top1Probability = isCalibrated && isFiniteNumber(analysis.probability) ? analysis.probability : null;
+      top1MinProbability = top1Probability;
       top1MeanProbability = top1Probability;
       top1Votes = 1;
       roundConsensusRatio = 1;
     }
     if (res[1]) {
-      top2Model = res[1].display_name || res[1].model || null;
-      top2Probability = typeof res[1].probability === 'number' ? res[1].probability : null;
-      top2Margin = top1Probability != null && top2Probability != null ? top1Probability - top2Probability : null;
+      top2ModelId = res[1].model || res[1].display_name || null;
+      top2DisplayName = res[1].display_name || res[1].model || null;
+      top2Model = top2DisplayName;
+      top2Probability = getCalibratedProbability(res[1], isCalibrated);
+      top2Margin =
+        top1Probability != null && top2Probability != null ? top1Probability - top2Probability : null;
+    }
+    if (res[2]) {
+      top3ModelId = res[2].model || res[2].display_name || null;
+      top3DisplayName = res[2].display_name || res[2].model || null;
+      top3Model = top3DisplayName;
+      top3Probability = getCalibratedProbability(res[2], isCalibrated);
     }
     const reqIdx = res.findIndex(
       (item) => normalizeModelSlug(item.model) === targetNorm || normalizeModelSlug(item.display_name) === targetNorm,
     );
     if (reqIdx >= 0) {
       requestedModelRank = reqIdx + 1;
-      requestedModelProbability = typeof res[reqIdx].probability === 'number' ? res[reqIdx].probability : null;
+      requestedModelProbability = getCalibratedProbability(res[reqIdx], isCalibrated);
     }
     if (scoredRounds.length === 1) {
       roundSummaries.push({
@@ -364,10 +581,21 @@ export function summarizeDetectionReport(report, overrides = {}) {
         top1: top1DisplayName,
         top1Id: top1ModelId,
         probability: top1Probability,
+        calibrated: top1Probability !== null,
         decision: scoredRounds[0].analysis?.decision || null,
         probabilityStatus: scoredRounds[0].analysis?.probability_status || null,
+        candidateCount: res.length,
+        top3Complete: res.length >= 3,
+        top3,
       });
     }
+    top3Notes = buildTop3Notes({
+      isMultiRound: false,
+      scoredRoundCount: scoredRounds.length,
+      candidateCount: res.length,
+      top3,
+      anyUncalibrated: !isCalibrated,
+    });
   }
 
   const flags = [];
@@ -440,10 +668,21 @@ export function summarizeDetectionReport(report, overrides = {}) {
     top1ModelId,
     top1DisplayName,
     top1Probability,
+    top1MinProbability,
     top1MeanProbability,
     top2Model,
+    top2ModelId,
+    top2DisplayName,
     top2Probability,
     top2Margin,
+    top3Model,
+    top3ModelId,
+    top3DisplayName,
+    top3Probability,
+    top3,
+    top3Basis,
+    top3Notes,
+    rankChanges,
     requestedModelRank,
     requestedModelProbability,
     validSamples,
@@ -470,15 +709,48 @@ function fmtPct(prob) {
   return `${(prob * 100).toFixed(2)}%`;
 }
 
+function fmtTopEntry(entry, rankIndex) {
+  if (!entry) {
+    return rankIndex === 2 ? '不足三名' : rankIndex === 1 ? '不足二名' : '-';
+  }
+  const name = entry.displayName || entry.model || '-';
+  if (entry.probability !== null && typeof entry.probability === 'number' && !Number.isNaN(entry.probability)) {
+    return `${name} (${fmtPct(entry.probability)})`;
+  }
+  if (entry.probabilityBasis === 'incomplete_rounds') {
+    return `${name} (缺轮 ${entry.calibratedRounds}/${entry.totalRounds}，不补零)`;
+  }
+  return `${name} (不可校准)`;
+}
+
 export function formatMarkdownTable(rows) {
   const header = [
-    '| 推理等级 | Top-1 预测 | 置信度 | Top-2 | 目标模型排名 | 有效样本 | 重试 | 耗时 | 状态/备注 |',
-    '| --- | --- | ---: | --- | --- | :---: | :---: | ---: | --- |',
+    '| 推理等级 | Top-1 预测 | Top-1 置信度 | Top-2 | Top-3 | 目标模型排名 | 有效样本 | 重试 | 耗时 | 状态/备注 |',
+    '| --- | --- | ---: | --- | --- | --- | :---: | :---: | ---: | --- |',
   ];
   const lines = rows.map((r) => {
     const top1 = r.top1Model || '-';
-    const conf = fmtPct(r.top1Probability);
-    const top2 = r.top2Model ? `${r.top2Model} (${fmtPct(r.top2Probability)})` : '-';
+    const isMulti = Array.isArray(r.roundSummaries) && r.roundSummaries.length > 1;
+    let conf = 'N/A';
+    if (typeof r.top1Probability === 'number' && !Number.isNaN(r.top1Probability)) {
+      conf = isMulti ? `${fmtPct(r.top1Probability)} (最低)` : fmtPct(r.top1Probability);
+    } else if (r.probabilityStatus && !isCalibratedStatus(r.probabilityStatus)) {
+      conf = '不可校准';
+    }
+    const top2 = r.top3?.[1]
+      ? fmtTopEntry(r.top3[1], 1)
+      : r.top2Model
+        ? `${r.top2Model} (${fmtPct(r.top2Probability)})`
+        : r.top3?.length
+          ? '不足二名'
+          : '-';
+    const top3 = r.top3?.[2]
+      ? fmtTopEntry(r.top3[2], 2)
+      : r.top3Model
+        ? `${r.top3Model} (${fmtPct(r.top3Probability)})`
+        : r.top3?.length
+          ? '不足三名'
+          : '-';
     const reqRank = r.requestedModelRank
       ? `#${r.requestedModelRank} (${fmtPct(r.requestedModelProbability)})`
       : '-';
@@ -490,9 +762,65 @@ export function formatMarkdownTable(rows) {
       const compactErr = String(r.error).replace(/\|/g, '/').replace(/\s+/g, ' ').slice(0, 90);
       note = `${r.status}: ${compactErr}`;
     }
-    return `| \`${r.effort}\` | \`${top1}\` | ${conf} | ${top2} | ${reqRank} | ${samples} | ${retries} | ${dur} | ${note} |`;
+    return `| \`${r.effort}\` | \`${top1}\` | ${conf} | ${top2} | ${top3} | ${reqRank} | ${samples} | ${retries} | ${dur} | ${note} |`;
   });
   return [...header, ...lines].join('\n');
+}
+
+export function formatTop3Section(rows) {
+  const sections = [];
+  for (const r of rows) {
+    const label = r.sourceFile ? `${r.effort} (${path.basename(r.sourceFile)})` : `${r.effort}`;
+    const lines = [`### ${r.model} / ${label} 前三名明细`];
+    const rounds = Array.isArray(r.roundSummaries) ? r.roundSummaries : [];
+
+    if (rounds.length > 0) {
+      for (const rd of rounds) {
+        const items = Array.isArray(rd.top3) ? rd.top3 : [];
+        const slots = [0, 1, 2].map((idx) => {
+          const entry = items[idx];
+          if (!entry) return `#${idx + 1} 不足三名`;
+          const name = entry.displayName || entry.model || '-';
+          const probText =
+            entry.calibrated && typeof entry.probability === 'number' ? fmtPct(entry.probability) : '不可校准';
+          return `#${idx + 1} ${name} (${probText})`;
+        });
+        const calibTag = rd.probabilityStatus && !isCalibratedStatus(rd.probabilityStatus) ? ' [不可校准]' : '';
+        lines.push(`- R${rd.index}${calibTag}: ${slots.join(' | ')}`);
+      }
+    } else if (Array.isArray(r.top3) && r.top3.length > 0) {
+      const slots = [0, 1, 2].map((idx) => {
+        const entry = r.top3[idx];
+        if (!entry) return `#${idx + 1} 不足三名`;
+        return `#${idx + 1} ${fmtTopEntry(entry, idx)}`;
+      });
+      lines.push(`- 单轮: ${slots.join(' | ')}`);
+    } else {
+      lines.push('- 无有效前三名结果');
+    }
+
+    if (rounds.length > 1 && Array.isArray(r.top3) && r.top3.length > 0) {
+      const compSlots = [0, 1, 2].map((idx) => {
+        const entry = r.top3[idx];
+        if (!entry) return `#${idx + 1} 不足三名`;
+        return `#${idx + 1} ${fmtTopEntry(entry, idx)}`;
+      });
+      lines.push(`- 综合前三（按模型 ID 全轮同口径均值）: ${compSlots.join(' | ')}`);
+      const minText = typeof r.top1MinProbability === 'number' ? fmtPct(r.top1MinProbability) : '不可校准/缺轮';
+      lines.push(`- Top-1 跨轮保守最低值（用于判定）: ${minText}`);
+    }
+
+    if (Array.isArray(r.rankChanges) && r.rankChanges.length > 0) {
+      lines.push(`- 轮间排名变化: ${r.rankChanges.map((c) => `${c.displayName}: ${c.summary}`).join('；')}`);
+    }
+
+    if (Array.isArray(r.top3Notes) && r.top3Notes.length > 0) {
+      lines.push(`- 备注: ${r.top3Notes.join('；')}`);
+    }
+
+    sections.push(lines.join('\n'));
+  }
+  return sections.join('\n\n');
 }
 
 function buildLmfpdArgs(opts) {
@@ -917,6 +1245,10 @@ async function cmdDetect(opts) {
     console.log(JSON.stringify(result.summary, null, 2));
   } else {
     console.log(formatMarkdownTable([result.summary]));
+    const top3Text = formatTop3Section([result.summary]);
+    if (top3Text) {
+      console.log(`\n${top3Text}`);
+    }
     if (result.summary.sampleHeads.length > 0) {
       console.log(`\n样本开头数字: ${result.summary.sampleHeads.map((h, i) => `#${i + 1}[${h}]`).join(' · ')}`);
     }
@@ -1000,6 +1332,7 @@ async function cmdSweep(opts) {
   await Promise.all(Array.from({ length: concurrency }, worker));
 
   const mdTable = formatMarkdownTable(results);
+  const top3Text = formatTop3Section(results);
   const payload = {
     schema: 'weicoz-dubias-sweep-v1',
     created_at: new Date().toISOString(),
@@ -1013,7 +1346,7 @@ async function cmdSweep(opts) {
   await writeFile(path.join(baseOut, 'summary.json'), `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   await writeFile(
     path.join(baseOut, 'summary.md'),
-    `# Dubias 推理等级指纹测试汇总 (${model})\n\n${mdTable}\n`,
+    `# Dubias 推理等级指纹测试汇总 (${model})\n\n${mdTable}\n\n${top3Text}\n`,
     'utf8'
   );
 
@@ -1021,6 +1354,9 @@ async function cmdSweep(opts) {
     console.log(JSON.stringify(payload, null, 2));
   } else {
     console.log(mdTable);
+    if (top3Text) {
+      console.log(`\n${top3Text}`);
+    }
     console.log(`\n汇总文件: ${path.join(baseOut, 'summary.json')}`);
   }
 }
@@ -1080,6 +1416,10 @@ async function cmdSummarize(opts, positional) {
     console.log(JSON.stringify({ count: summaries.length, results: summaries }, null, 2));
   } else {
     console.log(formatMarkdownTable(summaries));
+    const top3Text = formatTop3Section(summaries);
+    if (top3Text) {
+      console.log(`\n${top3Text}`);
+    }
   }
 }
 

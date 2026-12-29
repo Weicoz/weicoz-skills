@@ -7,7 +7,7 @@
 - **零全局安装**：不污染本机全局 `node_modules`，按需通过 `npx -y lmfpd@latest`（Node.js ≥ 22）或 `bunx --bun lmfpd@latest`（Bun ≥ 1.5.0）运行。
 - **Codex 全推理等级自动扫测**：`sweep --codex-cli --efforts auto` 自动从 `$CODEX_HOME/models_cache.json` 读取目标模型的全部 `supported_reasoning_levels`（如 `low / medium / high / xhigh / max / ultra / persistent`），按档位阶梯超时依次检测，产出单档 JSON、`summary.json` 与 Markdown 对照表。
 - **多协议 API 兼容**：支持 OpenAI Responses API（`responses`）、Chat Completions（`chatcompletion`）、Anthropic Messages（`message`）与 Gemini（`gemini`），并支持 `--tokenizer` 独立词表探针。
-- **异常自动标注**：自动计算 Top-1 / Top-2、目标模型在参考库中的实际排名、有效样本数、重试次数，并自动标记 `MISMATCH`、`LOW_CONFIDENCE (<75%)`、`PARTIAL`、`NOT_MODEL`、`ERROR`。
+- **异常自动标注与前三名必报**：自动输出每轮原始 Top-1 / Top-2 / Top-3 模型名与各自校准 `probability` 百分比（两位小数）、轮间排名变化、多轮按模型 ID 全轮同口径均值（独立保留 Top-1 跨轮最低值用于判定，不把 `score` 当置信度、不对缺失补零，不可校准或不足三名明确标记），并自动标记 `MISMATCH`、`LOW_CONFIDENCE (<75%)`、`PARTIAL`、`NOT_MODEL`、`ERROR`。
 - **离线汇总**：`summarize` 支持直接读取已有 Dubias JSON 报告聚合输出，不消耗额外配额。
 
 ## 使用示例
