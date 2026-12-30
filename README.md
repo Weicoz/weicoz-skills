@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **102 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **103 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -175,6 +175,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-worktrunk`](skills/weicoz-worktrunk/) | 1.1.1 | 优先用 worktrunk（wt）替代 git worktree，写时复制复用构建缓存；发现旧用法主动建议迁移并给出切换流程 |
 | [`weicoz-log-driven-ai-development`](skills/weicoz-log-driven-ai-development/) | 1.0.1 | 用日志把关键流程与结果变得可查，便于 AI 排查与验证 |
 | [`weicoz-ai-dev-os`](skills/weicoz-ai-dev-os/) | 1.0.0 | 安装或同步项目级 AI 开发治理、宪法、SDD 与架构护栏 |
+| [`weicoz-elemental-loop`](skills/weicoz-elemental-loop/) | 1.0.0 | 项目级三件套决策闭环（`PRINCIPLES.md` 硬取舍规则 + `GOALS.md` 带基线与护栏量化目标 + `docs/research/*.md` 低成本可证伪实证裁决），配纯标准库确定性校验器 `elemental_lint.py` |
 | [`weicoz-codex-context-window-override`](skills/weicoz-codex-context-window-override/) | 1.0.0 | 用 model_catalog_json 修改 Codex 上下文窗口，含备份与回滚 |
 | [`weicoz-model-fingerprint`](skills/weicoz-model-fingerprint/) | 1.1.0 | 基于 Dubias（`lmfpd`，免全局安装 `npx` 按需运行）检测 LLM 模型指纹与是否疑似换模型/降智：必报每轮原始 Top-1/Top-2/Top-3 与校准置信度、轮间排名变化及多轮同口径均值，多轮保守聚合与共识门禁、自动发现并批量扫测 Codex 模型全部推理等级、兼容 responses/chatcompletion 多协议 API、Tokenizer 探针与离线汇总 |
 | [`weicoz-code-review`](skills/weicoz-code-review/) | 1.8.2 | 省 token 的本地代码审查：fork 给 Sonnet 执行、Haiku 批量打分过滤误报，主对话只收报告；规范文件从基础分支读，查假测试，审查范围含未提交与未跟踪文件，高风险目录加独立审查；装有 open-code-review（`ocr`）时大档追加语言规则清单，`WEICOZ_CR_OCR=1` 时由 agy（Gemini Neon）读 ocr delegate 选出的范围与规则做跨家审查，无需配置 ocr 模型（Claude Code 需先运行 `scripts/install-agents.sh`） |
