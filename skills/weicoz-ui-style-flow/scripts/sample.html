@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>排班练习 · 隔离数据</title>
+<style>
+  * { box-sizing:border-box }
+  body { margin:24px auto; padding:0 16px; max-width:550px; color:#142d37; background:#fff; font:16px/1.5 sans-serif }
+  h1 { font-size:24px }
+  button,input { font:inherit; color:inherit; background:white; border:0; min-height:44px }
+  button { cursor:pointer; color:#075e55; padding:0 8px }
+  button:active { background:#e0f3ef }
+  .row { display:flex; align-items:center; border-bottom:1px solid #c4d6d4; padding:12px 0; gap:4px }
+  #name { flex:1 }
+  .step { width:44px; padding:0; position:relative }
+  .step span { display:grid; place-items:center; width:24px; height:24px; background:#e1f1ed; border-radius:6px; margin:auto }
+  #count { width:76px; text-align:center; font-variant-numeric:tabular-nums; border-bottom:1px solid #526865 }
+  #mark { width:44px; padding:0 }
+  #mark[aria-pressed=true] { background:#075e55; color:white }
+  #legend { display:block; width:100%; padding:0; text-align:left }
+  svg { width:100%; height:64px; display:block }
+  #node { fill:#446374; transform:translateX(0) }
+  #legend[aria-pressed=true] #node { fill:#076557; transform:translateX(144px) }
+  #drawer { background:#e1f1ed; padding:16px; transform:translateX(64px); opacity:0; pointer-events:none }
+  #drawer.show { transform:translateX(0); opacity:1; pointer-events:auto }
+  @media (prefers-reduced-motion:no-preference) {
+    #node,#drawer { transition:transform 280ms ease-out,opacity 280ms ease-out }
+  }
+</style>
+<main>
+<h1 style="background-color: #ffffff; color: #142d37;">周一值班</h1>
+<div class="row">
+  <button id="mark" aria-pressed="false">选取</button>
+  <span id="name">早班</span>
+  <button class="step" id="minus" aria-label="减少人数"><span>−</span></button>
+  <input id="count" inputmode="numeric" aria-label="值班人数" value="9">
+  <button class="step" id="plus" aria-label="增加人数"><span>+</span></button>
+</div>
+<button id="legend" aria-pressed="false">
+  <svg viewBox="0 0 260 52" aria-hidden="true">
+    <path d="M58 14H202" stroke="#526865" stroke-width="2"/>
+    <circle id="node" cx="58" cy="14" r="9"/>
+    <text id="label" x="58" y="46" text-anchor="middle" fill="#142d37">待排</text>
+  </svg>
+  切换排班状态
+</button>
+<p role="status" id="status">待排</p>
+<button id="toggle" aria-expanded="false" aria-controls="drawer">排班详情</button>
+<section id="drawer" inert>早班 · 08:00 到岗</section>
+</main>
+<script>
+  const byId = id => document.getElementById(id)
+  const count = byId('count'), drawer = byId('drawer'), toggle = byId('toggle')
+  byId('plus').onclick = () => count.value = Number(count.value) + 1
+  byId('minus').onclick = () => count.value = Math.max(0, Number(count.value) - 1)
+  byId('mark').onclick = e => {
+    const mark = e.currentTarget
+    mark.setAttribute('aria-pressed', mark.getAttribute('aria-pressed') !== 'true')
+    mark.textContent = mark.getAttribute('aria-pressed') === 'true' ? '取消' : '选取'
+  }
+  byId('legend').onclick = e => {
+    const next = e.currentTarget.getAttribute('aria-pressed') !== 'true'
+    e.currentTarget.setAttribute('aria-pressed', next)
+    byId('status').textContent = byId('label').textContent = next ? '已排' : '待排'
+    byId('label').setAttribute('x', next ? 202 : 58)
+  }
+  toggle.onclick = () => {
+    const open = drawer.classList.toggle('show')
+    drawer.inert = !open
+    toggle.setAttribute('aria-expanded', open)
+  }
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !drawer.inert) {
+      toggle.click()
+      toggle.focus()
+    }
+  })
+</script>
+</html>

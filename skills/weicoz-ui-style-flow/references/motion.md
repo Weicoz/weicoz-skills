@@ -31,7 +31,7 @@
 
 ## 两条检查路径
 
-**已装工具**。动效优先用 `oil-motion-effect`。先读其真实目录的 `SKILL.md` 与 `references/check.md`，核对本机版本、Node 和浏览器。自动体检会主动点击，只能指向授权且无真实副作用的隔离页。从项目目录运行，替换脚本、页面和选择器。先解析软链，部分版本经软链执行会静默退出。输出用新的空目录。
+**已装工具**。动效工程体检优先用 `oil-motion-effect`，按[入口分工](../SKILL.md)选定的设计职责不重复交接。先读其真实目录的 `SKILL.md` 与 `references/check.md`，核对本机版本、Node 和浏览器。自动体检会主动点击，只能指向授权且无真实副作用的隔离页。从项目目录运行，替换脚本、页面和选择器。先解析软链，部分版本经软链执行会静默退出。输出用新的空目录。
 
 ```sh
 checker=$(realpath "工具目录/scripts/motion_check.mjs") || exit 1
@@ -47,6 +47,6 @@ node "$checker" "$page" --action "click:#open" --action "key:Escape" --out qa/fr
 
 两条路径都要按适用输入方式复测触摸、指针和键盘。先确认常规模式确有运动，再开启系统减弱动态或产品开关。切换后检查展开态和关闭态的实际样式，防止高优先级规则覆盖。Web 检查 `prefers-reduced-motion: reduce`。取消飞行、缩放、视差、弹跳、循环和错峰等待。以文字、图标、数字或读屏通知保留结果。再走一次全程，核对焦点、状态、可撤销性和下一步，停用动画也不能卡住。
 
-## 按问题查阅
+## 交付前回读
 
-[Emil](https://aiforui.dev/skills) 只查中断和连续性。[Jakub](https://github.com/jakubkrehel/make-interfaces-feel-better) 只查按压与命中区域。[Impeccable](https://github.com/pbakaus/impeccable/blob/main/plugin/skills/impeccable/reference/animate.md) 只查逐帧对照与减弱动态。外部材料只作参考，不自动安装、执行或叠加工作流。
+按[逐页防复发](regression.md)回到各入口实点。交互图必须检查图内节点，弹层进退只证明外层。缺工具时仍按上表手测，记录原文缺口与实际使用的内置判据。

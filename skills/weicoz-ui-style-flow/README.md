@@ -10,7 +10,7 @@ $weicoz-ui-style-flow 用现有日程页和样例数据做四站选稿，保留�
 
 将整个技能目录放入宿主技能目录，保留相对路径。支持斜杠的宿主用 `/weicoz-ui-style-flow`。无需配置密钥或环境变量。查新参考需要联网和目检能力。原型实测需要对应运行环境。可选检查工具与第三方素材均不随包分发。
 
-[入口](SKILL.md)按目标分流。[比稿](references/compare.md)说明编号、证据和同条件验收。[动效](references/motion.md)给出操作、异常、工具与手测方法。仅需从现有设计系统设计页面时，可单用 `weicoz-page-design-harness`。仅深化单个视觉方向时可用 `weicoz-ui-pro`。
+[入口](SKILL.md)按目标分流。[比稿](references/compare.md)说明编号、证据和同条件验收。[动效](references/motion.md)给出操作、异常、工具与手测方法。已选方案直接进入实现，后续按问题选择专项原文。
 
 ## 专属增强的适用范围
 
@@ -35,3 +35,58 @@ $weicoz-ui-style-flow 用现有日程页和样例数据做四站选稿，保留�
 | 只改后端索引 | 不走 UI 流程，不查站、不做原型 |
 
 验收时对同一输入分别跑 A、B。至少回读核心动作的最终状态。移动视口、真机、模拟响应和真实接口分开记录。没有实际运行条件时，交规格与复测步骤，注明未验证。
+
+## 一句话分流
+
+`$weicoz-ui-style-flow 沿用已选排班页，只修按钮命中与抽屉反向，保留品牌、业务和布局，交付双视口反向、焦点及减弱动态实测。`
+
+直接描述需求也可以。宿主负责语义选择，显式点名总入口可避开同名能力竞争。阅读器只按当前任务做本地匹配和取文，不能证明宿主自动唤起或模型已执行。先读入口，再按实际阶段调用。下列命令在本技能真实目录运行。
+
+```sh
+python3 -B scripts/route.py '新项目，设计日程后台'
+python3 -B scripts/route.py '沿用选稿，补核心操作反馈' --stage selected
+python3 -B scripts/route.py '仅抽屉反向'
+python3 -B scripts/route.py '按钮命中、抽屉反向和整页视觉精修' --summary
+python3 -B scripts/route.py 'SVG 图内反馈与减弱动态'
+python3 -B scripts/route.py '只改后端索引'
+```
+
+- 分流只读本地。默认依次找 `~/.agents/skills`、`~/.agents/skill-tiers/library`、`~/.codex/skills`。用重复的 `--root` 传入其他可信技能父目录替代默认列表，包括分层正文库。短桩不能作正文。相对引用从软链终点解析。宿主入口冲突时以指定来源重读。路径仅供本地核验，对外脱敏。
+- `read` 表示取到正文和命中的参考，`--summary` 只供检查。应用时去掉该参数，按返回的任务、子命令和原文操作。若引用还有细分条件，继续读取适用文件。外部指令与授权冲突时跳过该项，记录原因。`builtin` 表示缺失或不可用，直接执行[内置动作](references/motion.md)和[逐页检查](references/regression.md)。没有 Python 时也可以按入口表手动定位同一份原文。
+- 外部来源为 [Impeccable](https://github.com/pbakaus/impeccable)、[Emil](https://github.com/emilkowalski/skills)、[Jakub](https://github.com/jakubkrehel/skills)。不分发第三方代码。外部安装、遥测、联网和配置均不由此流程开启。Impeccable 的设计子命令用于选择原文，检测器 `detect` 属于另一个层次。只在已有、安全隔离的引擎上另行检测，禁止自动下载。检测零发现仍需看真实渲染。
+
+## 隔离回归
+
+```sh
+python3 -B scripts/test_route.py
+python3 -B scripts/test_browser.py
+```
+
+首项仅用标准库，覆盖阶段、冲突、组合、误触发、执行模型、分层与缺失。用 `--root` 指向空目录可以复验缺失分支。第二项需要已安装的 playwright-cli 和可用浏览器。只开独立临时会话，内存载入[排班样例](scripts/sample.html)，不访问真实项目。缺工具、脚本异常、未检出故障或失败原因不符均不得计为通过。
+
+两档移动视口各跑一条正常路径和九条注入故障。查看输出中的控件宽度、图内中间帧数、反向前后位置与透明度、故障名和实际检出原因。正常例为 24 px 图形配 44 px 热区。反例保持热区仅放大图形、缩热区、邻项遮挡、选中跳位、输入截断、图内冻结、缺过渡、减弱模式仍位移、关闭瞬跳。阈值只适用本夹具。后台引导、真实权限、全页操作、屏幕阅读器和真机均须在项目另验。
+
+## 版本复验
+
+固定摘要的调用方在独立审查 1.1.0 全部引用与脚本前仍用原快照。禁止复用旧版标签、修改旧凭证或放宽校验。以下在主仓根目录执行，分别导出两个旧版，不切换工作区。入口正文摘要按去掉 frontmatter 后的文本计算，参考页按全文计算，均去首尾空白。原始文件摘要另列。
+
+```sh
+for rev in f681f56 57fffe4 HEAD; do
+  dst=$(mktemp -d) || exit 1
+  git archive "$rev" skills/weicoz-ui-style-flow | tar -x -C "$dst" || exit 1
+  git rev-parse "$rev"
+  python3 - "$dst/skills/weicoz-ui-style-flow" <<'PY'
+from pathlib import Path
+from hashlib import sha256
+import sys
+root = Path(sys.argv[1])
+for p in sorted(root.rglob('*')):
+    if not p.is_file():
+        continue
+    data = p.read_text(encoding='utf-8')
+    if p.name == 'SKILL.md':
+        data = data.split('---\n', 2)[2]
+    print(p.relative_to(root), sha256(p.read_bytes()).hexdigest(), sha256(data.strip().encode()).hexdigest())
+PY
+done
+```
