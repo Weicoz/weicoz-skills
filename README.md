@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **103 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **104 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -160,6 +160,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-page-design-harness`](skills/weicoz-page-design-harness/) | 1.0.0 | 按产品、用户、约束与验收标准设计与审查页面 |
 | [`weicoz-page-layout-ascii-guide`](skills/weicoz-page-layout-ascii-guide/) | 1.0.0 | 内容已知但不知如何排版时，产出 ASCII 页面骨架 |
 | [`weicoz-ui-pro`](skills/weicoz-ui-pro/) | 0.29.1 | 面向 AI Agent 的专业级界面设计方法（免登录自研版）：单方向深化、记忆点打磨、多风格同屏对比与 10 分制评审，支持上游同步 |
+| [`weicoz-ui-style-flow`](skills/weicoz-ui-style-flow/) | 1.0.0 | Pinterest、Layers、ScreenBench Studio 与 21st.dev 四站选稿，按页组合、品牌延续、同数据 A/B 与交互动效走查 |
 | [`weicoz-tree-swimlane-diagram`](skills/weicoz-tree-swimlane-diagram/) | 1.0.0 | 树状泳道流程图：竖向泳道 + 角色标题 + 判断分支，交付前验遮挡 |
 
 #### 编码代理协作与派单

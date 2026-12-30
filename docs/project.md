@@ -12,7 +12,7 @@
 
 | 路径 | 职责 | 说明 |
 | --- | --- | --- |
-| `skills/` | 在用自研 Skill 主目录 | 共 101 个独立 `weicoz-*` Skill，各目录含 `SKILL.md`（带语义化 `version`）、按需配 `README.md` / `scripts/` / `references/` |
+| `skills/` | 在用自研 Skill 主目录 | 共 104 个独立 `weicoz-*` Skill，各目录含 `SKILL.md`（带语义化 `version`）、按需配 `README.md` / `scripts/` / `references/` |
 | `archived/` | 已弃用 Skill 归档 | 共 3 个历史 Skill，不再挂载到各 Harness |
 | `docs/` | 仓库级导航与契约文档 | 本文件（`project.md`）与确定性门禁契约 [lint-contract.md](./lint-contract.md) |
 | `scripts/` | 校验、挂载、巡检与 Lint 工具 | 开源卫生门禁、软链同步、预算/回流 Lint 及其单元测试 |
@@ -24,7 +24,8 @@
 ## 核心文档索引
 
 - **[AGENTS.md](../AGENTS.md)**：开源合规红线（零硬编码私有 IP/凭据/绝对用户路径）、配置解耦、双协议（`chat` / `respond`）兼容与职责单一委派规范。
-- **[README.md](../README.md)**：快速开始、Harness 软链挂载、全量 101 个在用 Skill 版本清单、版本号规范与目录约定。
+- **[README.md](../README.md)**：快速开始、Harness 软链挂载、全量 104 个在用 Skill 版本清单、版本号规范与目录约定。
+- **[使用指南](guide.md)** 收录四站选稿与交互动效的调用和验收入口。
 - **[docs/lint-contract.md](./lint-contract.md)**：确定性 `lint` / `precheck` 双轨退出码（`0`/`1`/`2`）、统一 JSON 输出格式与现役脚本说明。
 - **[INSTALLED_SKILLS.md](../INSTALLED_SKILLS.md)**：跨 Harness 已安装外部与自研 Skill 来源及常用度索引。
 
