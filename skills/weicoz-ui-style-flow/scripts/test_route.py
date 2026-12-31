@@ -294,6 +294,68 @@ class Flow(unittest.TestCase):
         self.assertEqual([s["name"] for s in keep_theme_selected["steps"]], ["better-motion"])
         self.assertEqual(keep_theme_selected["checks"], ["motion", "regression", "compare"])
 
+    def test_object_veto_and_forward_scope(self):
+        """Check the full dispatch, including exclusions, list members and selected defaults."""
+        hit = ("better-accessibility", ["hit-areas.md"])
+        reverse = ("improve-animations interrupt", ["INTERRUPT.md", "RULES.md"])
+        feedback = ("better-motion", ["transitions.md"])
+        polish = ("impeccable polish", ["reference/polish.md", "reference/craft-floor.md"])
+        for task, stage, duties in [
+            # Round 3 review (#291), verbatim
+            ("修复按钮命中，别把抽屉反向也改了", "local", [hit]),
+            ("沿用选稿，别给保存按钮补操作反馈", "selected", []),
+            ("修复抽屉反向，别对整页视觉做精修", "local", [reverse]),
+            ("排班页视觉优化里，这次只修两项，按钮命中和抽屉反向", "local", [hit, reverse]),
+            ("排班页视觉优化里，只要修按钮命中就行", "local", [hit]),
+            # The object belongs to the veto. A separate positive request remains active.
+            ("查触控热区别将弹窗回跳一起处理", "local", [hit]),
+            ("沿用原稿，别向提交按钮添加按压反馈", "selected", []),
+            ("处理点击区域，别让抽屉反向也跟着改，补保存反馈", "local", [hit, feedback]),
+            ("别再给按钮加操作反馈，修弹窗中断", "local", [reverse]),
+            ("修复抽屉反向，别再把整页视觉也精修了", "local", [reverse]),
+            ("修复抽屉反向，别给按钮命中补操作反馈", "local", [reverse]),
+            ("抽屉反向别给我改了，检查按钮热区", "local", [hit]),
+            ("修复按钮命中，别顺便把抽屉反向改了", "local", [hit]),
+            ("沿用选稿，别替保存按钮加点击反馈，查热区", "selected", [hit]),
+            ("别对 SVG 图例做切换反馈，只查按钮热区", "local", [hit]),
+            ("按类别分别修复按钮命中和抽屉反向", "local", [hit, reverse]),
+            ("修复按钮命中，别忘了修抽屉反向", "local", [hit, reverse]),
+            ("沿用选稿，给保存按钮补操作反馈", "selected", [feedback]),
+            # A count can introduce duties across punctuation. A backward reference cannot.
+            ("首页整页精修中，仅检查 2 项，触控热区，弹窗回跳", "local", [hit, reverse]),
+            ("整页视觉优化里，只处理两处问题；按钮命中，保存反馈", "local", [hit, feedback]),
+            ("整页视觉精修里，只查一点，弹窗中断", "local", [reverse]),
+            ("整页视觉优化里，只修这两项，按钮命中和抽屉反向", "local", [hit, reverse]),
+            ("整页视觉优化中，仅修三项，按钮命中、抽屉反向，整页精修", "local", [hit, reverse, polish]),
+            ("按钮命中和抽屉反向，只修这两项，顺便补保存反馈", "local", [hit, reverse, feedback]),
+            ("按钮命中和抽屉反向，只修两项，另外补保存反馈", "local", [hit, reverse, feedback]),
+            ("按钮命中和抽屉反向，只修两项，不改整页视觉", "local", [hit, reverse]),
+            ("修复抽屉反向，只在两个页面复现，查按钮热区", "local", [hit, reverse]),
+            # Distinguish a closed request from a condition or a request for references.
+            ("首页视觉优化中只要查触控热区即可", "local", [hit]),
+            ("整页视觉精修里，只要处理弹窗回跳就好", "local", [reverse]),
+            ("首页视觉优化里，只要检查按钮命中就可以了", "local", [hit]),
+            ("排班页视觉精修中，只要修按钮命中和抽屉反向就行了", "local", [hit, reverse]),
+            ("整页视觉优化里，只要修触控热区，补保存反馈就好", "local", [hit, feedback]),
+            ("整页视觉精修里，只要修复抽屉反向，按钮命中即可", "local", [hit, reverse]),
+            ("修复抽屉反向，只要按钮命中就触发操作反馈", "local", [hit, reverse, feedback]),
+            ("按钮命中和抽屉反向，只要这两项就行", "local", [hit, reverse]),
+            ("沿用选稿，只要在移动端复现就记录，补保存反馈", "selected", [feedback]),
+        ]:
+            for mode in ("auto", "local"):
+                with self.subTest(task=task, mode=mode):
+                    result = route(task, roots=[], stage=mode)
+                    want = stage if mode == "auto" else "local"
+                    self.assertEqual(result["stage"], want)
+                    self.assertEqual(result["checks"], ["motion", "regression"] + (["compare"] if want == "selected" else []))
+                    self.assertEqual([((s["name"] + " " + s["command"]).strip(), s["files"][1:])
+                                      for s in result["steps"]], duties)
+                    self.assertTrue(all(s["task"] == task for s in result["steps"]))
+
+        for task in ["只要四站参考就好", "只要选稿方向即可"]:
+            with self.subTest(task=task):
+                self.assertEqual(route(task, roots=[]), dict(stage="reference", steps=[], checks=["compare"]))
+
     def test_non_ui_and_negation_controls(self):
         """Ensure backend/copy/no-frontend controls still skip and single-control motion stays focused."""
         for task in [

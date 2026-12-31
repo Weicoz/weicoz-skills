@@ -15,9 +15,14 @@ _BIE_COMPOUND = re.compile(
     r"|告别|离别|送别|辞别|诀别|临别|阔别|永别|久别"
     r"|别人|别的|别处|别样|别致|别称|别名|别号|别扭|别离|别馆|别墅|别册|别针|别具"
 )
+# After compounds are masked, either an object marker or a verb can
+# introduce the veto. Never scan across the object looking for a verb.
+_BIE_MODIFIERS = r"\s*(?:(?:再|重新|重|乱|瞎|先|去|随便|轻易|盲目|继续|额外|顺便|同时|一起|全|都)\s*)*"
+_OBJECT_MARKER = r"[把给让对向将帮替为]"
+_OBJECT_VETO = re.compile("别" + _BIE_MODIFIERS + _OBJECT_MARKER)
 _BIE_NEG = (
-    r"别(?=(?:再|重新|重|乱|瞎|先|去|把|给|让|帮|替|随便|轻易|盲目|继续|额外|顺便|同时|一起|全|都)?"
-    r"(?:做|改|修|查|检|调|动|碰|加|补|搞|弄|写|换|管|理|走|开|用|选|测|验|审|看|处理|考虑|涉及"
+    r"别(?=" + _BIE_MODIFIERS + r"(?:" + _OBJECT_MARKER
+    + r"|做|改|修|查|检|调|动|碰|加|补|搞|弄|写|换|管|理|走|开|用|选|测|验|审|看|处理|考虑|涉及"
     r"|精修|优化|美化|审查|走查|审计|切换|增加|添加|新增|删除|移除|去掉|取消|开启|关闭|启用|禁用|保留"
     r"|设计|编排|实现|对接|联调|接入|触碰))"
 )
@@ -31,19 +36,27 @@ _NON_NARROW_HEAD = (
     r"保留|保持|维持|沿用|在|于|影响|出现|复现|发生|存在|支持|触发|表现|生效|展示|显示|作用于"
 )
 _LIMIT = r"(?<!不)(?:只|仅)(?!用|允许|读|要|能|好|是|" + _NON_NARROW_HEAD + r")"
-_FORWARD_LIST_LIMIT = re.compile(r"^(?:只|仅).{0,6}(?:以下|如下|下面|下列)")
+# A closed request ("只要…就行") has the same scope as "只…". Leave
+# open conditions ("只要…就触发…") and reference requests intact.
+_CLOSED_REQUEST = re.compile(
+    r"(?<!不)([只仅])要([^。；;！？!?\n]*?)(?=(?:就行|就好|即可|就够|就可以)了?\s*(?:[，,。；;！？!?\n]|$))"
+)
+_FORWARD_LIST_LIMIT = re.compile(
+    r"^[只仅]\s*(?:.{0,6}(?:以下|如下|下面|下列)"
+    r"|(?:修复?|处理|解决|检查|查|调整?|改|做|验证|看)?\s*这?\s*[一二两三四五六七八九十几\d]+\s*"
+    r"(?:项|处|个|点|件)(?:问题|任务|事项|事|内容|需求)?\s*[:：]?$)"
+)
+_ADDITION = r"同时|顺便|并且|另外|还要"
 _BOUNDARY = re.compile(
-    r"[，,。；;！？!?\n]+|(?:同时|并且|另外|顺便|还要|但(?:是)?|改为)"
+    r"[，,。；;！？!?\n]+|(?<!别)(?=" + _ADDITION + r")|(?:但(?:是)?|改为)"
     r"|(?:和|与|以及|并|、)(?=\s*(?:补|加|修|查|做|改|处理|" + _NEGATIVE + r"))"
     r"|(?=" + _LIMIT + r")"
 )
 # In unpunctuated briefs, distinguish a new excluded object from a trailing
 # veto ("反馈不用做"). Keep the latter attached to the object it cancels.
-_TRAILING_ACTION = r"\s*(?:再|重新)?(?:做|补|改|修复?|调整|处理|检查|优化|动|碰|加|换|管)?了?\s*$"
-_TRANSITION = re.compile(
-    r"(?=(?:" + _NEGATIVE + r")(?!" + _TRAILING_ACTION + r"))"
-    r"|(?<=布局|选稿|精修|反馈|反向|热区|命中)(?=修(?!复完毕)|查|补|对接|联调|接入)"
-)
+_TRAILING_ACTION = r"\s*(?:给我)?(?:再|重新)?(?:做|补|改|修复?|调整|处理|检查|优化|动|碰|加|换|管)?了?\s*$"
+_VETO_START = re.compile(r"(?=(?:" + _NEGATIVE + r")(?!" + _TRAILING_ACTION + r"))")
+_TRANSITION = re.compile(r"(?<=布局|选稿|精修|反馈|反向|热区|命中)(?=修(?!复完毕)|查|补|对接|联调|接入)")
 _KEEP_TARGET = (
     r"(?:整页视觉|视觉|页面布局|布局|样式|配色|色彩|字体|风格"
     r"|(?:浅色|深色|亮色|暗色)?(?:主题|模式)|结构|排版|动效|动画|图标|品牌色|品牌|业务)"
@@ -70,16 +83,33 @@ _ANIMATE_PAT = r"impeccable.*animate|整页动效|页面动效编排"
 _EMIL_PAT = r"编排|节奏|连续性|转场|该不该动|动效决策|emil-design-eng|新增动画|新动效"
 
 
+def _parts(masked):
+    for clause in _BOUNDARY.split(masked):
+        for phrase in _VETO_START.split(clause):
+            # In "别给…补…" the verb completes the veto, even when the
+            # object ends in a word that normally starts a new request.
+            if _OBJECT_VETO.match(phrase):
+                yield phrase
+            else:
+                yield from _TRANSITION.split(phrase)
+
+
 def _scope(raw):
     """Retain active requests and remember exclusions that veto defaults."""
+    def normalize_request(match):
+        prefix, body = match.groups()
+        if _has_duty([body]) and not re.match(r".{0,4}(?:参考|四站|方向|选稿|比稿)", body):
+            return prefix + body.lstrip()
+        return match.group()
+
+    raw = _CLOSED_REQUEST.sub(normalize_request, raw)
     active = []
     suppress_default = False
     sentinel = "\ue000"
     while sentinel in raw:
         sentinel = chr(ord(sentinel) + 1)
     masked = _BIE_COMPOUND.sub(lambda m: m.group(0).replace("别", sentinel), raw)
-    parts = (part for clause in _BOUNDARY.split(masked) for part in _TRANSITION.split(clause))
-    for part in parts:
+    for part in _parts(masked):
         part = _KEEP_RE.sub("", part.strip()).strip()
         if not part:
             continue
@@ -135,6 +165,24 @@ def _has_duty(parts):
         return True
     items = [item for part in parts for item in re.split(r"以及|和|与|、|并|及", part)]
     return any(_requests_feedback(item) for item in items)
+
+
+def _duty_scope(clauses):
+    """Keep a full list together. Counts without a list can refer back."""
+    for i, part in enumerate(clauses):
+        if not re.match(_LIMIT, part):
+            continue
+        if _has_duty([part]):
+            return clauses[i:]
+        if _FORWARD_LIST_LIMIT.match(part):
+            # An aside ("顺便…") adds a duty to the preceding list and
+            # cannot itself supply the list promised by a count.
+            for following in clauses[i + 1:]:
+                if re.match(_ADDITION, following):
+                    break
+                if _has_duty([following]):
+                    return clauses[i + 1:]
+    return clauses
 
 
 def plan(task, stage="auto", executor="", enhance=False):
@@ -194,15 +242,9 @@ def plan(task, stage="auto", executor="", enhance=False):
         result["steps"].append(dict(name=name, reason=reason, command=command,
                                     task=task, files=["SKILL.md", *files]))
 
-    # Stage and provider constraints use the whole brief. Only narrow away
-    # earlier clauses when a limit clause actually names dispatchable UI duties.
-    for i, part in enumerate(clauses):
-        if re.match(_LIMIT, part) and (
-            _has_duty([part]) or (_FORWARD_LIST_LIMIT.match(part) and _has_duty(clauses[i + 1:]))
-        ):
-            clauses = clauses[i:]
-            text = "，".join(clauses)
-            break
+    # Stage and provider constraints use the whole brief.
+    clauses = _duty_scope(clauses)
+    text = "，".join(clauses)
 
     if has(_VOCAB_PAT):
         add("animation-vocabulary", "描述效果及分段，止于命名")
