@@ -134,6 +134,86 @@ class Flow(unittest.TestCase):
                     if "后台接口" in task or "后台服务" in task or "后台任务" in task or "后台脚本" in task:
                         self.assertNotIn("onboarding", result["checks"])
 
+    def test_original_supplement(self):
+        """Replay the nine original probes with their punctuation and stage overrides."""
+        for task, mode, stage, steps in [
+            ("不动前端布局，只修按钮命中", "auto", "local", ["better-accessibility"]),
+            ("沿用选稿，对接后台接口，补核心操作反馈", "auto", "selected", ["better-motion"]),
+            ("不要做整页视觉精修，只修按钮命中", "auto", "local", ["better-accessibility"]),
+            ("修复抽屉反向和 SVG 图例切换反馈", "local", "local", ["improve-animations interrupt", "better-motion"]),
+            ("只查热区和抽屉反向", "local", "local", ["better-accessibility", "improve-animations interrupt"]),
+            ("仅抽屉反向", "local", "local", ["improve-animations interrupt"]),
+            ("补 SVG 图例切换反馈", "local", "local", ["better-motion"]),
+            ("只修按钮命中", "local", "local", ["better-accessibility"]),
+            ("只改后端索引", "auto", "skip", []),
+        ]:
+            with self.subTest(task=task, mode=mode):
+                result = route(task, roots=[], stage=mode)
+                self.assertEqual(result["stage"], stage)
+                self.assertEqual([(s["name"] + " " + s["command"]).strip() for s in result["steps"]], steps)
+                self.assertNotIn("onboarding", result["checks"])
+
+    def test_clause_scope(self):
+        hit = ["better-accessibility"]
+        interrupt = ["improve-animations interrupt"]
+        performance = ["improve-animations performance"]
+        motion = ["better-motion"]
+        polish = ["impeccable polish"]
+        for task, stage, steps, extra in [
+            ("只查热区，不要修抽屉反向", "local", hit, []),
+            ("抽屉反向已修好，这次只查热区", "local", hit, []),
+            ("修复抽屉反向，不用做 SVG 图例切换反馈", "local", interrupt, []),
+            ("抽屉交互反馈卡顿，请修复", "local", performance, []),
+            ("只修两项：按钮命中，整页视觉精修", "local", hit + polish, []),
+            ("沿用数据库设计，优化后台接口", "skip", [], []),
+            ("沿用选稿，对接后台接口，操作反馈不用做", "selected", [], []),
+            ("不动前端的布局，只修按钮命中", "local", hit, []),
+            ("仅查点击区域，弹窗回跳不必处理", "local", hit, []),
+            ("弹窗中断已经解决了；本次仅检查触控热区", "local", hit, []),
+            ("抽屉反向和整页精修是背景，本次只查热区", "local", hit, []),
+            ("修弹窗回跳，跳过示意图内部状态变化", "local", interrupt, []),
+            ("修抽屉打断，SVG 图内联动反馈无需处理", "local", interrupt, []),
+            ("按钮点击反馈掉帧，请帮忙优化", "local", performance, []),
+            ("请修复，弹窗操作反馈卡顿", "local", performance, []),
+            ("仅处理以下两点: 触控热区, 整页美化", "local", hit + polish, []),
+            ("仅查三项：按钮命中、抽屉中断，整页视觉精修", "local", hit + interrupt + polish, []),
+            ("沿用原数据库方案，优化后端索引", "skip", [], []),
+            ("沿用接口设计，调整后台服务", "skip", [], []),
+            ("按原稿联调后台服务，交互反馈无需处理", "selected", [], []),
+            ("沿用选稿，暂时不做操作反馈", "selected", [], []),
+            ("不改现有界面的布局，仅查点击区域", "local", hit, []),
+            ("保留 UI 的布局，只查按钮热区", "local", hit, []),
+            ("只查触控热区不修弹窗中断", "local", hit, []),
+            ("修复弹窗回跳不用做 SVG 图例切换反馈", "local", interrupt, []),
+            ("沿用选稿不做操作反馈", "selected", [], []),
+            ("沿用原稿，无操作反馈", "selected", [], []),
+            ("抽屉回跳修复完毕，这次查按钮热区", "local", hit, []),
+            ("不改界面的布局修复按钮命中", "local", hit, []),
+            ("按钮命中和抽屉反向分别修复", "local", hit + interrupt, []),
+            ("沿用选稿不重新选稿对接后台接口补操作反馈", "selected", motion, []),
+            ("沿用选稿，操作反馈不用再做", "selected", [], []),
+            ("沿用选稿，交互反馈不必补了", "selected", [], []),
+            ("只查热区，抽屉反向不需要再修了", "local", hit, []),
+            # Positive neighbours must survive exclusions and completed work.
+            ("抽屉反向已修复，补图例切换反馈", "local", motion, ["diagram"]),
+            ("不修弹窗回跳，只查按钮热区和抽屉反向", "local", hit + interrupt, []),
+            ("抽屉交互反馈卡顿，另补按钮按压反馈", "local", performance + motion, []),
+            ("修复抽屉反向，补 SVG 图例切换反馈", "local", interrupt + motion, ["diagram"]),
+            ("沿用设计稿，对接后台接口，补操作反馈", "selected", motion, []),
+            ("沿用选稿，操作反馈不用做，补 SVG 图例切换反馈", "selected", motion, ["diagram"]),
+        ]:
+            for mode in ("auto", "local"):
+                with self.subTest(task=task, mode=mode):
+                    result = route(task, roots=[], stage=mode)
+                    want = stage if mode == "auto" else "local"
+                    self.assertEqual(result["stage"], want)
+                    self.assertEqual([(s["name"] + " " + s["command"]).strip() for s in result["steps"]], steps)
+                    checks = [] if want == "skip" else ["motion", "regression"]
+                    if want == "selected":
+                        checks.append("compare")
+                    self.assertEqual(result["checks"], checks + extra)
+                    self.assertTrue(all(s["task"] == task for s in result["steps"]))
+
     def test_non_ui_and_negation_controls(self):
         """Ensure backend/copy/no-frontend controls still skip and single-control motion stays focused."""
         for task in [

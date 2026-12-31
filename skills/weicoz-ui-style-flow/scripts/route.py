@@ -6,36 +6,77 @@ import re
 from pathlib import Path
 
 
-_NEG_PREFIX = (
-    r"(?:不要|别|勿|禁止|无需|不需要|不用|不必|不做|不查|不改|不动|不修|不调|不碰|不走|不再|不重新|不重|不涉及|不处理|不考虑|忽略|跳过|排除|免去|避免)"
-    r"(?:再|去|进行|重新|重|修改|改动|调整|处理|执行|做|改|动|修|调|查|碰|搞){0,2}"
+# Separate requests before matching duties. A comma can also introduce a
+# qualifier or a courtesy phrase, so it is never evidence of a second duty.
+_NEGATIVE = (
+    r"不要|(?<![分特区])别|勿|禁止|无需|不需要|不用|不必|不做|不查|不改|(?<!点)不动|不修|不调|不碰"
+    r"|不走|不再|不重|不涉及|不处理|不考虑|忽略|跳过|排除|免去|避免|免了|除外"
+    r"|无(?=(?:操作|交互|点击|切换|按压|按钮|保存|图内)?(?:反馈|动效|动画))"
 )
-_NEG_QUAL = r"(?:\s*(?:前端|页面|界面|网页|(?<![a-z])ui(?![a-z])|原有|现有|当前|整个|整体|原|主|全|任何|其他|其余)\s*){0,2}"
-_NEG_TARGET = (
-    r"(?:整页视觉精修|整页视觉审查|整页视觉优化|整页视觉审计|整页视觉走查|整页视觉美化|整页视觉"
-    r"|精修整页视觉|审查整页视觉|优化整页视觉|精修整页|审查整页|优化整页|美化整页"
-    r"|整页精修|整页优化|整页审查|整页美化|整页审计|整页动效"
-    r"|视觉精修|视觉审查|视觉优化|视觉走查|视觉审计|视觉美化|视觉层级|视觉细节|视觉"
-    r"|页面精修|页面优化|页面审查|页面美化|页面审计|页面布局|页面动效|局部精修"
-    r"|动效编排|已有动效|已有动画|动效|动画|布局|样式|配色|结构|排版"
-    r"|四站选稿|四站比稿|四站|重新选稿|选稿|重选|比稿"
-    r"|图例切换反馈|图内反馈|切换反馈|操作反馈|交互反馈|点击反馈|保存反馈|按钮反馈|按压反馈|提交反馈|反馈"
-    r"|图标细节|图标|品牌|业务|精修)"
+_DONE = r"(?:已经?|早就)(?:修好|修复|解决|处理完|完成|搞定)|(?:修复|处理)完毕|(?:已是|是|作为)背景"
+_LIMIT = r"(?:只|仅)(?!用|允许|读)"
+_BOUNDARY = re.compile(
+    r"[，,。；;！？!?\n]+|(?:同时|并且|另外|顺便|还要|但(?:是)?|改为)"
+    r"|(?:和|与|以及|并|、)(?=\s*(?:补|加|修|查|做|改|处理|" + _NEGATIVE + r"))"
+    r"|(?=" + _LIMIT + r")"
 )
-_NEG_ITEM = _NEG_QUAL + _NEG_TARGET
-_NEG_RE = re.compile(
-    _NEG_PREFIX + _NEG_ITEM
-    + r"(?:(?:和|与|及|、|或|以及)(?:再|重新|重|改|动)?\s*" + _NEG_ITEM + r")*"
+# In unpunctuated briefs, distinguish a new excluded object from a trailing
+# veto ("反馈不用做"). Keep the latter attached to the object it cancels.
+_TRAILING_ACTION = r"\s*(?:再|重新)?(?:做|补|改|修复?|调整|处理|检查|优化)?了?\s*$"
+_TRANSITION = re.compile(
+    r"(?=(?:" + _NEGATIVE + r")(?!" + _TRAILING_ACTION + r"))"
+    r"|(?<=布局|选稿|精修|反馈|反向|热区|命中)(?=修(?!复完毕)|查|补|对接|联调|接入)"
 )
 _KEEP_TARGET = r"(?:整页视觉|视觉|页面布局|布局|样式|配色|结构|排版|动效|动画|图标|品牌|业务)"
 _KEEP_RE = re.compile(
-    r"(?:保留|保持|维持)" + _NEG_QUAL + _KEEP_TARGET
-    + r"(?:(?:和|与|及|、)" + _NEG_QUAL + _KEEP_TARGET + r")*(?:不变|不动)?"
+    r"(?:保留|保持|维持)(?:现有|原有|当前|前端|界面|页面|网页|ui|的|\s)*" + _KEEP_TARGET
+    + r"(?:(?:和|与|及|、)" + _KEEP_TARGET + r")*(?:不变|不动)?"
 )
-_POST_NEG_RE = re.compile(
-    _NEG_ITEM
-    + r"(?:先)?(?:不要做|不用做|不需要做|不必做|不要|别做|别改|别动|无需(?:做|处理)?|不需要|不用|不必|不做|不改|不动|不查|不修|不调|不碰|跳过|忽略|免去|免了|除外)"
-)
+_INTERRUPT = r"反向|中断|打断|回跳|重播"
+_PERFORMANCE = r"卡顿|掉帧"
+_REVIEW = r"已有动效|已有动画|调校|改善动画|动效走查|improve-animations"
+_MOTION_ISSUE = re.compile("|".join((_INTERRUPT, _PERFORMANCE, _REVIEW)))
+_DIAGRAM = r"svg|图内|图例|示意图"
+_FEEDBACK = r"操作反馈|按压|点击反馈|交互反馈|better-motion|图内反馈|保存反馈|切换反馈|按钮反馈|提交反馈"
+
+
+def _scope(raw):
+    """Retain active requests and remember exclusions that veto defaults."""
+    active = []
+    suppress_default = False
+    parts = (part for clause in _BOUNDARY.split(raw) for part in _TRANSITION.split(clause))
+    for part in parts:
+        part = _KEEP_RE.sub("", part.strip()).strip()
+        if not part:
+            continue
+        # A blanket UI exclusion is a stage constraint. A protected property
+        # such as the layout only takes that property out of scope.
+        if re.fullmatch(r"不[改动做碰]+\s*(?:前端|界面|ui)", part):
+            active.append(part)
+        elif re.search(_NEGATIVE + "|" + _DONE, part):
+            if re.search("动效|动画|反馈|按压", part):
+                suppress_default = True
+        else:
+            active.append(part)
+    return active, suppress_default
+
+
+def _requests_feedback(item):
+    if re.search(_FEEDBACK, item):
+        return True
+    return bool(re.search(_DIAGRAM, item) and
+                re.search("反馈|联动|动效|切换|状态变化|内部状态", item))
+
+
+def _selected(item):
+    # Technical designs and migration plans do not establish a UI selection.
+    context = re.split(r"数据库|数据表|索引|接口|api|后端|后台服务|服务端|架构", item)[0]
+    return re.search(
+        r"已选.{0,12}(?:稿|方向|方案|[plsc]\d)"
+        r"|沿用.{0,12}(?:稿|方案|方向|组合|设计|页)"
+        r"|按选稿|按原稿|照稿", context)
+
+
 _VISUAL_PAT = (
     r"页.*(?:优化|精修|很乱)|视觉评审|视觉优化|整页视觉|视觉审查|视觉走查|审查整页"
     r"|整页精修|视觉精修|精修整页|页面精修|impeccable|视觉层级|整页审查|整页美化"
@@ -50,10 +91,8 @@ _DETAIL_PAT = (
 def plan(task, stage="auto", executor="", enhance=False):
     """Use a scoped brief. A host can supply the known stage instead of guessing it."""
     raw = task.lower().replace("weicoz-ui-style-flow", "")
-    # Drop exclusions before matching duties. Keep the original brief with each step.
-    text = _NEG_RE.sub("", raw)
-    text = _POST_NEG_RE.sub("", text)
-    text = _KEEP_RE.sub("", text)
+    clauses, suppress_default = _scope(raw)
+    text = "，".join(clauses)
 
     def has(pattern):
         return bool(re.search(pattern, text))
@@ -61,11 +100,7 @@ def plan(task, stage="auto", executor="", enhance=False):
     new_page = has(
         r"(?:设计|做|新建|搭建).{0,10}(?:网页|页|app|小程序|后台(?!接口|任务|服务|脚本|api|逻辑|数据|索引|进程)|原型|界面)"
     ) and not has("现有|已有|原有|现稿|精修|走查|审查|反向|命中|热区|反馈|只读")
-    selected = has(
-        r"已选[^，。；;]{0,12}(?:稿|方向|方案|[plsc]\d)"
-        r"|沿用[^，。；;]{0,12}(?:稿|方案|方向|组合|设计|页)"
-        r"|按选稿|按原稿|照稿"
-    )
+    selected = any(_selected(part) for part in clauses)
     reference = has(r"(?:只|仅)(?:查|看|找|要|做).{0,4}(?:参考|四站|方向|选稿|比稿)|只给候选")
     ui = new_page or selected or reference or has(
         r"(?<![a-z])ui(?![a-z])|界面|网页|页面|前端|小程序|原型|后台设计|选稿|比稿|四站|视觉|动效|动画|转场|抽屉|弹窗"
@@ -107,6 +142,14 @@ def plan(task, stage="auto", executor="", enhance=False):
         result["steps"].append(dict(name=name, reason=reason, command=command,
                                     task=task, files=["SKILL.md", *files]))
 
+    # Stage and provider constraints use the whole brief. An explicit local
+    # scope supersedes earlier background, and includes the rest of its list.
+    for i, part in enumerate(clauses):
+        if re.match(_LIMIT, part):
+            clauses = clauses[i:]
+            text = "，".join(clauses)
+            break
+
     if has(r"怎么称呼|叫什么|术语|描述动效|拆解.*(?:动效|动画)|(?:动画|动效).*拆解|animation-vocabulary"):
         add("animation-vocabulary", "描述效果及分段，止于命名")
         return result
@@ -115,7 +158,7 @@ def plan(task, stage="auto", executor="", enhance=False):
     checks.extend(["motion", "regression"])
     if stage == "selected":
         checks.append("compare")
-    svg = has("svg|图内|图例|示意图")
+    svg = has(_DIAGRAM)
     if svg:
         checks.append("diagram")
     if has(r"后台(?!接口|任务|服务|脚本|api|逻辑|数据|索引|进程)|初始化|引导"):
@@ -129,18 +172,12 @@ def plan(task, stage="auto", executor="", enhance=False):
             access.append(ref + ".md")
     if access or has("无障碍|可访问性|better-accessibility"):
         add("better-accessibility", "先恢复可操作性和等价结果", access)
-    svg_feedback = svg and has("反馈|联动|动效|切换|状态变化|内部状态|状态切换")
-    feedback = has("操作反馈|按压|点击反馈|交互反馈|better-motion|图内反馈|保存反馈|切换反馈|按钮反馈|提交反馈") or svg_feedback
-    if has("反向|中断|打断|回跳|重播|卡顿|掉帧|已有动效|已有动画|调校|改善动画|动效走查|improve-animations"):
-        mode = ("interrupt" if has("反向|中断|打断|回跳|重播") else
-                "performance" if has("卡顿|掉帧") else "review")
+    items = [item for part in clauses for item in re.split(r"以及|和|与|、|并|及", part)]
+    feedback = any(_requests_feedback(item) and not _MOTION_ISSUE.search(item) for item in items)
+    if _MOTION_ISSUE.search(text):
+        mode = "interrupt" if has(_INTERRUPT) else "performance" if has(_PERFORMANCE) else "review"
         add("improve-animations", "复现并调校已有过渡", [mode.upper()+".md", "RULES.md"], mode)
-        other_feedback = (
-            svg_feedback
-            or has("按钮.*(?:按压|点击|反馈|保存|提交)|按压|点击反馈|保存反馈|提交反馈|图内反馈|切换反馈|better-motion")
-            or (feedback and has("和|与|及|、|同时|并|另|顺便|，"))
-        )
-        if feedback and other_feedback:
+        if feedback:
             add("better-motion", "只接手另一控件的输入反馈", ["transitions.md"])
     elif has("impeccable.*animate|整页动效|页面动效编排"):
         add("impeccable", "整页运动层次", ["reference/animate.md", "reference/craft-floor.md"], "animate")
@@ -151,26 +188,11 @@ def plan(task, stage="auto", executor="", enhance=False):
         add("better-motion", "输入后即时回应，结果单独回读", ["transitions.md"])
     elif has("动效|动画|手感") and not access:
         add("emil-design-eng", "按频率和距离决定动效")
-    elif stage == "selected" and not access and not has("只|仅|静态|精修|审查|走查") and not re.search(
-            r"(?:不做|不要|不用|无需|禁止|别|跳过|无)(?:再)?(?:做)?(?:操作|交互|点击|保存|切换|按压|按钮|图内|图例)?(?:动效|动画|反馈)", raw):
+    elif stage == "selected" and not access and not suppress_default and not has("只|仅|静态|精修|审查|走查"):
         add("better-motion", "沿用选稿，补齐核心操作反馈", ["transitions.md"])
 
-    only_clauses = re.findall(
-        r"(?:只|仅)(?!用|允许)(?:调|修|改|做|看|查|验|处理|检查|验证|补|优化|解决|排查|关注)?([^，。；;\n]+)",
-        text,
-    )
-    additive_clauses = re.findall(
-        r"(?:同时|并且|并|另外|另|顺便|还要|再|以及|交付)([^，。；;\n]+)",
-        text,
-    )
-    narrowed = " ".join([*only_clauses, *additive_clauses]) if only_clauses else ""
     visual = has(_VISUAL_PAT)
     detail = has(_DETAIL_PAT)
-    if narrowed and result["steps"]:
-        if visual and not re.search(_VISUAL_PAT, narrowed):
-            visual = False
-        if detail and not re.search(_DETAIL_PAT, narrowed):
-            detail = False
     if visual and not any(s["name"] == "impeccable" for s in result["steps"]):
         mode = ("audit" if has("审计|audit") else "polish" if has("精修|美化|优化|polish") else "critique")
         refs = ["reference/"+mode+".md"]
