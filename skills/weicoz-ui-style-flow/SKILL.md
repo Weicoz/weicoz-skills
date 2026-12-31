@@ -1,6 +1,6 @@
 ---
 name: weicoz-ui-style-flow
-version: 1.1.2
+version: 1.1.3
 description: 网页、App、后台、小程序与原型 UI 设计统一入口。四站选稿、沿用定稿、同屏比稿、整页视觉精修、交互动效、按钮命中、抽屉反向、SVG 图内反馈与减弱动态。按阶段和问题选用 Impeccable、Emil、Jakub。纯后端、仅改文案、视频制作跳过。
 ---
 

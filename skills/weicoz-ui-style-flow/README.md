@@ -71,10 +71,10 @@ python3 -B scripts/test_impeccable.py
 
 ## 版本复验
 
-固定摘要的调用方在独立审查 1.1.2 全部引用与脚本前仍用原快照。禁止复用旧版标签、修改旧凭证或放宽校验。以下在主仓根目录执行，分别导出旧版与当前版，不切换工作区。入口正文摘要按去掉 frontmatter 后的文本计算，参考页按全文计算，均去首尾空白。原始文件摘要另列。
+固定摘要的调用方在独立审查 1.1.3 全部引用与脚本前仍用原快照。禁止复用旧版标签、修改旧凭证或放宽校验。以下在主仓根目录执行，分别导出旧版与当前版，不切换工作区。入口正文摘要按去掉 frontmatter 后的文本计算，参考页按全文计算，均去首尾空白。原始文件摘要另列。
 
 ```sh
-for rev in f681f56 57fffe4 3e5f8e4 1f21e6d HEAD; do
+for rev in f681f56 57fffe4 3e5f8e4 1f21e6d 315d2fe HEAD; do
   dst=$(mktemp -d) || exit 1
   git archive "$rev" skills/weicoz-ui-style-flow | tar -x -C "$dst" || exit 1
   git rev-parse "$rev"

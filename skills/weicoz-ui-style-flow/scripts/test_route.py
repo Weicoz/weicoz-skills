@@ -214,6 +214,86 @@ class Flow(unittest.TestCase):
                     self.assertEqual(result["checks"], checks + extra)
                     self.assertTrue(all(s["task"] == task for s in result["steps"]))
 
+    def test_limit_and_bie_regressions(self):
+        """Non-duty limit qualifiers must preserve earlier duties, and '别' only negates before verbs."""
+        hit = ["better-accessibility"]
+        interrupt = ["improve-animations interrupt"]
+        performance = ["improve-animations performance"]
+        motion = ["better-motion"]
+        polish = ["impeccable polish"]
+        critique = ["impeccable critique"]
+        detail = ["better-ui"]
+        for task, stage, steps, extra in [
+            # 6 exact regressions from round-2 review (#277)
+            ("修复抽屉反向，只在移动端复现", "local", interrupt, []),
+            ("按钮热区只影响移动端，请修复", "local", hit, []),
+            ("整页视觉精修，只保留浅色主题", "local", polish, []),
+            ("按钮命中和抽屉反向，只做这两个，不要做整页视觉精修", "local", hit + interrupt, []),
+            ("按类别调整控件比例", "local", detail, []),
+            ("按类别切换图例反馈", "local", motion, ["diagram"]),
+            # Environment / viewport / reproduction qualifiers
+            ("修复抽屉反向，仅在移动端复现", "local", interrupt, []),
+            ("弹窗打断仅在 iOS 出现，请修复", "local", interrupt, []),
+            ("按钮热区只在窄屏复现，请修复", "local", hit, []),
+            ("点击区域仅影响移动端，请处理", "local", hit, []),
+            ("抽屉交互反馈只在移动端卡顿", "local", performance, []),
+            ("修复抽屉反向，只在移动端复现，顺便补按钮按压反馈", "local", interrupt + motion, []),
+            ("沿用选稿，仅在移动端复现，补操作反馈", "selected", motion, []),
+            # Theme / preserve qualifiers
+            ("整页视觉精修，仅保留深色模式", "local", polish, []),
+            ("整页视觉审查，只保留原有配色和品牌", "local", critique, []),
+            ("整页视觉精修，只保留浅色主题和原有图标", "local", polish, []),
+            ("整页视觉精修，只保留圆角外观", "local", polish, []),
+            ("整页视觉精修，只保留浅色主题，同时修按钮命中", "local", hit + polish, []),
+            ("整页视觉精修，只改排班页", "local", polish, []),
+            ("按钮热区仅限移动端，请修复", "local", hit, []),
+            ("沿用选稿，只保留浅色主题，补操作反馈", "selected", motion, []),
+            # Back-reference vs forward narrowing
+            ("按钮命中和抽屉反向，仅修这两项，跳过整页视觉精修", "local", hit + interrupt, []),
+            ("不要做整页视觉精修，按钮命中和抽屉反向只做这两个", "local", hit + interrupt, []),
+            ("抽屉反向和图例切换反馈，只处理这两个，不做整页视觉精修", "local", interrupt + motion, ["diagram"]),
+            ("按钮命中，只查这一个，其他不要做", "local", hit, []),
+            ("按钮命中和抽屉反向，只做这两个，顺便查一下键盘焦点", "local", hit + interrupt, []),
+            ("排班页视觉精修里，只修以下两项，按钮命中，抽屉反向", "local", hit + interrupt, []),
+            ("排班页视觉精修里，只保留浅色主题，只修按钮命中", "local", hit, []),
+            ("不只修按钮命中，还要修抽屉反向", "local", hit + interrupt, []),
+            # Compound words containing '别' vs verb-preceding negation '别'
+            ("按级别调整控件比例", "local", detail, []),
+            ("识别并调整控件比例", "local", detail, []),
+            ("辨别状态后切换图例反馈", "local", motion, ["diagram"]),
+            ("个别调整控件比例", "local", detail, []),
+            ("个别按钮热区点不中", "local", hit, []),
+            ("分别修复按钮命中和抽屉反向", "local", hit + interrupt, []),
+            ("区别处理按钮命中和图例反馈", "local", hit + motion, ["diagram"]),
+            ("调整别的控件比例", "local", detail, []),
+            ("图标太别扭，调整图标细节", "local", detail, []),
+            ("按差别优化视觉细节", "local", detail, []),
+            ("按组别切换图例反馈", "local", motion, ["diagram"]),
+            ("别修抽屉反向，只查按钮命中", "local", hit, []),
+            ("抽屉反向别修了，只查热区", "local", hit, []),
+            ("修复按钮命中别做整页视觉精修", "local", hit, []),
+            ("沿用选稿，操作反馈别补了", "selected", [], []),
+            ("视觉层级别动，只修按钮命中", "local", hit, []),
+            ("热区别动，只修抽屉反向", "local", interrupt, []),
+            ("按钮命中和抽屉反向，这两个别改，只做整页视觉精修", "local", polish, []),
+        ]:
+            for mode in ("auto", "local"):
+                with self.subTest(task=task, mode=mode):
+                    result = route(task, roots=[], stage=mode)
+                    want = stage if mode == "auto" else "local"
+                    self.assertEqual(result["stage"], want)
+                    self.assertEqual([(s["name"] + " " + s["command"]).strip() for s in result["steps"]], steps)
+                    checks = [] if want == "skip" else ["motion", "regression"]
+                    if want == "selected":
+                        checks.append("compare")
+                    self.assertEqual(result["checks"], checks + extra)
+                    self.assertTrue(all(s["task"] == task for s in result["steps"]))
+
+        keep_theme_selected = route("沿用选稿，只保留浅色主题，直接出稿", roots=[])
+        self.assertEqual(keep_theme_selected["stage"], "selected")
+        self.assertEqual([s["name"] for s in keep_theme_selected["steps"]], ["better-motion"])
+        self.assertEqual(keep_theme_selected["checks"], ["motion", "regression", "compare"])
+
     def test_non_ui_and_negation_controls(self):
         """Ensure backend/copy/no-frontend controls still skip and single-control motion stays focused."""
         for task in [
