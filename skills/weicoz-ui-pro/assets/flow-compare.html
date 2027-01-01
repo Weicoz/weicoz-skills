@@ -1,0 +1,297 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="connect-src 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title></title>
+<link rel="icon" type="image/png" href="logo.png">
+<link rel="stylesheet" href="comparison.css">
+<style>
+.story{max-width:1520px;margin:0 auto;padding:28px 28px 56px;display:flex;flex-direction:column;gap:34px}
+.story-intro{font-size:14px;line-height:1.75;color:var(--soft);max-width:68ch}
+
+.lane{display:flex;flex-direction:column;gap:14px}
+.lane-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.lane-title{display:inline-flex;align-items:center;gap:10px;font-size:15px;font-weight:600}
+.lane-sub{font-size:12.5px;color:var(--faint)}
+
+.scard{position:relative;display:flex;flex-direction:column;gap:12px;text-align:left;min-width:0}
+.scard:not(:last-child)::after{content:"→";position:absolute;top:40%;right:-21px;font-size:15px;color:var(--line-2);pointer-events:none}
+.phone-thumb{position:relative;width:100%;aspect-ratio:1/2;border-radius:20px;overflow:hidden;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.09),0 24px 48px -28px rgba(48,60,53,.32);transition:transform .38s var(--glide),box-shadow .25s}
+.scard:hover .phone-thumb{transform:translateY(-4px);box-shadow:0 0 0 1px rgba(67,90,71,.32),0 34px 62px -28px rgba(48,60,53,.42)}
+.scard-cap{display:flex;align-items:baseline;gap:8px}
+.scard-no{font-family:var(--mono);font-size:12px;color:var(--faint)}
+.scard-name{font-size:14.5px;font-weight:600;color:var(--text)}
+.scard-delta{margin-left:auto;font-size:11.5px;color:var(--accent)}
+.scard-note{font-size:12.5px;line-height:1.6;color:var(--soft)}
+
+.loupe{min-height:calc(100vh - var(--bar-h));display:grid;grid-template-columns:minmax(0,1fr) 310px}
+.stage-col{position:relative;padding:24px 64px 36px;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:14px;min-width:0}
+.nav-arrow{position:absolute;top:50%;transform:translateY(-50%);width:42px;height:42px;border-radius:50%;background:rgba(255,255,255,.9);color:var(--ink);font-size:17px;display:grid;place-items:center;box-shadow:0 0 0 1px rgba(0,0,0,.09),0 8px 22px -6px rgba(0,0,0,.22);transition:opacity .2s,transform .3s var(--snap)}
+.nav-arrow:hover{transform:translateY(-50%) scale(1.05)}
+.nav-arrow.prev{left:16px}.nav-arrow.next{right:16px}
+.nav-arrow:disabled{opacity:0;pointer-events:none}
+.dot-st{width:7px;height:7px;border-radius:50%;background:var(--line-2)}
+.dot-st.ok{background:var(--accent)}
+.dot-st.rev{background:#b9512c}
+
+.step-h{font-size:20px;line-height:1.35;font-weight:600;margin-top:-6px}
+.cmp-list{display:flex;flex-direction:column;gap:14px;border-top:1px solid var(--line);padding-top:14px}
+.cmp-row h3{font-size:11.5px;font-weight:600;color:var(--faint);letter-spacing:.04em;margin-bottom:4px}
+.cmp-row p{font-size:13px;line-height:1.68;color:var(--soft)}
+.cmp-row.good h3{color:var(--accent)}
+
+.rev-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:4px}
+.rev-b{padding:7px 10px;border-radius:7px;border:1px solid var(--line-2);font-size:13px;color:var(--soft);transition:background .15s,color .15s,border-color .15s}
+.rev-b:hover{color:var(--text);background:var(--well)}
+.rev-b[data-on="ok"]{background:var(--chip);border-color:var(--accent);color:var(--accent);font-weight:600}
+.rev-b[data-on="rev"]{background:#f8ebe4;border-color:#b9512c;color:#9a3e1f;font-weight:600}
+.note-in{width:100%;padding:8px 10px;border-radius:7px;border:1px solid var(--line-2);background:#fff;font-size:12.5px}
+.lanes{display:grid;grid-template-columns:minmax(0,1fr);gap:34px;overflow-x:auto;margin:-12px -28px -36px;padding:12px 28px 36px}
+.strip{display:grid;grid-auto-flow:column;grid-auto-columns:min(345px,max(215px,calc((100% - 84px)/4)));gap:28px;align-items:start}
+.lane{min-width:0}
+.lane-head{position:sticky;left:0;width:max-content;max-width:100%;flex-wrap:wrap}
+.scard{overflow-wrap:anywhere}
+.scard-cap{width:100%;flex-wrap:wrap}
+.phone-pair{width:100%;display:flex;justify-content:center;gap:36px}
+.phone-unit{flex:1;min-width:0;max-width:340px;display:flex;flex-direction:column;gap:10px}
+.phone-head{display:flex;align-items:center;gap:10px;justify-content:space-between}
+.phone-head .lane-sub{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.phone-box{border-radius:24px;background:#fff;box-shadow:0 0 0 1px #0000001a,0 32px 64px -32px #303c3560}
+.omitted{display:grid;place-content:center;color:var(--soft);background:var(--well);box-shadow:none;border:1px dashed var(--line-2);font-size:14px}
+.wide .phone-box,.phone-thumb.wide{border-radius:6px}
+.wide .phone-unit{max-width:680px}
+@media(max-width:1100px){.loupe{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:700px){
+  .stage-col{padding:20px 16px 68px}
+  .nav-arrow{top:auto;bottom:6px;transform:none}
+  .nav-arrow:hover{transform:scale(1.05)}
+  .phone-pair{gap:14px}
+  .phone-box{border-radius:12px}
+  .phone-head .lane-sub{display:none}
+  .phone-pair.wide{flex-direction:column}
+  .wide .phone-unit{flex:auto}
+  .strip{grid-auto-columns:min(74vw,290px)}
+}
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-l">
+    <a class="brand">
+      <img src="logo.png" alt=""><span class="wm">Oil UI</span><span id="pro-badge" class="pro-badge" hidden>PRO</span>
+    </a>
+    <span class="sep" aria-hidden="true"></span><span class="proj" id="project"></span>
+  </div>
+  <div class="seg" role="group" data-aria="view">
+    <span class="thumb" aria-hidden="true"></span>
+    <button data-mode="story" data-label="story"></button>
+    <button data-mode="step" data-label="step"></button>
+  </div>
+</header>
+<main class="story" id="story-view">
+  <p class="story-intro" hidden></p>
+  <div class="lanes">
+    <section class="lane">
+      <div class="lane-head">
+        <h2 class="lane-title"><span class="pill" data-label="oldFlow"></span><span id="before-count"></span></h2>
+        <span class="lane-sub" data-label="open"></span>
+      </div>
+      <div class="strip" id="lane-before"></div>
+    </section>
+    <section class="lane">
+      <div class="lane-head">
+        <h2 class="lane-title"><span class="pill after" data-label="newFlow"></span><span id="after-count"></span></h2>
+      </div>
+      <div class="strip" id="lane-after"></div>
+    </section>
+  </div>
+</main>
+<main class="loupe" id="step-view" hidden>
+  <section class="stage-col">
+    <button class="nav-arrow prev" id="prev-btn" data-aria="prev">←</button>
+    <button class="nav-arrow next" id="next-btn" data-aria="next">→</button>
+    <div class="phone-pair">
+      <div class="phone-unit">
+        <div class="phone-head"><span class="pill" data-label="before"></span><span class="lane-sub" id="b-sub"></span></div>
+        <div class="phone-box" id="step-before"></div>
+      </div>
+      <div class="phone-unit">
+        <div class="phone-head"><span class="pill after" data-label="after"></span><span class="lane-sub" id="a-sub"></span></div>
+        <div class="phone-box" id="step-after"></div>
+      </div>
+    </div>
+  </section>
+  <aside class="info">
+    <nav class="film" id="film" data-aria="steps"></nav>
+    <div class="info-body">
+      <span class="idx"></span><h2 class="step-h"></h2>
+      <div class="cmp-list">
+        <div class="cmp-row"><h3 data-label="problem"></h3><p id="before-note"></p></div>
+        <div class="cmp-row good"><h3 data-label="solution"></h3><p id="after-note"></p></div>
+      </div>
+      <div class="rev-row">
+        <button class="rev-b" data-rev="ok" data-label="approve"></button>
+        <button class="rev-b" data-rev="rev" data-label="comment"></button>
+      </div>
+      <input type="text" class="note-in" id="note-in" data-aria="comment" hidden>
+      <button class="pick" id="copy-flow" data-label="copy"></button>
+      <p class="hint"><kbd>←</kbd> <kbd>→</kbd> <span data-label="switchStep"></span>　<kbd>Esc</kbd> <span data-label="back"></span></p>
+    </div>
+  </aside>
+</main>
+<div class="toast" id="toast" role="status"></div>
+<script>
+const DATA = /*__OIL_UI_DATA__*/ null;
+</script>
+<script src="comparison.js"></script>
+<script>
+const steps = DATA.steps;
+const reviews = steps.map(() => ({status:'pending', note:''}));
+const input = $('#note-in');
+let current = 0, storyScroll = 0;
+setup({
+  zh: {
+    title:'交互流程对比', story:'整条流程', step:'逐屏对比', oldFlow:'改前流程', newFlow:'改后流程',
+    count:n => n + ' 步', open:'点击任意一屏，逐步对比', omitted:'已省去这步', steps:'流程步骤',
+    prev:'上一步', next:'下一步', problem:'改前问题', solution:'改后做法', approve:'✓ 通过这步',
+    comment:'留意见', placeholder:'写一句调整建议…', copy:'复制审阅意见', switchStep:'切换步骤',
+    back:'回到整条流程', review:'流程审阅', ok:'通过', rev:'调整', pending:'待定'
+  },
+  en: {
+    title:'Flow comparison', story:'Full flow', step:'Step by step', oldFlow:'Before', newFlow:'After',
+    count:n => n + (n === 1 ? ' step' : ' steps'), open:'Select any screen to compare', omitted:'Step removed',
+    steps:'Steps', prev:'Previous step', next:'Next step', problem:'Original issue', solution:'What changed',
+    approve:'✓ Approve', comment:'Comment', placeholder:'Suggest a change…', copy:'Copy review',
+    switchStep:'Switch steps', back:'Back to full flow', review:'Flow review', ok:'Approved', rev:'Revise', pending:'Pending'
+  }
+}, steps, showStep);
+input.placeholder = ui.placeholder;
+if (DATA.summary) {
+  $('.story-intro').textContent = DATA.summary;
+  $('.story-intro').hidden = false;
+}
+
+const fallback = {width:390, height:780};
+function display(box, step, side, active, i) {
+  const screen = step[side];
+  box.classList.toggle('omitted', !screen);
+  if (screen) {
+    mount(box, screen, step.name + ' · ' + ui[side], fallback, active);
+  } else {
+    resize.unobserve(box);
+    box.textContent = ui.omitted;
+    // Unspecified image sizes become known after the image loads.
+    const before = active ? $('#step-before') : $$('#lane-before .phone-thumb')[i];
+    const align = () => { box.style.aspectRatio = before.style.aspectRatio; };
+    align();
+    before.querySelector('img')?.addEventListener('load', align, {once:true});
+  }
+}
+
+function wide(step) {
+  return [step.before,step.after].some(screen => {
+    const size = screen?.nativeViewport;
+    return size && size.width > size.height;
+  });
+}
+function buildStory() {
+  for (const side of ['before','after']) {
+    $('#' + side + '-count').textContent = ui.count(steps.filter(step => step[side]).length);
+    const lane = $('#lane-' + side);
+    steps.forEach((step, i) => {
+      const card = el('button','scard');
+      card.dataset.open = i;
+      const box = el('div','phone-thumb');
+      box.classList.toggle('wide', wide(step));
+      const cap = el('div','scard-cap');
+      cap.append(el('span','scard-no',number(i)), el('span','scard-name',step.name));
+      if (side === 'after' && step.delta) cap.append(el('span','scard-delta',step.delta));
+      card.append(box, cap);
+      if (step[side + 'Note']) card.append(el('p','scard-note',step[side + 'Note']));
+      lane.append(card);
+      display(box,step,side,false,i);
+      card.onclick = () => showStep(i);
+    });
+  }
+  $$('#film button').forEach(button => button.append(el('span','dot-st')));
+}
+
+function updateReview() {
+  const review = reviews[current];
+  $$('[data-rev]').forEach(button => {
+    const on = button.dataset.rev === review.status;
+    button.setAttribute('aria-pressed', on);
+    button.dataset.on = on ? review.status : '';
+  });
+  input.hidden = review.status !== 'rev';
+  input.value = review.note;
+  $$('.dot-st').forEach((dot, i) => {
+    const status = reviews[i].status;
+    dot.className = 'dot-st ' + status;
+    dot.title = ui[status];
+    dot.parentElement.setAttribute('aria-label', steps[i].name + ' · ' + ui[status]);
+  });
+}
+
+function switchMode(detail) {
+  if (detail && !$('#story-view').hidden) storyScroll = window.scrollY;
+  $('#story-view').hidden = detail;
+  $('#step-view').hidden = !detail;
+  $$('[data-mode]').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === (detail ? 'step' : 'story')));
+  window.scrollTo(0, detail ? 0 : storyScroll);
+  place();
+}
+
+function showStep(i) {
+  if (i < 0 || i >= steps.length) return;
+  current = i;
+  const step = steps[i];
+  switchMode(true);
+  $('.phone-pair').classList.toggle('wide', wide(step));
+  for (const side of ['before','after']) {
+    display($('#step-' + side), step, side, true, i);
+    const note = $('#' + side + '-note');
+    note.textContent = step[side + 'Note'] || '';
+    note.parentElement.hidden = !note.textContent;
+  }
+  $('.cmp-list').hidden = !step.beforeNote && !step.afterNote;
+  $('#b-sub').textContent = number(i) + ' ' + step.name;
+  $('#a-sub').textContent = step.delta || '';
+  $('#prev-btn').disabled = i === 0;
+  $('#next-btn').disabled = i === steps.length - 1;
+  selectEntry(i,step);
+  updateReview();
+}
+
+$('#prev-btn').onclick = () => showStep(current - 1);
+$('#next-btn').onclick = () => showStep(current + 1);
+$('[data-mode=story]').onclick = () => switchMode(false);
+$('[data-mode=step]').onclick = () => showStep(current);
+$$('[data-rev]').forEach(button => button.onclick = () => {
+  reviews[current].status = button.dataset.rev;
+  updateReview();
+  if (!input.hidden) input.focus();
+});
+input.oninput = () => { reviews[current].note = input.value; };
+$('#copy-flow').onclick = () => {
+  const lines = steps.map((step,i) => {
+    const {status,note} = reviews[i];
+    return [number(i) + ' ' + step.name, step.omitted && ui.omitted, ui[status], status === 'rev' && note.trim()]
+      .filter(Boolean).join(' · ');
+  });
+  copyText([DATA.project, ui.review, ...lines].filter(Boolean).join('\n'));
+};
+document.addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || $('#step-view').hidden) return;
+  if (e.key === 'Escape') switchMode(false);
+  else if (e.target !== input && e.key === 'ArrowLeft') showStep(current - 1);
+  else if (e.target !== input && e.key === 'ArrowRight') showStep(current + 1);
+});
+buildStory();
+if (location.hash === '#step') showStep(0);
+else switchMode(false);
+</script>
+</body>
+</html>

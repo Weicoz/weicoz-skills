@@ -25,10 +25,11 @@ import time
 import urllib.request
 from pathlib import Path
 
-try:
+if __package__:
+    # 测试发现时 scripts/ 也可能在 sys.path 中，避免同一模块以两个名称加载。
+    from . import sync_upstream
+else:
     import sync_upstream  # 直接运行脚本时 scripts/ 在 sys.path 中
-except ImportError:  # pragma: no cover - 以包方式导入（测试）
-    from scripts import sync_upstream
 
 VERSIONS_URL = "https://ui.oiloil.org/api/store/versions"
 CHECK_INTERVAL = 10 * 60

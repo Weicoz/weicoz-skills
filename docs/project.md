@@ -23,6 +23,7 @@
 
 ## 核心文档索引
 
+- [界面设计与评审](../skills/weicoz-ui-pro/README.md) 同步至 0.39.0，保留离线对照模板、七个目标词与内联脚本检查。[使用与同步检查](guide.md#界面设计与离线对比)。
 - **[AGENTS.md](../AGENTS.md)**：开源合规红线（零硬编码私有 IP/凭据/绝对用户路径）、配置解耦、双协议（`chat` / `respond`）兼容与职责单一委派规范。
 - **[README.md](../README.md)**：快速开始、Harness 软链挂载、全量 105 个在用 Skill 版本清单、版本号规范与目录约定。
 - [云平台需求拆解](../skills/weicoz-cloud-explain/README.md) 从具体需求出发，对照代码和平台版本，解释现状、缺口与建议，附可运行的虚构预约示例。

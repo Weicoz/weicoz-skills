@@ -9,6 +9,7 @@ image generation dependencies, and updates weicoz-ui-pro cleanly.
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 from pathlib import Path
 import re
@@ -52,13 +53,16 @@ def find_default_upstream() -> Path | None:
             return p
 
     candidates = [
+        # 分层安装时，skills/ 下可能只有不含版本和资源的短描述桩。
+        Path.home() / ".agents" / "skill-tiers" / "local-sources" / "oil-ui-pro",
         Path.home() / ".claude" / "skills" / "oil-ui-pro",
         Path.home() / ".agents" / "skills" / "oil-ui-pro",
         Path.home() / ".cursor" / "skills" / "oil-ui-pro",
     ]
     for c in candidates:
         resolved = c.resolve()
-        if resolved.is_dir() and (resolved / "SKILL.md").is_file():
+        entry = resolved / "SKILL.md"
+        if entry.is_file() and "<!-- generated-by: weicoz-skill-tiers -->" not in entry.read_text(encoding="utf-8"):
             return resolved
     return None
 
@@ -104,6 +108,8 @@ def transform_skill_md(content: str) -> str:
         out: list[str] = []
         inserted = False
         for line in m.group(0).splitlines():
+            if line.strip() == "- Bash(node *oiloil-image.mjs preflight*)":
+                continue
             if "check_update" in line:
                 if not inserted:
                     out.extend(f"  - {t}" for t in REFRESH_TOOLS)
@@ -124,6 +130,12 @@ def transform_skill_md(content: str) -> str:
 
     # 5. 付费积分生图
     content = re.sub(
+        r"再运行 `node <skill>/scripts/oiloil-image\.mjs preflight [^`\n]*`，按返回的 `route`[^。\n]*。",
+        "可用且用户未指定是否生图时，在方向确认点合并问一次。",
+        content,
+    )
+    content = content.replace("要不要用生图积分", "生图是否产生费用")
+    content = re.sub(
         r"^- 新建界面、多方向探索或存量重塑时，先静默读 `node <skill>/scripts/oiloil-image\.mjs pref`[^\n]*",
         "- 新建界面、多方向探索或存量重塑时，先静默探测宿主原生生图：可用且用户未指定是否生图时，在方向确认点合并问一次；"
         "确定生图再读 [生图设计与还原校准](references/image-ideation.md)；无生图能力时不问，直接写代码。",
@@ -140,6 +152,15 @@ def transform_media_md(content: str) -> str:
     pattern = re.compile(r"宿主不能生图且本任务已明确授权使用 oiloil 积分时.*?已登录不等于授权消费。", re.DOTALL)
     replacement = "宿主不能生图时，用项目或用户另行配置的生图工具；都没有就跳过生图，只用下文检索到的真实素材，任务照常继续。"
     content = pattern.sub(replacement, content)
+    # 0.39：同一段还包含离线素材的来源、许可与归档要求。
+    content = re.sub(
+        r"先探测宿主原生生图，再运行 `node <skill>/scripts/oiloil-image\.mjs preflight [^\n]*?"
+        r"维护单查可用 `oiloil-image\.mjs balance`。",
+        "生成素材用宿主原生生图；" + replacement,
+        content,
+    )
+    content = content.replace("用 `oiloil-image.mjs` 时主视觉加 `--size 2K`", "主视觉用足够高的分辨率")
+    content = content.replace("实际成本（费用或积分）", "实际成本")
     # 0.34+：「生成素材按主入口读 oiloil-image.mjs pref …已登录不等于授权消费。」
     content = re.sub(
         r"生成素材按 \[主入口\]\(\.\./SKILL\.md#选择范围\) 读取 `node <skill>/scripts/oiloil-image\.mjs pref`.*?已登录不等于授权消费。",
@@ -155,6 +176,11 @@ def transform_tools_md(content: str) -> str:
 
 
 def transform_image_ideation_md(content: str) -> str:
+    content = re.sub(
+        r"再运行 `oiloil-image\.mjs preflight [^`\n]*`，按 `route`[^；\n]*；两边均不可用时",
+        "不可用时",
+        content,
+    )
     content = re.sub(
         r"2\.\s*\*\*Oil 生图脚本\*\*：[^\n]*",
         "2. **其他已配置的生图工具**：若无宿主生图工具，检查项目或用户是否另行配置了可直接调用的生图能力。",
@@ -215,6 +241,15 @@ def transform_readme_md(content: str, is_en: bool = False) -> str:
         content = drop_sections(content, ("Installation", "Version checks"))
     else:
         content = drop_sections(content, ("安装", "版本检查"))
+    # 0.39：只去掉配套 Skill 各条末尾的外链，保留整组使用说明。
+    content = re.sub(r"(?:20 套可交互实测案例见|详见| Browse 20 live interactive examples at| See) "
+                     r"\[ui\.oiloil\.org/[^\n]*$", "", content, flags=re.MULTILINE)
+    content = content.replace("，Pro 用户会自动装上", "").replace(", and installed automatically with Oil UI Pro", "")
+    content = content.replace("免费附赠：", "可选配套：").replace("Included free:", "Optional companions:")
+    content = content.replace("安装或更新 Oil UI Pro 时，会在你的技能目录中并列装上三套同级配套 Skill：",
+                              "已安装以下配套 Skill 时，可以按任务搭配使用。")
+    content = content.replace("Installing or updating Oil UI Pro automatically installs three companion skills "
+                              "alongside `oil-ui-pro` in your skills directory:", "Use these companion skills if installed.")
     content = drop_paragraphs(content, "ui.oiloil.org")
     content = content.replace("oil-ui-pro", "weicoz-ui-pro")
     note = README_NOTE_EN if is_en else README_NOTE_ZH
@@ -222,6 +257,16 @@ def transform_readme_md(content: str, is_en: bool = False) -> str:
     if not n:
         content = note + "\n\n" + content
     return re.sub(r"\n{3,}", "\n\n", content).rstrip("\n") + "\n"
+
+
+def transform_prep_image_tests(content: str) -> str:
+    """只去掉依赖付费脚本的测试类及其装饰器，保留同文件的本地图像测试。"""
+    for node in ast.parse(content).body:
+        if isinstance(node, ast.ClassDef) and node.name == "OiloilImageReferenceBrowserTests":
+            lines = content.splitlines(keepends=True)
+            start = (node.decorator_list or [node])[0].lineno - 1
+            return "".join(lines[:start]) + "".join(lines[node.end_lineno:]).lstrip("\n")
+    return content
 
 
 def transform_content(rel_path: Path, raw_text: str) -> str:
@@ -234,6 +279,13 @@ def transform_content(rel_path: Path, raw_text: str) -> str:
         return transform_image_ideation_md(raw_text)
     elif path_str == "references/tools.md":
         return transform_tools_md(raw_text)
+    elif path_str == "references/goal-directives.md":
+        return raw_text.replace("oil-ui-pro", "weicoz-ui-pro")
+    elif path_str in ("assets/before-after.html", "assets/flow-compare.html"):
+        return raw_text.replace('<a class="brand" href="https://ui.oiloil.org" target="_blank" rel="noopener">',
+                                '<a class="brand">')
+    elif path_str == "tests/test_prep_image.py":
+        return transform_prep_image_tests(raw_text)
     elif path_str == "README.md":
         return transform_readme_md(raw_text, is_en=False)
     elif path_str == "README.en.md":
@@ -356,7 +408,7 @@ def main() -> int:
     if not upstream_dir or not upstream_dir.is_dir():
         print(
             "错误：未找到上游 oil-ui-pro 安装目录。\n"
-            "请指定 --upstream 路径，或确保 ~/.claude/skills/oil-ui-pro 存在。",
+            "请通过 --upstream 或 OIL_UI_PRO_UPSTREAM 指定完整的上游目录。",
             file=sys.stderr,
         )
         return 2

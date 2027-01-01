@@ -160,7 +160,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | [`weicoz-goosedesigns`](skills/weicoz-goosedesigns/) | 1.0.0 | 做页面前先检索本地视觉参考库，保证设计多样性 |
 | [`weicoz-page-design-harness`](skills/weicoz-page-design-harness/) | 1.0.0 | 按产品、用户、约束与验收标准设计与审查页面 |
 | [`weicoz-page-layout-ascii-guide`](skills/weicoz-page-layout-ascii-guide/) | 1.0.0 | 内容已知但不知如何排版时，产出 ASCII 页面骨架 |
-| [`weicoz-ui-pro`](skills/weicoz-ui-pro/) | 0.29.1 | 面向 AI Agent 的专业级界面设计方法（免登录自研版）：单方向深化、记忆点打磨、多风格同屏对比与 10 分制评审，支持上游同步 |
+| [`weicoz-ui-pro`](skills/weicoz-ui-pro/) | 0.39.0 | 免登录界面设计与评审，支持七个目标词、多风格探索、改前改后对照、流程逐屏对比与上游同步 |
 | [`weicoz-ui-style-flow`](skills/weicoz-ui-style-flow/) | 1.1.4 | UI 设计统一入口。四站选稿、已选组合与同数据 A/B，按问题调用 Impeccable、Emil、Jakub，分验触控、动效与图内反馈 |
 | [`weicoz-tree-swimlane-diagram`](skills/weicoz-tree-swimlane-diagram/) | 1.0.0 | 树状泳道流程图：竖向泳道 + 角色标题 + 判断分支，交付前验遮挡 |
 

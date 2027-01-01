@@ -10,6 +10,16 @@
 
 可以直接描述业务效果，也可以指定需求材料。已有明确需求时无需重复。只有项目名时先问想实现什么效果。见[示例与复验](../skills/weicoz-cloud-explain/README.md)。
 
+## 界面设计与离线对比
+
+用 `$weicoz-ui-pro 简化 设置页，保留所有开关` 指定[设计目标](../skills/weicoz-ui-pro/references/goal-directives.md)。单页改前改后用 [compare](../skills/weicoz-ui-pro/references/style-explorer.md)，多步流程用 [flow](../skills/weicoz-ui-pro/references/flow-compare.md)。
+
+在 `skills/weicoz-ui-pro` 下运行 `python3 scripts/build_explorer.py manifest.json` 生成离线对比页。用 `python3 scripts/check_inline_js.py before-after.html flow-compare.html` 检查已生成页面的内联脚本语法，只传实际文件。
+
+运行 `python3 scripts/sync_upstream.py` 只检查差异。显式指定 `--upstream` 或 `OIL_UI_PRO_UPSTREAM` 优先，自动探测先查 `~/.agents/skill-tiers/local-sources/oil-ui-pro`，再查各宿主安装目录。加 `--apply` 写入同步结果，并移除上游已删除的文件。
+
+用 `python3 -m unittest discover -s tests -v` 运行回归。macOS 上，`google-chrome` 软链若导致浏览器探针超时，改用直接执行应用内二进制的启动脚本。长页截图用例 `test_review_pack_webp_bounds_and_size` 在本机 Node 22.22.3 和 24.15.0 上连接中断，在 23.11.0 上通过。
+
 ## 四站选稿与交互动效
 
 ```sh

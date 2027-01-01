@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
+from scripts import build_explorer
 from scripts.sync_upstream import (
     EXCLUDED_REL_PATHS,
+    find_default_upstream,
+    find_residue,
     scan_upstream,
     sync,
     transform_content,
@@ -21,6 +27,89 @@ from scripts.sync_upstream import (
 
 
 class TestSyncUpstream(unittest.TestCase):
+    def test_layered_install_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp):
+            os.environ.pop("OIL_UI_PRO_UPSTREAM", None)
+            agents = Path.home() / ".agents"
+            stub = agents / "skills/oil-ui-pro"
+            stub.mkdir(parents=True)
+            (stub / "SKILL.md").write_text("<!-- generated-by: weicoz-skill-tiers -->")
+            self.assertIsNone(find_default_upstream())
+            fallback = Path.home() / ".cursor/skills/oil-ui-pro"
+            fallback.mkdir(parents=True)
+            (fallback / "SKILL.md").write_text("name: oil-ui-pro\nversion: 0.34.9\n")
+            self.assertEqual(find_default_upstream(), fallback.resolve())
+            local = agents / "skill-tiers/local-sources/oil-ui-pro"
+            local.mkdir(parents=True)
+            (local / "SKILL.md").write_text("name: oil-ui-pro\nversion: 0.39.0\n")
+            self.assertEqual(find_default_upstream(), local.resolve())
+            os.environ["OIL_UI_PRO_UPSTREAM"] = str(fallback)
+            self.assertEqual(find_default_upstream(), fallback.resolve())
+
+    def test_goal_examples_and_companions_remain_available(self):
+        goals = transform_content(Path("references/goal-directives.md"), "/oil-ui-pro 简化、$oil-ui-pro 设计感")
+        self.assertEqual(goals, "/weicoz-ui-pro 简化、$weicoz-ui-pro 设计感")
+        for english, text in (
+            (False, "- `oil-ux` 任务走查。详见 [ui.oiloil.org/ux](https://ui.oiloil.org/ux/)。"),
+            (True, "- `oil-ux` Task flows. See [ui.oiloil.org/en/ux](https://ui.oiloil.org/en/ux/)."),
+        ):
+            result = transform_readme_md(text, is_en=english)
+            self.assertIn("- `oil-ux`", result)
+            self.assertEqual(find_residue(result), [])
+
+    def test_preflight_and_media_keep_offline_instructions(self):
+        cmd = "oiloil-image.mjs preflight --host-image <yes|no> --json"
+        skill = transform_skill_md(
+            "allowed-tools:\n  - Bash(node *oiloil-image.mjs preflight*)\n  - Bash(python3 *check_design_md.py*)\n"
+            f"先探测宿主原生生图能力，再运行 `node <skill>/scripts/{cmd}`，按返回的 `route` 执行。确定生图再读说明。"
+        )
+        media = transform_media_md(
+            f"先探测宿主原生生图，再运行 `node <skill>/scripts/{cmd}`，登录 oil-cli。"
+            "维护单查可用 `oiloil-image.mjs balance`。用 `curate-media.mjs` 检索并保留 SOURCES.md。"
+            "用 `oiloil-image.mjs` 时主视觉加 `--size 2K` 防拉伸发糊。"
+        )
+        idea = transform_image_ideation_md(
+            f"先探测宿主原生生图，再运行 `{cmd}`，按 `route` 执行；两边均不可用时静默走代码流程。"
+        )
+        self.assertEqual(find_residue(skill + media + idea), [])
+        self.assertIn("check_design_md.py", skill)
+        self.assertIn("确定生图再读说明", skill)
+        self.assertIn("用 `curate-media.mjs` 检索并保留 SOURCES.md", media)
+        self.assertIn("主视觉", media)
+        self.assertIn("不可用时静默走代码流程", idea)
+
+    def test_only_paid_reference_class_is_removed(self):
+        path = Path("tests/test_prep_image.py")
+        before = "class LocalTests:\n    pass\n\n"
+        paid = "@skipUnless(browser)\nclass OiloilImageReferenceBrowserTests:\n    script = 'oiloil-image.mjs'\n\n"
+        after = "@keep\nclass MoreTests:\n    pass\n"
+        self.assertEqual(transform_content(path, before + paid + after), before + after)
+        self.assertTrue(find_residue(transform_content(path, paid + "extra = 'oiloil-image.mjs'\n")))
+
+    def test_offline_comparison_templates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "page.html").write_text("<h1>Demo</h1>")
+            step = {"name": "A", "before": "page.html", "after": "page.html"}
+            for mode, group, filename in (("compare", "items", "before-after.html"),
+                                          ("flow", "steps", "flow-compare.html")):
+                with self.subTest(mode=mode):
+                    rows = [step]
+                    if mode == "flow":
+                        rows.append({"name": "B", "before": "page.html", "omitted": True})
+                    manifest = root / "manifest.json"
+                    manifest.write_text(json.dumps({"mode": mode, group: rows}))
+                    build_explorer.build(manifest)
+                    page = (root / filename).read_text(encoding="utf-8")
+                    self.assertEqual(find_residue(page), [])
+                    self.assertIn('class="brand"', page)
+                    self.assertNotIn('src="comparison.js"', page)
+                    self.assertNotIn('href="comparison.css"', page)
+                    data = json.loads(page.split("const DATA = ", 1)[1].split(";\n", 1)[0])
+                    self.assertIn("Demo", data[group][0]["after"]["content"])
+                    if mode == "flow":
+                        self.assertTrue(data[group][1]["omitted"])
+
     def test_excluded_files_contains_prohibited(self):
         self.assertIn(Path("scripts/check_update.py"), EXCLUDED_REL_PATHS)
         self.assertIn(Path("scripts/check_update.sh"), EXCLUDED_REL_PATHS)
