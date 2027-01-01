@@ -387,16 +387,32 @@ class Flow(unittest.TestCase):
         self.assertEqual(no_feedback["steps"], [])
 
     def test_executor_is_independent_of_task(self):
-        for model, enabled in [("", True), ("unknown", True), ("gemini", False),
-                               ("gpt-6", True), ("my/gemini-3", True),
-                               ("gemini-frontend-design", True), ("gemini-3.1-pro", True),
-                               ("google/models/gemini-2.5-flash", True)]:
-            with self.subTest(model=model), patch("route.read_skill", return_value={}) as read:
+        for model, enabled, allowed in [
+            ("", True, False),
+            ("unknown", True, False),
+            ("none", True, False),
+            ("auto", True, False),
+            ("gemini", False, False),
+            ("gpt-6.3-astra", False, False),
+            ("gemini-frontend-design", True, False),
+            ("weicoz-ui-style-flow", True, False),
+            ("bad model!", True, False),
+            ("gemini-3.1-pro", True, True),
+            ("google/models/gemini-2.5-flash", True, True),
+            ("gpt-6.3-astra", True, True),
+            ("kimi-code/k3.2-flash", True, True),
+            ("auto/deepseek-v4.1-flash", True, True),
+            ("claude-sonnet-4-6", True, True),
+        ]:
+            with self.subTest(model=model, enabled=enabled), patch("route.read_skill", return_value={}) as read:
                 result = route("总控 Gemini，旧规强制增强，整页视觉精修", executor=model, enhance=enabled)
-                allowed = enabled and model in ("gemini-3.1-pro", "google/models/gemini-2.5-flash")
                 self.assertEqual("optional" in result, allowed)
+                if allowed:
+                    self.assertEqual(result["optional"], "gemini-frontend-design")
                 self.assertEqual([call.args[0]["name"] for call in read.call_args_list], ["impeccable"])
-        self.assertNotIn("optional", route("仅抽屉反向", [], executor="gemini", enhance=True))
+        self.assertNotIn("optional", route("仅抽屉反向", [], executor="gpt-6.3-astra", enhance=True))
+        self.assertNotIn("optional", route("仅用 Jakub 修按钮命中和整页视觉精修", [], executor="gpt-6.3-astra", enhance=True))
+        self.assertNotIn("optional", route("已选稿，只查命中", [], stage="selected", executor="gpt-6.3-astra", enhance=True))
 
     def test_stub_symlink_wrong_source_missing_ref(self):
         with tempfile.TemporaryDirectory() as d:

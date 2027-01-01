@@ -302,8 +302,15 @@ def plan(task, stage="auto", executor="", enhance=False):
     design = any(s["name"] == "better-ui" or
                  (s["name"] == "impeccable" and s["command"] != "animate")
                  for s in result["steps"])
-    if enhance and not only and (design or (stage == "selected" and not access)) and re.fullmatch(
-            r"(?:google/)?(?:models/)?gemini(?:-\d+(?:\.\d+)*(?:-[a-z0-9]+)*)?", executor.lower()):
+    exec_id = executor.strip().lower()
+    valid_executor = (
+        bool(exec_id)
+        and exec_id not in {"unknown", "none", "null", "auto", "default"}
+        and "frontend-design" not in exec_id
+        and "style-flow" not in exec_id
+        and bool(re.fullmatch(r"[a-z0-9][a-z0-9._:/-]{1,79}", exec_id))
+    )
+    if enhance and not only and (design or (stage == "selected" and not access)) and valid_executor:
         result["optional"] = "gemini-frontend-design"
     return result
 
@@ -354,7 +361,7 @@ if __name__ == "__main__":
     parser.add_argument("task", help="本阶段的脱敏 UI 任务")
     parser.add_argument("--stage", choices=["auto", "skip", "reference", "explore", "selected", "local"], default="auto")
     parser.add_argument("--executor", default="", help="本步已确认的实际设计模型 ID")
-    parser.add_argument("--enhance", action="store_true", help="当前设计确需专属增强")
+    parser.add_argument("--enhance", action="store_true", help="当前设计确需视觉增强")
     parser.add_argument("--root", type=Path, action="append", dest="roots", help="替代默认查找目录，可重复")
     parser.add_argument("--summary", action="store_true", help="仅核对路径和摘要，不输出原文")
     args = vars(parser.parse_args())
