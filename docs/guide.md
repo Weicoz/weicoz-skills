@@ -2,6 +2,14 @@
 
 从[主仓清单](../README.md)查找并挂载技能。用 [Help](../skills/weicoz-ask/) 按任务检索。
 
+## 对照具体需求查云平台能力
+
+用 `node skills/weicoz-ask/scripts/ask.mjs 云平台 具体需求` 查入口。
+
+「`$weicoz-cloud-explain` 按上文的预约需求查当前项目。有人取消时只提醒第一位候补，哪些能配置，哪些要定制？用白话讲现状和缺口，附代码依据。」
+
+可以直接描述业务效果，也可以指定需求材料。已有明确需求时无需重复。只有项目名时先问想实现什么效果。见[示例与复验](../skills/weicoz-cloud-explain/README.md)。
+
 ## 四站选稿与交互动效
 
 ```sh

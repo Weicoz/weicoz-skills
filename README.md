@@ -2,7 +2,7 @@
 
 面向 AI Agent 与终端用户的自研技能集合（支持 DSH、Codex、Claude Code、Antigravity、Kimi Code）。
 
-每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **104 个在用 Skill**，另归档 **3 个已弃用 Skill**。
+每个 Skill 独立成目录，自带 `version`，通过软链接挂到各 harness 的 skills 目录。共 **105 个在用 Skill**，另归档 **3 个已弃用 Skill**。
 
 ---
 
@@ -112,6 +112,7 @@ chmod 600 ~/.config/weicoz-feishu-task-tracker/config.yaml
 | Skill | 版本 | 说明 |
 | --- | --- | --- |
 | [`weicoz-pm-requirements-from-docs`](skills/weicoz-pm-requirements-from-docs/) | 1.3.2 | 把客户需求材料整理成 PM 可读的需求文档：业务模型、流程、身份、奖励、报价 |
+| [`weicoz-cloud-explain`](skills/weicoz-cloud-explain/) | 1.0.0 | 按具体需求查代码，用白话讲清云平台标准功能、原生底层和项目定制如何配合，区分现状、缺口与建议 |
 | [`weicoz-custom-feature-checklist`](skills/weicoz-custom-feature-checklist/) | 1.0.0 | 把沟通记录整理成可交付功能清单初稿，只留定制部分并区分待确认项 |
 | [`weicoz-gameplay-rules`](skills/weicoz-gameplay-rules/) | 1.0.0 | 把已定案的客户玩法写成条款式规则说明，可直接发给客户逐条核对签字 |
 | [`weicoz-client-model-explainer`](skills/weicoz-client-model-explainer/) | 1.0.0 | 用费曼技巧与 ASCII 图向零背景读者完整解释客户模式，保留功能、奖励、限制及冲突 |

@@ -12,7 +12,7 @@
 
 | 路径 | 职责 | 说明 |
 | --- | --- | --- |
-| `skills/` | 在用自研 Skill 主目录 | 共 104 个独立 `weicoz-*` Skill，各目录含 `SKILL.md`（带语义化 `version`）、按需配 `README.md` / `scripts/` / `references/` |
+| `skills/` | 在用自研 Skill 主目录 | 共 105 个独立 `weicoz-*` Skill，各目录含 `SKILL.md`（带语义化 `version`）、按需配 `README.md` / `scripts/` / `references/` |
 | `archived/` | 已弃用 Skill 归档 | 共 3 个历史 Skill，不再挂载到各 Harness |
 | `docs/` | 仓库级导航与契约文档 | 本文件（`project.md`）与确定性门禁契约 [lint-contract.md](./lint-contract.md) |
 | `scripts/` | 校验、挂载、巡检与 Lint 工具 | 开源卫生门禁、软链同步、预算/回流 Lint 及其单元测试 |
@@ -24,7 +24,8 @@
 ## 核心文档索引
 
 - **[AGENTS.md](../AGENTS.md)**：开源合规红线（零硬编码私有 IP/凭据/绝对用户路径）、配置解耦、双协议（`chat` / `respond`）兼容与职责单一委派规范。
-- **[README.md](../README.md)**：快速开始、Harness 软链挂载、全量 104 个在用 Skill 版本清单、版本号规范与目录约定。
+- **[README.md](../README.md)**：快速开始、Harness 软链挂载、全量 105 个在用 Skill 版本清单、版本号规范与目录约定。
+- [云平台需求拆解](../skills/weicoz-cloud-explain/README.md) 从具体需求出发，对照代码和平台版本，解释现状、缺口与建议，附可运行的虚构预约示例。
 - **[使用指南](guide.md)** 收录 UI 设计统一入口。1.1.0 增加分阶段读原文和隔离回归。1.1.1 修复五类路由反例并补齐 Impeccable 低对比自动断言。1.1.2 按分句识别否定、已完成项和并列目标，区分技术方案与选稿。1.1.3 修复非职责限定词误截断前文与「别」字复合词误滤。1.1.4 修复带宾语的否定、跨分句列举与「只要……就行」的分流。固定旧摘要的调用方仍须独立复核新版，见[版本复验](../skills/weicoz-ui-style-flow/README.md#版本复验)。
 - **[docs/lint-contract.md](./lint-contract.md)**：确定性 `lint` / `precheck` 双轨退出码（`0`/`1`/`2`）、统一 JSON 输出格式与现役脚本说明。
 - **[INSTALLED_SKILLS.md](../INSTALLED_SKILLS.md)**：跨 Harness 已安装外部与自研 Skill 来源及常用度索引。

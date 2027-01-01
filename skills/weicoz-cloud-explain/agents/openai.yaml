@@ -1,0 +1,4 @@
+interface:
+  display_name: "云平台需求拆解"
+  short_description: "按具体需求查代码，讲清云平台标准功能、原生接口和项目定制各管哪一步"
+  default_prompt: "用 $weicoz-cloud-explain 对照当前需求和代码，讲清平台能做什么、项目已做什么、还缺什么和怎么补。"
