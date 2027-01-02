@@ -10,7 +10,7 @@ $weicoz-ui-style-flow 用现有日程页和样例数据做四站选稿，保留�
 
 将整个技能目录放入宿主技能目录，保留相对路径。支持斜杠的宿主用 `/weicoz-ui-style-flow`。无需配置密钥或环境变量。查新参考需要联网和目检能力。原型实测需要对应运行环境。可选检查工具与第三方素材均不随包分发。
 
-[入口](SKILL.md)按目标分流。[比稿](references/compare.md)说明编号、证据和同条件验收。[动效](references/motion.md)给出操作、异常、工具与手测方法。已选方案直接进入实现，后续按问题选择专项原文。
+[入口](SKILL.md)按目标分流。[比稿](references/compare.md)说明编号、证据和同条件验收。[动效](references/motion.md)给出操作、异常、工具与手测方法。[工艺与防坑](references/ux-craft.md)收录通用视觉工艺与交互防坑条款（仅视觉/布局/交互/动效任务按需加载，纯热区或非视觉排查免加载）。已选方案直接进入实现，后续按问题选择专项原文。
 
 ## 视觉增强的适用范围
 
@@ -18,9 +18,11 @@ $weicoz-ui-style-flow 用现有日程页和样例数据做四站选稿，保留�
 
 | 设计任务 | 预期行为 |
 | --- | --- |
-| 已确认实际设计模型（Gemini / Codex / Kimi / DeepSeek 等），网页或新构图视觉深化并开启 `--enhance` | 可按需读取 `gemini-frontend-design`，严格服从「项目框架/母版 > `oil-ui-pro` & `emil-design-eng` > `gemini-frontend-design`」优先级与三条护栏，不作为前置条件 |
+| 已确认实际设计模型（Gemini / Codex / Kimi / DeepSeek 等），网页或新构图视觉深化并开启 `--enhance` | 可按需读取 `gemini-frontend-design`，严格服从「项目既有规范/组件体系与硬边风格 > `references/ux-craft.md` 硬红线 > 专项 Skill / `gemini-frontend-design` 视觉建议 > `references/ux-craft.md` 场景建议」优先级与三条护栏，不作为前置条件 |
 | 原生移动端 App / 小程序、高密度既有后台、仅动效/命中任务或未开启 `--enhance` | 移动端由 `oil-ui-pro` 移动端规范主导，既有后台仅按需借对比度与去模板护栏；纯动效、仅命中或未开启增强时不加载 |
 | 设计模型未知、输入非法或仅靠任务文本/复核者推断 | 直接跳过该增强，仅用通用工具按原流程交付，不探测、不拦截 |
+
+设计边界说明：个人仓版本保留跨模型 `--enhance` 可选增强机制；`scripts/route.py` 仅负责后段 7 项专项（Impeccable、Emil、Jakub）的确定性路由，不扩充正则承接前段信息架构、选稿或布局选型，前段选型统一在 `SKILL.md`「按阶段选型决策表」内按需只读外部 Skill 原文。
 
 ## 复现五个场景
 
@@ -73,10 +75,12 @@ python3 -B scripts/test_impeccable.py
 
 ## 版本复验
 
-固定摘要的调用方在独立审查 1.2.0 全部引用与脚本前仍用原快照。禁止复用旧版标签、修改旧凭证或放宽校验。以下在主仓根目录执行，分别导出旧版与当前版，不切换工作区。入口正文摘要按去掉 frontmatter 后的文本计算，参考页按全文计算，均去首尾空白。原始文件摘要另列。
+- **1.3.0 变更摘要**：`SKILL.md` 合并统一唯一冲突优先级链并新增「按阶段选型决策表」；新增开源去私有化内置参考 [references/ux-craft.md](references/ux-craft.md)（区分 `[硬红线]` 与 `[场景建议]`，仅视觉/布局/交互/动效按需加载）；保持 `scripts/route.py` 与 `scripts/test_route.py` 零改动，保留个人仓跨模型 `--enhance` 机制。
+
+固定摘要的调用方在独立审查 1.3.0 全部引用与脚本前仍用原快照。禁止复用旧版标签、修改旧凭证或放宽校验。以下在主仓根目录执行，分别导出旧版与当前版，不切换工作区。入口正文摘要按去掉 frontmatter 后的文本计算，参考页按全文计算，均去首尾空白。原始文件摘要另列。
 
 ```sh
-for rev in f681f56 57fffe4 3e5f8e4 1f21e6d 315d2fe 20f1c05 8b3dfb7 HEAD; do
+for rev in f681f56 57fffe4 3e5f8e4 1f21e6d 315d2fe 20f1c05 8b3dfb7 91877f4 HEAD; do
   dst=$(mktemp -d) || exit 1
   git archive "$rev" skills/weicoz-ui-style-flow | tar -x -C "$dst" || exit 1
   git rev-parse "$rev"

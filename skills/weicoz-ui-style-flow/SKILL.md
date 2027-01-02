@@ -1,6 +1,6 @@
 ---
 name: weicoz-ui-style-flow
-version: 1.2.0
+version: 1.3.0
 description: 网页、App、后台、小程序与原型 UI 设计统一入口。四站选稿、沿用定稿、同屏比稿、整页视觉精修、交互动效、按钮命中、抽屉反向、SVG 图内反馈与减弱动态。按阶段和问题选用 Impeccable、Emil、Jakub。纯后端、仅改文案、视频制作跳过。
 ---
 
@@ -34,6 +34,17 @@ description: 网页、App、后台、小程序与原型 UI 设计统一入口。
 
 项目标准、用户定稿优先于外部建议。不得自动联网、上传、遥测、装包、改预设、启动服务、派单或写范围外文件。外部启动器有副作用时直接读项目约束和专项原文，注明跳过的命令。缺少工具仍执行通用反馈和验证。
 
+### 按阶段选型决策表（不进 `route.py`，按需只读外部 Skill 原文；遇分层桩读同名正文）
+
+| 阶段 / 诉求 | 选用 Skill 或参考 | 边界说明 |
+| :--- | :--- | :--- |
+| 整页/新模块信息架构与交互流程 | `oil-ux`（纯文字 Brief 备选 `weicoz-page-design-harness`） | 先定状态机与信息密度，不直接画图 |
+| 新建/重塑整页视觉与 DESIGN.md | `oil-ui-pro`（品牌营销页加 `oil-art-landing`） | 四站参考优先，严禁跳过参考直接出多页 |
+| 后台/多区布局骨架草图 | `weicoz-page-layout-ascii-guide` | 既有传统表格后台优先原生母版，不强套现代三布局 |
+| 通用视觉工艺与交互防坑 | [references/ux-craft.md](references/ux-craft.md)（内置） | 非视觉/纯热点排查任务免加载；严格区分硬红线与场景建议 |
+| 特定动效目录（63 项）与编排 | `oil-motion-effect`（只读 `references/coverage.md` / `references/patterns.md`） | 严禁套用其 `references/feel.md` 禁用退场/弹簧曲线，参数以 [references/motion.md](references/motion.md) 为准 |
+| 后段视觉/动效/无障碍精修 | 交由 [scripts/route.py](scripts/route.py) 自动分流 7 项专项 | 不手动扩充 `route.py` 关键词正则 |
+
 ## 查方向
 
 先看目标端、使用频率、核心动作、完成信号和失败恢复。锁定业务规则、品牌色、字体、素材、导航和技术栈。留存当前页面与隔离样例数据。新项目直接对比候选，不虚构旧版。
@@ -54,7 +65,7 @@ description: 网页、App、后台、小程序与原型 UI 设计统一入口。
 1. 每页写清任务、保留项、来源编号、采用细节和舍弃理由。先打通一条核心路径，再扩到其余页面。用同一套字阶、色彩、间距、图标笔画和动作方向衔接各页。
 2. 优先现有组件和设计系统。项目指定通用设计工具时沿用；否则需深化时优先已有的 `oil-ui-pro`，缺失再选 `weicoz-ui-pro`。本步实际设计执行者已从会话确认模型 ID（不限模型家族，含 Gemini、Codex、Kimi、DeepSeek 等）且确需视觉深化时，可传 `--executor` 和 `--enhance`，按返回的可选名称按需读取 `gemini-frontend-design`（未安装或模型未知时直接跳过，不探测、不回退、不拦截流程）。不得用任务文本、宿主、总控或复核者推断执行模型。
    启用 `gemini-frontend-design` 时必须遵守以下优先级与边界：
-   - **冲突优先级**：项目既有框架/母版 > `oil-ui-pro`（中文排版、高密度后台数据表与 `workspace-mobile` 移动端底线）与 `emil-design-eng`（动效曲线与禁持续 `rAF`） > `gemini-frontend-design`（视觉构图、去模板化与对比度护栏）。
+   - **冲突优先级**：当前项目既有规范/组件体系与硬边风格 > [references/ux-craft.md](references/ux-craft.md) 硬红线 > 专项 Skill / `gemini-frontend-design` 视觉建议 > [references/ux-craft.md](references/ux-craft.md) 场景建议。
    - **场景边界**：原生移动端 App 与小程序由 `oil-ui-pro` 移动端规范与本流程主导，不单独套用 `gemini-frontend-design`；高密度中文后台与已有设计系统仅借其对比度与去模板护栏，不照搬落地页大字号或精简掉表格与业务信息。
    - **三条实测护栏**：① 不得为凑三档字号将正文设为 `font-weight >= 500`；② 不得为去模板删光产品视觉锚点、状态 Tab 计数或数字列右对齐；③ 非必要不挂全幅持续 `requestAnimationFrame` Canvas 背景，避免卡顿与整页截图超时。
 3. 仅在用户指定或项目已用 [Tone UI](https://github.com/realchendahuang/tonenote) 时，确认版本、许可和目标端支持。核对真实导入、变量作用域、计算样式和事件。Vue、小程序或原生端缺对应实现时，用目标端组件映射样式与状态，不直接套 React 代码。

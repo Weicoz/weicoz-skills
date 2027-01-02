@@ -30,4 +30,4 @@ node skills/weicoz-ask/scripts/ask.mjs 四站选稿 交互动效
 
 一句话即可，例如「沿用已选排班页，只修按钮命中和抽屉反向，保留品牌与布局，交付两档视口操作证据」。入口按阶段选择本地原文，缺失时用内置判据。无需另点三套工具。多项目标可以分项列出，例如「只修两项：按钮命中，整页视觉精修」。限定范围时可以写「排班页视觉优化里，只要修按钮命中就行，别把抽屉反向也改了」。
 
-见[调用与隔离测试](../skills/weicoz-ui-style-flow/README.md)、[同数据对照](../skills/weicoz-ui-style-flow/references/compare.md)、[动效检查](../skills/weicoz-ui-style-flow/references/motion.md)和[逐页防复发](../skills/weicoz-ui-style-flow/references/regression.md)。
+见[调用与隔离测试](../skills/weicoz-ui-style-flow/README.md)、[同数据对照](../skills/weicoz-ui-style-flow/references/compare.md)、[动效检查](../skills/weicoz-ui-style-flow/references/motion.md)、[工艺与防坑](../skills/weicoz-ui-style-flow/references/ux-craft.md)（仅视觉/布局/交互/动效任务按需加载，纯热区或非视觉排查免加载）和[逐页防复发](../skills/weicoz-ui-style-flow/references/regression.md)。前段信息架构、选稿与布局选型按入口「按阶段选型决策表」按需只读外部 Skill 原文，`scripts/route.py` 保持仅分流后段 7 项专项。
